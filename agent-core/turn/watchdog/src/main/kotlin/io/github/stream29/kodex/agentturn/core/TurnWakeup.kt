@@ -67,39 +67,22 @@ public interface TurnWakeupWorker {
  * - durable handoff / normal completion
  * - business `Stop` (`CancellationException` while the worker coroutine is still active)
  * - `TurnAlreadyActiveException`
- * - terminal rejections matched by [isTerminalRejection]
  *
  * Transient failures return `false` so entries remain pending for `XAUTOCLAIM` recovery.
  */
 public fun TurnWakeupWorker(
     source: TurnWakeupSource,
     prefetch: Int = 8,
-    isTerminalRejection: (Throwable) -> Boolean = { false },
     onWakeup: suspend (AgentId) -> Unit,
 ): TurnWakeupWorker = TurnWakeupWorkerImpl(
     source = source,
     prefetch = prefetch,
-    isTerminalRejection = isTerminalRejection,
-    onWakeup = onWakeup,
-)
-
-/** Convenience overload binding directly to [RedisTurnWakeups]. */
-public fun TurnWakeupWorker(
-    wakeups: RedisTurnWakeups,
-    prefetch: Int = 8,
-    isTerminalRejection: (Throwable) -> Boolean = { false },
-    onWakeup: suspend (AgentId) -> Unit,
-): TurnWakeupWorker = TurnWakeupWorker(
-    source = wakeups.asTurnWakeupSource(),
-    prefetch = prefetch,
-    isTerminalRejection = isTerminalRejection,
     onWakeup = onWakeup,
 )
 
 private class TurnWakeupWorkerImpl(
     private val source: TurnWakeupSource,
     private val prefetch: Int,
-    private val isTerminalRejection: (Throwable) -> Boolean,
     private val onWakeup: suspend (AgentId) -> Unit,
 ) : TurnWakeupWorker {
     init {
@@ -135,15 +118,10 @@ private class TurnWakeupWorkerImpl(
                 wakeupLogger.debug { "Wakeup for agent=${agentId.value} ended via business Stop; acknowledging" }
                 true
             } catch (e: Throwable) {
-                if (isTerminalRejection(e)) {
-                    wakeupLogger.debug(e) { "Terminal rejection for agent=${agentId.value}; acknowledging wakeup" }
-                    true
-                } else {
-                    wakeupLogger.warn(e) {
-                        "Turn wakeup handler failed for agent=${agentId.value}; leaving pending for recovery"
-                    }
-                    false
+                wakeupLogger.warn(e) {
+                    "Turn wakeup handler failed for agent=${agentId.value}; leaving pending for recovery"
                 }
+                false
             }
         }
     }

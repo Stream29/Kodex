@@ -119,7 +119,7 @@ public data class McpStdioDraft(
 public data class McpOAuthDraft(
     public val clientId: String? = null,
     public val clientSecret: McpSecretDraft? = null,
-    public val redirectUri: String = DefaultMcpOAuthRedirectUri,
+    public val redirectUri: String,
     public val authorizationEndpoint: String? = null,
     public val tokenEndpoint: String? = null,
     public val resource: String? = null,

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
@@ -16,26 +17,11 @@ import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.ktor.client.HttpClient
-import io.ktor.client.request.header
-import io.ktor.client.request.post
-import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
-import io.ktor.http.ContentType
-import io.ktor.http.HttpHeaders
-import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
-import kotlinx.serialization.json.Json
 import kotlin.time.Duration.Companion.seconds
-
-private val EnrollJson = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = true
-    explicitNulls = true
-}
 
 internal data class EnrollShellOutcome(
     val exitCode: Int?,
@@ -70,12 +56,15 @@ internal suspend fun executeClientAgentEnrollInternal(
         { _, _, _ -> error("Foreground daemon runner was not supplied.") },
 ): Int {
     val effectiveEnv = env ?: ::environmentVariable
+    val secrets = mutableListOf<String>()
     return try {
         val cleanToken = options.enrollmentToken.trim()
         require(cleanToken.isNotEmpty() && cleanToken.none { it.isWhitespace() || it.isISOControl() }) {
             "Enrollment token must be non-blank and must not contain whitespace."
         }
-        val endpoint = validateBackendEndpoint(options.backendUrl, options.allowInsecureLocal, stripAgentConnectSuffix = true)
+        secrets += cleanToken
+        val allowInsecureLoopback = allowDaemonLoopback(options.allowInsecureLocal, effectiveEnv)
+        val endpoint = validateBackendEndpoint(options.backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true)
         val normalizedName = normalizeOptionalEnvironmentDisplayName(options.displayName)
         val hostname = options.hostname?.trim()?.takeIf { it.isNotEmpty() } ?: defaultHostname()
         require(hostname.isNotBlank()) { "Hostname must not be blank." }
@@ -93,15 +82,17 @@ internal suspend fun executeClientAgentEnrollInternal(
                 osPlatform = osPlatform,
             ),
         )
+        secrets += redeemed.agentToken
+        secrets += redeemed.clientToken
 
         val savedConfig = ClientAgentConfig(
-            backendUrl = redeemed.backendUrl,
+            backendUrl = endpoint.httpBaseUrl,
             token = redeemed.agentToken,
             environmentId = redeemed.environmentId,
             displayName = redeemed.displayName,
             hostname = hostname,
             osPlatform = osPlatform,
-            allowInsecureLoopback = options.allowInsecureLocal,
+            allowInsecureLoopback = allowInsecureLoopback,
             agentConfigFile = configPath,
         )
         ClientAgentConfigStore.saveEnrolledToFileSystem(configPath, savedConfig, redeemed.clientToken, fileSystem)
@@ -114,7 +105,7 @@ internal suspend fun executeClientAgentEnrollInternal(
             return runForeground(
                 ClientAgentDaemonOptions(
                     configPath = configPath.toString(),
-                    allowInsecureLocal = options.allowInsecureLocal,
+                    allowInsecureLocal = allowInsecureLoopback,
                 ),
                 output,
                 effectiveEnv,
@@ -135,10 +126,10 @@ internal suspend fun executeClientAgentEnrollInternal(
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: IllegalArgumentException) {
-        output("Error: ${failure.message}", true)
+        output("Error: ${(failure.message ?: "Invalid enrollment configuration.").redactClientAgentCredentials(secrets)}", true)
         1
     } catch (failure: IllegalStateException) {
-        output("Error: ${failure.message}", true)
+        output("Error: ${(failure.message ?: "Enrollment failed.").redactClientAgentCredentials(secrets)}", true)
         1
     }
 }
@@ -147,27 +138,26 @@ private suspend fun redeemEnrollmentToken(
     httpClient: HttpClient?,
     httpBaseUrl: String,
     request: EnvironmentEnrollmentRedeemRequest,
-): EnvironmentEnrollmentRedeemResponse {
-    val client = httpClient ?: createPlatformClientAgentHttpClient {
-        followRedirects = false
-        expectSuccess = false
+): EnvironmentEnrollmentRedeemResponse = withCloudAuthHttp(httpClient) { client ->
+    val endpoint = "${httpBaseUrl.trimEnd('/')}$EnvironmentEnrollmentRedeemPath"
+    val reply = client.postCloudAuthJson(
+        endpoint = endpoint,
+        operation = "Enrollment",
+        serializer = EnvironmentEnrollmentRedeemRequest.serializer(),
+        payload = request,
+        secrets = listOf(request.enrollmentToken),
+    )
+    if (reply.status != 200) {
+        reply.reject(
+            summary = when (reply.status) {
+                401 -> "The enrollment token was not accepted."
+                403 -> "The backend refused access to the enrollment service."
+                429 -> "Too many enrollment attempts. Try again later."
+                else -> "The backend rejected the enrollment request."
+            },
+        )
     }
-    try {
-        val response = client.post("${httpBaseUrl.trimEnd('/')}$EnvironmentEnrollmentRedeemPath") {
-            contentType(ContentType.Application.Json)
-            header(HttpHeaders.Accept, ContentType.Application.Json.toString())
-            setBody(EnrollJson.encodeToString(EnvironmentEnrollmentRedeemRequest.serializer(), request))
-        }
-        val body = response.bodyAsText()
-        if (response.status != HttpStatusCode.OK) {
-            throw IllegalStateException("Enrollment failed (${response.status.value}): ${body.trim().ifEmpty { response.status.description }}")
-        }
-        return EnrollJson.decodeFromString(EnvironmentEnrollmentRedeemResponse.serializer(), body)
-    } finally {
-        if (httpClient == null) {
-            runCatching { client.close() }
-        }
-    }
+    reply.decode(EnvironmentEnrollmentRedeemResponse.serializer())
 }
 
 private fun resolveKodexBinaryPath(
@@ -294,6 +284,7 @@ private suspend fun installAndStartDaemonService(
             val argsList = buildList {
                 add("daemon")
                 add("run")
+                add(DaemonAutoUpdateHandoffFlag)
                 if (explicitConfigPath) {
                     add("--config")
                     add(configPath.toString())
@@ -338,7 +329,7 @@ private suspend fun launchPosixBackgroundDaemon(
     val logDir = Path(home, ".kodex", "log")
     val logFile = Path(logDir, "daemon-service.log")
     fileSystem.createDirectories(logDir)
-    val cmd = "nohup ${posixSingleQuote(kodexBin.toString())} daemon run$configFlag </dev/null >>${posixSingleQuote(logFile.toString())} 2>&1 & echo ${'$'}!"
+    val cmd = "nohup ${posixSingleQuote(kodexBin.toString())} daemon run $DaemonAutoUpdateHandoffFlag$configFlag </dev/null >>${posixSingleQuote(logFile.toString())} 2>&1 & echo ${'$'}!"
     val res = runner.run(shell, cmd)
     return if (res.exitCode == 0) {
         val pid = res.output.trim().lineSequence().lastOrNull().orEmpty()

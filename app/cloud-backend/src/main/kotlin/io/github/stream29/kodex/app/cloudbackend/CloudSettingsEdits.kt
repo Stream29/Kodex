@@ -10,11 +10,13 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.invalidatedMcpOAuthServerNames
 import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -58,17 +60,19 @@ internal class CloudSettingsEdits(
         update: BackendSettings,
         providers: ProviderManager,
         acp: AcpClientConfigService,
+        hookRejection: BusinessErrorCode = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
     ): Boolean {
         val snapshot = unified.current
         if (snapshot.backend != expect) return false
         val normalized = providers.validateSettingsChange(expect, update) { acp.getClientConfig(it)?.environmentId }
-        return compareAndSetSettings(snapshot, normalized)
+        return compareAndSetSettings(snapshot, normalized, hookRejection = hookRejection)
     }
 
     private suspend fun compareAndSetSettings(
         snapshot: UnifiedSettings,
         update: BackendSettings,
         stdioRejection: BusinessErrorCode = BusinessErrorCode.INVALID_SETTINGS,
+        hookRejection: BusinessErrorCode = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
     ): Boolean =
         mcpManager.commitConfigurationChange(snapshot.backend.mcpServers, update.mcpServers) {
             if (unified.current != snapshot) return@commitConfigurationChange false
@@ -79,18 +83,21 @@ internal class CloudSettingsEdits(
                 expect.frontendErrorHooks,
                 update.frontendErrorHooks,
             )
-            unified.compareAndSetBackend(snapshot, update) { current, proposed ->
+            val invalidatedMcpTargets = invalidatedMcpOAuthServerNames(expect.mcpServers, update.mcpServers)
+                .mapTo(linkedSetOf()) { OAuthTarget.Mcp(it) }
+            unified.compareAndSetBackend(snapshot, update, invalidateOAuthTargets = invalidatedMcpTargets) { current, proposed ->
                 try {
                     validateMcpConfigurationUpdate(current.mcpServers, proposed.mcpServers) { id ->
                         if (id in unavailableMcp) throw globalRejection(
                             stdioRejection, "MCP stdio environment '$id' does not exist or is revoked.",
                         )
                     }
-                    validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks)
+                    validateHookEnvironmentsUpdate(current.hooks, proposed.hooks, unavailableHooks, hookRejection)
                     validateHookEnvironmentsUpdate(
                         current.frontendErrorHooks,
                         proposed.frontendErrorHooks,
                         unavailableFrontendErrorHooks,
+                        hookRejection,
                     )
                 } catch (failure: IllegalArgumentException) {
                     if (failure.cause is GlobalOperationRejected) throw failure
@@ -133,12 +140,13 @@ internal class CloudSettingsEdits(
         before: List<NotificationHook>,
         after: List<NotificationHook>,
         unavailable: Set<String>,
+        rejection: BusinessErrorCode,
     ) {
         val previousByName = before.associateBy { it.name }
         for (hook in after) {
             val previous = previousByName[hook.name]
             if (hook.environmentId != previous?.environmentId && hook.environmentId in unavailable) throw globalRejection(
-                BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+                rejection,
                 "Notification hook environment '${hook.environmentId}' does not exist or is revoked.",
             )
         }
@@ -166,5 +174,5 @@ internal class BackendMcpConfigurationStore(
     override suspend fun update(
         transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,
     ): Map<String, McpServerConfiguration> =
-        store.update { it.copy(mcpServers = transform(it.mcpServers)) }.mcpServers
+        store.update { current, _ -> current.copy(mcpServers = transform(current.mcpServers)) }.mcpServers
 }

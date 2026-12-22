@@ -132,4 +132,47 @@ val patchParserStrictTest by testSuite {
         assertEquals(oldLines, update.chunks.single().oldLines)
         assertEquals(newLines, update.chunks.single().newLines)
     }
+
+    test("classifies affected paths in hunk order with moves and duplicates preserved") {
+        assertEquals(
+            PatchAffectedPaths(
+                added = emptyList(),
+                modified = emptyList(),
+                deleted = emptyList(),
+            ),
+            Patch(patch = "*** Begin Patch\n*** End Patch", hunks = emptyList()).toAffectedPaths(),
+        )
+
+        val mixed = Patch(
+            patch = "",
+            hunks = listOf(
+                AddFileHunk(path = "a.txt", contents = "one\n"),
+                UpdateFileHunk(
+                    path = "old.txt",
+                    movePath = "moved.txt",
+                    chunks = listOf(UpdateFileChunk(oldLines = listOf("old"), newLines = listOf("new"))),
+                ),
+                DeleteFileHunk(path = "gone.txt"),
+                UpdateFileHunk(
+                    path = "stay.txt",
+                    chunks = listOf(UpdateFileChunk(oldLines = listOf("a"), newLines = listOf("b"))),
+                ),
+                AddFileHunk(path = "a.txt", contents = "two\n"),
+                UpdateFileHunk(
+                    path = "moved.txt",
+                    chunks = listOf(UpdateFileChunk(oldLines = listOf("new"), newLines = listOf("newer"))),
+                ),
+                DeleteFileHunk(path = "gone.txt"),
+            ),
+        )
+
+        assertEquals(
+            PatchAffectedPaths(
+                added = listOf("a.txt", "a.txt"),
+                modified = listOf("moved.txt", "stay.txt", "moved.txt"),
+                deleted = listOf("gone.txt", "gone.txt"),
+            ),
+            mixed.toAffectedPaths(),
+        )
+    }
 }

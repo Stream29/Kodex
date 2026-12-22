@@ -7,6 +7,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import java.sql.Connection
+import java.sql.Types
+import java.time.ZoneOffset
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.ResultRow
@@ -16,6 +20,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.time.Instant
+import kotlin.time.toJavaInstant
 
 /** Minimal columns required for root Session summary projections without execution binding. */
 public val sessionCatalogSummaryColumns: List<Column<*>> = listOf(
@@ -92,6 +97,51 @@ public fun JdbcTransaction.touchAgentTimestamps(
 }
 
 /**
+ * Atomically updates an Agent's execution binding and monotonically advances `terminal_auth_floor`
+ * to `GREATEST(terminal_auth_floor, terminal_session_clock)` whenever `cwd_environment` changes.
+ */
+internal fun JdbcTransaction.updateAgentExecutionBindingInTx(
+    agentId: Int,
+    settings: KodexAgentSettings,
+    timestamps: Pair<Instant?, Instant?>? = null,
+): Int {
+    val jdbc = connection.connection as Connection
+    val encodedProvider = OpenAiJsonCodec.encodeToString(
+        AgentProviderConfig.serializer(),
+        settings.runner.providerConfig,
+    )
+    val timestampClause = if (timestamps != null) ",\n            created_at = ?,\n            updated_at = ?" else ""
+    return jdbc.prepareStatement(
+        """
+        UPDATE agents
+        SET terminal_auth_floor = CASE
+                WHEN cwd_environment IS DISTINCT FROM ? THEN GREATEST(terminal_auth_floor, terminal_session_clock)
+                ELSE terminal_auth_floor
+            END,
+            cwd_environment = ?,
+            cwd_path = ?,
+            provider_config = ?::jsonb$timestampClause
+        WHERE agent_id = ?
+        """.trimIndent(),
+    ).use { stmt ->
+        stmt.setString(1, settings.cwd.environmentId)
+        stmt.setString(2, settings.cwd.environmentId)
+        stmt.setString(3, settings.cwd.path)
+        stmt.setString(4, encodedProvider)
+        var nextParam = 5
+        if (timestamps != null) {
+            val (createdAt, updatedAt) = timestamps
+            if (createdAt != null) stmt.setObject(nextParam++, createdAt.toJavaInstant().atOffset(ZoneOffset.UTC))
+            else stmt.setNull(nextParam++, Types.TIMESTAMP_WITH_TIMEZONE)
+            if (updatedAt != null) stmt.setObject(nextParam++, updatedAt.toJavaInstant().atOffset(ZoneOffset.UTC))
+            else stmt.setNull(nextParam++, Types.TIMESTAMP_WITH_TIMEZONE)
+        }
+        stmt.setInt(nextParam, agentId)
+        stmt.executeUpdate()
+    }
+}
+
+/**
  * Rebuilds the execution binding and timestamps from retained history after a revert or fork.
  * Empty history clears both timestamps but retains the last execution binding.
  */
@@ -109,14 +159,13 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
 
     val createdAt = boundaryTimestamp(SortOrder.ASC)
     val updatedAt = boundaryTimestamp(SortOrder.DESC)
-    val updated = AgentsTable.update({ AgentsTable.agentId eq id }) {
-        if (decodedSettings != null) {
-            it[cwdEnvironment] = decodedSettings.cwd.environmentId
-            it[cwdPath] = decodedSettings.cwd.path
-            it[providerConfig] = decodedSettings.runner.providerConfig
+    val updated = if (decodedSettings != null) {
+        updateAgentExecutionBindingInTx(id, decodedSettings, createdAt to updatedAt)
+    } else {
+        AgentsTable.update({ AgentsTable.agentId eq id }) {
+            it[AgentsTable.createdAt] = createdAt
+            it[AgentsTable.updatedAt] = updatedAt
         }
-        it[AgentsTable.createdAt] = createdAt
-        it[AgentsTable.updatedAt] = updatedAt
     }
     check(updated == 1) { "Missing ${if (isRoot) "root Agent" else "Subagent"} $agentId." }
 }

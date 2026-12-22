@@ -40,7 +40,7 @@ public interface TerminalEnvironmentPort {
 }
 
 public interface TerminalEventPort {
-    public suspend fun allocateRef(owner: AgentId?): AllocatedTerminalRef
+    public suspend fun allocateRef(host: AgentCliHostKey?): AllocatedTerminalRef
     public suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalLifecycle
     public suspend fun publish(event: TerminalOutboxEvent): Boolean
 }

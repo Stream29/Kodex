@@ -6,11 +6,13 @@ import io.github.stream29.kodex.agentstorage.postgres.migrateCloudSettingsFronte
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import java.sql.Connection
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -42,7 +44,8 @@ internal fun JdbcTransaction.lockMcpServer(name: String): StreamableHttp? =
 internal class SettingsRows(
     internal val database: PostgresDatabase,
     private val redis: SharedRedisClient? = null,
-    namespace: String = "",
+    private val namespace: String = "",
+    private val onMcpLiveChanged: suspend () -> Unit = { publishMcpOAuthLiveChanged(redis, namespace) },
 ) : UnifiedSettingsPersistence {
     override val mcpRefresh = PostgresMcpRefresh(this)
     internal val bus get() = redis?.bus
@@ -82,13 +85,16 @@ internal class SettingsRows(
         )
     }
 
-    override suspend fun save(value: UnifiedSettings): Long? {
+    override suspend fun save(
+        value: UnifiedSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp>,
+    ): Long? {
         val expected = value.revision
         require(expected >= 0)
         val backend = cloudSettingsJson.encodeToString(BackendSettings.serializer(), value.backend)
         val oauthCommit = currentCoroutineContext()[OAuthCommit]?.takeIf { it.mcp }
         val refresh = currentCoroutineContext()[RefreshClaim]
-        val revision = database.suspendTransaction {
+        val result = database.suspendTransaction {
             val sql = if (expected == 0L) {
                 """INSERT INTO cloud_settings(singleton_key, backend_json, updated_at)
                    VALUES (1, ?, now()) ON CONFLICT (singleton_key) DO NOTHING RETURNING revision"""
@@ -104,10 +110,16 @@ internal class SettingsRows(
             } ?: return@suspendTransaction null
             oauthCommit?.complete(this)
             if (refresh != null) check(refresh.finish(jdbc, committed = true)) { "MCP refresh claim expired." }
-            next
+            val cancelledRefs = cancelLiveInteractiveAttempts(invalidateOAuthTargets)
+            next to cancelledRefs
         } ?: return null
+        val (revision, cancelledRefs) = result
         refresh?.persisted = true
         signal(channel, revision.toString())
+        if (cancelledRefs.isNotEmpty()) {
+            publishOAuthAttemptChanged(redis, namespace, cancelledRefs)
+            withContext(NonCancellable) { onMcpLiveChanged() }
+        }
         return revision
     }
 

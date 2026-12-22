@@ -13,15 +13,10 @@ import io.github.stream29.kodex.utils.sqlite.SqliteRecoveryPolicy
 import io.github.stream29.kodex.utils.sqlite.SqliteSchema
 import io.github.stream29.kodex.utils.sqlite.SqliteStorageFullException
 import io.github.stream29.kodex.utils.sqlite.openSqliteDatabase
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineName
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal const val ClientStateDbName = "client-state"
 internal const val DefaultBrowserPoolDirectory = ".kodex-local-sqlite-v1"
@@ -73,10 +68,6 @@ DO UPDATE SET value_text = excluded.value_text, updated_at = excluded.updated_at
 RETURNING entry_key
 """
 
-private val ClientLocalStoreCloseScope = CoroutineScope(
-    SupervisorJob() + Dispatchers.Default + CoroutineName("kodex-local-store-close"),
-)
-
 internal expect fun defaultClientStateNativePath(): String
 
 public actual fun openClientLocalStore(location: ClientLocalStoreLocation): ClientLocalStore = when (location) {
@@ -113,16 +104,24 @@ public actual fun openClientLocalStore(location: ClientLocalStoreLocation): Clie
 internal class SqliteClientLocalStore(
     private val database: SqliteDatabase,
 ) : ClientLocalStore {
-    private val closed = MutableStateFlow(false)
-    private val closeStarted = MutableStateFlow(false)
-    private val closeCompleted = CompletableDeferred<Unit>()
+    private val closeOutcome = MutableStateFlow<CompletableDeferred<Result<Unit>>?>(null)
 
-    override suspend fun get(scope: LocalStorageScope, namespace: String, key: String): String? {
+    override suspend fun get(scope: LocalStorageScope, namespace: String, key: String): String? =
+        getWithDurability(scope, namespace, key).value
+
+    override suspend fun getWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreReadResult {
         val params = bindings(scope, namespace, key)
         val result = runSqlite {
             database.exec(listOf(SqlStatement.Query(ReadValue, params)), transactional = false)
         }
-        return result.results.single().singleOrNull()?.getString(0)
+        return ClientLocalStoreReadResult(
+            value = result.results.single().singleOrNull()?.getString(0),
+            durability = result.durability.toLocalStoreDurability(),
+        )
     }
 
     override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> {
@@ -175,47 +174,46 @@ internal class SqliteClientLocalStore(
         scope: LocalStorageScope,
         namespace: String,
         key: String,
-    ): ClientLocalStoreDurability {
-        val params = bindings(scope, namespace, key)
-        val result = runSqlite {
-            database.exec(listOf(SqlStatement.Query(ReadValue, params)), transactional = false)
-        }
-        return result.durability.toLocalStoreDurability()
-    }
+    ): ClientLocalStoreDurability = getWithDurability(scope, namespace, key).durability
 
-    override fun close() {
-        closed.value = true
-        if (closeStarted.compareAndSet(expect = false, update = true)) {
-            ClientLocalStoreCloseScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
+    override suspend fun closeAsync() {
+        val existing = closeOutcome.value
+        if (existing != null) {
+            withContext(NonCancellable) { existing.await() }.getOrThrow()
+            return
+        }
+        val candidate = CompletableDeferred<Result<Unit>>()
+        if (closeOutcome.compareAndSet(expect = null, update = candidate)) {
+            val outcome = try {
+                withContext(NonCancellable) {
                     database.closeAsync()
-                } catch (_: Throwable) {
-                    // Best-effort shutdown for synchronous AutoCloseable contract.
-                } finally {
-                    closeCompleted.complete(Unit)
                 }
+                Result.success(Unit)
+            } catch (failure: Throwable) {
+                Result.failure(translateSqliteFailure(failure))
             }
+            candidate.complete(outcome)
+            outcome.getOrThrow()
+        } else {
+            val winner = checkNotNull(closeOutcome.value)
+            withContext(NonCancellable) { winner.await() }.getOrThrow()
         }
-    }
-
-    internal suspend fun closeAsync() {
-        close()
-        closeCompleted.await()
     }
 
     private suspend inline fun <T> runSqlite(block: () -> T): T {
-        check(!closed.value) { "Client local store is closed." }
+        check(closeOutcome.value == null) { "Client local store is closed." }
         return try {
             block()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: SqliteConstraintException) {
-            throw LocalStorageIOException(failure.message ?: "Client local SQLite constraint error.")
-        } catch (failure: SqliteStorageFullException) {
-            throw LocalStorageIOException(failure.message ?: "Client local SQLite storage full.")
-        } catch (failure: SqliteIOException) {
-            throw LocalStorageIOException(failure.message ?: "Client local SQLite operation failed.")
+        } catch (failure: Throwable) {
+            throw translateSqliteFailure(failure)
         }
+    }
+
+    private fun translateSqliteFailure(failure: Throwable): Throwable = when (failure) {
+        is SqliteConstraintException -> LocalStorageIOException(failure.message ?: "Client local SQLite constraint error.")
+        is SqliteStorageFullException -> LocalStorageIOException(failure.message ?: "Client local SQLite storage full.")
+        is SqliteIOException -> LocalStorageIOException(failure.message ?: "Client local SQLite operation failed.")
+        else -> failure
     }
 
     private fun bindings(scope: LocalStorageScope, namespace: String, key: String? = null): List<SqlValue> {

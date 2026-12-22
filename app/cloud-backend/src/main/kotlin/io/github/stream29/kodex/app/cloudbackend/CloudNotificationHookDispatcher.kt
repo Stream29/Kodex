@@ -6,17 +6,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.app.backend.persistence.CloudNotificationHookEvent
-import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
@@ -26,25 +23,12 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 
 private val hookDispatcherLogger = KotlinLogging.logger {}
 internal const val NotificationHookQueueCapacity: Int = 64
-
-internal suspend fun Notification.toCloudAskHookEvent(agents: AgentReadService): CloudNotificationHookEvent? {
-    if (this !is Notification.AskUserCreated) return null
-    val storage = agents.getAgentStorage(agentId) ?: return null
-    val head = storage.currentHead()
-    if (head.headIndex == 0L || storage.getAskUsersAt(head.headIndex).none { it == entry }) return null
-    return CloudNotificationHookEvent.AskUserCreated(agentId, head.revertClock, entry.askId, entry)
-}
 
 private val CloudNotificationHookEvent.hookType: NotificationHookType
     get() = when (this) {
@@ -67,8 +51,6 @@ internal class CloudNotificationHookDispatcher(
     parentScope: CoroutineScope,
     private val hooksProvider: () -> List<NotificationHook>,
     private val agents: AgentReadService,
-    private val events: Flow<CloudNotificationHookEvent>? = null,
-    private val notifications: Flow<Notification>? = null,
     private val queueCapacity: Int = NotificationHookQueueCapacity,
     private val executeHook: suspend (NotificationHook, String) -> Unit,
 ) {
@@ -134,40 +116,6 @@ internal class CloudNotificationHookDispatcher(
     }
 
     fun start() {
-        events?.let { source ->
-            // Subscribe UNDISPATCHED so registration completes before server publishes Ready.
-            dispatcherScope.launch(
-                context = CoroutineName("cloud-notification-hook-collector"),
-                start = CoroutineStart.UNDISPATCHED,
-            ) {
-                source.collect { event -> submit(event) }
-            }
-        }
-
-        notifications?.let { source ->
-            dispatcherScope.launch(
-                context = CoroutineName("cloud-notification-hook-rpc-collector"),
-                start = CoroutineStart.UNDISPATCHED,
-            ) {
-                source.collect { notice ->
-                    if (notice !is Notification.AskUserCreated) return@collect
-                    // Short-circuit with zero DB queries when no AskUserCreated hook is configured.
-                    if (hooksProvider().none { NotificationHookType.AskUserCreated in it.types }) return@collect
-                    val event = try {
-                        notice.toCloudAskHookEvent(agents)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
-                            "Could not project AskUser notification hook event for agent=${notice.agentId}."
-                        }
-                        null
-                    } ?: return@collect
-                    submit(event)
-                }
-            }
-        }
-
         dispatcherScope.launch(CoroutineName("cloud-notification-hook-worker")) {
             while (true) {
                 val event = synchronized(queueLock) {
@@ -281,39 +229,3 @@ internal suspend fun EnvironmentConnectionHub.executeBackendHook(hook: Notificat
         }
     }
 }
-
-internal suspend fun CloudEnvironmentRuntimeBridge.reportFrontendError(
-    unified: PostgresUnifiedSettingsStore,
-    message: String?,
-) = reportFrontendError({ unified.current.backend }, message, ::invokeEnvironmentHook)
-
-internal suspend fun reportFrontendError(
-    settingsProvider: () -> BackendSettings,
-    message: String?,
-    executeHook: suspend (NotificationHook, String) -> Unit,
-) {
-    require(message == null || (message.length <= 8192 && message.encodeToByteArray().size <= 8192)) {
-        "Frontend error message exceeds the permitted size"
-    }
-    val selected = settingsProvider().frontendErrorHooks.filter {
-        NotificationHookType.StopUnhandledError in it.types
-    }
-    if (selected.isEmpty()) return
-    val payloadJson = buildJsonObject {
-        put("type", JsonPrimitive("unhandled_error"))
-        put("message", message?.let(::JsonPrimitive) ?: JsonNull)
-    }.toString()
-    for (hook in selected) {
-        try {
-            executeHook(hook, payloadJson)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            frontendHookLogger.warn(failure) {
-                "Frontend error hook '${hook.name}' failed for env='${hook.environmentId}'."
-            }
-        }
-    }
-}
-
-private val frontendHookLogger = KotlinLogging.logger {}

@@ -90,4 +90,19 @@ val oauthModelsTest by testSuite {
         assertFalse(prepared.toString().contains("transient"))
         assertEquals("""{"type":"committed"}""", json.encodeToString(codec, OAuthLoginEvent.Committed))
     }
+
+    test("McpOAuthRedirectUri round trips redirect_uri and rejects blank values") {
+        val value = McpOAuthRedirectUri("https://kodex.example.test/sub/oauth/mcp/callback")
+        val encoded = json.encodeToJsonElement(McpOAuthRedirectUri.serializer(), value)
+        assertEquals(setOf("redirect_uri"), encoded.jsonObject.keys)
+        assertEquals(value.redirectUri, encoded.jsonObject.getValue("redirect_uri").jsonPrimitive.content)
+        assertEquals(value, json.decodeFromJsonElement(McpOAuthRedirectUri.serializer(), encoded))
+
+        for (bad in listOf("", "   ")) {
+            assertFailsWith<IllegalArgumentException> { McpOAuthRedirectUri(bad) }
+            assertFailsWith<IllegalArgumentException> {
+                json.decodeFromString(McpOAuthRedirectUri.serializer(), """{"redirect_uri":"$bad"}""")
+            }
+        }
+    }
 }

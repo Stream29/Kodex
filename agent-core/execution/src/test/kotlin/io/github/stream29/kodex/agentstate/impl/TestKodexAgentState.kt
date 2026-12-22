@@ -32,7 +32,6 @@ internal fun testResponsesProvider(
     toolSpecs: List<ToolSpec> = emptyList(),
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    prefixSource: AgentContextPrefixSource? = null,
     clock: Clock = Clock.System,
     retryDelay: suspend (Long) -> Unit = {},
 ): ResponsesLlmProvider = ResponsesLlmProvider(
@@ -40,7 +39,6 @@ internal fun testResponsesProvider(
     toolSpecs = toolSpecs,
     providerResolver = providerResolver ?: { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
     contextBudgetTokens = contextBudgetTokens,
-    prefixSource = prefixSource,
     clock = clock,
     retryDelay = retryDelay,
 )

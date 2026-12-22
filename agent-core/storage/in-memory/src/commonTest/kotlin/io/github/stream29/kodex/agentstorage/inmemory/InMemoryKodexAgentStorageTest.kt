@@ -45,13 +45,118 @@ val inMemoryKodexAgentStorageTest by testSuite {
     }
 
     test("sparse imports preserve Long and part positions and reject overflow") {
+        val initial = IndexedAgentCommit(1L, settings(), timestamp(0), 0)
         val last = IndexedAgentCommit(Long.MAX_VALUE, userMessage("last"), timestamp(1), 17)
-        val db = InMemoryKodexAgentStorage.importCommits(agentId = null, commits = listOf(last))
-        assertEquals(listOf(last), db.getLastCommitsIn(1L..Long.MAX_VALUE))
+        val db = InMemoryKodexAgentStorage.importCommits(agentId = null, commits = listOf(initial, last))
+        assertEquals(listOf(initial, last), db.getLastCommitsIn(1L..Long.MAX_VALUE))
         assertFailsWith<IllegalStateException> {
             db.appendProgressNoteIfAt(RevertClock(0), TurnClock(0), "overflow", "control:overflow")
         }
-        assertEquals(0L, db.revertTo(RevertClock(0), TurnClock(0), 0, resume = false).headIndex)
+        assertFailsWith<IllegalArgumentException> {
+            db.revertTo(RevertClock(0), TurnClock(0), 0L, resume = false)
+        }
+        assertEquals(1L, db.revertTo(RevertClock(0), TurnClock(0), 1L, resume = false).headIndex)
+        assertEquals(CommitType.SnapshotLlmSettings, db.getCommitExact(1L).single().commit.commitType)
+    }
+
+    test("revertExecutionDecision enforces initialization first and preserves resume and park truth table") {
+        val states: List<CommitType?> = listOf(
+            null,
+            CommitType.CompletedSuccess,
+            CommitType.CompletedFailure,
+            CommitType.AssistantMessageFinal,
+            CommitType.CompactionPoint,
+            CommitType.IndexEventSteer,
+            CommitType.AssistantMessageCommentary,
+            CommitType.WorkCompletedTool,
+            CommitType.Resume,
+        )
+        val terminalOrEmpty = setOf<CommitType?>(
+            null,
+            CommitType.CompletedSuccess,
+            CommitType.CompletedFailure,
+            CommitType.AssistantMessageFinal,
+            CommitType.CompactionPoint,
+        )
+        for (resume in listOf(false, true)) {
+            for (state in states) {
+                for (hasReplayable in listOf(false, true)) {
+                    for (hasPending in listOf(false, true)) {
+                        assertFailsWith<RevertInitializationUnavailableException> {
+                            revertExecutionDecision(
+                                resume = resume,
+                                retainedState = state,
+                                retainedSettings = false,
+                                hasReplayableHistory = hasReplayable,
+                                hasPending = hasPending,
+                            )
+                        }
+                        if (resume) {
+                            if (!hasReplayable) {
+                                assertFailsWith<RevertContinuationUnavailableException> {
+                                    revertExecutionDecision(true, state, true, false, hasPending)
+                                }
+                            } else {
+                                assertEquals(Resume(), revertExecutionDecision(true, state, true, true, hasPending))
+                            }
+                        } else {
+                            val expected = if (hasPending || state !in terminalOrEmpty) Completed.Success else null
+                            assertEquals(expected, revertExecutionDecision(false, state, true, hasReplayable, hasPending))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("revertTo rejects boundaries below 1, above head, and histories missing initialization at index 1") {
+        val initialized = storage()
+        val initialSettings = initialized.getSettingsAt(1L)
+        val (_, f1) = initialized.beginTurn()
+        val u1 = initialized.commitIfAt(f1.revertClock, f1.turnClock, f1.mainTrackIndex, listOf(userMessage("first")), timestamp(10))
+        assertEquals(2L, u1)
+
+        // commitIndex <= 0 (untilExclusive <= 1) and commitIndex > headIndex are rejected without mutation.
+        for (bad in listOf(-1L, 0L)) {
+            assertFailsWith<IllegalArgumentException> {
+                initialized.revertTo(f1.revertClock, f1.turnClock, bad, resume = false)
+            }
+        }
+        assertFailsWith<InvalidHistoryBoundaryException> {
+            initialized.revertTo(f1.revertClock, f1.turnClock, u1 + 1, resume = false)
+        }
+        assertEquals(TimelineHead(f1.revertClock, u1), initialized.currentHead())
+
+        // untilExclusive = 2 (commitIndex = 1) with resume = true fails when only initialization settings remain.
+        assertFailsWith<RevertContinuationUnavailableException> {
+            initialized.revertTo(f1.revertClock, f1.turnClock, 1L, resume = true)
+        }
+        assertEquals(TimelineHead(f1.revertClock, u1), initialized.currentHead())
+
+        // untilExclusive = 2 (commitIndex = 1) with resume = false clears conversation while preserving group 1 settings.
+        val rewound = initialized.revertTo(f1.revertClock, f1.turnClock, 1L, resume = false)
+        assertEquals(TimelineHead(RevertClock(f1.revertClock.value + 1), 1L), rewound)
+        assertEquals(initialSettings, initialized.getSettingsAt(1L))
+        assertEquals(listOf(CommitType.SnapshotLlmSettings), initialized.getCommitsIn(1L..rewound.headIndex).map { it.commit.commitType })
+
+        // Missing initialization at commitIndex = 1 (even if later settings exist at index 2) fails for both resume modes.
+        val missingInit = InMemoryKodexAgentStorage.importCommits(
+            agentId = null,
+            commits = listOf(
+                IndexedAgentCommit(1L, userMessage("no-init"), timestamp(1), 0),
+                IndexedAgentCommit(2L, settings("late"), timestamp(2), 0),
+            ),
+        )
+        val beforeMissing = missingInit.currentHead()
+        for (resume in listOf(false, true)) {
+            assertFailsWith<RevertInitializationUnavailableException> {
+                missingInit.revertTo(RevertClock(0), TurnClock(0), 2L, resume = resume)
+            }
+            assertFailsWith<RevertInitializationUnavailableException> {
+                missingInit.revertTo(RevertClock(0), TurnClock(0), 1L, resume = resume)
+            }
+        }
+        assertEquals(beforeMissing, missingInit.currentHead())
     }
 
     test("only actual NUL is replaced") {

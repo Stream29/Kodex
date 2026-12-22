@@ -1,30 +1,22 @@
 package io.github.stream29.kodex.eventbus.postgres
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.eventbus.contract.*
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import kotlinx.coroutines.CoroutineDispatcher
 import javax.sql.DataSource
-import kotlin.time.Instant
 
 /** All locks and projections use the caller's transaction, including outbox delivery. */
 public interface AgentTxLockPort {
-    public fun lookupRootAgentId(tx: JdbcTransaction, agent: AgentId): AgentId?
-    public fun lookupRootAgentIds(tx: JdbcTransaction, agents: Collection<AgentId>): Map<AgentId, AgentId>
-    public fun acquireSessionTreeLocks(tx: JdbcTransaction, locks: Map<AgentId, TreeLockMode>)
-    public fun lockAgentsAscending(tx: JdbcTransaction, locks: Map<AgentId, RowLockMode>): Map<AgentId, LockedAgentMetadata>
     public fun lockSingleAgentInTree(tx: JdbcTransaction, agent: AgentId): LockedAgentMetadata?
     public fun latestAsks(tx: JdbcTransaction, agent: AgentId): List<AskUserEntry>
-    public fun completion(tx: JdbcTransaction, agent: LockedAgentMetadata): Pair<Instant, DynamicEventRecordPayload>?
     public fun isPendingSubagentAsk(tx: JdbcTransaction, parent: AgentId, event: StableSubagentAskEvent): Boolean
 
     public fun allocateTerminalSequence(tx: JdbcTransaction, creator: AgentId): Long
     public fun currentEpoch(tx: JdbcTransaction, agent: AgentId): RevertClock?
-    public fun requireHostTurn(tx: JdbcTransaction, agentId: AgentId, epoch: RevertClock, turnClock: TurnClock)
 }
 
 public interface EventDatabase {
@@ -61,6 +53,7 @@ public data class LockedAgentMetadata(
     public val parentAgentId: AgentId?,
     public val revertClock: RevertClock,
     public val turnClock: TurnClock,
+    public val turnOpen: Boolean,
 ) {
     public val isRoot: Boolean get() = parentAgentId == null
 }

@@ -10,7 +10,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
@@ -30,6 +33,7 @@ import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.NoticeHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
@@ -39,6 +43,13 @@ import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.utils.applypatch.AddFileHunk
+import io.github.stream29.kodex.utils.applypatch.DeleteFileHunk
+import io.github.stream29.kodex.utils.applypatch.Patch
+import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
+import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
+import io.github.stream29.kodex.utils.applypatch.UpdateFileChunk
+import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -57,6 +68,7 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.random.Random
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -263,6 +275,75 @@ val historyHeadStateMachineTest by testSuite {
             } finally {
                 sut.close()
             }
+        }
+    }
+
+    test("Patch.toPatchHistoryTarget formats single, mixed-separator, fallback, duplicate, move, and multi-file targets") {
+        fun patchWith(vararg hunks: io.github.stream29.kodex.utils.applypatch.Hunk) = Patch(
+            patch = "",
+            hunks = hunks.toList(),
+        )
+
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("Alpha.kt"),
+            patchWith(AddFileHunk("src/main/Alpha.kt", "")).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("Beta.kt"),
+            patchWith(DeleteFileHunk("src\\main\\Beta.kt")).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("Gamma.kt"),
+            patchWith(AddFileHunk("src/nested\\Gamma.kt", "")).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("src/dir/"),
+            patchWith(AddFileHunk("src/dir/", "")).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("file"),
+            patchWith(AddFileHunk("   ", "")).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("Same.kt"),
+            patchWith(
+                AddFileHunk("a/Same.kt", ""),
+                DeleteFileHunk("a/Same.kt"),
+            ).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.SingleFile("Old.kt"),
+            patchWith(
+                UpdateFileHunk(
+                    path = "dir/Old.kt",
+                    movePath = "dir/New.kt",
+                    chunks = listOf(UpdateFileChunk(oldLines = listOf("a"), newLines = listOf("b"))),
+                ),
+            ).toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.FileCount(0),
+            patchWith().toPatchHistoryTarget(),
+        )
+        assertEquals(
+            PatchHistoryItemTarget.FileCount(2),
+            patchWith(
+                AddFileHunk("a.kt", ""),
+                DeleteFileHunk("b.kt"),
+            ).toPatchHistoryTarget(),
+        )
+    }
+
+    test("ExpandableToolCommit.toHistoryHeader rejects StablePatch via exhaustive guard") {
+        val patchCommit: ExpandableToolCommit = StablePatch(
+            callId = "call_patch_guard",
+            diff = Patch(patch = "", hunks = listOf(AddFileHunk("a.kt", "x\n"))),
+            result = StablePatchToolExecutionResult.Success(
+                PatchApplyResult(PatchAffectedPaths(added = listOf("a.kt"), modified = emptyList(), deleted = emptyList())),
+            ),
+        )
+        assertFailsWith<IllegalStateException> {
+            patchCommit.toHistoryHeader(0.seconds)
         }
     }
 }

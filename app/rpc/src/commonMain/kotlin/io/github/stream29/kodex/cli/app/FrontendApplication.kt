@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
@@ -302,8 +303,21 @@ private suspend fun <R> assembleFrontendApplication(
                         binding.reportFrontendError(message)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
-                    } catch (_: Exception) {
-                        ApplicationLogger.warn { "Could not report the frontend error." }
+                    } catch (failure: Exception) {
+                        when (val callFailure = failure.findBusinessCall()?.failure) {
+                            is BusinessCallFailure.Reported -> ApplicationLogger.warn {
+                                "Frontend error report rejected (${callFailure.error.code}, effect=${callFailure.error.effect}): ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.Unconfirmed -> ApplicationLogger.warn {
+                                "Frontend error report outcome unconfirmed (not replayed): ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.NotSent -> ApplicationLogger.warn {
+                                "Frontend error report not sent: ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.Transient, null -> ApplicationLogger.warn {
+                                "Could not report the frontend error: ${failure.frontendDiagnostic()}"
+                            }
+                        }
                     }
                 }
             }

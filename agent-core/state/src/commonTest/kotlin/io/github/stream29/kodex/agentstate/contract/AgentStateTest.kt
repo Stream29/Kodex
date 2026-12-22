@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstate.contract
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
@@ -17,6 +19,8 @@ import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 val agentStateTest by testSuite {
     test("zero head, terminal projections and lazy decoding") {
@@ -47,5 +51,34 @@ val agentStateTest by testSuite {
             val decision = records.executionPositionInGroup { it.commitType }
             assertEquals(AgentState.Resuming, projectAgentState(decision?.commitType, emptyList()) { error("unused") })
         }
+    }
+
+    test("canPark reflects immediateOutcome on AwaitPending") {
+        val unfrozen = PendingAwaitIntent(
+            "a",
+            arguments = AwaitEventArguments(message = "Wait", timeoutSeconds = 1, eventIds = listOf("agent:2:completed")),
+        ).anchor(Instant.fromEpochMilliseconds(0))
+        val frozen = unfrozen.copy(
+            callId = "b",
+            immediateOutcome = EventOutcome.Occurred(
+                eventId = "agent:2:completed",
+                occurredAt = Instant.fromEpochMilliseconds(0),
+                payloadJson = "{}",
+                ownerAgentId = AgentId(1),
+            ),
+        )
+        assertTrue(AgentState.Completed.Success.canPark)
+        assertTrue(AgentState.Completed.Failure("err", false).canPark)
+        val parkedAwait = AgentState.AwaitPending(listOf(unfrozen))
+        assertFalse(parkedAwait.hasImmediateOutcome)
+        assertTrue(parkedAwait.canPark)
+
+        val immediateOnly = AgentState.AwaitPending(listOf(frozen))
+        assertTrue(immediateOnly.hasImmediateOutcome)
+        assertFalse(immediateOnly.canPark)
+
+        val mixedImmediate = AgentState.AwaitPending(listOf(unfrozen, frozen))
+        assertTrue(mixedImmediate.hasImmediateOutcome)
+        assertFalse(mixedImmediate.canPark)
     }
 }

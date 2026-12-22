@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionBudget
+import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.consumeProjectInstruction
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
@@ -19,8 +21,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
-
-private const val RemoteProjectDocMaxBytes: Int = 32 * 1024
 
 public actual class AgentContextPrefixResolver actual constructor(
     private val contextSettings: StateFlow<AgentContextSettings>,
@@ -66,7 +66,7 @@ public actual class AgentContextPrefixResolver actual constructor(
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
         val projectInstructions = mutableListOf<AgentsMdInstruction>()
-        var remainingProjectBytes = RemoteProjectDocMaxBytes
+        var projectBudget = ProjectInstructionBudget()
 
         val uniqueSkills = linkedMapOf<String, AvailableSkill>()
 
@@ -78,27 +78,15 @@ public actual class AgentContextPrefixResolver actual constructor(
         for (doc in documents) {
             when (doc.kind) {
                 "agents_md", "agents_override_md" -> {
-                    if (doc.content.isBlank()) continue
                     val sourcePath = Path(doc.path)
                     if (doc.scope == "user") {
+                        if (doc.content.isBlank()) continue
                         globalInstructions += AgentsMdInstruction(source = sourcePath, text = doc.content)
                     } else {
-                        if (remainingProjectBytes <= 0) continue
-                        val rawBytes = doc.content.encodeToByteArray()
-                        val acceptedText = if (rawBytes.size <= remainingProjectBytes) {
-                            remainingProjectBytes -= rawBytes.size
-                            doc.content
-                        } else {
-                            var end = remainingProjectBytes
-                            while (end in 1 until rawBytes.size && (rawBytes[end].toInt() and 0b1100_0000) == 0b1000_0000) {
-                                end -= 1
-                            }
-                            remainingProjectBytes = 0
-                            rawBytes.decodeToString(endIndex = end)
-                        }
-                        if (acceptedText.isNotBlank()) {
-                            projectInstructions += AgentsMdInstruction(source = sourcePath, text = acceptedText)
-                        }
+                        val step = projectBudget.consumeProjectInstruction(doc.content)
+                        projectBudget = step.nextBudget
+                        val acceptedText = step.acceptedContent ?: continue
+                        projectInstructions += AgentsMdInstruction(source = sourcePath, text = acceptedText)
                     }
                 }
                 "skill" -> {
@@ -140,7 +128,7 @@ public actual class AgentContextPrefixResolver actual constructor(
             offlineContext = scan as? RemoteContextScan.Offline,
             qualifiedCwd = scan?.qualifiedCwd,
             workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,
-            contextScanTruncated = scan?.truncated == true,
+            contextScanTruncated = scan?.truncated == true || projectBudget.truncated,
             agentPath = agentPath,
             availableShells = availableShells,
         )

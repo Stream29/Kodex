@@ -2,49 +2,66 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.withFreshHistoryIdentity
+import io.github.stream29.kodex.agentstorage.contract.revertExecutionDecision
+import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
-import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
-import io.github.stream29.kodex.eventbus.postgres.RowLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
+import io.github.stream29.kodex.agentstorage.postgres.readAgentHistoryBoundary
 import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStoreException
+import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
+import io.github.stream29.kodex.eventbus.postgres.RowLockMode
+import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greater
-import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.intLiteral
-import org.jetbrains.exposed.v1.core.less
 import org.jetbrains.exposed.v1.core.lessEq
 import org.jetbrains.exposed.v1.core.max
-import org.jetbrains.exposed.v1.core.not
-import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.batchInsert
 import org.jetbrains.exposed.v1.jdbc.select
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+private val forkTurnStateCheckTimeout = 2.seconds
+
+private const val ForkInterruptedMessage =
+    "Interrupted by history fork; the forked session does not continue this call, and any external side effects were not undone and may have unknown outcome."
 
 internal data class AgentForkTxOutcome(
     val targetAgent: AgentId,
-    val settings: KodexAgentSettings,
-    val groupChanges: Set<AgentCwd>,
+    val boundarySettings: KodexAgentSettings,
+    val finalHead: TimelineHead,
 )
 
 internal fun JdbcTransaction.executeAgentForkInTransaction(
     sourceAgentId: AgentId,
-    remoteRunning: Boolean,
+    readSourceTurnState: suspend () -> TurnState,
     untilExclusive: Long?,
     expectedRevertClock: RevertClock?,
+    timestamp: Instant,
 ): AgentForkTxOutcome? {
     // Level 1 -> Level 2: shared session-tree lock before locking source agent row.
     val preRoot = lookupRootAgentId(sourceAgentId) ?: return null
@@ -57,7 +74,10 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     if (expectedRevertClock != null && sourceRevertClock != expectedRevertClock) {
         throw RevertClockMismatchException(expectedRevertClock, sourceRevertClock)
     }
-    if (remoteRunning) throw AgentForkRejected.Running()
+    val turnState = runBlocking {
+        withTimeoutOrNull(forkTurnStateCheckTimeout) { readSourceTurnState() }
+    } ?: throw TurnStoreException("Timed out checking active turn state for Agent $sourceAgentId.")
+    if (turnState is TurnState.Active) throw AgentForkRejected.Running()
 
     val maxIdxExpr = AgentCommitsTable.commitIndex.max()
     val source = sourceAgentId.value
@@ -96,7 +116,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         .single()[AgentCommitsTable.payload]
 
     val settings = CommitType.SnapshotLlmSettings.decodePayloadJson(payload) as KodexAgentSettings
-    val sourceTitle = if (checkNotNull(get(sourceAgentId)).parentAgentId == null) {
+    val sourceTitle = if (lockedSource.isRoot) {
         readRootName(sourceAgentId)?.trim() ?: "Session $sourceAgentId"
     } else {
         readAgentName(sourceAgentId)?.trim() ?: "Agent #$sourceAgentId"
@@ -104,6 +124,9 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig, sessionName = "[fork] $sourceTitle")
     val target = targetAgent.value
     val jdbc = connection.connection as java.sql.Connection
+    val boundary = checkNotNull(jdbc.readAgentHistoryBoundary(sourceAgentId, last)) {
+        "Fork source $sourceAgentId disappeared while locked."
+    }
     jdbc.prepareStatement("UPDATE agents SET ask_clock = (SELECT ask_clock FROM agents WHERE agent_id = ?) WHERE agent_id = ?").use {
         it.setInt(1, source)
         it.setInt(2, target)
@@ -120,11 +143,6 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
                     FROM jsonb_array_elements(payload->'entries') WITH ORDINALITY AS e(entry,pos)
                     WHERE jsonb_typeof(entry->'answer') = 'object'
                 ), '[]'::jsonb))
-                WHEN 'Snapshot.PendingTools' THEN jsonb_set(payload, '{items}', COALESCE((
-                    SELECT jsonb_agg(item ORDER BY pos)
-                    FROM jsonb_array_elements(payload->'items') WITH ORDINALITY AS p(item,pos)
-                    WHERE item->>'type' NOT IN ('spawn_terminal', 'spawn_terminal_await', 'await_event')
-                ), '[]'::jsonb))
                 WHEN 'Continuation' THEN CASE WHEN payload->>'type' = 'Continuation.Invalid' THEN payload
                     ELSE jsonb_strip_nulls(jsonb_build_object('type','Continuation.Invalid','reason','fork',
                         'historyUpperBound',payload->'lastDispatchedCommitIndex')) END
@@ -140,10 +158,83 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         it.setLong(3, last)
         check(it.executeUpdate() > 0)
     }
+    val copiedTail = checkNotNull(
+        AgentCommitsTable
+            .select(maxIdxExpr)
+            .where { AgentCommitsTable.agentId eq target }
+            .singleOrNull()
+            ?.get(maxIdxExpr),
+    ) { "Fork target $targetAgent has no copied commits." }
+    val finalCommitIndex = Math.incrementExact(copiedTail)
+    val decision = revertExecutionDecision(
+        resume = false,
+        retainedState = boundary.stateType,
+        retainedSettings = true,
+        hasReplayableHistory = false,
+        hasPending = boundary.pending.isNotEmpty(),
+    )
+    val prefixCommits = buildList<AgentCommit> {
+        if (boundary.pending.isNotEmpty()) {
+            add(Snapshot.PendingTools(emptyList()))
+            boundary.pending.mapNotNullTo(this) { it.toFailedCommitOrNull(ForkInterruptedMessage) }
+        }
+        decision?.let(::add)
+    }
+    appendForkFinalCommitGroup(
+        targetAgent = targetAgent,
+        commitIndex = finalCommitIndex,
+        prefixCommits = prefixCommits,
+        freshSettings = settings.copy(name = "").withFreshHistoryIdentity(),
+        timestamp = timestamp,
+        currentPending = { boundary.pending },
+    )
     recomputeAgentExecution(targetAgent, isRoot = true)
     return AgentForkTxOutcome(
         targetAgent = targetAgent,
-        settings = settings,
-        groupChanges = setOf(settings.cwd),
+        boundarySettings = settings,
+        finalHead = TimelineHead(RevertClock(0L), finalCommitIndex),
     )
 }
+
+internal fun JdbcTransaction.appendForkFinalCommitGroup(
+    targetAgent: AgentId,
+    commitIndex: Long,
+    prefixCommits: List<AgentCommit>,
+    freshSettings: KodexAgentSettings,
+    timestamp: Instant,
+    currentPending: () -> List<PendingRecord> = { latestTargetPending(targetAgent.value) },
+) {
+    require(prefixCommits.none { it is KodexAgentSettings }) {
+        "Fork final commit prefix must not contain Snapshot.LlmSettings."
+    }
+    val batch = validateCommitBatch(prefixCommits + freshSettings, currentPending)
+    check(batch.last() === freshSettings) {
+        "Fork final commit group must end with fresh Snapshot.LlmSettings."
+    }
+    val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
+    val encoded = batch.map { it.commitType.wireName to it.encodePayloadJson(OpenAiJsonCodec) }
+    AgentCommitsTable.batchInsert(encoded.withIndex().asIterable(), shouldReturnGeneratedValues = false) { row ->
+        this[AgentCommitsTable.agentId] = targetAgent.value
+        this[AgentCommitsTable.commitIndex] = commitIndex
+        this[AgentCommitsTable.partIndex] = row.index
+        this[AgentCommitsTable.commitType] = row.value.first
+        this[AgentCommitsTable.createdAt] = normalizedTimestamp
+        this[AgentCommitsTable.payload] = row.value.second
+        this[AgentCommitsTable.sourceEventId] = null
+    }
+}
+
+private fun JdbcTransaction.latestTargetPending(targetAgentId: Int): List<PendingRecord> =
+    AgentCommitsTable
+        .select(AgentCommitsTable.payload)
+        .where {
+            (AgentCommitsTable.agentId eq targetAgentId) and
+                (AgentCommitsTable.commitType eq CommitType.SnapshotPendingTools.wireName)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let {
+            (CommitType.SnapshotPendingTools.decodePayloadJson(it[AgentCommitsTable.payload]) as Snapshot.PendingTools).items
+        }
+        .orEmpty()

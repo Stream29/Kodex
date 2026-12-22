@@ -35,6 +35,7 @@ public interface ExecutionReconfigureHooks {
         continuation: Continuation?,
         explicit: ResponsesExplicitFields,
         responsesOptions: AgentRunnerSettings.Responses?,
+        acpOptions: AgentRunnerSettings.Acp? = null,
     ): Validation
 
     /**
@@ -63,11 +64,19 @@ public interface ExecutionReconfigureHooks {
         continuationReused: Boolean,
     ) {}
 
+    /**
+     * Called after a revert commits in `NonCancellable` when the Agent's workspace environment
+     * changed. Revokes terminal credentials at or below the durable floor without killing remote
+     * terminal processes.
+     */
+    public suspend fun onEnvironmentReverted(agentId: AgentId) {}
+
     public sealed interface Validation {
         public data class Accepted(
             public val normalizedCwd: AgentCwd,
             public val normalizedConfig: AgentProviderConfig,
             public val normalizedResponsesOptions: AgentRunnerSettings.Responses? = null,
+            public val normalizedAcpOptions: AgentRunnerSettings.Acp? = null,
             /**
              * Releases the host admission guard. If non-null, the caller must invoke this exactly
              * once in `finally` after the commit attempt or on any earlier exit. Must not throw.
@@ -102,6 +111,7 @@ public interface ExecutionReconfigureHooks {
             continuation: Continuation?,
             explicit: ResponsesExplicitFields,
             responsesOptions: AgentRunnerSettings.Responses?,
-        ): Validation = Validation.Accepted(targetCwd, targetConfig, responsesOptions)
+            acpOptions: AgentRunnerSettings.Acp?,
+        ): Validation = Validation.Accepted(targetCwd, targetConfig, responsesOptions, acpOptions)
     }
 }

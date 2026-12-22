@@ -2,6 +2,18 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import com.zaxxer.hikari.HikariDataSource
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlColumn
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlDiagnostic
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlError
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlExample
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlInputBytes
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlRelation
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultBytes
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultJson
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultRows
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaOutcome
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -34,49 +46,62 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
-private class SqlRejection(val code: PostgresAgentSqlError, override val message: String) : RuntimeException(message)
+public const val PostgresAgentSqlDeadlineMillis: Long = 1000L
+public const val PostgresAgentSqlLockTimeoutMillis: Long = 250L
+public const val PostgresAgentSqlIdleInTransactionTimeoutMillis: Long = 2000L
+public const val PostgresAgentSqlFetchSize: Int = 100
+public const val PostgresAgentSqlMaxConcurrentQueries: Int = 8
+
+private class SqlRejection(val code: AgentSqlError, override val message: String) : RuntimeException(message)
 
 /** Both query and discovery use only the dedicated read-only pool. */
 public class PostgresAgentSql(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher = database.ioDispatcher,
     private val deadlineMillis: Long = PostgresAgentSqlDeadlineMillis,
-    private val maxInputBytes: Int = PostgresAgentSqlInputBytes,
-    private val maxCellBytes: Int = PostgresAgentSqlCellBytes,
-    private val maxResultBytes: Int = PostgresAgentSqlResultBytes,
-    private val maxResultRows: Int = PostgresAgentSqlResultRows,
+    private val maxInputBytes: Int = AgentSqlInputBytes,
+    maxCellBytes: Int = AgentSqlResultBytes,
+    private val maxResultBytes: Int = AgentSqlResultBytes,
+    private val maxResultRows: Int = AgentSqlResultRows,
     private val fetchSize: Int = PostgresAgentSqlFetchSize,
 ) {
+    private val effectiveMaxCellBytes: Int = minOf(maxCellBytes, maxResultBytes)
+
     init {
         require(deadlineMillis > 0 && maxInputBytes > 0 && maxCellBytes > 0 && maxResultBytes > 0)
-        require(maxResultRows in 1..PostgresAgentSqlResultRows && fetchSize > 0)
+        require(maxResultRows in 1..AgentSqlResultRows && fetchSize > 0)
     }
 
-    public suspend fun schema(): PostgresAgentSqlSchemaResult = try {
-        execute(TimeSource.Monotonic.markNow(), CatalogSql, emptySet()) { schemaFromCatalog(it) }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (error: Exception) {
-        throw IllegalStateException(postgresAgentSqlDiagnostic(error, database.secrets).message)
+    public suspend fun schema(): AgentSqlSchemaOutcome {
+        val started = TimeSource.Monotonic.markNow()
+        return try {
+            AgentSqlSchemaOutcome.Success(execute(started, CatalogSql, emptySet()) { schemaFromCatalog(it) })
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            AgentSqlSchemaOutcome.Failure(failureResult(started, error))
+        }
     }
 
-    public suspend fun query(sql: String): PostgresAgentSqlQueryResult {
+    public suspend fun query(sql: String): AgentSqlQueryResult {
         val started = TimeSource.Monotonic.markNow()
         return try {
             if (sql.length > maxInputBytes || sql.encodeToByteArray().size > maxInputBytes || '\u0000' in sql) {
-                throw SqlRejection(PostgresAgentSqlError.INVALID_INPUT, "Expected UTF-8 SQL up to $maxInputBytes bytes without NUL.")
+                throw SqlRejection(AgentSqlError.INVALID_INPUT, "Expected UTF-8 SQL up to $maxInputBytes bytes without NUL.")
             }
             execute(started, sql, inspectStatement(sql)) { readResultSet(it, started) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            PostgresAgentSqlQueryResult(
-                elapsedMillis = started.elapsedNow().inWholeMilliseconds,
-                error = if (error is SqlRejection) PostgresAgentSqlDiagnostic(error.code, error.message)
-                else postgresAgentSqlDiagnostic(error, database.secrets),
-            )
+            failureResult(started, error)
         }
     }
+
+    private fun failureResult(started: TimeMark, error: Exception): AgentSqlQueryResult = AgentSqlQueryResult(
+        elapsedMillis = started.elapsedNow().inWholeMilliseconds,
+        error = if (error is SqlRejection) AgentSqlDiagnostic(error.code, error.message)
+        else postgresAgentSqlDiagnostic(error, database.secrets),
+    )
 
     private suspend fun <T : Any> execute(
         started: TimeMark,
@@ -85,7 +110,7 @@ public class PostgresAgentSql(
         read: (ResultSet) -> T,
     ): T = withContext(Dispatchers.Default) {
         val pool = database.readOnlyDataSource ?: throw SqlRejection(
-            PostgresAgentSqlError.UNAVAILABLE, "The read-only PostgreSQL pool (kodex_sql_ro) is not configured.",
+            AgentSqlError.UNAVAILABLE, "The read-only PostgreSQL pool (kodex_sql_ro) is not configured.",
         )
         val deadline = started + deadlineMillis.milliseconds
         // Keep the wall-clock watchdog independent of the caller's clock and the bounded JDBC pool.
@@ -114,11 +139,11 @@ public class PostgresAgentSql(
                                 if (!rs.next() || !rs.getBoolean(1)) denied()
                             }
                         }
-                        conn.prepareStatement(sql).use { statement ->
+                        conn.createStatement().use { statement ->
                             active.set(statement)
                             currentCoroutineContext().ensureActive()
                             statement.fetchSize = fetchSize
-                            if (!statement.execute()) invalidStatement()
+                            if (!statement.execute(sql)) invalidStatement()
                             statement.resultSet.use(read)
                         }
                     }
@@ -177,15 +202,15 @@ public class PostgresAgentSql(
             AgentSqlLogger.warn { "PostgreSQL agent SQL could not $operation: ${postgresAgentSqlDiagnostic(it, database.secrets).message}" }
         }.isSuccess
 
-    private fun readResultSet(rs: ResultSet, started: TimeMark): PostgresAgentSqlQueryResult {
+    private fun readResultSet(rs: ResultSet, started: TimeMark): AgentSqlQueryResult {
         val meta = rs.metaData
         val columns = (1..meta.columnCount).map { meta.getColumnLabel(it) }
         val timestamps = BooleanArray(columns.size) {
             meta.getColumnType(it + 1) == Types.TIMESTAMP_WITH_TIMEZONE || meta.getColumnTypeName(it + 1) == "timestamptz"
         }
-        val framing = PostgresAgentSqlResultJson.encodeToString(
-            PostgresAgentSqlQueryResult.serializer(),
-            PostgresAgentSqlQueryResult(deadlineMillis, columns, emptyList(), false),
+        val framing = AgentSqlResultJson.encodeToString(
+            AgentSqlQueryResult.serializer(),
+            AgentSqlQueryResult(deadlineMillis, columns, emptyList(), false),
         ).encodeToByteArray().size
         if (framing > maxResultBytes) tooLarge()
         val rows = ArrayList<List<JsonElement>>()
@@ -200,7 +225,7 @@ public class PostgresAgentSql(
             var rowSize = 2
             val row = List(columns.size) { index ->
                 val cell = decodeCell(rs, index + 1, timestamps[index])
-                rowSize += PostgresAgentSqlResultJson.encodeToString(JsonElement.serializer(), cell).encodeToByteArray().size
+                rowSize += AgentSqlResultJson.encodeToString(JsonElement.serializer(), cell).encodeToByteArray().size
                 if (index > 0) ++rowSize
                 if (rowSize > maxResultBytes - framing) tooLarge()
                 cell
@@ -212,7 +237,7 @@ public class PostgresAgentSql(
             }
             rows.add(row)
         }
-        return PostgresAgentSqlQueryResult(started.elapsedNow().inWholeMilliseconds, columns, rows, truncated)
+        return AgentSqlQueryResult(started.elapsedNow().inWholeMilliseconds, columns, rows, truncated)
     }
 
     private fun decodeCell(rs: ResultSet, col: Int, timestamp: Boolean): JsonElement {
@@ -231,12 +256,12 @@ public class PostgresAgentSql(
             is Float -> real(raw.toDouble())
             is Double -> real(raw)
             is ByteArray -> {
-                if (raw.size > maxCellBytes) tooLarge()
+                if (raw.size > effectiveMaxCellBytes) tooLarge()
                 tagged("blob", "base64", Base64.Default.encode(raw))
             }
             else -> {
                 val text = raw.toString()
-                if (text.length > maxCellBytes || text.encodeToByteArray().size > maxCellBytes) tooLarge()
+                if (text.length > effectiveMaxCellBytes || text.encodeToByteArray().size > effectiveMaxCellBytes) tooLarge()
                 JsonPrimitive(text)
             }
         }
@@ -249,23 +274,23 @@ internal fun postgresAgentSqlDiagnostic(
     error: Throwable,
     secrets: Collection<String>,
     acquiringConnection: Boolean = false,
-): PostgresAgentSqlDiagnostic {
+): AgentSqlDiagnostic {
     val mapped = mapPostgresException(error, secrets)
     val sqlException = findSqlException(error)
     val sqlState = mapped.sqlState
     val (code, context) = when {
         acquiringConnection || mapped.kind == PostgresErrorKind.ConnectionException ->
-            PostgresAgentSqlError.UNAVAILABLE to "The read-only PostgreSQL database is unavailable"
+            AgentSqlError.UNAVAILABLE to "The read-only PostgreSQL database is unavailable"
         mapped.kind == PostgresErrorKind.InsufficientPrivilege || mapped.kind == PostgresErrorKind.ReadOnlySqlTransaction ->
-            PostgresAgentSqlError.DENIED to "The query is outside the public read-only model"
+            AgentSqlError.DENIED to "The query is outside the public read-only model"
         mapped.kind == PostgresErrorKind.QueryCanceled ->
-            PostgresAgentSqlError.TIMEOUT to "PostgreSQL cancelled the query"
+            AgentSqlError.TIMEOUT to "PostgreSQL cancelled the query"
         mapped.kind == PostgresErrorKind.LockNotAvailable ->
-            PostgresAgentSqlError.TIMEOUT to "A PostgreSQL lock was not available"
+            AgentSqlError.TIMEOUT to "A PostgreSQL lock was not available"
         sqlState == "42601" ->
-            PostgresAgentSqlError.INVALID_INPUT to "Invalid PostgreSQL syntax"
+            AgentSqlError.INVALID_INPUT to "Invalid PostgreSQL syntax"
         else ->
-            PostgresAgentSqlError.QUERY_FAILED to "PostgreSQL did not complete the query"
+            AgentSqlError.QUERY_FAILED to "PostgreSQL did not complete the query"
     }
     val position = (sqlException as? PSQLException)?.serverErrorMessage?.position
     val seen = HashSet<Throwable>()
@@ -290,13 +315,13 @@ internal fun postgresAgentSqlDiagnostic(
         }
         append(": ").append(redactSecrets(reasons.joinToString("\nCaused by: "), secrets))
     }
-    return PostgresAgentSqlDiagnostic(code, message)
+    return AgentSqlDiagnostic(code, message)
 }
 
-private fun deadlineExceeded(): Nothing = throw SqlRejection(PostgresAgentSqlError.TIMEOUT, "Query deadline exceeded.")
-private fun denied(): Nothing = throw SqlRejection(PostgresAgentSqlError.DENIED, "Outside the public read-only SQL model.")
-private fun invalidStatement(): Nothing = throw SqlRejection(PostgresAgentSqlError.INVALID_INPUT, "Pass one valid read-only SQL statement.")
-private fun tooLarge(): Nothing = throw SqlRejection(PostgresAgentSqlError.VALUE_TOO_LARGE, "A cell or row exceeds the result allowance.")
+private fun deadlineExceeded(): Nothing = throw SqlRejection(AgentSqlError.TIMEOUT, "Query deadline exceeded.")
+private fun denied(): Nothing = throw SqlRejection(AgentSqlError.DENIED, "Outside the public read-only SQL model.")
+private fun invalidStatement(): Nothing = throw SqlRejection(AgentSqlError.INVALID_INPUT, "Pass one valid read-only SQL statement.")
+private fun tooLarge(): Nothing = throw SqlRejection(AgentSqlError.VALUE_TOO_LARGE, "A cell or row exceeds the result allowance.")
 
 // Read-only transactions still allow session settings, notifications and advisory locks. Check the
 // actual login and executable routines in this transaction; relation access remains PostgreSQL's ACL.
@@ -357,11 +382,16 @@ private fun inspectStatement(sql: String): Set<String> {
                 ended = true
                 i++
             }
+            c == '(' && first == null -> i++
             c == '"' || (c != '$' && Parser.isIdentifierStartChar(c)) -> {
                 if (c == '"') {
-                    i = Parser.parseDoubleQuotes(chars, i) + 1
-                    if (i > chars.size) invalidStatement()
-                    identifier = sql.substring(start + 1, i - 1).replace("\"\"", "\"")
+                    var end = Parser.parseDoubleQuotes(chars, i)
+                    while (end + 1 < chars.size && chars[end + 1] == '"') {
+                        end = Parser.parseDoubleQuotes(chars, end + 1)
+                    }
+                    if (end >= chars.size) invalidStatement()
+                    identifier = sql.substring(start + 1, end).replace("\"\"", "\"")
+                    i = end + 1
                 } else {
                     i++
                     while (i < chars.size && Parser.isIdentifierContChar(chars[i])) i++
@@ -409,23 +439,23 @@ private const val CatalogSql = """
     ORDER BY c.relname, a.attnum
 """
 
-private fun schemaFromCatalog(rs: ResultSet): PostgresAgentSqlSchemaResult {
-    val relations = buildList<PostgresAgentSqlRelation> {
+private fun schemaFromCatalog(rs: ResultSet): AgentSqlSchemaResult {
+    val relations = buildList<AgentSqlRelation> {
         var more = rs.next()
         while (more) {
             val name = rs.getString(1)
             if (name in CorePrivateTables || name == "schema_version") denied()
             val derived = rs.getBoolean(2)
             val indices = (rs.getArray(7)?.array as? Array<*>)?.map { it.toString() }.orEmpty()
-            val columns = mutableListOf<PostgresAgentSqlColumn>()
+            val columns = mutableListOf<AgentSqlColumn>()
             val keys = sortedMapOf<Int, String>()
             do {
                 val column = rs.getString(3)
-                columns.add(PostgresAgentSqlColumn(column, rs.getString(4), rs.getBoolean(5)))
+                columns.add(AgentSqlColumn(column, rs.getString(4), rs.getBoolean(5)))
                 rs.getInt(6).takeIf { !rs.wasNull() }?.let { keys[it] = column }
                 more = rs.next()
             } while (more && rs.getString(1) == name)
-            add(PostgresAgentSqlRelation(name, derived, columns, keys.values.toList(), indices))
+            add(AgentSqlRelation(name, derived, columns, keys.values.toList(), indices))
         }
     }
     return SchemaGuide.copy(relations = relations)
@@ -443,7 +473,7 @@ private val responsesPaths = listOf(
     "response_end_ns", "duration_ns", "consume_count", "consume_max_ns", "consume_total_ns",
 ).map { "$.diagnostics.responses.attempts[*].$it" }
 
-private val SchemaGuide = PostgresAgentSqlSchemaResult(
+private val SchemaGuide = AgentSqlSchemaResult(
     relations = emptyList(),
     functions = listOf(
         "avg", "coalesce", "count", "jsonb_array_elements", "jsonb_array_length", "jsonb_extract_path_text",
@@ -458,50 +488,52 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
         "Snapshot.PendingTools" to listOf("$.items[*].type", "$.items[*].call_id"),
         "Continuation" to listOf("$.type", "$.reason", "$.historyUpperBound", "$.lastDispatchedCommitIndex"),
         "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.system_notice"),
-        "Work.Event.TerminalExited" to listOf("$.session_id", "$.exit_code"),
+        "Work.Event.TerminalExited" to listOf("$.terminal_id", "$.status", "$.exit_code", "$.session_id"),
         "IndexEvent.Steer.SubagentAsk" to listOf("$.child_agent_id", "$.ask_id", "$.expected_epoch"),
         "Log.ProviderRequest.Response" to listOf("$.total_tokens", "$.output_tokens", "$.elapsed_ns", "$.ttft_ns", "$.retries") + responsesPaths,
         "Log.Other.ResponsesObservation" to responsesPaths,
     ),
     examples = listOf(
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Recently updated sessions (Responses and ACP)",
             sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, session_type, frontier_is_error, updated_at FROM session_catalog_view " +
                 "WHERE archived_at IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Turn and revert clocks for Agent 12",
             sql = "SELECT agent_id, turn_clock, revert_clock FROM agents WHERE agent_id = 12",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Timeline previews for Agent 12 (up to 10 older index groups before 42)",
             sql = "SELECT agent_id, commit_index, part_index, commit_type, created_at, payload_bytes, preview FROM agent_timeline_preview_view " +
                 "WHERE agent_id = 12 AND commit_index IN (SELECT DISTINCT commit_index FROM agent_commits " +
                 "WHERE agent_id = 12 AND commit_index < 42 ORDER BY commit_index DESC LIMIT 10) ORDER BY commit_index DESC, part_index DESC",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Next page of timeline row keys for Agent 12 (after cursor index 42, part_index 1)",
             sql = "SELECT commit_index, part_index, commit_type, created_at FROM agent_commits " +
                 "WHERE agent_id = 12 AND (commit_index, part_index) < (42, 1) ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Full payload for a selected timeline row (subject to the cell size limit)",
             sql = "SELECT payload FROM agent_commits WHERE agent_id = 12 AND commit_index = 42 AND part_index = 1",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Progress notes for Agent 12",
             sql = "SELECT commit_index, part_index, payload->>'message' AS message, COALESCE((payload->>'system_notice')::boolean, false) AS system_notice FROM agent_commits " +
                 "WHERE agent_id = 12 AND commit_type = 'IndexEvent.NoSteer' AND payload->>'type' = 'IndexEvent.NoSteer.ProgressNote' " +
                 "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Recent terminal exits for Agent 12",
-            sql = "SELECT commit_index, part_index, payload->>'session_id' AS terminal_id, " +
+            sql = "SELECT commit_index, part_index, " +
+                "COALESCE(payload->>'terminal_id', payload->>'session_id') AS terminal_id, " +
+                "COALESCE(payload->>'status', 'exited') AS status, " +
                 "payload->>'exit_code' AS exit_code FROM agent_commits " +
                 "WHERE agent_id = 12 AND commit_type = 'Work.Event' AND payload->>'type' = 'Work.Event.TerminalExited' " +
                 "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "First progress and generation interval (can overlap) for Agent 12",
             sql = "SELECT commit_index, part_index, payload->>'ttft_ns' AS ttft_ns, " +
                 "payload->>'elapsed_ns' AS elapsed_ns, " +
@@ -509,7 +541,7 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
                 "WHERE agent_id = 12 AND commit_type = 'Log.ProviderRequest' AND payload->>'type' = 'Log.ProviderRequest.Response' " +
                 "ORDER BY commit_index DESC, part_index DESC LIMIT 30",
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Responses attempts by provider and request start (ns offsets; in flight per process including self; " +
                 "raw UTF-8 vs encoded HTTP bytes; WS enqueue is not a socket write)",
             sql = """
@@ -541,7 +573,7 @@ private val SchemaGuide = PostgresAgentSqlSchemaResult(
                 ORDER BY (r->>'started_at')::timestamptz, agent_id, commit_index, part_index, n LIMIT 60
             """.trimIndent(),
         ),
-        PostgresAgentSqlExample(
+        AgentSqlExample(
             title = "Recent continuation changes, retries, and execution errors for Agent 12",
             sql = "SELECT commit_index, part_index, commit_type, created_at FROM agent_commits " +
                 "WHERE agent_id = 12 AND (commit_type IN ('Continuation','Completed.Failure') OR payload->>'type' = 'Log.Other.Retry') " +

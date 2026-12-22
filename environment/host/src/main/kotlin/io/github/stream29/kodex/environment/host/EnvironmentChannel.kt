@@ -201,23 +201,22 @@ public class EnvironmentChannel(
     /**
      * Bounded periodic PG re-verification for active daemon connections: detaches any live socket
      * whose environment or daemon token was revoked out-of-band (e.g. via admin CLI `env revoke`
-     * or `token revoke`) and refreshes the published environment snapshot.
+     * or `token revoke`).
      */
     public suspend fun reverifyActiveConnections() {
         val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed }.toList() }
         if (snapshot.isEmpty()) return
-        val persisted = withContext(store.ioDispatcher) { store.listEnvironments() }
-        val revokedEnvIds = persisted.filter { it.revokedAt != null }.map { it.environmentId }.toSet()
+        val checks = snapshot.map { ActiveConnectionAuthCheck(it.environmentId, it.tokenId) }
+        val revoked = withContext(store.ioDispatcher) { auth.findRevokedConnections(checks) }
+        if (revoked.isEmpty()) return
         for (live in snapshot) {
-            val envRevoked = live.environmentId in revokedEnvIds
-            val tokenActive = if (envRevoked) {
-                false
-            } else {
-                withContext(store.ioDispatcher) { auth.isTokenActive(live.tokenId) }
-            }
-            if (envRevoked || !tokenActive) {
-                detachSession(live, DisconnectReason.EnvironmentRevoked)
-                injector.revokeByEnvironment(live.environmentId)
+            if (ActiveConnectionAuthCheck(live.environmentId, live.tokenId) in revoked) {
+                detachSession(
+                    live,
+                    DisconnectReason.EnvironmentRevoked,
+                    requireCurrent = true,
+                    revokeAllEnvironmentCredentials = true,
+                )
             }
         }
     }
@@ -225,8 +224,12 @@ public class EnvironmentChannel(
     public suspend fun disconnectRevokedToken(tokenId: String) {
         val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed && it.tokenId == tokenId } }
         for (live in snapshot) {
-            detachSession(live, DisconnectReason.EnvironmentRevoked)
-            injector.revokeByEnvironment(live.environmentId)
+            detachSession(
+                live,
+                DisconnectReason.EnvironmentRevoked,
+                requireCurrent = true,
+                revokeAllEnvironmentCredentials = true,
+            )
         }
         if (snapshot.isNotEmpty()) inventory.refreshEnvironments()
     }
@@ -242,13 +245,15 @@ public class EnvironmentChannel(
         live: LiveAgentSession,
         reason: DisconnectReason,
         details: String? = null,
+        requireCurrent: Boolean = false,
+        revokeAllEnvironmentCredentials: Boolean = false,
     ) {
         val disconnect = EnvironmentDisconnect(reason, details)
         val diagnostic = disconnect.describe(live.environmentId, live.generation)
         val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState>>()
         val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
-            if (live.closed) return
+            if (live.closed || (requireCurrent && liveSessions[live.environmentId] !== live)) return
             live.disconnect = disconnect
             live.closed = true
             val unsentCallIds = live.outgoing.closeAndCollectUnsentCallIds()
@@ -300,7 +305,10 @@ public class EnvironmentChannel(
                     owners.release(live.environmentId, live.owner(replicaId))
                 }
                 cleanup(live, "revoke credentials") {
-                    injector.revokeByEnvironment(live.environmentId, live.generation)
+                    injector.revokeByEnvironment(
+                        live.environmentId,
+                        if (revokeAllEnvironmentCredentials) null else live.generation,
+                    )
                 }
                 cleanup(live, "notify ACP disconnect") { notifyAcpDisconnected(live) }
             } finally {

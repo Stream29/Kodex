@@ -19,10 +19,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
+import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.serializer
 import kotlin.time.Duration
@@ -31,15 +33,23 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 @OptIn(ExperimentalSerializationApi::class)
-private val LoginJson = Json {
+internal val CloudAuthJson = Json {
     ignoreUnknownKeys = true
+    encodeDefaults = true
+    explicitNulls = true
     exceptionsWithDebugInfo = false
 }
-private const val LoginResponseLimit = 16 * 1024L
+private const val CloudAuthResponseLimit = 16 * 1024L
+private val TransientPollHttpStatuses = setOf(500, 502, 503, 504)
 private val LoginTimeout = 5.minutes
 private val UserCodePattern = Regex("[A-Z2-9]{4}-[A-Z2-9]{4}")
 private val PollCodePattern = Regex("[A-Za-z0-9_-]{43}")
 private val DeviceTokenPattern = Regex("kdx_[A-Za-z0-9_-]{43}")
+
+private class CloudLoginTransportFailure(
+    override val message: String,
+    val retryableInPoll: Boolean,
+) : IllegalStateException(message)
 
 public actual suspend fun requestCloudDeviceLogin(
     backendUrl: String,
@@ -47,11 +57,11 @@ public actual suspend fun requestCloudDeviceLogin(
     allowInsecureLoopback: Boolean,
 ): CloudDeviceLoginChallenge {
     val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
-    return withCloudLoginHttp { CloudDeviceLoginTransport(endpoint, it).start(target) }
+    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).start(target) }
 }
 
 public actual suspend fun awaitCloudDeviceLogin(challenge: CloudDeviceLoginChallenge): String =
-    withCloudLoginHttp { CloudDeviceLoginTransport(challenge.backendUrl, it).awaitApproval(challenge) }
+    withCloudAuthHttp { CloudDeviceLoginTransport(challenge.backendUrl, it).awaitApproval(challenge) }
 
 public actual suspend fun loginCloudDeviceWithPassword(
     backendUrl: String,
@@ -61,10 +71,14 @@ public actual suspend fun loginCloudDeviceWithPassword(
     allowInsecureLoopback: Boolean,
 ): String {
     val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
-    return withCloudLoginHttp { CloudDeviceLoginTransport(endpoint, it).password(username, password, target) }
+    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).password(username, password, target) }
 }
 
-private suspend fun <T> withCloudLoginHttp(block: suspend (HttpClient) -> T): T {
+internal suspend fun <T> withCloudAuthHttp(
+    httpClient: HttpClient? = null,
+    block: suspend (HttpClient) -> T,
+): T {
+    if (httpClient != null) return block(httpClient)
     val client = createPlatformClientAgentHttpClient {
         followRedirects = false
         expectSuccess = false
@@ -80,6 +94,56 @@ private suspend fun <T> withCloudLoginHttp(block: suspend (HttpClient) -> T): T 
     }
 }
 
+internal suspend fun <T : Any> HttpClient.postCloudAuthJson(
+    endpoint: String,
+    operation: String,
+    serializer: SerializationStrategy<T>,
+    payload: T,
+    secrets: List<String> = emptyList(),
+): CloudAuthReply {
+    val encodedBody = CloudAuthJson.encodeToString(serializer, payload)
+    var status: Int? = null
+    var readingTransport = true
+    try {
+        return preparePost(endpoint) {
+            expectSuccess = false
+            accept(ContentType.Application.Json)
+            contentType(ContentType.Application.Json)
+            setBody(encodedBody)
+        }.execute { response ->
+            status = response.status.value
+            val channel = response.bodyAsChannel()
+            val bytes = try {
+                channel.readBuffer(CloudAuthResponseLimit + 1).readByteArray()
+            } finally {
+                channel.cancel(null)
+            }
+            readingTransport = false
+            check(bytes.size <= CloudAuthResponseLimit) {
+                "$operation response exceeds the $CloudAuthResponseLimit-byte limit."
+            }
+            CloudAuthReply(
+                endpoint = endpoint,
+                operation = operation,
+                status = response.status.value,
+                retryAfter = response.headers[HttpHeaders.RetryAfter]?.toIntOrNull(),
+                body = bytes.decodeToString(throwOnInvalidSequence = true),
+                secrets = secrets,
+            )
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        val stage = if (status == null) "request failed" else "could not read response (HTTP $status)"
+        val diagnostic = failure.safeClientAgentCause(secrets, authTransport = true)
+        val currentStatus = status
+        throw CloudLoginTransportFailure(
+            message = "$operation $stage at $endpoint: $diagnostic",
+            retryableInPoll = readingTransport && (currentStatus == null || currentStatus in TransientPollHttpStatuses),
+        )
+    }
+}
+
 internal class CloudDeviceLoginTransport(
     private val backendUrl: String,
     private val http: HttpClient,
@@ -89,8 +153,8 @@ internal class CloudDeviceLoginTransport(
         val started = TimeSource.Monotonic.markNow()
         val validated = target.validated()
         val reply = post("device/start", LoginStartRequest(validated.wireRole, validated.label, validated.environmentId))
-        if (reply.status != 200) reply.reject()
-        val grant = reply.decode<LoginStartReply>()
+        if (reply.status != 200) reply.rejectLogin()
+        val grant = reply.decode(LoginStartReply.serializer())
         if (!UserCodePattern.matches(grant.userCode)) reply.fail("invalid user_code format")
         if (!PollCodePattern.matches(grant.deviceCode)) reply.fail("invalid device_code format")
         if (grant.intervalSeconds !in 1..60) reply.fail("interval_seconds must be between 1 and 60")
@@ -109,35 +173,64 @@ internal class CloudDeviceLoginTransport(
         require(challenge.backendUrl == backendUrl) { "Device authorization belongs to another backend." }
         val remaining = LoginTimeout - challenge.started.elapsedNow()
         check(remaining.isPositive()) { ExpiredLoginMessage }
-        return withTimeoutOrNull(remaining) { pollForToken(challenge) } ?: error(ExpiredLoginMessage)
+        var lastTransientFailure: String? = null
+        return withTimeoutOrNull(remaining) {
+            pollForToken(
+                challenge = challenge,
+                lastTransientFailure = { lastTransientFailure },
+                updateTransientFailure = { lastTransientFailure = it },
+            )
+        } ?: error(
+            lastTransientFailure?.let { "$ExpiredLoginMessage Last error: $it" } ?: ExpiredLoginMessage,
+        )
     }
 
-    private suspend fun pollForToken(challenge: CloudDeviceLoginChallenge): String {
+    private suspend fun pollForToken(
+        challenge: CloudDeviceLoginChallenge,
+        lastTransientFailure: () -> String?,
+        updateTransientFailure: (String?) -> Unit,
+    ): String {
         var waitSeconds = challenge.pollIntervalSeconds
         while (true) {
             sleep(waitSeconds.seconds)
-            val reply = post(
-                "device/poll",
-                LoginPollRequest(challenge.pollingCode),
-                listOf(challenge.pollingCode, challenge.userCode),
-            )
+            val reply = try {
+                post(
+                    "device/poll",
+                    LoginPollRequest(challenge.pollingCode),
+                    listOf(challenge.pollingCode, challenge.userCode),
+                )
+            } catch (failure: CloudLoginTransportFailure) {
+                if (!failure.retryableInPoll) throw failure
+                updateTransientFailure(failure.message)
+                continue
+            }
             when (reply.status) {
                 200 -> return reply.issuedToken(challenge.target)
                 400 -> {
-                    val rejected = reply.decode<LoginErrorReply>()
+                    val rejected = reply.decode(CloudAuthErrorReply.serializer())
                     when (rejected.error) {
-                        "pending" -> Unit
-                        "denied" -> reply.reject(rejected, "Device authorization was denied.")
-                        "expired" -> reply.reject(rejected, ExpiredLoginMessage)
-                        else -> reply.reject(rejected)
+                        "pending" -> updateTransientFailure(null)
+                        "denied" -> reply.rejectLogin(rejected, "Device authorization was denied.")
+                        "expired" -> {
+                            val previous = lastTransientFailure()
+                            val reason = if (previous == null) {
+                                ExpiredLoginMessage
+                            } else {
+                                "Device authorization expired or the previous poll response was lost before delivery (last error: $previous). Start sign-in again."
+                            }
+                            reply.rejectLogin(rejected, reason)
+                        }
+                        else -> reply.rejectLogin(rejected)
                     }
                 }
                 429 -> {
-                    val rejected = reply.decode<LoginErrorReply>()
-                    if (rejected.error != "slow_down") reply.reject(rejected)
+                    val rejected = reply.decode(CloudAuthErrorReply.serializer())
+                    if (rejected.error != "slow_down") reply.rejectLogin(rejected)
+                    updateTransientFailure(null)
                     waitSeconds = maxOf(waitSeconds + 5, reply.retryAfter ?: 0).coerceAtMost(300)
                 }
-                else -> reply.reject()
+                in TransientPollHttpStatuses -> updateTransientFailure(reply.transientDiagnostic())
+                else -> reply.rejectLogin()
             }
         }
     }
@@ -153,7 +246,7 @@ internal class CloudDeviceLoginTransport(
             LoginPasswordRequest(username, password, validated.wireRole, validated.label, validated.environmentId),
             listOf(password),
         )
-        if (reply.status != 201) reply.reject()
+        if (reply.status != 201) reply.rejectLogin()
         return reply.issuedToken(validated)
     }
 
@@ -161,40 +254,13 @@ internal class CloudDeviceLoginTransport(
         path: String,
         payload: T,
         secrets: List<String> = emptyList(),
-    ): CloudLoginReply {
-        val endpoint = "$backendUrl/api/v1/auth/$path"
-        var status: Int? = null
-        try {
-            return http.preparePost(endpoint) {
-                expectSuccess = false
-                accept(ContentType.Application.Json)
-                contentType(ContentType.Application.Json)
-                setBody(LoginJson.encodeToString(payload))
-            }.execute { response ->
-                status = response.status.value
-                val channel = response.bodyAsChannel()
-                val bytes = try {
-                    channel.readBuffer(LoginResponseLimit + 1).readByteArray()
-                } finally {
-                    channel.cancel(null)
-                }
-                check(bytes.size <= LoginResponseLimit) { "Login response exceeds the $LoginResponseLimit-byte limit." }
-                CloudLoginReply(
-                    endpoint,
-                    response.status.value,
-                    response.headers[HttpHeaders.RetryAfter]?.toIntOrNull(),
-                    bytes.decodeToString(throwOnInvalidSequence = true),
-                    secrets,
-                )
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            val stage = if (status == null) "request failed" else "could not read response (HTTP $status)"
-            val diagnostic = failure.safeClientAgentCause(secrets, authTransport = true)
-            throw IllegalStateException("Login $stage at $endpoint: $diagnostic")
-        }
-    }
+    ): CloudAuthReply = http.postCloudAuthJson(
+        endpoint = "$backendUrl/api/v1/auth/$path",
+        operation = "Login",
+        serializer = serializer<T>(),
+        payload = payload,
+        secrets = secrets,
+    )
 }
 
 private const val ExpiredLoginMessage = "Device authorization expired. Start sign-in again."
@@ -215,53 +281,84 @@ private fun CloudDeviceLoginTarget.validated(): CloudDeviceLoginTarget {
 private val CloudDeviceLoginTarget.wireRole: String
     get() = if (role == CloudDeviceLoginRole.Frontend) "frontend" else "agent"
 
-private class CloudLoginReply(
+internal class CloudAuthReply(
     private val endpoint: String,
+    private val operation: String,
     val status: Int,
     val retryAfter: Int?,
     private val body: String,
     private val secrets: List<String>,
 ) {
     fun fail(reason: String, cause: Throwable? = null): Nothing =
-        throw IllegalStateException("Login at $endpoint (HTTP $status): $reason", cause)
+        throw IllegalStateException("$operation at $endpoint (HTTP $status): $reason", cause)
 
-    inline fun <reified T> decode(): T = try {
-        LoginJson.decodeFromString(body)
+    fun <T> decode(deserializer: DeserializationStrategy<T>): T = try {
+        CloudAuthJson.decodeFromString(deserializer, body)
     } catch (failure: SerializationException) {
-        val cause = safeClientAgentJsonCause(failure, diagnosticFieldNames(serializer<T>().descriptor))
-        fail("invalid login response: ${cause.message}", cause)
+        val cause = safeClientAgentJsonCause(failure, diagnosticFieldNames(deserializer.descriptor))
+        fail("invalid ${operation.lowercase()} response: ${cause.message}", cause)
+    } catch (failure: IllegalArgumentException) {
+        val detail = failure.message?.redactClientAgentCredentials(secrets)
+            ?.takeIf(String::isNotBlank)
+            ?: "invalid value"
+        val cause = IllegalArgumentException("${failure::class.simpleName ?: "IllegalArgumentException"}: $detail")
+        fail("invalid ${operation.lowercase()} response: ${cause.message}", cause)
     }
 
-    fun issuedToken(target: CloudDeviceLoginTarget): String {
-        val issued = decode<LoginTokenReply>()
-        val expected = if (target.role == CloudDeviceLoginRole.Frontend) TokenRole.FrontendClient else TokenRole.EnvironmentAgent
-        if (issued.record.role != expected) fail("issued credential does not match the requested device (record.role)")
-        if (issued.record.boundEnvironmentId != target.environmentId) {
-            fail("issued credential does not match the requested device (record.bound_environment_id)")
-        }
-        if (!DeviceTokenPattern.matches(issued.token)) fail("issued credential has an invalid token format")
-        return issued.token
-    }
-
-    fun reject(rejection: LoginErrorReply? = null, reason: String? = null): Nothing {
-        val summary = reason ?: when (status) {
-            401 -> "The username or password was not accepted."
-            403 -> "The backend refused access to the login service."
-            429 -> "Too many login attempts. Try again later."
-            else -> "The backend rejected the login request."
-        }
+    fun reject(summary: String, rejection: CloudAuthErrorReply? = null): Nothing {
         // Only the structured error fields are diagnostics. A successful or non-JSON
         // response (including one mislabelled with an error status) is never echoed.
         val error = rejection ?: try {
-            decode<LoginErrorReply>()
+            decode(CloudAuthErrorReply.serializer())
         } catch (invalid: IllegalStateException) {
-            fail("$summary ${invalid.cause?.message ?: "Invalid login error response."}", invalid.cause)
+            fail("$summary ${invalid.cause?.message ?: "Invalid ${operation.lowercase()} error response."}", invalid.cause)
         }
         val detail = listOfNotNull(error.error, error.description).filter(String::isNotBlank)
             .joinToString(": ").redactClientAgentCredentials(secrets)
         fail(if (detail.isBlank()) summary else "$summary $detail")
     }
+
+    fun transientDiagnostic(): String {
+        val detail = try {
+            val error = CloudAuthJson.decodeFromString(CloudAuthErrorReply.serializer(), body)
+            listOfNotNull(error.error, error.description).filter(String::isNotBlank)
+                .joinToString(": ").redactClientAgentCredentials(secrets)
+        } catch (_: SerializationException) {
+            ""
+        } catch (_: IllegalArgumentException) {
+            ""
+        }
+        return if (detail.isBlank()) {
+            "$operation at $endpoint (HTTP $status): The backend returned a temporary error."
+        } else {
+            "$operation at $endpoint (HTTP $status): $detail"
+        }
+    }
 }
+
+private fun CloudAuthReply.issuedToken(target: CloudDeviceLoginTarget): String {
+    val issued = decode(LoginTokenReply.serializer())
+    val expected = if (target.role == CloudDeviceLoginRole.Frontend) TokenRole.FrontendClient else TokenRole.EnvironmentAgent
+    if (issued.record.role != expected) fail("issued credential does not match the requested device (record.role)")
+    if (issued.record.boundEnvironmentId != target.environmentId) {
+        fail("issued credential does not match the requested device (record.bound_environment_id)")
+    }
+    if (!DeviceTokenPattern.matches(issued.token)) fail("issued credential has an invalid token format")
+    return issued.token
+}
+
+private fun CloudAuthReply.rejectLogin(
+    rejection: CloudAuthErrorReply? = null,
+    reason: String? = null,
+): Nothing = reject(
+    summary = reason ?: when (status) {
+        401 -> "The username or password was not accepted."
+        403 -> "The backend refused access to the login service."
+        429 -> "Too many login attempts. Try again later."
+        else -> "The backend rejected the login request."
+    },
+    rejection = rejection,
+)
 
 @Serializable
 private class LoginStartRequest(
@@ -291,7 +388,7 @@ private class LoginStartReply(
 private class LoginPollRequest(@SerialName("device_code") val deviceCode: String)
 
 @Serializable
-private class LoginErrorReply(
+internal class CloudAuthErrorReply(
     val error: String,
     @SerialName("error_description") val description: String? = null,
 )

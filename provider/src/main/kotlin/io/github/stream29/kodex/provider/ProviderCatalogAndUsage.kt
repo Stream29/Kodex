@@ -15,41 +15,13 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.sync.withLock
 
-@OptIn(ExperimentalCoroutinesApi::class)
 public class ProviderCatalogAndUsage internal constructor(private val manager: ProviderManager) {
     public val catalogsFlow: StateFlow<List<ProviderCatalogEntry>> = manager.providerCatalogs
-
-    public val accountUsage: StateFlow<SettingsAccountUsageState> =
-        manager.providersFlow.flatMapLatest { list ->
-            val targetId = manager.defaultOAuthProviderIdOrNull()
-                ?: list.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }?.id
-            if (targetId == null) flowOf(SettingsAccountUsageState.Unavailable)
-            else getAccountUsageFlow(targetId)
-        }.stateIn(manager.childScope, SharingStarted.Eagerly, SettingsAccountUsageState.Unavailable)
-
-    public suspend fun refreshAccountUsage() {
-        val targetId = manager.defaultOAuthProviderIdOrNull() ?: return
-        refreshAccountUsage(targetId)
-    }
-
-    public suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome {
-        val targetId = manager.defaultOAuthProviderIdOrNull()
-            ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "No active ChatGPT OAuth provider is configured.")
-        return consumeUsageReset(targetId, creditId)
-    }
 
     public fun asDefaultModelCatalogStore(): OpenAiModelCatalogStore = object : OpenAiModelCatalogStore {
         override val models: StateFlow<List<ModelInfo>> = manager.mutableDefaultModels.asStateFlow()
@@ -60,10 +32,12 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
                     outcome = ModelCatalogRefreshOutcome.Unavailable,
                     status = manager.mutableDefaultCatalogStatus.value,
                 )
-            return manager.catalogManager.refresh(id) ?: ModelCatalogRefreshResult(
+            val result = manager.catalogManager.refresh(id) ?: return ModelCatalogRefreshResult(
                 outcome = ModelCatalogRefreshOutcome.Unavailable,
                 status = manager.mutableDefaultCatalogStatus.value,
             )
+            manager.writes.withLock { manager.publishCatalogsLocked() }
+            return result
         }
         override fun resolve(model: OpenAiModelId): ModelInfo = manager.execution.resolveModel(null, model)
         override fun close() = Unit
@@ -71,7 +45,12 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
 
     public suspend fun refreshModelCatalog(providerId: String): ModelCatalogRefreshResult {
         manager.childScope.ensureActive()
-        return manager.catalogManager.refresh(providerId) ?: manager.writes.withLock {
+        val result = manager.catalogManager.refresh(providerId)
+        if (result != null) {
+            manager.writes.withLock { manager.publishCatalogsLocked() }
+            return result
+        }
+        return manager.writes.withLock {
             val entry = catalogsFlow.value.firstOrNull { it.provider.id == providerId }
                 ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
             ModelCatalogRefreshResult(outcome = ModelCatalogRefreshOutcome.Unavailable, status = entry.catalogStatus)
@@ -87,12 +66,6 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
         return manager.usageStores[providerId]?.store?.state?.value?.toSettingsUsageState()
             ?: SettingsAccountUsageState.Unavailable
     }
-
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private fun getAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
-        manager.providersFlow.map { manager.usageStores[providerId]?.store }.distinctUntilChanged().flatMapLatest { store ->
-            store?.state?.map { it.toSettingsUsageState() } ?: flowOf(SettingsAccountUsageState.Unavailable)
-        }
 
     public suspend fun refreshAccountUsage(providerId: String): SettingsAccountUsageState {
         val record = manager.writes.withLock { manager.loadedRecords[providerId] }

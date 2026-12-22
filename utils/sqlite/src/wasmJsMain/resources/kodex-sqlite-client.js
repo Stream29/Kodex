@@ -67,31 +67,58 @@ export function registerBeforePageHideFlush(handler) {
     };
 }
 
-function openWorker(config) {
+function openWorker(config, { onFatal } = {}) {
     const worker = new Worker(new URL('./kodex-sqlite.worker.js', import.meta.url), { type: 'module' });
     const pending = new Map();
     let seq = 0;
     let stopped = false;
+    let closing = false;
+    let fatalNotified = false;
+    let initRequestId = null;
 
     function stop(reasonError) {
         if (stopped) return;
         stopped = true;
         worker.terminate();
         const err = reasonError ?? makeClientError('io', null, 'SQLite worker closed.');
-        for (const done of pending.values()) done({ ok: false, error: err });
+        for (const done of [...pending.values()]) done({ ok: false, error: err });
         pending.clear();
+    }
+
+    function failFatal(reasonError) {
+        const normalized = normalizeError(reasonError, 'SQLite worker closed after a fatal error.');
+        stop(normalized);
+        if (!closing && !fatalNotified) {
+            fatalNotified = true;
+            onFatal?.(normalized);
+        }
     }
 
     worker.onerror = (event) => {
         event.preventDefault();
-        stop(makeClientError('io', null, event.message || 'SQLite worker crashed.'));
+        failFatal(makeClientError('io', null, event.message || 'SQLite worker crashed.'));
     };
-    worker.onmessage = ({ data }) => pending.get(data.id)?.(data);
+    worker.onmessageerror = () => {
+        failFatal(makeClientError('io', null, 'SQLite worker message deserialization failed.'));
+    };
+    worker.onmessage = ({ data }) => {
+        if (!data || typeof data !== 'object') return;
+        const entry = pending.get(data.id);
+        entry?.(data);
+        if (data.fatal) {
+            const isInit = data.id === initRequestId;
+            const fatalReason = isInit
+                ? normalizeError(data.error, 'SQLite worker initialization failed.')
+                : makeClientError('io', null, 'SQLite worker closed after a fatal error.');
+            failFatal(fatalReason);
+        }
+    };
 
-    function send(message, timeout = defaultWorkerMillis) {
+    function send(message, timeout = defaultWorkerMillis, onAssignedId) {
         if (stopped) return Promise.reject(makeClientError('io', null, 'SQLite worker is stopped.'));
         return new Promise((resolve, reject) => {
             const id = ++seq;
+            onAssignedId?.(id);
             const timer = setTimeout(
                 () => done({ ok: false, error: makeClientError('io', null, 'SQLite worker request timed out.') }),
                 timeout,
@@ -111,9 +138,11 @@ function openWorker(config) {
         });
     }
 
-    const ready = send({ type: 'initialize', config });
+    const ready = send({ type: 'initialize', config }, defaultWorkerMillis, (id) => {
+        initRequestId = id;
+    });
     // Avoid unhandled rejection if the lock callback starts the worker before a local exec call.
-    ready.catch(() => stop());
+    ready.catch((err) => failFatal(normalizeError(err, 'SQLite worker initialization failed.')));
 
     return {
         ready,
@@ -124,6 +153,7 @@ function openWorker(config) {
             })),
         ),
         async close(immediate = false) {
+            closing = true;
             if (!immediate && !stopped) {
                 await send({ type: 'close' }, 500).catch(() => {});
             }
@@ -215,11 +245,17 @@ export function createSqliteClient(config) {
         exec(statements, transactional) {
             if (closed) return Promise.reject(makeClientError('io', null, 'SQLite database is closed.'));
             if (!session) {
-                const created = openSession(config, () => {
+                let dead = false;
+                let created;
+                created = openSession(config, () => {
+                    dead = true;
                     if (session === created) session = undefined;
                 });
-                session = created;
-                addEventListener('pagehide', pagehide);
+                if (!dead) {
+                    session = created;
+                    addEventListener('pagehide', pagehide);
+                }
+                return trackExec(created.exec(statements, Boolean(transactional)));
             }
             return trackExec(session.exec(statements, Boolean(transactional)));
         },
@@ -260,16 +296,19 @@ function openSession(config, onDead) {
         }
     }
     if (!channel) {
-        const direct = openWorker(config);
-        direct.ready.catch(() => onDead?.());
-        return direct;
+        return openWorker(config, { onFatal: () => onDead?.() });
     }
 
     const tabId = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
     const abort = new AbortController();
     const pending = new Map();
+    const activeServes = new Set();
     let seq = 0;
     let closed = false;
+    let terminating = false;
+    let channelClosed = false;
+    let becomingLeader = false;
+    let teardownPromise = null;
     let epoch;
     let worker;
     let release;
@@ -325,68 +364,124 @@ function openSession(config, onDead) {
         }
     }
 
+    function failSession(error) {
+        if (closed) return Promise.resolve();
+        if (terminating) return teardownPromise;
+        terminating = true;
+        fatalError = normalizeError(error, 'SQLite session failed.');
+        abort.abort();
+        const closingEpoch = epoch;
+        epoch = undefined;
+        const activeWorker = worker;
+        worker = undefined;
+        onDead?.();
+
+        teardownPromise = (async () => {
+            if (activeServes.size > 0) {
+                await Promise.allSettled([...activeServes]);
+            }
+            if (activeWorker) {
+                await activeWorker.close(true);
+            }
+            for (const request of [...pending.values()]) {
+                request.finish({ ok: false, error: fatalError });
+            }
+            pending.clear();
+            if (closingEpoch) {
+                try { channel.postMessage({ type: 'leader-closing', epoch: closingEpoch }); } catch { /* ignore */ }
+            }
+            closed = true;
+            channelClosed = true;
+            try { channel.close(); } catch { /* ignore */ }
+            release?.();
+        })();
+        return teardownPromise;
+    }
+
     const lock = navigator.locks.request(leaderLockName(config.poolDirectory), {
         mode: 'exclusive',
         signal: abort.signal,
     }, async () => {
-        if (closed) return;
+        if (closed || terminating) return;
+        becomingLeader = true;
+        if (knownEpoch) {
+            onLeaderClosing(knownEpoch);
+        }
         const held = new Promise((resolve) => { release = resolve; });
         try {
-            worker = openWorker(config);
+            worker = openWorker(config, {
+                onFatal: (err) => {
+                    void failSession(err);
+                },
+            });
             await worker.ready;
-            if (closed) return;
+            if (closed || terminating) return;
             epoch = tabId;
             onLeaderReady(epoch);
             channel.postMessage({ type: 'leader-ready', epoch });
             await held;
         } catch (initError) {
-            const normalized = normalizeError(initError, 'SQLite leader initialization failed.');
-            fatalError = normalized;
-            for (const request of [...pending.values()]) {
-                request.finish({ ok: false, error: normalized });
+            if (!closed) {
+                void failSession(normalizeError(initError, 'SQLite leader initialization failed.'));
             }
-            onDead?.();
         } finally {
+            if (teardownPromise) {
+                await teardownPromise;
+            }
             if (epoch) {
-                try { channel.postMessage({ type: 'leader-closing', epoch }); } catch { /* ignore */ }
+                const closingEpoch = epoch;
+                epoch = undefined;
+                try { channel.postMessage({ type: 'leader-closing', epoch: closingEpoch }); } catch { /* ignore */ }
             }
             const activeWorker = worker;
             worker = undefined;
-            epoch = undefined;
-            if (activeWorker) await activeWorker.close(closed);
+            if (activeWorker) await activeWorker.close(closed || terminating);
         }
     }).catch((lockError) => {
-        // AbortError on normal close is expected; otherwise fail pending requests cleanly.
-        if (!closed && lockError?.name !== 'AbortError') {
-            void close(true);
+        // AbortError on normal close/teardown is expected; otherwise fail session and unbind via onDead.
+        if (!closed && !terminating) {
+            void failSession(normalizeError(lockError, 'SQLite leader lock request failed.'));
         }
     });
 
     function serve({ id, senderId, statements, transactional }) {
         const respond = (payload) => {
-            if (closed) return;
-            if (senderId === tabId) pending.get(id)?.finish(payload);
-            else channel.postMessage({ type: 'rpc-res', id, targetId: senderId, ...payload });
+            if (channelClosed) return;
+            if (senderId === tabId) {
+                pending.get(id)?.finish(payload);
+            } else {
+                try {
+                    channel.postMessage({ type: 'rpc-res', id, targetId: senderId, ...payload });
+                } catch {
+                    /* ignore */
+                }
+            }
         };
         const activeWorker = worker;
-        if (!activeWorker) {
+        if (!activeWorker || closed || terminating) {
             respond({
                 ok: false,
-                error: makeClientError('io', null, 'SQLite leader worker is unavailable.'),
+                error: serializeError(
+                    makeClientError('io', null, 'SQLite leader worker is unavailable.'),
+                    'SQLite leader worker is unavailable.',
+                ),
             });
             return;
         }
-        activeWorker.exec(statements, transactional).then(
+        const task = activeWorker.exec(statements, transactional).then(
             ({ results, persistent }) => respond({ ok: true, results, persistent }),
             (error) => respond({ ok: false, error: serializeError(error, 'SQLite execution failed.') }),
-        );
+        ).finally(() => {
+            activeServes.delete(task);
+        });
+        activeServes.add(task);
     }
 
     channel.onmessage = ({ data }) => {
-        if (!data || typeof data !== 'object') return;
+        if (closed || terminating || !data || typeof data !== 'object') return;
         if (data.type === 'leader-ping') {
             if (epoch) channel.postMessage({ type: 'leader-ready', epoch });
-        } else if (data.type === 'leader-ready' && !epoch && typeof data.epoch === 'string') {
+        } else if (data.type === 'leader-ready' && !epoch && !becomingLeader && typeof data.epoch === 'string') {
             onLeaderReady(data.epoch);
         } else if (data.type === 'leader-closing' && typeof data.epoch === 'string') {
             onLeaderClosing(data.epoch);
@@ -403,13 +498,18 @@ function openSession(config, onDead) {
     try { channel.postMessage({ type: 'leader-ping', senderId: tabId }); } catch { /* ignore */ }
 
     async function close(immediate) {
+        if (terminating && teardownPromise) {
+            await teardownPromise;
+            return;
+        }
         if (closed) return;
         closed = true;
+        channelClosed = true;
         abort.abort();
         if (epoch) {
             try { channel.postMessage({ type: 'leader-closing', epoch }); } catch { /* ignore */ }
         }
-        channel.close();
+        try { channel.close(); } catch { /* ignore */ }
         const closeError = makeClientError('io', null, 'SQLite database is closed.');
         for (const request of [...pending.values()]) {
             request.finish({ ok: false, error: closeError });
@@ -431,6 +531,7 @@ function openSession(config, onDead) {
         exec(statements, transactional) {
             if (closed) return Promise.reject(makeClientError('io', null, 'SQLite database is closed.'));
             if (fatalError) return Promise.reject(fatalError);
+            if (terminating) return Promise.reject(makeClientError('io', null, 'SQLite session failed.'));
             // Leader local execution bypasses BroadcastChannel and any RPC retry timer completely.
             if (epoch && worker) {
                 return worker.exec(statements, transactional);

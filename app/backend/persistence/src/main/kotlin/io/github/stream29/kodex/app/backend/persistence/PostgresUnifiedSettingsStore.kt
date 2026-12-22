@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.provider.ToolRoutingConfigPort
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -24,7 +25,10 @@ internal interface UnifiedSettingsPersistence {
     public suspend fun load(defaults: UnifiedSettings): UnifiedSettings
 
     /** Compare against value.revision. Return the committed revision, or null on conflict. */
-    public suspend fun save(value: UnifiedSettings): Long?
+    public suspend fun save(
+        value: UnifiedSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp> = emptySet(),
+    ): Long?
 
     /** Null requests an authoritative read, including after subscribe and reconnect. */
     public val revisions: Flow<Long?> get() = emptyFlow()
@@ -81,11 +85,13 @@ public class PostgresUnifiedSettingsStore private constructor(
         if (latest.revision > snapshot.revision) publish(latest)
     }
 
-    override suspend fun update(transform: (BackendSettings) -> BackendSettings): BackendSettings = mutex.withLock {
+    override suspend fun update(
+        transform: (current: BackendSettings, persisted: Boolean) -> BackendSettings,
+    ): BackendSettings = mutex.withLock {
         // A merge can reject an identity or return unchanged before it ever reaches CAS.
         synchronize()
         repeat(3) {
-            val next = transform(snapshot.backend)
+            val next = transform(snapshot.backend, snapshot.revision > 0L)
             validateFrontendErrorHooks(next)
             if (next == snapshot.backend || persist(snapshot.copy(backend = next))) return@withLock next
         }
@@ -95,19 +101,21 @@ public class PostgresUnifiedSettingsStore private constructor(
     public suspend fun compareAndSet(
         expect: BackendSettings,
         update: BackendSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp> = emptySet(),
         validate: (BackendSettings, BackendSettings) -> Unit = { _, _ -> },
     ): Boolean {
         val old = snapshot
         if (old.backend != expect) return false
-        return compareAndSetBackend(old, update, validate)
+        return compareAndSetBackend(old, update, invalidateOAuthTargets, validate)
     }
 
     /** Keep the revision captured before any suspending admission checks. */
     public suspend fun compareAndSetBackend(
         expect: UnifiedSettings,
         update: BackendSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp> = emptySet(),
         validate: (BackendSettings, BackendSettings) -> Unit = { _, _ -> },
-    ): Boolean = compareAndSet(expect, expect.copy(backend = update)) {
+    ): Boolean = compareAndSet(expect, expect.copy(backend = update), invalidateOAuthTargets) {
         validateFrontendErrorHooks(update)
         validate(expect.backend, update)
     }
@@ -115,6 +123,7 @@ public class PostgresUnifiedSettingsStore private constructor(
     private suspend fun compareAndSet(
         expect: UnifiedSettings,
         update: UnifiedSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp>,
         validate: () -> Unit,
     ): Boolean = mutex.withLock {
         if (snapshot != expect) return@withLock false
@@ -123,11 +132,14 @@ public class PostgresUnifiedSettingsStore private constructor(
             return@withLock snapshot.revision == expect.revision
         }
         validate()
-        persist(update)
+        persist(update, invalidateOAuthTargets)
     }
 
-    private suspend fun persist(value: UnifiedSettings): Boolean {
-        val revision = persistence.save(value)
+    private suspend fun persist(
+        value: UnifiedSettings,
+        invalidateOAuthTargets: Set<OAuthTarget.Mcp> = emptySet(),
+    ): Boolean {
+        val revision = persistence.save(value, invalidateOAuthTargets)
         if (revision == null) {
             synchronize()
             return false
@@ -142,15 +154,17 @@ public class PostgresUnifiedSettingsStore private constructor(
             redis: SharedRedisClient,
             namespace: String,
             defaults: BackendSettings,
-        ): PostgresUnifiedSettingsStore = open(database, defaults, redis, namespace)
+            onMcpLiveChanged: suspend () -> Unit = { publishMcpOAuthLiveChanged(redis, namespace) },
+        ): PostgresUnifiedSettingsStore = open(database, defaults, redis, namespace, onMcpLiveChanged)
 
         internal suspend fun open(
             database: PostgresDatabase,
             defaults: BackendSettings,
             redis: SharedRedisClient? = null,
             namespace: String = "",
+            onMcpLiveChanged: suspend () -> Unit = { publishMcpOAuthLiveChanged(redis, namespace) },
         ): PostgresUnifiedSettingsStore {
-            val rows = SettingsRows(database, redis, namespace)
+            val rows = SettingsRows(database, redis, namespace, onMcpLiveChanged)
             rows.migrateLegacyFrontendColumnIfNeeded()
             return open(rows, defaults)
         }

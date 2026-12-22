@@ -8,7 +8,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
@@ -46,22 +45,6 @@ public class TerminalService(
             runCatching { store.freezePreparingTicket(ref, ticket) }
                 .onFailure { terminalLogger.warn(it) { "Failed to freeze terminal ${ref.value}." } }
         }
-
-        /** A frozen ticket is never dispatched. Preserve the original exception if cleanup fails. */
-        public suspend fun reserveAndClaim(
-            store: TerminalStore, ref: EnvironmentTerminalRef, ticket: String, deadlineMs: Long?,
-            reserve: suspend () -> EnvironmentTerminalSummary,
-        ): EnvironmentTerminalSummary? {
-            try {
-                val summary = reserve()
-                if (store.claimDispatchTicket(ref, ticket, deadlineMs)) return summary
-            } catch (failure: Exception) {
-                freezeUnclaimed(store, ref, ticket)
-                throw failure
-            }
-            freezeUnclaimed(store, ref, ticket)
-            return null
-        }
     }
 
     public suspend fun handleOutputPush(
@@ -94,7 +77,7 @@ public class TerminalService(
             val ticket = Uuid.generateV7().toString()
             dispatchTicket = ticket
             val allocated = try {
-                events.allocateRef(host?.agentId)
+                events.allocateRef(host)
             } catch (exhausted: DynamicEventException) {
                 if (exhausted.code == DynamicEventErrorCode.GenerationExhausted) {
                     rejectBusiness(GENERATION_EXHAUSTED, exhausted.message, exhausted)
@@ -102,12 +85,19 @@ public class TerminalService(
                 throw exhausted
             }
             ref = allocated.ref
-            initialSummary = reserveAndClaim(terminalStore, ref, ticket, null) {
-                terminalStore.reserveTerminalTicket(
-                    ref, ticket, environmentId, host?.agentId, allocated.rootAgentId,
-                    body.notifyOnExit, resolvedName, body.command, body.cwd, launch.displayShellName, body.ttlSeconds,
-                )
-            } ?: rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
+            initialSummary = terminalStore.claimDispatchTicket(
+                ref = ref,
+                dispatchTicket = ticket,
+                environmentId = environmentId,
+                agentId = host?.agentId,
+                rootAgentId = allocated.rootAgentId,
+                notifyOnExit = body.notifyOnExit,
+                name = resolvedName,
+                command = body.command,
+                cwd = body.cwd,
+                shell = launch.displayShellName,
+                ttlSeconds = body.ttlSeconds,
+            ) ?: rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
         } else {
             dispatchTicket = null
             val creator = host?.agentId
@@ -147,7 +137,7 @@ public class TerminalService(
             ),
         )
         if (failureState != null) {
-            if (failureState !is RemoteCallState.FailedDisconnectedUnknownOutcome) {
+            if (!failureState.sideEffectsPossible) {
                 withContext(NonCancellable) {
                     terminalStore.rollbackSpawn(ref, environmentId, host?.agentId, dispatchTicket)
                 }
@@ -156,6 +146,7 @@ public class TerminalService(
         }
         val decision = if (body.timeoutSeconds > 0L) {
             checkNotNull(events).awaitExit(ref, body.timeoutSeconds)
+                .takeUnless { it == TerminalLifecycle.Running }
         } else null
         return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, decision)
     }

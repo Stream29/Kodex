@@ -205,6 +205,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     put("config_overrides", buildJsonObject {
                         runner.providerConfig.configOverrides.forEach { (key, value) -> put(key, value) }
                     })
+                    runner.frozenDefaultModel?.let { put("frozen_default_model", it) }
                     if (runner.lastKnownConfigOptions.isNotEmpty()) {
                         put("config_options", CliJson.encodeToJsonElement(ListSerializer(AcpConfigOption.serializer()), runner.lastKnownConfigOptions))
                     }
@@ -416,8 +417,8 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         args.operands(0)
         val target = args.requiredAgentId()
         val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
-        val untilExclusive = args.option("--until-exclusive")?.toLongOrNull()?.takeIf { it >= 1L }
-            ?: cliUsage("--until-exclusive must be a positive commit index.")
+        val untilExclusive = args.option("--until-exclusive")?.toLongOrNull()?.takeIf { it > 1L }
+            ?: cliUsage("--until-exclusive must be >= 2 to preserve initialization at commit index 1.")
         val epoch = args.option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
             ?: cliUsage("--expected-epoch must be a non-negative integer.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "revert", successStatus = HttpStatusCode.Accepted) {

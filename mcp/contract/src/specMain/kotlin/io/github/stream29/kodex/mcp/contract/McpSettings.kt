@@ -168,4 +168,27 @@ internal fun validateStdioShellCommand(command: String) {
 
 public const val DefaultMcpOAuthRedirectUri: String = "http://127.0.0.1:8765/callback"
 
+/** OAuth identity bound to browser authorization and persisted MCP credentials. */
+public data class McpOAuthLoginIdentity(
+    public val client: McpOAuthClient,
+    public val resource: String?,
+    public val scopes: List<String>,
+)
+
+public fun McpOAuthConfiguration.loginIdentity(): McpOAuthLoginIdentity =
+    McpOAuthLoginIdentity(
+        client = client,
+        resource = resource,
+        scopes = scopes,
+    )
+
+/**
+ * Returns MCP server names whose persisted OAuth identity in [before] was removed or changed
+ * in [after] so any live interactive OAuth attempt for those names must be cancelled.
+ */
+public expect fun invalidatedMcpOAuthServerNames(
+    before: Map<String, McpServerConfiguration>,
+    after: Map<String, McpServerConfiguration>,
+): Set<String>
+
 private const val RedactedMcpSecret: String = "<redacted>"

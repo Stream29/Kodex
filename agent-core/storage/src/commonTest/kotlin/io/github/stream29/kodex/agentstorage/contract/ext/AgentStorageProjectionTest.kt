@@ -11,7 +11,14 @@ import kotlin.time.Instant
 
 val agentStorageProjectionTest by testSuite {
     test("continuation is explicit and ordered against checkpoints by part") {
-        val db = InMemoryKodexAgentStorage.empty()
+        val db = InMemoryKodexAgentStorage(
+            KodexAgentSettings(
+                cwd = AgentCwd("env", "/repo"),
+                runner = AgentRunnerSettings.fresh(
+                    AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-5")),
+                ),
+            ),
+        )
         val cursor = Continuation.Acp("client", AgentCwd("env", "/repo"), "session", 1)
         val cp = CompactionPoint.Summary("checkpoint")
         val first = db.appendFixture(listOf(cursor, cp))

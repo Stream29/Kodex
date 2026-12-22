@@ -146,8 +146,7 @@ private class AgentSlot {
 
 private data class AdmissionKey(
     val agentId: AgentId,
-    /** `null` represents a legacy unscoped cutover deduplication entry. */
-    val scope: ControlDeduplicationScope?,
+    val scope: ControlDeduplicationScope,
     val commandId: String,
 )
 private data class Admission(val key: AdmissionKey, val fingerprint: String, val expiresAt: Long)
@@ -414,16 +413,6 @@ public class InMemoryTurnStore(
         return result
     }
 
-    override suspend fun hasAdmissionRecord(
-        agentId: AgentId,
-        deduplicationScope: ControlDeduplicationScope,
-        commandId: String,
-    ): Boolean = access {
-        expireAdmissions(nowMs())
-        AdmissionKey(agentId, deduplicationScope, commandId) in admissions ||
-            AdmissionKey(agentId, null, commandId) in admissions
-    }
-
     private enum class AdmissionResult { Appended, Duplicate, Conflict, WindowExpired }
 
     private fun fingerprint(control: TurnControl): String {
@@ -443,7 +432,7 @@ public class InMemoryTurnStore(
     ): AdmissionResult {
         expireAdmissions(now)
         val key = AdmissionKey(agentId, deduplicationScope, control.commandId)
-        val existing = admissions[key] ?: admissions[AdmissionKey(agentId, null, control.commandId)]
+        val existing = admissions[key]
         if (existing != null) {
             if (existing.fingerprint != fingerprint) return AdmissionResult.Conflict
             return AdmissionResult.Duplicate
@@ -487,39 +476,6 @@ public class InMemoryTurnStore(
             if (prepend) slot.controls.add(0, item) else slot.controls.add(item)
             slot.controlsChanged()
         }
-    }
-
-    /** Seeds a legacy unscoped admission entry to mirror v8 -> v9 cutover read-only fallback in tests. */
-    internal fun seedLegacyUnscopedAdmission(
-        agentId: AgentId,
-        control: TurnControl,
-        ttlMs: Long = dedupTtlMs,
-    ) {
-        require(ttlMs > 0L) { "ttlMs must be positive." }
-        val fingerprint = fingerprint(control)
-        access {
-            val now = nowMs()
-            expireAdmissions(now)
-            val key = AdmissionKey(agentId, null, control.commandId)
-            val admitted = Admission(key, fingerprint, now + ttlMs)
-            admissions[key] = admitted
-            expirations.add(admitted)
-        }
-    }
-
-    internal fun legacyAdmissionRemainingTtlMs(agentId: AgentId, commandId: String): Long? = access {
-        val now = nowMs()
-        expireAdmissions(now)
-        admissions[AdmissionKey(agentId, null, commandId)]?.let { (it.expiresAt - now).coerceAtLeast(0L) }
-    }
-
-    internal fun hasScopedAdmission(
-        agentId: AgentId,
-        scope: ControlDeduplicationScope,
-        commandId: String,
-    ): Boolean = access {
-        expireAdmissions(nowMs())
-        AdmissionKey(agentId, scope, commandId) in admissions
     }
 
     private fun expireAdmissions(now: Long) {

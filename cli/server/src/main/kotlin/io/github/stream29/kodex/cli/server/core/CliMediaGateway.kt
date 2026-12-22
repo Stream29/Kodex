@@ -97,10 +97,15 @@ public class CliMediaGateway(
         return target to path
     }
 
-    public suspend fun readReference(target: CliMediaTarget, rawPath: String, maxBytes: Long): ByteArray {
+    public suspend fun readReference(
+        target: CliMediaTarget,
+        rawPath: String,
+        maxBytes: Long,
+        exceededMessage: String = "Reference image exceeds the $maxBytes-byte read limit.",
+    ): ByteArray {
         val (source, path) = resolveSource(rawPath) { target }
         return requireFiles().read(source, path, maxBytes)
-            ?: cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte limit.")
+            ?: cliUsage(exceededMessage)
     }
 
     public suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String =
@@ -167,16 +172,16 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
 }
 
 internal fun decodeCliMediaBase64(raw: String): ByteArray? {
-    val maxEncodedLength = (MaxMediaPayloadBytes + 2) / 3 * 4
     val compact = buildString {
         for (ch in raw) {
             if (ch.isWhitespace()) continue
-            if (length == maxEncodedLength) return null
+            if (length == MaxMediaPayloadBytes) return null
             append(ch)
         }
     }
+    if (compact.isEmpty()) return null
     return try {
-        Base64.Default.decode(compact).takeIf { it.isNotEmpty() && it.size <= MaxMediaPayloadBytes }
+        Base64.Default.decode(compact).takeIf { it.isNotEmpty() }
     } catch (_: IllegalArgumentException) {
         null
     }

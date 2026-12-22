@@ -4,6 +4,7 @@ public actual fun projectMcpServers(
     configs: Map<String, McpServerConfiguration>,
     clients: Map<String, McpClient>,
     authStates: Map<String, McpAuthenticationState>,
+    authorizingServers: Set<String>,
 ): List<McpManagedServerState> =
     configs.entries
         .sortedBy(Map.Entry<String, McpServerConfiguration>::key)
@@ -11,6 +12,12 @@ public actual fun projectMcpServers(
             val client = if (configuration.enabled) clients[name] else null
             val http = configuration as? McpServerConfiguration.StreamableHttp
             val stdio = configuration as? McpServerConfiguration.Stdio
+            val baseAuthentication = authStates[name] ?: configuration.persistedAuthenticationState()
+            val authentication = if (http?.oauth != null && name in authorizingServers) {
+                McpAuthenticationState.Authorizing
+            } else {
+                baseAuthentication
+            }
             McpManagedServerState(
                 serverName = name,
                 transport = when (configuration) {
@@ -18,7 +25,7 @@ public actual fun projectMcpServers(
                     is McpServerConfiguration.Stdio -> McpTransportKind.Stdio
                 },
                 enabled = configuration.enabled,
-                authentication = authStates[name] ?: configuration.persistedAuthenticationState(),
+                authentication = authentication,
                 connection = client?.state?.value,
                 toolCount = client?.listTools()?.size ?: 0,
                 headerNames = http?.headers?.keys?.sorted().orEmpty(),

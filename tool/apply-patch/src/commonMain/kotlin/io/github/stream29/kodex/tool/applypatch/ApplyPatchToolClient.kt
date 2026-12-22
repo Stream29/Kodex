@@ -12,5 +12,5 @@ public actual class ApplyPatchToolClient actual constructor(
     private val fileSystem: CoroutineFileSystem,
 ) {
     public actual suspend fun apply(patch: Patch): PatchApplyResult =
-        patch.applyToFileSystem(workingDirectoryProvider(), fileSystem)
+        patch.applyWith(CoroutineFileSystemPatchFilePort(workingDirectoryProvider(), fileSystem))
 }

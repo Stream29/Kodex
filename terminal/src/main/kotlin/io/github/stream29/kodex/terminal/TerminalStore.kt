@@ -12,6 +12,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.Serializable
@@ -78,10 +79,31 @@ public data class TerminalOutboxEvent(
     public val exitCode: Int? = null,
 )
 
+public enum class TerminalTicketFreezeOutcome {
+    /** Absent, legacy reserved, or already frozen with the same ticket; 24h freeze tombstone is active. */
+    Frozen,
+    /** Same ticket already won dispatch claim (`dispatching`); Redis left untouched. */
+    Dispatching,
+    /** Same ticket already reached `terminated` pending outbox ACK; Redis payload/outbox preserved. */
+    TerminatedPendingAck,
+    /** Different ticket owns the provenance or freeze tombstone; Redis left untouched. */
+    ForeignTicket,
+}
+
 public interface TerminalStore {
     public fun environmentName(id: String): String
 
-    public suspend fun reserveTerminalTicket(
+    /** Returns the current time from the same clock authority used for terminal lease and deadline checks. */
+    public suspend fun currentTime(): Instant = Clock.System.now()
+
+    /**
+     * Atomically claims an absent dispatch ticket directly into `dispatching` (version 2)
+     * and initializes running metadata, rolling lease, optional hard deadline, and directory indexes.
+     *
+     * Returns non-null only when this call wins the first claim; returns `null` if frozen, expired,
+     * already claimed/terminated, or owned by another ticket.
+     */
+    public suspend fun claimDispatchTicket(
         ref: EnvironmentTerminalRef,
         dispatchTicket: String,
         environmentId: EnvironmentId,
@@ -94,18 +116,12 @@ public interface TerminalStore {
         shell: String? = null,
         ttlSeconds: Long? = null,
         prepareDeadlineEpochMs: Long? = null,
-    ): EnvironmentTerminalSummary
-
-    public suspend fun claimDispatchTicket(
-        ref: EnvironmentTerminalRef,
-        dispatchTicket: String,
-        prepareDeadlineEpochMs: Long? = null,
-    ): Boolean
+    ): EnvironmentTerminalSummary?
 
     public suspend fun freezePreparingTicket(
         ref: EnvironmentTerminalRef,
         dispatchTicket: String,
-    ): Boolean
+    ): TerminalTicketFreezeOutcome
 
     public suspend fun createPendingRunning(
         ref: EnvironmentTerminalRef = EnvironmentTerminalRef.random(),
@@ -136,6 +152,13 @@ public interface TerminalStore {
 
     public suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean
 
+    /**
+     * Refreshes `updatedAt` while the terminal is still in the `running` state so callers
+     * inspecting `terminal details.updatedAt` can observe EOF activity.
+     *
+     * Does not extend storage TTL and does not enforce stdin-closed rejection; subsequent writes
+     * are authoritatively rejected with `SHELL_STDIN_CLOSED` by the Daemon.
+     */
     public suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean
 
     public suspend fun isTerminalRunning(

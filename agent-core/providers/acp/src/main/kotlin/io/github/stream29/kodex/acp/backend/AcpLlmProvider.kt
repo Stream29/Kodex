@@ -359,6 +359,7 @@ public class AcpLlmProvider internal constructor(
                         cwd = settings.cwd.path,
                         expectedExternalSessionId = expectedExternalSessionId,
                         configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                        frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
                         newSessionHistoryPrompt = historyPrompt,
                         staticSystemPrompt = staticSystemPrompt,
                         coldAttachTimeout = attemptTimeout,
@@ -590,12 +591,12 @@ public class AcpLlmProvider internal constructor(
                 val attachedIdentity = handle.currentAttachmentIdentity(attached.externalSessionId)
                 var anyPromptSendEntered = false
                 try {
-                    val overrides = settings.acpRunner.providerConfig.configOverrides
-                    val (expectedModelTarget, expectedModelSource) = when {
-                        "model" in overrides -> overrides["model"] to AcpConfigOptionSource.PersistedOverride
-                        created && "model" in client.defaults -> client.defaults["model"] to AcpConfigOptionSource.RuntimeDefault
-                        else -> null to null
-                    }
+                    val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
+                        configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                        frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
+                        clientDefaults = client.defaults,
+                        allowRuntimeDefault = created,
+                    )
                     val previousWatermark = hotActive?.cursor?.lastDispatchedCommitIndex
                     val hasNewInboundForWatermark = if (created) {
                         true
@@ -1444,9 +1445,16 @@ public class AcpLlmProvider internal constructor(
                         host.requireActiveTurn()
                         requireCurrent()
                         handle.requireExpectedGeneration(client)
+                        val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
+                            configOverrides = settings.acpRunner.providerConfig.configOverrides,
+                            frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
+                            clientDefaults = client.defaults,
+                            allowRuntimeDefault = false,
+                        )
                         val result = handle.compactNative(
                             externalSessionId = attached.externalSessionId,
-                            expectedModelTarget = settings.acpRunner.providerConfig.configOverrides["model"],
+                            expectedModelTarget = expectedModelTarget,
+                            expectedModelSource = expectedModelSource,
                             rearmStaticSystemPrompt = staticSystemPrompt,
                         )
                         check(result.stopReason == "end_turn") {

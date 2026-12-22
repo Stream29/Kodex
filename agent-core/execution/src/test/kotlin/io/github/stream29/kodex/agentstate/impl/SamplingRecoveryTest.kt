@@ -4,7 +4,6 @@ package io.github.stream29.kodex.agentstate.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
@@ -78,7 +77,7 @@ val samplingRecoveryTest by testSuite {
             val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
             val provider = GeminiLlmProvider(
                 resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = store) },
-                toolSpecs = emptyList(), prefixSource = prefix, localTools = testResponsesProvider(OfflineModelClient),
+                toolSpecs = emptyList(),
             )
             var dispatches = 0
             suspend fun sample(storage: InMemoryKodexAgentStorage, restart: Boolean): RequestFinish {
@@ -93,7 +92,13 @@ val samplingRecoveryTest by testSuite {
                         val step = Json.parseToJsonElement(
                             """{"type":"model_output","content":[{"type":"text","text":"done"}]}""",
                         ).jsonObject
-                        return GeminiInteractionsResponse("result", GeminiInteractionsStatus.COMPLETED, listOf(step), null) as T
+                        return GeminiInteractionsResponse(
+                            id = "result",
+                            status = GeminiInteractionsStatus.COMPLETED,
+                            steps = listOf(step),
+                            usage = null,
+                            elapsedNanoseconds = 1_000L,
+                        ) as T
                     }
 
                     override suspend fun commitModelResponse(
@@ -120,6 +125,52 @@ val samplingRecoveryTest by testSuite {
                 assertEquals(2, dispatches)
             }
         }
+    }
+
+    test("Gemini without valid timing persists StableResponsesObservation(Gemini:Success) and confirms lost commit receipts") {
+        val config = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
+        val memory = InMemoryKodexAgentStorage(KodexAgentSettings(
+            cwd = testResponsesSettings().cwd, runner = AgentRunnerSettings.fresh(config),
+        ))
+        memory.appendTestCommits(testUserMessage("sample"))
+        val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
+        val provider = GeminiLlmProvider(
+            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = true) },
+            toolSpecs = emptyList(),
+        )
+        val delegate = TestProviderHost(memory).also { it.acquire() }
+        val host = object : ProviderHost by delegate {
+            @Suppress("UNCHECKED_CAST")
+            override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T {
+                val step = Json.parseToJsonElement(
+                    """{"type":"model_output","content":[{"type":"text","text":"done"}]}""",
+                ).jsonObject
+                return GeminiInteractionsResponse(
+                    id = "result",
+                    status = GeminiInteractionsStatus.COMPLETED,
+                    steps = listOf(step),
+                    usage = null,
+                    elapsedNanoseconds = null,
+                ) as T
+            }
+
+            override suspend fun commitModelResponse(
+                expected: MainTrackFrontier, commits: List<AgentCommit>,
+                pendingDrafts: List<PendingToolDraft>?, replayThrough: Long?,
+            ): Long {
+                // Commit durably, then simulate a lost acknowledgement to exercise LogOther receipt lookup.
+                delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
+                error("lost commit acknowledgement")
+            }
+        }
+
+        assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), prefix))
+        assertTrue(memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest)).isEmpty())
+        val observations = memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogOther))
+            .mapNotNull { (it.commit as? StableResponsesObservation)?.diagnostics?.responses }
+        assertEquals(listOf("Gemini:DispatchPending", "Gemini:Success"), observations.map { it.outcome })
+        assertEquals(observations[0].logicalRequestId, observations[1].logicalRequestId)
+        assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
     }
 }
 

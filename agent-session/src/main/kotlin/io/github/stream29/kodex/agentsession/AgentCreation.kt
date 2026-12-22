@@ -25,8 +25,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection as Rejection
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 public sealed interface AgentCreation {
     public data class Ready(
@@ -53,13 +51,19 @@ public fun resolveAgentCreation(
     val sameEnvironment = cwd.environmentId == base?.environmentId
     if (!sameEnvironment && !isAbsoluteOrHome(cwd.path)) return AgentCreation.Rejected(Rejection.InvalidDirectory)
 
+    var acpFrozenDefaultModel: String? = null
     val provider = when (val config = selectProvider(source, defaults, requestedProvider)) {
         is AgentProviderConfig.Acp -> {
-            if (acpConfig?.id != config.clientConfigId || acpConfig.environmentId != cwd.environmentId) {
-                return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            val valid = resolveAcpClientBinding(config.clientConfigId, cwd.environmentId, acpConfig) as? AcpClientBinding.Valid
+                ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            val sourceAcp = (source?.runner as? AgentRunnerSettings.Acp)
+                ?.takeIf { it.providerConfig.clientConfigId == config.clientConfigId }
+            acpFrozenDefaultModel = when {
+                "model" in config.configOverrides -> null
+                sourceAcp != null -> sourceAcp.frozenDefaultModel
+                else -> valid.config.defaults["model"]
             }
-            if (requestedProvider == null && source != null) config
-            else config.copy(configOverrides = acpConfig.defaults + config.configOverrides)
+            config
         }
         is AgentProviderConfig.Gemini -> {
             val entry = catalog?.takeIf { it.provider.id == config.providerId }
@@ -102,10 +106,14 @@ public fun resolveAgentCreation(
     } else {
         cwd.path
     }
+    val runner = when (provider) {
+        is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(provider, frozenDefaultModel = acpFrozenDefaultModel)
+        else -> AgentRunnerSettings.fresh(provider)
+    }
     return AgentCreation.Ready(
         KodexAgentSettings(
             cwd = cwd,
-            runner = AgentRunnerSettings.fresh(provider),
+            runner = runner,
         ),
         DirectoryQuery(
             directoryPath,
@@ -202,13 +210,3 @@ internal data class CreationFacts(
 
 internal fun KodexAgentSettings.creationFacts(): CreationFacts =
     CreationFacts(cwd, runner.providerConfig)
-
-/** The atomic child allocation writes snapshot zero directly. */
-@OptIn(ExperimentalUuidApi::class)
-internal fun KodexAgentSettings.withFreshHistoryIdentity(): KodexAgentSettings {
-    val window = Uuid.generateV7().toString()
-    return copy(
-        threadId = Uuid.generateV7().toString(), turnId = Uuid.generateV7().toString(),
-        windowNumber = 0, firstWindowId = window, previousWindowId = null, windowId = window,
-    )
-}

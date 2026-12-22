@@ -2,6 +2,8 @@ package io.github.stream29.kodex.cli.patch
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
+import io.github.stream29.kodex.cli.history.toPatchHistoryTarget
 import io.github.stream29.kodex.utils.applypatch.AddFileHunk
 import io.github.stream29.kodex.utils.applypatch.DeleteFileHunk
 import io.github.stream29.kodex.utils.applypatch.Patch
@@ -11,7 +13,7 @@ import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 public actual fun Patch.toPendingPatchPresentation(): PatchPresentation =
     toPatchPresentation(
         action = PatchPresentationAction.Editing,
-        target = hunks.map { hunk -> hunk.path }.toPatchPresentationTarget(),
+        target = toPatchPresentationTarget(),
         status = PatchPresentationStatus.Running,
         bodyLines = toInputPresentationLines(),
         emptyMessage = "No patch hunks",
@@ -22,9 +24,7 @@ public actual fun StablePatch.toStablePatchPresentation(): PatchPresentation =
         is StablePatchToolExecutionResult.Success ->
             diff.toPatchPresentation(
                 action = PatchPresentationAction.Edit,
-                target = diff.hunks
-                    .map { hunk -> hunk.path }
-                    .toPatchPresentationTarget(),
+                target = diff.toPatchPresentationTarget(),
                 status = PatchPresentationStatus.Completed,
                 bodyLines = diff.toInputPresentationLines(),
                 emptyMessage = "No patch hunks",
@@ -33,9 +33,7 @@ public actual fun StablePatch.toStablePatchPresentation(): PatchPresentation =
         is StablePatchToolExecutionResult.Failure ->
             diff.toPatchPresentation(
                 action = PatchPresentationAction.FailedToEdit,
-                target = diff.hunks
-                    .map { hunk -> hunk.path }
-                    .toPatchPresentationTarget(),
+                target = diff.toPatchPresentationTarget(),
                 status = PatchPresentationStatus.Failed,
                 bodyLines = diff.toInputPresentationLines(),
                 emptyMessage = "No patch hunks",
@@ -73,18 +71,11 @@ private fun Patch.toPatchPresentation(
         },
     )
 
-private fun List<String>.toPatchPresentationTarget(): PatchPresentationTarget {
-    val distinctPaths = distinct()
-    if (distinctPaths.size != 1) {
-        return PatchPresentationTarget.FileCount(distinctPaths.size)
+private fun Patch.toPatchPresentationTarget(): PatchPresentationTarget =
+    when (val target = toPatchHistoryTarget()) {
+        is PatchHistoryItemTarget.SingleFile -> PatchPresentationTarget.SingleFile(target.filename)
+        is PatchHistoryItemTarget.FileCount -> PatchPresentationTarget.FileCount(target.count)
     }
-    val path = distinctPaths.single()
-    val filename = path.substringAfterLast('/').substringAfterLast('\\')
-        .takeIf(String::isNotBlank)
-        ?: path.takeIf(String::isNotBlank)
-        ?: "file"
-    return PatchPresentationTarget.SingleFile(filename)
-}
 
 private fun Patch.toInputPresentationLines(): List<PatchPresentationLine> = buildList {
     hunks.forEach { hunk ->

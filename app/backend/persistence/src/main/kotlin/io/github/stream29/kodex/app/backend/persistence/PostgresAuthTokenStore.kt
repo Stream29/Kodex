@@ -19,6 +19,7 @@ import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.environment.host.ActiveConnectionAuthCheck
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -130,6 +131,41 @@ public class PostgresAuthTokenStore(
                 (tokens.tokenId eq id) and tokens.revokedAt.isNull() and
                     (tokens.expiresAt.isNull() or (tokens.expiresAt greater now))
             }.singleOrNull() != null
+        }
+    }
+
+    public fun findRevokedConnections(
+        connections: Collection<ActiveConnectionAuthCheck>,
+        now: Instant = clock.now(),
+    ): Set<ActiveConnectionAuthCheck> {
+        if (connections.isEmpty()) return emptySet()
+        return database.transaction {
+            val envIds = connections.map { it.environmentId.value }.distinct()
+            val revokedEnvIds = CloudEnvironmentsTable
+                .select(CloudEnvironmentsTable.environmentId)
+                .where { (CloudEnvironmentsTable.environmentId inList envIds) and CloudEnvironmentsTable.revokedAt.isNotNull() }
+                .mapTo(HashSet()) { it[CloudEnvironmentsTable.environmentId] }
+            val remainingTokenIds = connections
+                .asSequence()
+                .filter { it.environmentId.value !in revokedEnvIds }
+                .mapNotNull { it.tokenId.trim().takeIf(String::isNotEmpty) }
+                .distinct()
+                .toList()
+            val activeTokenIds = if (remainingTokenIds.isEmpty()) {
+                emptySet()
+            } else {
+                tokens
+                    .select(tokens.tokenId)
+                    .where {
+                        (tokens.tokenId inList remainingTokenIds) and tokens.revokedAt.isNull() and
+                            (tokens.expiresAt.isNull() or (tokens.expiresAt greater now))
+                    }
+                    .mapTo(HashSet()) { it[tokens.tokenId] }
+            }
+            connections.filterTo(LinkedHashSet()) { check ->
+                check.environmentId.value in revokedEnvIds ||
+                    check.tokenId.trim().let { id -> id.isEmpty() || id !in activeTokenIds }
+            }
         }
     }
 

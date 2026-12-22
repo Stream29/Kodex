@@ -1,4 +1,4 @@
-package io.github.stream29.kodex.rpc.models
+package io.github.stream29.kodex.agentstorage.contract
 
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -10,24 +10,34 @@ import kotlinx.serialization.json.JsonElement
 @OptIn(ExperimentalSerializationApi::class)
 public val AgentSqlResultJson: Json = Json { encodeDefaults = true; explicitNulls = false }
 
+/** Result encoding version, independent of the database schema version. */
 public const val AgentSqlQueryModelVersion: Int = 3
 public const val AgentSqlInputBytes: Int = 64 * 1024
 public const val AgentSqlResultBytes: Int = 1024 * 1024
-public const val AgentSqlCellBytes: Int = AgentSqlResultBytes
 public const val AgentSqlResultRows: Int = 1000
-public const val AgentSqlDeadlineMillis: Long = 1000
 
 @Serializable
 public enum class AgentSqlError {
-    INVALID_INPUT, DENIED, TIMEOUT, VALUE_TOO_LARGE, UNAVAILABLE, QUERY_FAILED,
+    INVALID_INPUT,
+    DENIED,
+    TIMEOUT,
+    VALUE_TOO_LARGE,
+    UNAVAILABLE,
+    QUERY_FAILED,
 }
 
 @Serializable
-public data class AgentSqlDiagnostic(public val code: AgentSqlError, public val message: String)
+public data class AgentSqlDiagnostic(
+    public val code: AgentSqlError,
+    public val message: String,
+)
 
 /**
- * Values are positional. Integers use decimal strings tagged `integer`, blobs use Base64 tagged
- * `blob`, and nonfinite reals are tagged `real`. Finite reals, text, and null are JSON primitives.
+ * Positional query result matching the `kodex agent sql` wire contract for PostgreSQL.
+ *
+ * Integers use decimal strings tagged `{"type":"integer","value":"..."}`, bytea blobs use Base64
+ * tagged `{"type":"blob","base64":"..."}`, and nonfinite floats are tagged `{"type":"real","value":"..."}`.
+ * Booleans, finite reals, strings, timestamps (ISO-8601 UTC), and nulls are JSON primitives.
  */
 @Serializable
 public data class AgentSqlQueryResult(
@@ -37,14 +47,17 @@ public data class AgentSqlQueryResult(
     public val truncated: Boolean? = null,
     public val error: AgentSqlDiagnostic? = null,
     public val engine: String = "postgresql",
+    public val dialect: String = "postgresql",
     @SerialName("query_model_version") public val queryModelVersion: Int = AgentSqlQueryModelVersion,
 ) {
     init {
-        require(elapsedMillis >= 0)
+        require(elapsedMillis >= 0L)
         if (error == null) {
             require(columns != null && rows != null && truncated != null)
             require(rows.size <= AgentSqlResultRows && rows.all { it.size == columns.size })
-        } else require(columns == null && rows == null && truncated == null)
+        } else {
+            require(columns == null && rows == null && truncated == null)
+        }
     }
 }
 
@@ -65,8 +78,16 @@ public data class AgentSqlRelation(
 )
 
 @Serializable
-public data class AgentSqlExample(public val title: String, public val sql: String)
+public data class AgentSqlExample(
+    public val title: String,
+    public val sql: String,
+)
 
+/**
+ * Discoverable relations and examples for the dedicated read-only role, not the full storage schema.
+ * In v18, use `(commit_index, part_index)` as the per-Agent cursor in `agent_commits`.
+ * `agents.turn_clock` counts turns; `agents.revert_clock` identifies the current history revision.
+ */
 @Serializable
 public data class AgentSqlSchemaResult(
     public val relations: List<AgentSqlRelation>,
@@ -74,5 +95,16 @@ public data class AgentSqlSchemaResult(
     @SerialName("payload_paths") public val payloadPaths: Map<String, List<String>>,
     public val examples: List<AgentSqlExample>,
     public val engine: String = "postgresql",
+    public val dialect: String = "postgresql",
     @SerialName("query_model_version") public val queryModelVersion: Int = AgentSqlQueryModelVersion,
 )
+
+public sealed interface AgentSqlSchemaOutcome {
+    public data class Success(public val schema: AgentSqlSchemaResult) : AgentSqlSchemaOutcome
+
+    public data class Failure(public val result: AgentSqlQueryResult) : AgentSqlSchemaOutcome {
+        init {
+            require(result.error != null) { "Schema failure outcome requires a structured error diagnostic." }
+        }
+    }
+}

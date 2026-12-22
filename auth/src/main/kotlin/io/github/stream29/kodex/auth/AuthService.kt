@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.auth
 
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -130,14 +132,14 @@ public class AuthService(
     @Volatile private var bootstrapCodeHash = bootstrapCode?.let(::sha256Hex)
     private val hashPermits = Semaphore(4)
 
-    public enum class Outcome { Allowed, Invalid, Limited, AlreadyConfigured }
+    public enum class Outcome { Allowed, Invalid, Limited, Busy, AlreadyConfigured }
 
     public suspend fun setup(ip: String, code: String, username: String, password: CharArray): Outcome {
-        if (!limiter.tryAcquire(ip)) return Outcome.Limited
-        val capability = bootstrapCodeHash ?: return Outcome.AlreadyConfigured
-        if (!constantTimeEquals(capability, sha256Hex(code))) return Outcome.Invalid
-        if (!hashPermits.tryAcquire()) return Outcome.Limited
+        if (!hashPermits.tryAcquire()) return Outcome.Busy
         try {
+            if (!limiter.tryAcquire(ip)) return Outcome.Limited
+            val capability = bootstrapCodeHash ?: return Outcome.AlreadyConfigured
+            if (!constantTimeEquals(capability, sha256Hex(code))) return Outcome.Invalid
             val passwordHash = withContext(Dispatchers.Default) { AdminPasswordHash.hash(password) }
             return if (store.initialize(username, passwordHash)) {
                 bootstrapCodeHash = null
@@ -166,8 +168,9 @@ public class AuthService(
         password: CharArray,
         issue: AuthTransaction.() -> Unit,
     ): Outcome {
-        if (!limiter.tryAcquire(ip) || !hashPermits.tryAcquire()) return Outcome.Limited
+        if (!hashPermits.tryAcquire()) return Outcome.Busy
         try {
+            if (!limiter.tryAcquire(ip)) return Outcome.Limited
             val admin = store.read()
             val hashMatches = withContext(Dispatchers.Default) {
                 AdminPasswordHash.verify(password, admin?.passwordHash ?: AdminPasswordHash.dummyHash)
@@ -181,8 +184,11 @@ public class AuthService(
 
     public suspend fun changePassword(ip: String, current: CharArray, replacement: CharArray): AccessPasswordChangeResult {
         if (!AdminPasswordHash.isValidNewPassword(replacement)) return AccessPasswordChangeResult.InvalidNewPassword
-        if (!limiter.tryAcquire(ip) || !hashPermits.tryAcquire()) return AccessPasswordChangeResult.RateLimited
+        if (!hashPermits.tryAcquire()) {
+            rejectBusiness(BusinessErrorCode.BUSY, "Authentication service is busy. Try again shortly.")
+        }
         try {
+            if (!limiter.tryAcquire(ip)) return AccessPasswordChangeResult.RateLimited
             val admin = store.read() ?: return AccessPasswordChangeResult.Uninitialized
             val replacementHash = withContext(Dispatchers.Default) {
                 if (AdminPasswordHash.verify(current, admin.passwordHash)) AdminPasswordHash.hash(replacement) else null

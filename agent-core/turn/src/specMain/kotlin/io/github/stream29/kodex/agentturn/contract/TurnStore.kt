@@ -129,17 +129,6 @@ public interface TurnStore : AutoCloseable {
     ): ControlAdmission
 
     /**
-     * Read-only probe checking whether [commandId] currently has an active admission deduplication
-     * marker under [deduplicationScope] (or legacy unscoped fallback). Used after [notAfterMs]
-     * expires to establish positive proof of non-admission.
-     */
-    public suspend fun hasAdmissionRecord(
-        agentId: AgentId,
-        deduplicationScope: ControlDeduplicationScope,
-        commandId: String,
-    ): Boolean = false
-
-    /**
      * Atomically removes one exact queued element identified by [rawToken] while [leaseId] still
      * owns the active slot (including if `signalCancel` transitioned the lease to cancelling after
      * durable PG settlement already committed under [leaseId]). Never deletes any other element.

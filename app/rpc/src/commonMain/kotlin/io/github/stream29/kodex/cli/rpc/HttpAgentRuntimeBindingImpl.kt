@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentCommandSettlement
 import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -62,17 +63,15 @@ internal class HttpBoundAgent(
         snapshot.commands.filterIsInstance<TurnControl.Steer>().flatMap(TurnControl.Steer::events)
     }
     val timelineControls = createAgentTimelineControls(owner, subscriptions, publishedCore) { command ->
-        core.admit {
-            when (command) {
-                is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
-                    command.commandId, command.targetEpoch, command.untilExclusive, command.resume,
+        when (command) {
+            is TurnControl.Revert -> runtime.revertTo(agentId, TurnControlRequests.RevertTo(
+                command.commandId, command.targetEpoch, command.untilExclusive, command.resume,
+            ))
+            is TurnControl.Compact ->
+                runtime.compact(agentId, TurnControlRequests.Compact(
+                    command.commandId, command.targetEpoch, command.resume,
                 ))
-                is TurnControl.Compact ->
-                    runtime.compact(agentId, TurnControlRequests.Compact(
-                        command.commandId, command.targetEpoch, command.resume,
-                    ))
-                else -> error("Not a timeline command.")
-            }
+            else -> error("Not a timeline command.")
         }
     }
 
@@ -81,10 +80,12 @@ internal class HttpBoundAgent(
         core.observeCommand({ commandId, before ->
             priorTurn = core.lastActiveTurnClock.value
             runtime.resume(agentId, TurnControlRequests.AtEpoch(commandId, before.revertClock))
-        }, extraObservation = core.lastActiveTurnClock) { before, _, _ ->
-            core.lastActiveTurnClock.value?.let { it != priorTurn } == true ||
-                publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }
-                    ?.core?.lastStreamInvalidatingIndex?.let { it > before.headIndex } == true
+        }, extraObservation = core.lastActiveTurnClock) { obs ->
+            if (obs.head.revertClock != obs.before.revertClock) return@observeCommand AgentCommandSettlement.Unknown
+            val resumed = core.lastActiveTurnClock.value?.let { it != priorTurn } == true ||
+                obs.publishedCore?.takeIf { it.head.revertClock == obs.before.revertClock }
+                    ?.core?.lastStreamInvalidatingIndex?.let { it > obs.before.headIndex } == true
+            if (resumed) AgentCommandSettlement.Settled(Unit) else AgentCommandSettlement.Pending
         }
     }
 

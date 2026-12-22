@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -7,21 +8,48 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import java.io.BufferedReader
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
+
+private data class LineRead(val line: String?)
+
+private data class AcceptOutcome(
+    val response: GeminiInteractionsResponse? = null,
+    val advanced: Boolean = false,
+)
+
+private data class StepDeltaOutcome(
+    val text: String? = null,
+    val advanced: Boolean = false,
+)
 
 internal suspend fun readGeminiInteractionsStream(
     reader: BufferedReader,
     store: Boolean,
     hasPrevious: Boolean,
     onTextDelta: suspend (String) -> Unit,
+    idleTimeout: Duration = DEFAULT_SSE_IDLE_TIMEOUT_MILLIS.milliseconds,
+    initialRemainingIdle: Duration = idleTimeout,
+    timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
 ): GeminiInteractionsResponse {
     val interaction = StreamingInteraction(store, hasPrevious, onTextDelta)
     val data = StringBuilder()
     var eventName: String? = null
     var firstLine = true
+    var remaining = initialRemainingIdle
     while (true) {
-        val line = (readTransport { reader.readLine() } ?: break).let {
-            if (firstLine) it.removePrefix("\uFEFF") else it
+        if (remaining <= Duration.ZERO) {
+            geminiOutcomeUnknown("event stream made no progress for ${idleTimeout.inWholeMilliseconds} ms")
         }
+        val readStart = timeSource.markNow()
+        val read = withTimeoutOrNull(remaining) {
+            LineRead(readTransport { reader.readLine() })
+        } ?: geminiOutcomeUnknown("event stream made no progress for ${idleTimeout.inWholeMilliseconds} ms")
+        remaining -= (timeSource.markNow() - readStart)
+        val rawLine = read.line ?: break
+        val line = if (firstLine) rawLine.removePrefix("\uFEFF") else rawLine
         firstLine = false
         when {
             line.isEmpty() -> {
@@ -33,7 +61,12 @@ internal suspend fun readGeminiInteractionsStream(
                     if (eventName != null && eventName != "message" && eventName != type) {
                         geminiOutcomeUnknown("inconsistent SSE event type")
                     }
-                    interaction.accept(type, event)?.let { return it }
+                    val receivedAt = timeSource.markNow()
+                    val outcome = interaction.accept(type, event, receivedAt)
+                    outcome.response?.let { return it }
+                    if (outcome.advanced) {
+                        remaining = idleTimeout
+                    }
                     data.clear()
                 }
                 eventName = null
@@ -64,22 +97,37 @@ private class StreamingInteraction(
     private var id: String? = null
     private var usage: JsonObject? = null
     private var accepted = false
+    private var createdSeen = false
+    private var createdAt: ComparableTimeMark? = null
+    private var createdId: String? = null
+    private var lastStatus: String? = null
 
-    suspend fun accept(type: String, event: JsonObject): GeminiInteractionsResponse? {
-        when (type) {
+    suspend fun accept(type: String, event: JsonObject, receivedAt: ComparableTimeMark): AcceptOutcome {
+        return when (type) {
             "interaction.created" -> {
                 val resource = event["interaction"] as? JsonObject ?: geminiOutcomeUnknown("missing created interaction")
-                acceptId(resource.geminiString("id"))
+                val rawId = resource.geminiString("id")
+                val idChanged = acceptId(rawId)
                 accepted = true
+                val firstCreated = !createdSeen
+                if (firstCreated) {
+                    createdSeen = true
+                    createdAt = receivedAt
+                    createdId = rawId?.takeUnless(String::isBlank)
+                }
+                AcceptOutcome(advanced = firstCreated || idChanged)
             }
             "interaction.status_update" -> {
-                acceptId(event.geminiString("interaction_id"))
-                rememberUsage(event, "usage")
+                val idChanged = acceptId(event.geminiString("interaction_id"))
+                val usageChanged = rememberUsage(event, "usage")
                 accepted = true
                 val status = event.geminiString("status") ?: geminiOutcomeUnknown("missing interaction status")
                 if (status == "requires_continuation") {
                     geminiOutcomeUnknown("server requested an unsupported continuation token")
                 }
+                val statusChanged = status != lastStatus
+                lastStatus = status
+                AcceptOutcome(advanced = statusChanged || idChanged || usageChanged)
             }
             "step.start" -> {
                 val index = event.stepIndex()
@@ -95,24 +143,42 @@ private class StreamingInteraction(
                         }
                     }
                 }
+                AcceptOutcome(advanced = true)
             }
             "step.delta" -> {
                 val step = openSteps[event.stepIndex()] ?: geminiOutcomeUnknown("delta for a step that is not open")
                 val delta = event["delta"] as? JsonObject ?: geminiOutcomeUnknown("missing step delta")
-                rememberUsage(event["metadata"] as? JsonObject, "total_usage")
-                step.append(delta)?.takeIf(String::isNotEmpty)?.let { onTextDelta(it) }
+                val usageChanged = rememberUsage(event["metadata"] as? JsonObject, "total_usage")
+                val deltaOutcome = step.append(delta)
+                deltaOutcome.text?.takeIf(String::isNotEmpty)?.let { onTextDelta(it) }
+                AcceptOutcome(advanced = deltaOutcome.advanced || usageChanged)
             }
             "step.stop" -> {
                 val index = event.stepIndex()
                 val step = openSteps.remove(index) ?: geminiOutcomeUnknown("stop for a step that is not open")
                 stoppedSteps[index] = step.finish()
                 rememberUsage(event, "usage")
+                AcceptOutcome(advanced = true)
             }
             "interaction.completed" -> {
                 val resource = event["interaction"] as? JsonObject ?: geminiOutcomeUnknown("missing completed interaction")
-                acceptId(resource.geminiString("id"))
+                val completedId = resource.geminiString("id")?.takeUnless(String::isBlank)
+                acceptId(completedId)
                 rememberUsage(resource, "usage")
-                return finish(resource.geminiString("status"))
+                val start = createdAt
+                val elapsedNanoseconds = if (
+                    start != null &&
+                    (!store || createdId != null) &&
+                    createdId == completedId
+                ) {
+                    (receivedAt - start).validPositiveNanosecondsOrNull()
+                } else {
+                    null
+                }
+                AcceptOutcome(
+                    response = finish(resource.geminiString("status"), elapsedNanoseconds),
+                    advanced = true,
+                )
             }
             "error" -> {
                 val error = event["error"] as? JsonObject ?: geminiOutcomeUnknown("missing stream error body")
@@ -120,26 +186,38 @@ private class StreamingInteraction(
             }
             else -> geminiOutcomeUnknown("unsupported SSE event")
         }
-        return null
     }
 
-    private fun finish(status: String?): GeminiInteractionsResponse {
+    private fun finish(status: String?, elapsedNanoseconds: Long?): GeminiInteractionsResponse {
         if (status in setOf("completed", "requires_action") && openSteps.isNotEmpty()) {
             geminiOutcomeUnknown("interaction ended with unfinished steps")
         }
-        return geminiInteractionResult(id, status, stoppedSteps.values.toList(), usage, store)
+        return geminiInteractionResult(
+            id = id,
+            status = status,
+            steps = stoppedSteps.values.toList(),
+            usage = usage,
+            store = store,
+            elapsedNanoseconds = elapsedNanoseconds,
+        )
     }
 
-    private fun acceptId(candidate: String?) {
-        if (candidate.isNullOrBlank()) return
+    private fun acceptId(candidate: String?): Boolean {
+        if (candidate.isNullOrBlank()) return false
         if (id != null && id != candidate) geminiOutcomeUnknown("interaction ID changed within the stream")
+        val changed = id == null
         id = candidate
+        return changed
     }
 
-    private fun rememberUsage(event: JsonObject?, key: String) {
-        val snapshot = event?.get(key) as? JsonObject ?: return
+    private fun rememberUsage(event: JsonObject?, key: String): Boolean {
+        val snapshot = event?.get(key) as? JsonObject ?: return false
+        if (snapshot.isEmpty()) return false
         // These are cumulative snapshots, not increments. Later snapshots may only include some fields.
-        usage = JsonObject(usage.orEmpty() + snapshot)
+        val merged = JsonObject(usage.orEmpty() + snapshot)
+        if (merged == usage) return false
+        usage = merged
+        return true
     }
 
     private fun JsonObject.stepIndex(): Int =
@@ -160,29 +238,32 @@ private class StreamingStep(start: JsonObject) {
     }
     private val arguments = StringBuilder()
 
-    fun append(delta: JsonObject): String? {
+    fun append(delta: JsonObject): StepDeltaOutcome {
         val deltaType = delta.geminiString("type") ?: geminiOutcomeUnknown("missing step delta type")
         return when {
             type == "model_output" && deltaType == "text" -> {
                 val text = delta.geminiString("text") ?: geminiOutcomeUnknown("missing text delta")
+                val hasAnnotations = (delta["annotations"] as? JsonArray)?.isNotEmpty() == true
                 appendContent(delta)
-                text
+                StepDeltaOutcome(text = text, advanced = text.isNotEmpty() || hasAnnotations)
             }
             type == "model_output" && deltaType in mediaTypes -> {
                 appendContent(delta)
-                null
+                StepDeltaOutcome(advanced = true)
             }
             type == "model_output" && deltaType in setOf("text_annotation_delta", "image_annotation_delta") -> {
                 val partType = if (deltaType == "text_annotation_delta") "text" else "image"
                 val part = content?.lastOrNull()?.takeIf { it.type == partType }
                     ?: geminiOutcomeUnknown("annotation without its content")
-                part.appendAnnotations(delta["annotations"] as? JsonArray
-                    ?: geminiOutcomeUnknown("invalid annotation delta"))
-                null
+                val items = delta["annotations"] as? JsonArray
+                    ?: geminiOutcomeUnknown("invalid annotation delta")
+                part.appendAnnotations(items)
+                StepDeltaOutcome(advanced = items.isNotEmpty())
             }
             type == "function_call" && deltaType == "arguments_delta" -> {
-                arguments.append(delta.geminiString("arguments") ?: geminiOutcomeUnknown("missing argument delta"))
-                null
+                val chunk = delta.geminiString("arguments") ?: geminiOutcomeUnknown("missing argument delta")
+                arguments.append(chunk)
+                StepDeltaOutcome(advanced = chunk.isNotEmpty())
             }
             type == "thought" && deltaType == "thought_signature" -> {
                 val signature = delta.geminiString("signature") ?: geminiOutcomeUnknown("missing thought signature")
@@ -190,14 +271,17 @@ private class StreamingStep(start: JsonObject) {
                 if (!existing.isNullOrEmpty() && existing != signature) {
                     geminiOutcomeUnknown("conflicting thought signatures")
                 }
+                val advanced = existing.isNullOrEmpty() && signature.isNotEmpty()
                 fields["signature"] = JsonPrimitive(signature)
-                null
+                StepDeltaOutcome(advanced = advanced)
             }
             type == "thought" && deltaType == "thought_summary" -> {
-                appendContent(delta["content"] as? JsonObject ?: geminiOutcomeUnknown("missing thought summary content"))
-                null
+                val summaryContent = delta["content"] as? JsonObject
+                    ?: geminiOutcomeUnknown("missing thought summary content")
+                appendContent(summaryContent)
+                StepDeltaOutcome(advanced = summaryContent.hasNonEmptyThoughtSummary())
             }
-            type == "function_result" && deltaType == "function_result" -> null // Echoed input, not model output.
+            type == "function_result" && deltaType == "function_result" -> StepDeltaOutcome(advanced = false) // Echoed input, not model output.
             else -> geminiOutcomeUnknown("unsupported delta for an interaction step")
         }
     }
@@ -227,6 +311,19 @@ private class StreamingStep(start: JsonObject) {
         } else {
             parts.add(StreamingContent(delta))
         }
+    }
+}
+
+private fun JsonObject.hasNonEmptyThoughtSummary(): Boolean {
+    val contentType = geminiString("type")
+    if (contentType == "text") {
+        return geminiString("text")?.isNotEmpty() == true || (get("annotations") as? JsonArray)?.isNotEmpty() == true
+    }
+    if (contentType in mediaTypes) return true
+    return entries.any { (key, value) ->
+        key != "type" && value != JsonNull &&
+            (value !is JsonPrimitive || value.content.isNotEmpty()) &&
+            (value !is JsonArray || value.isNotEmpty())
     }
 }
 

@@ -57,6 +57,7 @@ public sealed interface RuntimeRunnerConfiguration {
         public val probeError: String? = null,
         public val online: Boolean = true,
         public val lastKnownConfigOptions: List<AcpConfigOption> = emptyList(),
+        public val frozenDefaultModel: String? = null,
     ) : RuntimeRunnerConfiguration
 
     /** Frontend-only state while the owner waits for a valid provider for this environment. */

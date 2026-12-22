@@ -114,6 +114,46 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
             assertEquals(expectedClass, assertFailsWith<Exception> { fallbackProvider(forcedClient, ResponsesCompactionMode.LocalSummary()).requestLlm(fallbackHost(forcedStorage), ProviderTurn(), testPrefix()) }::class)
         }
     }
+
+    test("primary compaction lost receipt after durable commit reuses committed CompactionPoint without duplicate fallback") {
+        val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = AgentId(508))
+        storage.appendTestCommits(
+            testUserMessage("oversized-user-" + "u".repeat(1200)),
+            testCompletedTool(testFunctionCall("scan", "call-1"), "t".repeat(400)),
+        )
+        val delegate = TestProviderHost(storage).also { it.acquire() }
+        var lostCompactionAck = false
+        val host = object : ProviderHost by delegate {
+            override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T = block(ProviderStreamSink { })
+
+            override suspend fun commit(
+                expected: MainTrackFrontier,
+                commits: List<AgentCommit>,
+                replayThrough: Long?,
+                expectedPending: List<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord>?,
+            ): Long {
+                val index = delegate.commit(expected, commits, replayThrough, expectedPending)
+                if (!lostCompactionAck && commits.any { it is CompactionPoint.Summary }) {
+                    lostCompactionAck = true
+                    error("lost ack after compaction commit")
+                }
+                return index
+            }
+        }
+        val client = FallbackResponsesClient(
+            onCompaction = { emit(completedAnswer("primary-summary")) },
+            onSample = { attempt, _ -> if (attempt == 1) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok")) },
+        )
+        assertEquals(
+            RequestFinish.Finish,
+            fallbackProvider(client, ResponsesCompactionMode.LocalSummary()).requestLlm(host, ProviderTurn(), testPrefix()),
+        )
+        assertTrue(lostCompactionAck)
+        assertEquals(1, client.compactionCalls)
+        val checkpoints = storage.getCommitsIn(1L..storage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>()
+        assertEquals(1, checkpoints.size)
+        assertEquals("primary-summary", assertIs<CompactionPoint.Summary>(checkpoints.single()).summary)
+    }
 }
 
 private fun testPrefix(): AgentContextPrefixSource = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }

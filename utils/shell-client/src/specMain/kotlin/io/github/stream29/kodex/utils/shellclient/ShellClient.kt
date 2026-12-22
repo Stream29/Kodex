@@ -35,6 +35,7 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
         environment: Map<String, String> = emptyMap(),
         tty: Boolean = false,
         login: Boolean = false,
+        requireOutputAck: Boolean = false,
     ): ProcessSession = throw ProcessException("This shell client does not implement resolved shell commands.")
 
     /** Cancels the client and all owned process sessions. */

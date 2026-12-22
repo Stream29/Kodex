@@ -27,6 +27,7 @@ import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiOperation
 import io.github.stream29.kodex.openai.client.OpenAiOperationContext
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
@@ -290,6 +291,7 @@ internal class LocalSummaryFailure(
     internal val retryAfter: OpenAiRetryAfter? = null,
     internal val observedOutput: Boolean = false,
     internal val lastResponseStatus: String? = null,
+    cause: Throwable? = null,
 ) : IllegalStateException(
     formatLocalSummaryFailureMessage(
         diagnostic = failureDiagnostic,
@@ -297,6 +299,7 @@ internal class LocalSummaryFailure(
         observedOutput = observedOutput,
         lastResponseStatus = lastResponseStatus,
     ),
+    cause,
 ), OpenAiFailureDiagnosticCarrier {
     override val operationId: Long? = null
 
@@ -312,6 +315,7 @@ internal class LocalSummaryFailure(
                 retryAfter = retryAfter,
                 observedOutput = observedOutput,
                 lastResponseStatus = lastResponseStatus,
+                cause = cause,
             )
         }
 }
@@ -382,94 +386,112 @@ private suspend fun requestSummaryBatch(
     var completed: ResponsesStreamEvent.Completed? = null
 
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
-        client.createResponse(
-            model = model,
-            input = historyInput + summaryPrompt,
-            instructions = LocalCompactionInstructions,
-            store = false,
-            tools = emptyList(),
-            reasoning = Reasoning(effort = reasoningEffort),
-            onResponseHeaders = { observedHeaders ->
-                headers = observedHeaders
-                retryAfter = observedHeaders.retryAfter ?: retryAfter
-            },
-            target = target,
-        ).collectResponseEvents(target.protocol) { observed ->
-            val event = observed.event
-            event.explicitModerationReason()?.let { reason ->
-                val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
-                val responseId = details?.responseId?.takeIf(String::isNotBlank)
-                    ?: (event as? ResponsesStreamEvent.Metadata)?.responseId?.takeIf(String::isNotBlank)
-                    ?: observedResponseId
-                throw OpenAiModerationBlockedException(
-                    reason = reason,
-                    httpStatus = details?.httpStatus ?: headers?.httpStatus,
-                    requestId = details?.requestId?.takeIf(String::isNotBlank)
-                        ?: headers?.requestId?.takeIf(String::isNotBlank),
-                    responseId = responseId,
-                    diagnostic = details,
-                )
-            }
-            when (event) {
-                is ResponsesStreamEvent.Created -> {
-                    event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
-                    event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
-                    if (event.response.output.isNotEmpty()) observedOutput = true
-                    event.toFailureDiagnostic()?.let { latestDiagnostic = it }
-                }
-                is ResponsesStreamEvent.InProgress -> {
-                    event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
-                    event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
-                    if (event.response.output.isNotEmpty()) observedOutput = true
-                    event.toFailureDiagnostic()?.let { latestDiagnostic = it }
-                }
-                is ResponsesStreamEvent.Metadata -> {
-                    event.responseId?.takeIf(String::isNotBlank)?.let { observedResponseId = it }
-                }
-                is ResponsesStreamEvent.OutputItemAdded,
-                is ResponsesStreamEvent.OutputItemDone,
-                is ResponsesStreamEvent.ContentPartAdded,
-                is ResponsesStreamEvent.ContentPartDone,
-                is ResponsesStreamEvent.OutputTextDelta,
-                is ResponsesStreamEvent.OutputTextDone,
-                is ResponsesStreamEvent.ReasoningTextDelta,
-                is ResponsesStreamEvent.ReasoningTextDone,
-                is ResponsesStreamEvent.ReasoningSummaryTextDelta,
-                is ResponsesStreamEvent.ReasoningSummaryTextDone,
-                is ResponsesStreamEvent.ReasoningSummaryPartAdded,
-                is ResponsesStreamEvent.FunctionCallArgumentsDelta,
-                is ResponsesStreamEvent.FunctionCallArgumentsDone,
-                is ResponsesStreamEvent.ToolCallInputDelta,
-                is ResponsesStreamEvent.ToolCallInputDone,
-                is ResponsesStreamEvent.WebSearchCallInProgress,
-                is ResponsesStreamEvent.WebSearchCallSearching,
-                is ResponsesStreamEvent.WebSearchCallCompleted -> {
-                    observedOutput = true
-                }
-                is ResponsesStreamEvent.Completed -> {
-                    check(observed.outputAligned) { "Conflicting local summary output." }
-                    completed = event
-                }
-                is ResponsesStreamEvent.Incomplete,
-                is ResponsesStreamEvent.Error,
-                is ResponsesStreamEvent.Failed -> {
-                    val base = checkNotNull(event.toFailureDiagnostic())
-                    val diagnostic = base.copy(
-                        httpStatus = base.httpStatus ?: headers?.httpStatus,
-                        requestId = base.requestId?.takeIf(String::isNotBlank)
+        try {
+            client.createResponse(
+                model = model,
+                input = historyInput + summaryPrompt,
+                instructions = LocalCompactionInstructions,
+                store = false,
+                tools = emptyList(),
+                reasoning = Reasoning(effort = reasoningEffort),
+                onResponseHeaders = { observedHeaders ->
+                    headers = observedHeaders
+                    retryAfter = observedHeaders.retryAfter ?: retryAfter
+                },
+                target = target,
+            ).collectResponseEvents(target.protocol) { observed ->
+                val event = observed.event
+                event.explicitModerationReason()?.let { reason ->
+                    val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
+                    val responseId = details?.responseId?.takeIf(String::isNotBlank)
+                        ?: (event as? ResponsesStreamEvent.Metadata)?.responseId?.takeIf(String::isNotBlank)
+                        ?: observedResponseId
+                    throw OpenAiModerationBlockedException(
+                        reason = reason,
+                        httpStatus = details?.httpStatus ?: headers?.httpStatus,
+                        requestId = details?.requestId?.takeIf(String::isNotBlank)
                             ?: headers?.requestId?.takeIf(String::isNotBlank),
-                        responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
-                    )
-                    throw LocalSummaryFailure(
-                        failureDiagnostic = diagnostic,
-                        retries = retriesUsed,
-                        retryAfter = retryAfter,
-                        observedOutput = observedOutput,
-                        lastResponseStatus = lastResponseStatus,
+                        responseId = responseId,
+                        diagnostic = details,
                     )
                 }
-                is ResponsesStreamEvent.Other -> Unit
+                when (event) {
+                    is ResponsesStreamEvent.Created -> {
+                        event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                        event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
+                        if (event.response.output.isNotEmpty()) observedOutput = true
+                        event.toFailureDiagnostic()?.let { latestDiagnostic = it }
+                    }
+                    is ResponsesStreamEvent.InProgress -> {
+                        event.response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                        event.response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
+                        if (event.response.output.isNotEmpty()) observedOutput = true
+                        event.toFailureDiagnostic()?.let { latestDiagnostic = it }
+                    }
+                    is ResponsesStreamEvent.Metadata -> {
+                        event.responseId?.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                    }
+                    is ResponsesStreamEvent.OutputItemAdded,
+                    is ResponsesStreamEvent.OutputItemDone,
+                    is ResponsesStreamEvent.ContentPartAdded,
+                    is ResponsesStreamEvent.ContentPartDone,
+                    is ResponsesStreamEvent.OutputTextDelta,
+                    is ResponsesStreamEvent.OutputTextDone,
+                    is ResponsesStreamEvent.ReasoningTextDelta,
+                    is ResponsesStreamEvent.ReasoningTextDone,
+                    is ResponsesStreamEvent.ReasoningSummaryTextDelta,
+                    is ResponsesStreamEvent.ReasoningSummaryTextDone,
+                    is ResponsesStreamEvent.ReasoningSummaryPartAdded,
+                    is ResponsesStreamEvent.FunctionCallArgumentsDelta,
+                    is ResponsesStreamEvent.FunctionCallArgumentsDone,
+                    is ResponsesStreamEvent.ToolCallInputDelta,
+                    is ResponsesStreamEvent.ToolCallInputDone,
+                    is ResponsesStreamEvent.WebSearchCallInProgress,
+                    is ResponsesStreamEvent.WebSearchCallSearching,
+                    is ResponsesStreamEvent.WebSearchCallCompleted -> {
+                        observedOutput = true
+                    }
+                    is ResponsesStreamEvent.Completed -> {
+                        check(observed.outputAligned) { "Conflicting local summary output." }
+                        completed = event
+                    }
+                    is ResponsesStreamEvent.Incomplete,
+                    is ResponsesStreamEvent.Error,
+                    is ResponsesStreamEvent.Failed -> {
+                        val base = checkNotNull(event.toFailureDiagnostic())
+                        val diagnostic = base.copy(
+                            httpStatus = base.httpStatus ?: headers?.httpStatus,
+                            requestId = base.requestId?.takeIf(String::isNotBlank)
+                                ?: headers?.requestId?.takeIf(String::isNotBlank),
+                            responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
+                        )
+                        throw LocalSummaryFailure(
+                            failureDiagnostic = diagnostic,
+                            retries = retriesUsed,
+                            retryAfter = retryAfter,
+                            observedOutput = observedOutput,
+                            lastResponseStatus = lastResponseStatus,
+                        )
+                    }
+                    is ResponsesStreamEvent.Other -> Unit
+                }
             }
+        } catch (failure: OpenAiRetryableStreamException) {
+            val base = failure.failureDiagnostic ?: failure.diagnostic
+            val diagnostic = base.copy(
+                httpStatus = base.httpStatus ?: headers?.httpStatus,
+                requestId = base.requestId?.takeIf(String::isNotBlank)
+                    ?: headers?.requestId?.takeIf(String::isNotBlank),
+                responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
+            )
+            throw LocalSummaryFailure(
+                failureDiagnostic = diagnostic,
+                retries = retriesUsed,
+                retryAfter = failure.retryAfter ?: retryAfter,
+                observedOutput = observedOutput,
+                lastResponseStatus = lastResponseStatus,
+                cause = failure,
+            )
         }
     }
 

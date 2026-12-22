@@ -124,7 +124,7 @@ private suspend fun startPosixPtyProcess(
         exit = child
         close(slave)
         slaveOpen = false
-        return PosixPtySession(readyTerminal, child, parentScope)
+        return PosixPtySession(readyTerminal, child, parentScope, requireOutputAck = command.requireOutputAck)
     } catch (failure: Throwable) {
         if (slaveOpen) close(slave)
         if (endpoint == null) close(master)
@@ -158,11 +158,12 @@ private class PosixPtySession(
     private val terminal: NativeReadyProcessStream,
     private val child: NativeProcessExit,
     parentScope: CoroutineScope,
+    requireOutputAck: Boolean = false,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
+        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val terminationRequested = CompletableDeferred<Unit>()
@@ -219,6 +220,7 @@ private class PosixPtySession(
     }
 
     override fun close() {
+        stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
         child.terminate()
         // Abort just the pending write, not the shared master (output still drains).

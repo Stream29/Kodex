@@ -64,6 +64,23 @@ internal class ClientAgentPathResolver(
         return ResolvedEnvironmentPath(canonical, physicalAsLogical(canonical))
     }
 
+    internal fun isSelfContainedPath(rawPath: String): Boolean {
+        require(rawPath.isNotBlank() && '\u0000' !in rawPath) { "Path must be non-blank and contain no NUL characters" }
+        return isHomePath(rawPath) || isLogicalAbsolute(rawPath, osPlatform)
+    }
+
+    /**
+     * Resolves the final directory entry without following its last symlink, canonicalizing
+     * the parent directory when it exists and is a directory while propagating permission or
+     * I/O errors.
+     */
+    internal suspend fun canonicalEntry(rawPath: String, workingDirectory: String? = null): ResolvedEnvironmentPath {
+        val entry = resolveEntry(rawPath, workingDirectory)
+        val parent = entry.physical.parent ?: return entry
+        if (contextMetadataOrNull(parent)?.isDirectory != true) return entry
+        return entry.copy(physical = Path(fileSystem.resolve(parent), entry.physical.name))
+    }
+
     /** Resolve the final directory entry without following its last symlink. */
     suspend fun resolveEntry(rawPath: String?, workingDirectory: String? = null): ResolvedEnvironmentPath {
         val expandedWorkdir = workingDirectory?.let { expandTilde(it) }
@@ -102,8 +119,7 @@ internal class ClientAgentPathResolver(
 
     private suspend fun expandTilde(rawPath: String): String {
         require(rawPath.isNotBlank() && '\u0000' !in rawPath) { "Path must be non-blank and contain no NUL characters" }
-        val windows = osPlatform == OsPlatform.Windows
-        if (rawPath != "~" && !rawPath.startsWith("~/") && !(windows && rawPath.startsWith("~\\"))) {
+        if (!isHomePath(rawPath)) {
             return rawPath
         }
         val homePhysical = effectiveUserHomePhysical()
@@ -113,6 +129,11 @@ internal class ClientAgentPathResolver(
         val suffix = rawPath.substring(2)
         return joinLogical(homeLogical, suffix, osPlatform)
     }
+
+    private fun isHomePath(rawPath: String): Boolean =
+        rawPath == "~" ||
+            rawPath.startsWith("~/") ||
+            (osPlatform == OsPlatform.Windows && rawPath.startsWith("~\\"))
 }
 
 internal fun parentLogicalPath(logicalPath: String, platform: OsPlatform): String? {

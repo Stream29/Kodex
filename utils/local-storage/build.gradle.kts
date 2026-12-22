@@ -8,9 +8,11 @@ plugins {
 
 kotlin {
     sourceSets {
+        named("specMain").dependencies {
+            api(libs.kotlinx.coroutines.core)
+        }
         commonMain.dependencies {
             implementation(project(":utils-sqlite"))
-            implementation(libs.kotlinx.coroutines.core)
         }
         jvmMain.dependencies {
             implementation(project(":utils-os-environment"))

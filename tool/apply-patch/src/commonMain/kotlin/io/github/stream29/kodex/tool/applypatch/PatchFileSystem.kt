@@ -4,105 +4,633 @@ import io.github.stream29.kodex.utils.applypatch.AddFileHunk
 import io.github.stream29.kodex.utils.applypatch.ApplyPatchException
 import io.github.stream29.kodex.utils.applypatch.DeleteFileHunk
 import io.github.stream29.kodex.utils.applypatch.Patch
-import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.applypatch.UpdateFileChunk
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.utils.applypatch.findLineSequence
+import io.github.stream29.kodex.utils.applypatch.toAffectedPaths
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.writeBytes
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
 
-internal suspend fun Patch.applyToFileSystem(
-    root: Path = Path("."),
-    fileSystem: CoroutineFileSystem,
-): PatchApplyResult {
+public actual suspend fun Patch.applyWith(port: PatchFilePort): PatchApplyResult {
+    val plan = planWith(port)
+    port.publish(plan)
+    return PatchApplyResult(affectedPaths = toAffectedPaths())
+}
+
+private sealed interface VirtualEntry {
+    val resolved: ResolvedPatchPath
+
+    data class Present(
+        override val resolved: ResolvedPatchPath,
+        val content: String,
+        val modeSourcePath: Path?,
+        val isExistingSymlinkTarget: Boolean,
+        val requiredParentDirectories: List<Path>,
+    ) : VirtualEntry
+
+    data class Deleted(
+        override val resolved: ResolvedPatchPath,
+    ) : VirtualEntry
+}
+
+private data class ResolvedSourceState(
+    val content: String,
+    val modeSourcePath: Path?,
+    val isExistingSymlinkTarget: Boolean,
+    val baseline: PatchFileSnapshot?,
+)
+
+internal suspend fun Patch.planWith(port: PatchFilePort): PatchPublicationPlan {
     if (hunks.isEmpty()) {
         throw ApplyPatchException("No files were modified.")
     }
 
-    val added = mutableListOf<String>()
-    val modified = mutableListOf<String>()
-    val deleted = mutableListOf<String>()
+    val virtual = linkedMapOf<Path, VirtualEntry>()
+    val baselines = linkedMapOf<Path, PatchFileSnapshot>()
+    val distinctMoves = mutableListOf<PatchPlannedMove>()
 
-    fun resolve(path: String): Path {
-        val candidate = Path(path)
-        return if (candidate.isAbsolute) candidate else Path(root, path)
+    suspend fun ensureBaseline(target: ResolvedPatchPath): PatchFileSnapshot {
+        baselines[target.entryPath]?.let { return it }
+        val snapshot = port.inspect(target)
+        baselines[target.entryPath] = snapshot
+        return snapshot
     }
 
-    suspend fun ensureExistingRegularFile(path: String) {
-        val resolved = resolve(path)
-        val metadata = fileSystem.metadataOrNull(resolved)
-            ?: throw ApplyPatchException("File does not exist: $path")
-        if (!metadata.isRegularFile) {
-            throw ApplyPatchException("Path is not a regular file: $path")
+    suspend fun ensureNoVirtualAliasConflict(
+        candidate: ResolvedPatchPath,
+        candidateSnapshot: PatchFileSnapshot,
+        ignoredEntryPath: Path? = null,
+    ) {
+        for ((existingPath, existingEntry) in virtual) {
+            if (existingPath == candidate.entryPath || existingPath == ignoredEntryPath) continue
+            val relation = port.classifyMove(
+                source = existingEntry.resolved,
+                sourceSnapshot = baselines[existingPath],
+                destination = candidate,
+                destinationSnapshot = candidateSnapshot,
+            )
+            if (relation == PatchMoveRelation.AmbiguousOrUnsupportedAlias) {
+                throw ApplyPatchException(
+                    "Conflicting alias or case-variant paths in patch: " +
+                        "'${existingEntry.resolved.displayPath}' and '${candidate.displayPath}'.",
+                )
+            }
         }
     }
 
-    suspend fun readExistingFile(path: String): String {
-        val resolved = resolve(path)
-        ensureExistingRegularFile(path)
-        return fileSystem.readString(resolved)
-    }
+    fun deletedEntries(): Set<Path> =
+        virtual.entries.mapNotNullTo(linkedSetOf()) { (path, entry) ->
+            if (entry is VirtualEntry.Deleted) path else null
+        }
 
-    suspend fun writeFile(path: String, content: String) {
-        val resolved = resolve(path)
-        resolved.parent?.let { fileSystem.createDirectories(it) }
-        fileSystem.writeString(resolved, content)
-    }
-
-    suspend fun deleteFile(path: String) {
-        val resolved = resolve(path)
-        ensureExistingRegularFile(path)
-        fileSystem.delete(resolved)
+    fun ensureNoVirtualHierarchyConflict(target: ResolvedPatchPath) {
+        var ancestor = target.entryPath.parent
+        while (ancestor != null) {
+            if (virtual[ancestor] is VirtualEntry.Present) {
+                throw ApplyPatchException(
+                    "Cannot create parent directory for '${target.displayPath}': " +
+                        "ancestor '$ancestor' is a regular file in this patch.",
+                )
+            }
+            ancestor = ancestor.parent
+        }
+        for ((existingPath, existingEntry) in virtual) {
+            if (existingEntry is VirtualEntry.Present && isStrictAncestorPath(target.entryPath, existingPath)) {
+                throw ApplyPatchException("Path is a directory in this patch: ${target.displayPath}")
+            }
+        }
     }
 
     hunks.forEach { hunk ->
         when (hunk) {
             is AddFileHunk -> {
-                writeFile(hunk.path, hunk.contents)
-                added += hunk.path
+                val target = port.resolve(hunk.path)
+                val existingVirtual = virtual[target.entryPath]
+                val baseline = ensureBaseline(target)
+                if (existingVirtual == null) {
+                    ensureNoVirtualAliasConflict(target, baseline)
+                    if (baseline.exists && !baseline.isRegularFile) {
+                        throw ApplyPatchException("Path is not a regular file: ${hunk.path}")
+                    }
+                }
+                ensureNoVirtualHierarchyConflict(target)
+                val requiredParents = port.validateParentDirectories(target, deletedEntries())
+                val (modeSource, existingSymlinkTarget) = when (existingVirtual) {
+                    is VirtualEntry.Present -> existingVirtual.modeSourcePath to existingVirtual.isExistingSymlinkTarget
+                    is VirtualEntry.Deleted -> null to false
+                    null -> if (baseline.exists) {
+                        (baseline.resolved.contentPath ?: baseline.resolved.entryPath) to
+                            (baseline.resolved.entryIsSymlink && baseline.resolved.contentPath != null)
+                    } else {
+                        null to false
+                    }
+                }
+                virtual[target.entryPath] = VirtualEntry.Present(
+                    resolved = target,
+                    content = hunk.contents,
+                    modeSourcePath = modeSource,
+                    isExistingSymlinkTarget = existingSymlinkTarget,
+                    requiredParentDirectories = requiredParents,
+                )
             }
+
             is DeleteFileHunk -> {
-                deleteFile(hunk.path)
-                deleted += hunk.path
+                val target = port.resolve(hunk.path)
+                when (virtual[target.entryPath]) {
+                    is VirtualEntry.Deleted -> {
+                        throw ApplyPatchException("File does not exist: ${hunk.path}")
+                    }
+                    is VirtualEntry.Present -> {
+                        virtual[target.entryPath] = VirtualEntry.Deleted(target)
+                    }
+                    null -> {
+                        val baseline = ensureBaseline(target)
+                        ensureNoVirtualAliasConflict(target, baseline)
+                        if (!baseline.exists) {
+                            throw ApplyPatchException("File does not exist: ${hunk.path}")
+                        }
+                        if (!baseline.isRegularFile) {
+                            throw ApplyPatchException("Path is not a regular file: ${hunk.path}")
+                        }
+                        virtual[target.entryPath] = VirtualEntry.Deleted(target)
+                    }
+                }
             }
+
             is UpdateFileHunk -> {
-                val originalContent = readExistingFile(hunk.path)
-                val newContent = deriveNewContent(hunk.path, originalContent, hunk.chunks)
+                val source = port.resolve(hunk.path)
+                val existingSource = virtual[source.entryPath]
+                val sourceState = when (existingSource) {
+                    is VirtualEntry.Deleted -> {
+                        throw ApplyPatchException("File does not exist: ${hunk.path}")
+                    }
+                    is VirtualEntry.Present -> {
+                        ResolvedSourceState(
+                            content = existingSource.content,
+                            modeSourcePath = existingSource.modeSourcePath,
+                            isExistingSymlinkTarget = existingSource.isExistingSymlinkTarget,
+                            baseline = baselines[source.entryPath],
+                        )
+                    }
+                    null -> {
+                        val baseline = ensureBaseline(source)
+                        ensureNoVirtualAliasConflict(source, baseline)
+                        if (!baseline.exists) {
+                            throw ApplyPatchException("File does not exist: ${hunk.path}")
+                        }
+                        if (!baseline.isRegularFile) {
+                            throw ApplyPatchException("Path is not a regular file: ${hunk.path}")
+                        }
+                        val read = port.readRegularFile(source)
+                        val updatedBaseline = baseline.copy(readContent = read)
+                        baselines[source.entryPath] = updatedBaseline
+                        ResolvedSourceState(
+                            content = read,
+                            modeSourcePath = baseline.resolved.contentPath ?: baseline.resolved.entryPath,
+                            isExistingSymlinkTarget = baseline.resolved.entryIsSymlink && baseline.resolved.contentPath != null,
+                            baseline = updatedBaseline,
+                        )
+                    }
+                }
+
+                val newContent = deriveNewContent(hunk.path, sourceState.content, hunk.chunks)
                 val movePath = hunk.movePath
                 if (movePath == null) {
-                    writeFile(hunk.path, newContent)
-                    modified += hunk.path
+                    val existingParents = existingSource?.requiredParentDirectories.orEmpty()
+                    virtual[source.entryPath] = VirtualEntry.Present(
+                        resolved = existingSource?.resolved ?: source,
+                        content = newContent,
+                        modeSourcePath = sourceState.modeSourcePath,
+                        isExistingSymlinkTarget = sourceState.isExistingSymlinkTarget,
+                        requiredParentDirectories = existingParents,
+                    )
                 } else {
-                    writeFile(movePath, newContent)
-                    deleteFile(hunk.path)
-                    modified += movePath
+                    val destination = port.resolve(movePath)
+                    val destBaseline = ensureBaseline(destination)
+                    val relation = port.classifyMove(
+                        source = source,
+                        sourceSnapshot = sourceState.baseline,
+                        destination = destination,
+                        destinationSnapshot = destBaseline,
+                    )
+                    when (relation) {
+                        PatchMoveRelation.SameEntry -> {
+                            val existingParents = existingSource?.requiredParentDirectories.orEmpty()
+                            virtual[source.entryPath] = VirtualEntry.Present(
+                                resolved = existingSource?.resolved ?: source,
+                                content = newContent,
+                                modeSourcePath = sourceState.modeSourcePath,
+                                isExistingSymlinkTarget = sourceState.isExistingSymlinkTarget,
+                                requiredParentDirectories = existingParents,
+                            )
+                        }
+
+                        PatchMoveRelation.AmbiguousOrUnsupportedAlias -> {
+                            throw ApplyPatchException(
+                                "Cannot move '${hunk.path}' to '$movePath': " +
+                                    "destination aliases or collides with source directory entry.",
+                            )
+                        }
+
+                        PatchMoveRelation.DistinctEntries -> {
+                            val existingDest = virtual[destination.entryPath]
+                            if (existingDest == null) {
+                                ensureNoVirtualAliasConflict(
+                                    candidate = destination,
+                                    candidateSnapshot = destBaseline,
+                                    ignoredEntryPath = source.entryPath,
+                                )
+                                if (destBaseline.exists && !destBaseline.isRegularFile) {
+                                    throw ApplyPatchException("Path is not a regular file: $movePath")
+                                }
+                            }
+                            virtual[source.entryPath] = VirtualEntry.Deleted(source)
+                            ensureNoVirtualHierarchyConflict(destination)
+                            val requiredParents = port.validateParentDirectories(destination, deletedEntries())
+                            val destSymlinkTarget = when (existingDest) {
+                                is VirtualEntry.Present -> existingDest.isExistingSymlinkTarget
+                                is VirtualEntry.Deleted -> false
+                                null -> destBaseline.exists &&
+                                    destBaseline.resolved.entryIsSymlink &&
+                                    destBaseline.resolved.contentPath != null
+                            }
+                            virtual[destination.entryPath] = VirtualEntry.Present(
+                                resolved = destination,
+                                content = newContent,
+                                modeSourcePath = sourceState.modeSourcePath,
+                                isExistingSymlinkTarget = destSymlinkTarget,
+                                requiredParentDirectories = requiredParents,
+                            )
+                            distinctMoves += PatchPlannedMove(source = source, destination = destination)
+                        }
+                    }
                 }
             }
         }
     }
 
-    return PatchApplyResult(
-        affectedPaths = PatchAffectedPaths(
-            added = added,
-            modified = modified,
-            deleted = deleted,
-        ),
+    val writes = mutableListOf<PatchPlannedWrite>()
+    val deletes = mutableListOf<PatchPlannedDelete>()
+    for ((entryPath, entry) in virtual) {
+        when (entry) {
+            is VirtualEntry.Present -> {
+                writes += PatchPlannedWrite(
+                    target = entry.resolved,
+                    content = entry.content,
+                    modeSourcePath = entry.modeSourcePath,
+                    isExistingSymlinkTarget = entry.isExistingSymlinkTarget,
+                    requiredParentDirectories = entry.requiredParentDirectories,
+                )
+            }
+            is VirtualEntry.Deleted -> {
+                if (baselines[entryPath]?.exists == true) {
+                    deletes += PatchPlannedDelete(target = entry.resolved)
+                }
+            }
+        }
+    }
+
+    return PatchPublicationPlan(
+        writes = writes,
+        deletes = deletes,
+        baselines = baselines.values.toList(),
+        distinctMoves = distinctMoves,
     )
 }
 
-private fun deriveNewContent(path: String, originalContent: String, chunks: List<UpdateFileChunk>): String {
+internal fun isStrictAncestorPath(ancestor: Path, candidate: Path): Boolean {
+    var cursor = candidate.parent
+    while (cursor != null) {
+        if (cursor == ancestor) return true
+        cursor = cursor.parent
+    }
+    return false
+}
+
+internal class CoroutineFileSystemPatchFilePort(
+    private val root: Path,
+    private val fileSystem: CoroutineFileSystem,
+) : PatchFilePort {
+    override suspend fun resolve(rawPath: String): ResolvedPatchPath {
+        val candidate = Path(rawPath)
+        val rawResolved = if (candidate.isAbsolute) candidate else Path(root, rawPath)
+        val name = rawResolved.name
+        val entryPath = if (name.isEmpty() || name == "." || name == "..") {
+            rawResolved
+        } else {
+            val parent = rawResolved.parent
+            if (parent != null && fileSystem.metadataOrNull(parent)?.isDirectory == true) {
+                Path(fileSystem.resolve(parent), name)
+            } else {
+                rawResolved
+            }
+        }
+        val contentPath = if (fileSystem.metadataOrNull(entryPath)?.isRegularFile == true) {
+            fileSystem.resolve(entryPath)
+        } else {
+            null
+        }
+        return ResolvedPatchPath(
+            displayPath = rawPath,
+            entryPath = entryPath,
+            contentPath = contentPath,
+            entryIsSymlink = contentPath != null && contentPath != entryPath,
+        )
+    }
+
+    override suspend fun inspect(target: ResolvedPatchPath): PatchFileSnapshot {
+        val metadata = fileSystem.metadataOrNull(target.entryPath)
+        val isRegular = metadata?.isRegularFile == true
+        val fingerprint = if (isRegular) {
+            fileSystem.fingerprintOrNull(target.contentPath ?: target.entryPath)
+        } else {
+            null
+        }
+        return PatchFileSnapshot(
+            resolved = target,
+            exists = metadata != null,
+            isRegularFile = isRegular,
+            fingerprint = fingerprint,
+        )
+    }
+
+    override suspend fun readRegularFile(target: ResolvedPatchPath): String {
+        val metadata = fileSystem.metadataOrNull(target.entryPath)
+            ?: throw ApplyPatchException("File does not exist: ${target.displayPath}")
+        if (!metadata.isRegularFile) {
+            throw ApplyPatchException("Path is not a regular file: ${target.displayPath}")
+        }
+        return fileSystem.readString(target.entryPath)
+    }
+
+    override suspend fun validateParentDirectories(
+        target: ResolvedPatchPath,
+        deletedEntries: Set<Path>,
+    ): List<Path> {
+        val missing = mutableListOf<Path>()
+        var cursor = target.entryPath.parent
+        while (cursor != null) {
+            if (cursor in deletedEntries) {
+                missing += cursor
+                cursor = cursor.parent
+                continue
+            }
+            val metadata = fileSystem.metadataOrNull(cursor)
+            if (metadata == null) {
+                missing += cursor
+                cursor = cursor.parent
+                continue
+            }
+            if (!metadata.isDirectory) {
+                throw ApplyPatchException(
+                    "Cannot create parent directory for '${target.displayPath}': ancestor '$cursor' is not a directory.",
+                )
+            }
+            break
+        }
+        return missing.asReversed()
+    }
+
+    override suspend fun classifyMove(
+        source: ResolvedPatchPath,
+        sourceSnapshot: PatchFileSnapshot?,
+        destination: ResolvedPatchPath,
+        destinationSnapshot: PatchFileSnapshot?,
+    ): PatchMoveRelation {
+        if (source.entryPath == destination.entryPath) return PatchMoveRelation.SameEntry
+        val sourceContent = source.contentPath
+        val destContent = destination.contentPath
+        if (
+            (destContent != null && destContent == source.entryPath) ||
+            (sourceContent != null && sourceContent == destination.entryPath) ||
+            (sourceContent != null && destContent != null && sourceContent == destContent) ||
+            (sourceSnapshot?.fingerprint?.fileKey != null &&
+                sourceSnapshot.fingerprint.fileKey == destinationSnapshot?.fingerprint?.fileKey)
+        ) {
+            return PatchMoveRelation.AmbiguousOrUnsupportedAlias
+        }
+        return PatchMoveRelation.DistinctEntries
+    }
+
+    @OptIn(ExperimentalUuidApi::class)
+    override suspend fun publish(plan: PatchPublicationPlan) {
+        val rechecked = linkedMapOf<Path, PatchFileSnapshot>()
+        for (baseline in plan.baselines) {
+            val freshResolved = resolve(baseline.resolved.displayPath)
+            val freshSnapshot = inspect(freshResolved)
+            if (
+                freshResolved.entryPath != baseline.resolved.entryPath ||
+                freshResolved.contentPath != baseline.resolved.contentPath ||
+                freshSnapshot.exists != baseline.exists ||
+                freshSnapshot.isRegularFile != baseline.isRegularFile ||
+                freshSnapshot.fingerprint != baseline.fingerprint
+            ) {
+                throw ApplyPatchException(
+                    "File changed concurrently before patch publication: ${baseline.resolved.displayPath}",
+                )
+            }
+            if (baseline.readContent != null && readRegularFile(freshResolved) != baseline.readContent) {
+                throw ApplyPatchException(
+                    "File content changed concurrently before patch publication: ${baseline.resolved.displayPath}",
+                )
+            }
+            rechecked[baseline.resolved.entryPath] = freshSnapshot
+        }
+        val deletedEntries = plan.deletes.mapTo(linkedSetOf()) { it.target.entryPath }
+        for (write in plan.writes) {
+            if (write.target.entryPath !in rechecked) {
+                val freshResolved = resolve(write.target.displayPath)
+                val freshSnapshot = inspect(freshResolved)
+                if (freshSnapshot.exists) {
+                    throw ApplyPatchException(
+                        "File appeared concurrently before patch publication: ${write.target.displayPath}",
+                    )
+                }
+                rechecked[write.target.entryPath] = freshSnapshot
+            }
+            validateParentDirectories(write.target, deletedEntries)
+        }
+        for (move in plan.distinctMoves) {
+            val srcSnap = rechecked[move.source.entryPath]
+            val dstSnap = rechecked[move.destination.entryPath]
+            if (classifyMove(srcSnap?.resolved ?: move.source, srcSnap, dstSnap?.resolved ?: move.destination, dstSnap) !=
+                PatchMoveRelation.DistinctEntries
+            ) {
+                throw ApplyPatchException(
+                    "Cannot move '${move.source.displayPath}' to '${move.destination.displayPath}': " +
+                        "entries became aliased before publication.",
+                )
+            }
+        }
+
+        val blockingAncestorDeletes = plan.deletes.filter { delete ->
+            plan.writes.any { write -> isStrictAncestorPath(delete.target.entryPath, write.target.entryPath) }
+        }
+        val blockingDeletePaths = blockingAncestorDeletes.mapTo(linkedSetOf()) { it.target.entryPath }
+        val postWriteDeletes = plan.deletes.filter { it.target.entryPath !in blockingDeletePaths }
+        val blockedWrites = plan.writes.filter { write ->
+            blockingAncestorDeletes.any { delete -> isStrictAncestorPath(delete.target.entryPath, write.target.entryPath) }
+        }
+        val blockedWritePaths = blockedWrites.mapTo(linkedSetOf()) { it.target.entryPath }
+        val unblockedWrites = plan.writes.filter { it.target.entryPath !in blockedWritePaths }
+
+        class StagedWrite(
+            val planned: PatchPlannedWrite,
+            val publishPath: Path,
+            val tempPath: Path,
+        ) {
+            var owned: Boolean = false
+            var published: Boolean = false
+        }
+
+        val staged = mutableListOf<StagedWrite>()
+        val publishedWritePaths = linkedSetOf<Path>()
+        val publishedWriteDisplays = mutableListOf<String>()
+        val completedDeletePaths = linkedSetOf<Path>()
+        val completedDeleteDisplays = mutableListOf<String>()
+        var primaryFailure: Throwable? = null
+
+        suspend fun stageWrite(write: PatchPlannedWrite) {
+            currentCoroutineContext().ensureActive()
+            val publishPath = if (write.isExistingSymlinkTarget && write.target.contentPath != null) {
+                write.target.contentPath
+            } else {
+                write.target.entryPath
+            }
+            val parent = publishPath.parent ?: Path(".")
+            if (fileSystem.metadataOrNull(parent) == null) {
+                fileSystem.createDirectories(parent)
+            }
+            val resolvedParent = fileSystem.resolve(parent)
+            val tempPath = Path(resolvedParent, ".${publishPath.name}.${Uuid.random()}.tmp")
+            val entry = StagedWrite(write, publishPath, tempPath)
+            staged += entry
+            val caller = currentCoroutineContext()
+            caller.ensureActive()
+            withContext(NonCancellable) {
+                fileSystem.useSink(tempPath, append = false, mustCreate = true) { sink ->
+                    entry.owned = true
+                    withContext(caller) {
+                        sink.writeBytes(write.content.encodeToByteArray())
+                        sink.flush()
+                    }
+                }
+            }
+        }
+
+        try {
+            for (write in unblockedWrites) {
+                stageWrite(write)
+            }
+            for (delete in blockingAncestorDeletes) {
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    fileSystem.delete(delete.target.entryPath, mustExist = true)
+                    completedDeletePaths += delete.target.entryPath
+                    completedDeleteDisplays += delete.target.displayPath
+                }
+            }
+            for (write in blockedWrites) {
+                stageWrite(write)
+            }
+            for (item in staged) {
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    fileSystem.atomicMove(item.tempPath, item.publishPath)
+                    item.published = true
+                    publishedWritePaths += item.planned.target.entryPath
+                    publishedWriteDisplays += item.planned.target.displayPath
+                }
+            }
+            for (delete in postWriteDeletes) {
+                currentCoroutineContext().ensureActive()
+                withContext(NonCancellable) {
+                    fileSystem.delete(delete.target.entryPath, mustExist = true)
+                    completedDeletePaths += delete.target.entryPath
+                    completedDeleteDisplays += delete.target.displayPath
+                }
+            }
+        } catch (failure: Throwable) {
+            val reported = if (
+                failure !is CancellationException &&
+                (publishedWriteDisplays.isNotEmpty() || completedDeleteDisplays.isNotEmpty())
+            ) {
+                val remainingWrites = plan.writes
+                    .filter { it.target.entryPath !in publishedWritePaths }
+                    .map { it.target.displayPath }
+                val remainingDeletes = plan.deletes
+                    .filter { it.target.entryPath !in completedDeletePaths }
+                    .map { it.target.displayPath }
+                ApplyPatchException(
+                    buildString {
+                        append("Partial patch publication failure: ")
+                        append(failure.message ?: failure::class.simpleName ?: "I/O error")
+                        append(". Published writes: ")
+                        append(if (publishedWriteDisplays.isEmpty()) "none" else publishedWriteDisplays.joinToString(", "))
+                        append("; completed deletes: ")
+                        append(if (completedDeleteDisplays.isEmpty()) "none" else completedDeleteDisplays.joinToString(", "))
+                        append("; remaining/unconfirmed writes: ")
+                        append(if (remainingWrites.isEmpty()) "none" else remainingWrites.joinToString(", "))
+                        append("; remaining/unconfirmed deletes: ")
+                        append(if (remainingDeletes.isEmpty()) "none" else remainingDeletes.joinToString(", "))
+                        append(".")
+                    },
+                ).apply { addSuppressed(failure) }
+            } else {
+                failure
+            }
+            primaryFailure = reported
+            throw reported
+        } finally {
+            var cleanupError: Throwable? = null
+            withContext(NonCancellable) {
+                for (item in staged) {
+                    if (item.owned && !item.published) {
+                        try {
+                            fileSystem.delete(item.tempPath, mustExist = false)
+                        } catch (failure: Throwable) {
+                            val primary = primaryFailure
+                            if (primary != null) {
+                                if (failure !== primary) primary.addSuppressed(failure)
+                            } else if (cleanupError == null) {
+                                cleanupError = failure
+                            } else if (failure !== cleanupError) {
+                                cleanupError.addSuppressed(failure)
+                            }
+                        }
+                    }
+                }
+            }
+            if (primaryFailure == null && cleanupError != null) {
+                throw cleanupError
+            }
+        }
+    }
+}
+
+internal fun deriveNewContent(path: String, originalContent: String, chunks: List<UpdateFileChunk>): String {
     if (chunks.isEmpty()) {
         return originalContent
     }
 
-    val originalLines = originalContent.toFileLines()
-    val replacements = computeReplacements(path, originalLines, chunks)
-    val newLines = applyReplacements(originalLines, replacements).toMutableList()
-    if (newLines.lastOrNull() != "") {
-        newLines += ""
+    val parsed = parseSourceFile(originalContent)
+    val replacements = computeReplacements(path, parsed.lines.map { it.text }, chunks)
+    val newLines = applyReplacements(parsed.lines, replacements, parsed.replacementEnding)
+    return buildString {
+        newLines.forEach { line ->
+            append(line.text)
+            append(line.ending ?: parsed.replacementEnding)
+        }
     }
-    return newLines.joinToString("\n")
 }
 
 private fun computeReplacements(
@@ -176,18 +704,56 @@ private data class Replacement(
     val newLines: List<String>,
 )
 
-private fun String.toFileLines(): List<String> {
-    val lines = split('\n').toMutableList()
-    if (lines.lastOrNull() == "") {
-        lines.removeAt(lines.lastIndex)
+private data class SourceLine(
+    val text: String,
+    val ending: String?,
+)
+
+private data class ParsedSourceFile(
+    val lines: List<SourceLine>,
+    val replacementEnding: String,
+)
+
+private fun parseSourceFile(content: String): ParsedSourceFile {
+    if (content.isEmpty()) {
+        return ParsedSourceFile(lines = emptyList(), replacementEnding = "\n")
     }
-    return lines
+    val lines = mutableListOf<SourceLine>()
+    var hasCrlf = false
+    var hasLf = false
+    var lineStart = 0
+    for (index in content.indices) {
+        if (content[index] != '\n') continue
+        if (index > lineStart && content[index - 1] == '\r') {
+            lines += SourceLine(
+                text = content.substring(lineStart, index - 1),
+                ending = "\r\n",
+            )
+            hasCrlf = true
+        } else {
+            lines += SourceLine(
+                text = content.substring(lineStart, index),
+                ending = "\n",
+            )
+            hasLf = true
+        }
+        lineStart = index + 1
+    }
+    if (lineStart < content.length) {
+        lines += SourceLine(
+            text = content.substring(lineStart),
+            ending = null,
+        )
+    }
+    val replacementEnding = if (hasCrlf && !hasLf) "\r\n" else "\n"
+    return ParsedSourceFile(lines = lines, replacementEnding = replacementEnding)
 }
 
 private fun applyReplacements(
-    originalLines: List<String>,
+    originalLines: List<SourceLine>,
     replacements: List<Replacement>,
-): List<String> {
+    replacementEnding: String,
+): List<SourceLine> {
     val lines = originalLines.toMutableList()
     replacements.asReversed().forEach { replacement ->
         repeat(replacement.oldLength) {
@@ -196,7 +762,7 @@ private fun applyReplacements(
             }
         }
         replacement.newLines.forEachIndexed { offset, line ->
-            lines.add(replacement.startIndex + offset, line)
+            lines.add(replacement.startIndex + offset, SourceLine(line, replacementEnding))
         }
     }
     return lines

@@ -50,4 +50,25 @@ val environmentTerminalRefSequenceTest by testSuite {
         val zeroRef = EnvironmentTerminalRef(Base64.UrlSafe.encode(zeroSeqUuid.toByteArray()).trimEnd('='))
         assertNull(zeroRef.decodeSequenceOrNull())
     }
+
+    test("parseAgentAddressOrNull round-trips canonical AGENT:LOCAL and is disjoint from cli and 22-char domains") {
+        val cases = listOf(
+            0 to 1L,
+            1 to 2L,
+            42 to (1L shl 53) + 7L,
+            Int.MAX_VALUE to Long.MAX_VALUE,
+        )
+        for ((agentId, seq) in cases) {
+            val ref = EnvironmentTerminalRef.forAgent(agentId, seq)
+            assertEquals(AgentTerminalAddress(agentId, seq), ref.parseAgentAddressOrNull())
+            assertNull(ref.decodeSequenceOrNull())
+        }
+        for (seq in listOf(1L, 42L, Long.MAX_VALUE)) {
+            assertNull(EnvironmentTerminalRef.forCli(seq).parseAgentAddressOrNull())
+            assertNull(EnvironmentTerminalRef.fromSequence(seq).parseAgentAddressOrNull())
+        }
+        repeat(64) {
+            assertNull(EnvironmentTerminalRef.random().parseAgentAddressOrNull())
+        }
+    }
 }

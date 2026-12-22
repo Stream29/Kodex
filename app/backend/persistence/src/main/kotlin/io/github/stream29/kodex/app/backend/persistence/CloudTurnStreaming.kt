@@ -8,10 +8,13 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -159,25 +162,49 @@ public class CloudTurnStreaming(
         commits: List<AgentCommit>,
     ) {
         val key = agentId to leaseId
-        val part = commits.indexOfLast { it is AssistantMessage.Final || it is AgentCommit.Steerable || it is Completed.Failure }
-        if (part < 0) return
-        val message = commits[part] as? AssistantMessage.Final
-        if (message == null) {
+        if (commits.any { it is Snapshot.PendingTools && it.items.isNotEmpty() }) {
             finalMessages.remove(key)
-        } else {
-            finalMessages[key] = PendingCompletion(revertClock, commitIndex, part, message)
+            return
         }
+        val effective = commits.withIndex().filterNot { (_, commit) ->
+            commit is CompactionPoint.Repaired ||
+                commit is CompactionPoint.Pruned ||
+                commit is CompactionPoint.Handoff
+        }
+        val position = effective.executionPositionInGroup { it.value.commitType } ?: return
+        when (val commit = position.value) {
+            is AssistantMessage.Final -> {
+                finalMessages[key] = PendingCompletion(revertClock, commitIndex, position.index, commit)
+            }
+            is Completed.Success -> {
+                val priorState = effective.lastOrNull { (_, item) ->
+                    val type = item.commitType
+                    !type.isLifecycleDecision && type in CommitType.StateHistoryCommitTypes
+                }
+                val finalMessage = priorState?.value as? AssistantMessage.Final
+                if (finalMessage != null) {
+                    finalMessages[key] = PendingCompletion(revertClock, commitIndex, priorState.index, finalMessage)
+                } else {
+                    finalMessages.remove(key)
+                }
+            }
+            else -> {
+                finalMessages.remove(key)
+            }
+        }
+    }
+
+    public fun onAskUserCreated(agentId: AgentId, revertClock: RevertClock, askId: AskId) {
+        hookSink?.invoke(CloudNotificationHookEvent.AskUserCreated(agentId, revertClock, askId))
     }
 
     override fun onAskUserCreated(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         revertClock: RevertClock,
-        entry: AskUserEntry,
+        askId: AskId,
     ) {
-        if (entry.isPending) {
-            hookSink?.invoke(CloudNotificationHookEvent.AskUserCreated(agentId, revertClock, entry.askId, entry))
-        }
+        onAskUserCreated(agentId, revertClock, askId)
     }
 
     override fun onTurnFailed(
@@ -349,7 +376,6 @@ public sealed interface CloudNotificationHookEvent {
         override val agentId: AgentId,
         override val revertClock: RevertClock,
         public val askId: AskId,
-        public val entry: AskUserEntry? = null,
     ) : CloudNotificationHookEvent {
         override val isTerminal: Boolean get() = false
     }

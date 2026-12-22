@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.io.IOException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val openAiRemoteCompactionV2Test by testSuite {
@@ -192,6 +195,65 @@ val openAiRemoteCompactionV2Test by testSuite {
         }
 
         assertEquals(3, attempts)
+    }
+
+    test("reserveRetry returns actual exponential delay once per retry and stops at maxRetries") {
+        val retry = OpenAiClientRetryConfig(
+            maxRetries = 3,
+            baseDelayMillis = 200,
+            maxDelayMillis = 500,
+            randomizationMillis = 0,
+        )
+        val budget = RemoteCompactionRetryBudget(retry)
+        assertEquals(200L, budget.reserveRetry("transport_error"))
+        assertEquals(1, budget.retries)
+        assertEquals(400L, budget.reserveRetry("http_status", httpStatus = 503))
+        assertEquals(2, budget.retries)
+        assertEquals(500L, budget.reserveRetry("stream_incomplete"))
+        assertEquals(3, budget.retries)
+        assertNull(budget.reserveRetry("transport_error"))
+        assertEquals(3, budget.retries)
+    }
+
+    test("SSE idle timeout is classified as retryable transport failure bounded by single budget while cancellation is not retried") {
+        val idleTimeout = OpenAiSseIdleTimeoutException(DefaultSseIdleTimeoutMillis)
+        assertTrue(idleTimeout.isRetryableOpenAiException(noRetryConfig().copy(retryTransport = true)))
+        assertFalse(idleTimeout.isRetryableOpenAiException(noRetryConfig().copy(retryTransport = false)))
+
+        var attempts = 0
+        val exhausted = assertFailsWith<OpenAiRetryableStreamException> {
+            retryOpenAiStreamingTransportWithBudget(
+                retry = OpenAiClientRetryConfig(
+                    maxRetries = 2,
+                    baseDelayMillis = 1,
+                    maxDelayMillis = 1,
+                    randomizationMillis = 0,
+                ),
+            ) {
+                attempts += 1
+                throw OpenAiSseIdleTimeoutException(DefaultSseIdleTimeoutMillis)
+            }
+        }
+        assertEquals(3, attempts)
+        assertEquals(2, exhausted.retries)
+        assertNotNull(exhausted.operationId)
+
+        var cancelAttempts = 0
+        assertFailsWith<CancellationException> {
+            retryOpenAiStreamingTransportWithBudget(
+                retry = OpenAiClientRetryConfig(
+                    maxRetries = 3,
+                    baseDelayMillis = 1,
+                    maxDelayMillis = 1,
+                    randomizationMillis = 0,
+                ),
+            ) {
+                cancelAttempts += 1
+                if (cancelAttempts == 1) throw OpenAiSseIdleTimeoutException(DefaultSseIdleTimeoutMillis)
+                throw CancellationException("external cancel")
+            }
+        }
+        assertEquals(2, cancelAttempts)
     }
 }
 

@@ -39,3 +39,23 @@ public expect fun findLineSequence(
  * or an empty update hunk.
  */
 public expect fun String.parsePatch(): Patch
+
+/**
+ * Classifies this patch's hunks into added, modified, and deleted path lists.
+ *
+ * This function is pure: it inspects only [Patch.hunks], neither checks nor
+ * modifies any filesystem, and does not prove that the patch was applied on
+ * disk. Callers must construct [PatchApplyResult] from this classification only
+ * after confirming that execution succeeded.
+ *
+ * Classification rules:
+ * - [AddFileHunk.path] is recorded in [PatchAffectedPaths.added].
+ * - [DeleteFileHunk.path] is recorded in [PatchAffectedPaths.deleted].
+ * - [UpdateFileHunk.movePath] if present, otherwise [UpdateFileHunk.path], is
+ *   recorded in [PatchAffectedPaths.modified] (moves record their destination
+ *   path).
+ *
+ * Paths within each category preserve hunk appearance order and retain
+ * duplicates.
+ */
+public expect fun Patch.toAffectedPaths(): PatchAffectedPaths

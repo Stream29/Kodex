@@ -25,6 +25,7 @@ import io.opentelemetry.context.propagation.TextMapGetter
 import io.opentelemetry.extension.kotlin.asContextElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeSource
 
@@ -67,56 +68,59 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
     }
 }
 
-internal fun CloudTelemetry.turnExecutionObserver() = TurnExecutionObserver { agent, turn, continuation ->
-    CloudTurnObservation(this, agent, turn, continuation, Context.current())
+internal fun CloudTelemetry.turnExecutionObserver() = TurnExecutionObserver { agent, turn ->
+    CloudTurnObservation(this, agent, turn, Context.current())
 }
 
 private class CloudTurnObservation(
     private val telemetry: CloudTelemetry,
     agentId: AgentId,
     turnId: String,
-    continuation: Boolean,
     private val existingContext: Context,
 ) : TurnExecutionObservation() {
     private val started = TimeSource.Monotonic.markNow()
     private val startedEpoch = System.currentTimeMillis()
     private val location = DiagnosticLocation(agentId, turnId)
-    private var independent = continuation
+    private var independent = false
     private val received = LinkedHashMap<String, Context?>()
     private val waits = mutableListOf<Long>()
     private var context: Context? = null
     private var previous: SpanContext? = null
+    private var nextSegmentStartEpochMs: Long? = null
 
     override fun command(control: TurnControl, recovered: Boolean) {
+        if (recovered) independent = true
         if (received.containsKey(control.commandId)) return
+        val now = System.currentTimeMillis()
         val remote = control.traceparent?.takeIf { it.length in 55..256 }?.let {
             telemetry.openTelemetry.propagators.textMapPropagator.extract(Context.root(), it, queueCarrier)
         }?.takeIf { Span.fromContext(it).spanContext.isValid }
         received[control.commandId] = remote
-        if (recovered) independent = true
+        if (context != null && nextSegmentStartEpochMs == null) {
+            nextSegmentStartEpochMs = now
+        }
         if (!recovered) {
-            val now = System.currentTimeMillis()
             control.enqueuedAtEpochMs?.takeIf { it in 1..now }?.let { waits += now - it }
         }
     }
 
-    override fun recovery() { independent = true }
-
     override fun workContext(): CoroutineContext = ensureSegment().asContextElement()
-
-    override fun failureDiagnosticId(): String? = location.lastFailure
-        // Only attach a correlation ID when the producer supplied the actual failure diagnostic.
 
     private fun ensureSegment(): Context {
         if (context != null && waits.isEmpty() && previousReceived == received.size) return checkNotNull(context)
         val current = context
+        val segmentStartEpochMs = if (current == null) {
+            startedEpoch
+        } else {
+            (nextSegmentStartEpochMs ?: System.currentTimeMillis()).also { nextSegmentStartEpochMs = null }
+        }
         if (current != null) {
             // Work that began before a later steer retains its original parent. The next segment
             // links that execution and the newly admitted cause, rather than rewriting either.
             val old = Span.fromContext(current)
             previous = old.spanContext
             old.setAttribute("outcome", "continued")
-            old.end()
+            old.end(segmentStartEpochMs, TimeUnit.MILLISECONDS)
         }
         val localParent = Span.fromContext(existingContext).spanContext.isValid
         val singleRemote = received.values.singleOrNull()
@@ -130,11 +134,12 @@ private class CloudTurnObservation(
         builder.setParent(parent)
         if (!canParent) {
             previous?.let { builder.addLink(it) }
-            received.values.asSequence().drop(previousReceived).filterNotNull().take(64).forEach {
+            val remoteLinkLimit = if (previous != null) 63 else 64
+            received.values.asSequence().drop(previousReceived).filterNotNull().take(remoteLinkLimit).forEach {
                 builder.addLink(Span.fromContext(it).spanContext)
             }
         }
-        if (current == null) builder.setStartTimestamp(startedEpoch, java.util.concurrent.TimeUnit.MILLISECONDS)
+        builder.setStartTimestamp(segmentStartEpochMs, TimeUnit.MILLISECONDS)
         val span = builder.startSpan()
         val active = span.storeInContext(parent).with(diagnosticLocation, location)
         context = active
@@ -219,13 +224,12 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                     result.requestMode?.let { attrs.put("kodex.request.mode", it) }
                     result.webSocketFallbackReason?.let { attrs.put("kodex.ws.fallback_reason", it) }
                     result.webSocketCompression?.let { attrs.put("kodex.ws.compression", it) }
+                    result.errorCode?.let { attrs.put("error.code", it) }
                     val metricAttrs = attrs.build()
                     attempt.setAllAttributes(metricAttrs)
                     if (result.transport == "ws_v2") {
                         attempt.setAttribute("http.request.method", "GET")
                     }
-                    result.errorCode?.let { attrs.put("error.code", it) }
-                    result.errorCode?.let { attempt.setAttribute("error.code", it) }
                     result.errorType?.let { attempt.setAttribute("error.type", it) }
                     result.errorParam?.let { attempt.setAttribute("error.param", it) }
                     (result.oaiRequestId ?: result.requestId)?.let { attempt.setAttribute("upstream.request_id", it) }
@@ -252,12 +256,10 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                             result.errorCode?.let { append("; code=$it") }
                         }
                         diagnostics.emit(attempt.spanContext, context.get(diagnosticLocation), operation, label,
-                            failureMessage, result.exceptionType, result.exceptionMessage)?.let {
-                            attempt.setAttribute("kodex.diagnostic.id", it)
-                        }
+                            failureMessage, result.exceptionType, result.exceptionMessage)
                     }
-                    providerAttemptCount.add(1, attrs.build(), context)
-                    providerAttemptDuration.record(start.elapsedNow().inWholeNanoseconds / 1e9, attrs.build(), context)
+                    providerAttemptCount.add(1, metricAttrs, context)
+                    providerAttemptDuration.record(start.elapsedNow().inWholeNanoseconds / 1e9, metricAttrs, context)
                     attempt.end()
                 }
             }

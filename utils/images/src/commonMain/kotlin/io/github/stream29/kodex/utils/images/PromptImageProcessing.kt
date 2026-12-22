@@ -1,10 +1,21 @@
 package io.github.stream29.kodex.utils.images
 
-public actual fun ImageInfo.planPromptImage(mode: PromptImageMode): PromptImagePlan {
-    val outputDimensions = when (mode) {
-        PromptImageMode.Original -> dimensions
-        PromptImageMode.ResizeToFit -> dimensions.fitWithinMaxDimension(PromptImages.MaxDimension)
+public actual fun ImageInfo.planPromptImage(mode: PromptImageMode): PromptImagePlan =
+    when (mode) {
+        PromptImageMode.Original -> {
+            val outputMimeType = if (mimeType.canPreserveSourceBytes) mimeType else ImageMimeType.Png
+            PromptImagePlan(
+                source = this,
+                outputDimensions = dimensions,
+                outputMimeType = outputMimeType,
+                preservesSourceBytes = mimeType.canPreserveSourceBytes,
+            )
+        }
+        PromptImageMode.ResizeToFit -> planPromptImage(PromptImages.MaxDimension)
     }
+
+public actual fun ImageInfo.planPromptImage(maxDimension: Int): PromptImagePlan {
+    val outputDimensions = dimensions.fitWithinMaxDimension(maxDimension)
     val outputMimeType = if (mimeType.canPreserveSourceBytes) mimeType else ImageMimeType.Png
     val preservesSourceBytes = outputDimensions == dimensions && mimeType.canPreserveSourceBytes
     return PromptImagePlan(

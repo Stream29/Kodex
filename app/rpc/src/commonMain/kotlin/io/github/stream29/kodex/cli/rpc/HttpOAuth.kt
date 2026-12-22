@@ -45,7 +45,7 @@ internal suspend fun startHttpOAuth(
         val code = failure.findBusinessCall()?.reportedError?.code
         val message = when (code) {
             BusinessErrorCode.OAUTH_BUSY -> "Another sign-in for this target is already in progress."
-            BusinessErrorCode.INVALID_OAUTH_TARGET -> "OAuth is not configured for this target."
+            BusinessErrorCode.INVALID_OAUTH_TARGET -> "OAuth sign-in is not available for this target."
             else -> "Unable to prepare sign-in."
         }
         throw IllegalStateException("$message ${failure.oauthDiagnostic()}")

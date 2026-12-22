@@ -38,4 +38,5 @@ public expect fun projectMcpServers(
     configs: Map<String, McpServerConfiguration>,
     clients: Map<String, McpClient>,
     authStates: Map<String, McpAuthenticationState>,
+    authorizingServers: Set<String> = emptySet(),
 ): List<McpManagedServerState>

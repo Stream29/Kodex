@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.runnerChangeOrNull
 import io.github.stream29.kodex.agentturn.contract.workspaceOrNull
+import io.github.stream29.kodex.app.agent.contract.AgentCommandSettlement
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationRejectionMessage
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -73,35 +74,41 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     resume: Boolean,
     validateEnvironmentDirectory: suspend (String, DirectoryQuery) -> DirectoryValidationResult,
 ): ReconfigureAgentExecutionResult {
-    val optionsBefore = acpConfigOptions.value
+    var optionsBefore = acpConfigOptions.value
     // A live value can confirm a single set, but not the removal of a persisted override.
     val liveOption = (intent as? RunnerPatch.AcpOptions)?.overrides?.entries?.singleOrNull()?.takeIf { it.value != null }
-    var applied: ReconfigureAgentExecutionResult.Updated? = null
     return try {
-        observeCommand({ commandId, before ->
+        observeCommand<ReconfigureAgentExecutionResult.Updated>({ commandId, before ->
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
+            optionsBefore = acpConfigOptions.value
             runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent, resume))
-        }) { before, now, _ ->
-            val view = publishedCore.value?.takeIf { it.head.revertClock == before.revertClock }?.core
-                ?: return@observeCommand false
+        }) { obs ->
+            if (obs.head.revertClock != obs.before.revertClock) {
+                return@observeCommand AgentCommandSettlement.Unknown
+            }
+            val view = obs.publishedCore?.takeIf { it.head.revertClock == obs.before.revertClock }?.core
+                ?: return@observeCommand AgentCommandSettlement.Pending
             val observed = view.settings
-            if (view.settingsCommitIndex > before.headIndex &&
+            if (view.settingsCommitIndex > obs.before.headIndex &&
                 observed.matchesExecution(intent, validateEnvironmentDirectory, view.previousSettingsCwd)
             ) {
-                applied = ReconfigureAgentExecutionResult.Updated(
-                    view.settingsCommitIndex, observed.cwd, observed.runner,
-                    view.lastCompactionIndex?.let { it > before.headIndex } == true,
+                return@observeCommand AgentCommandSettlement.Settled(
+                    ReconfigureAgentExecutionResult.Updated(
+                        view.settingsCommitIndex, observed.cwd, observed.runner,
+                        view.lastCompactionIndex?.let { it > obs.before.headIndex } == true,
+                    ),
                 )
-                return@observeCommand true
             }
-            if (liveOption != null && acpConfigOptions.value != optionsBefore &&
-                acpConfigOptions.value.any { it.id == liveOption.key && it.currentValue == liveOption.value }
+            if (liveOption != null && view.acpConfigOptions != optionsBefore &&
+                view.acpConfigOptions.any { it.id == liveOption.key && it.currentValue == liveOption.value }
             ) {
-                applied = ReconfigureAgentExecutionResult.Updated(now.headIndex, observed.cwd, observed.runner)
-                true
-            } else false
+                AgentCommandSettlement.Settled(
+                    ReconfigureAgentExecutionResult.Updated(obs.head.headIndex, observed.cwd, observed.runner),
+                )
+            } else {
+                AgentCommandSettlement.Pending
+            }
         }
-        checkNotNull(applied)
     } catch (mismatch: RevertClockMismatchException) {
         ReconfigureAgentExecutionResult.Rejected(
             ReconfigureAgentExecutionRejection.BaselineMismatch,
@@ -163,9 +170,9 @@ private suspend fun KodexAgentSettings.matchesExecution(
         is ExecutionRunnerTarget -> matchesRunner(change)
         is RunnerPatch.ResponsesPatch -> responses != null && change.applyTo(responses) == responses
         is RunnerPatch.GeminiPatch -> gemini?.providerConfig?.model == change.model
-        is RunnerPatch.AcpOptions -> acp != null && change.overrides.all { (id, value) ->
-            acp.providerConfig.configOverrides[id] == value
-        }
+        is RunnerPatch.AcpOptions -> acp != null &&
+            change.overrides.all { (id, value) -> acp.providerConfig.configOverrides[id] == value } &&
+            ("model" !in change.overrides || acp.frozenDefaultModel == null)
     }
     if (!runnerMatches) return false
     val workspace = intent.workspaceOrNull() ?: return true

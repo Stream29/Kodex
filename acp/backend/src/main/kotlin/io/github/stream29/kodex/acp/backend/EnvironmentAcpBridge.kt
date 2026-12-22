@@ -8,8 +8,6 @@ import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
-import io.github.stream29.kodex.env.protocol.matchEnvironment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -50,12 +48,6 @@ public class HubAcpEnvironmentBridgeProvider(
 
     public override fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> =
         environments.map { descriptors -> descriptors.map { it.acpDescriptor() } }.distinctUntilChanged()
-
-    public override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
-        when (val match = listAcpEnvironments().matchEnvironment(name, { it.environmentId }) { it.displayName }) {
-            is CwdEnvironmentMatch.Unique -> match.environment
-            else -> null
-        }
 
     public override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
         currentMount()?.environments?.firstOrNull { it.environmentId.value == environmentId }?.acpDescriptor()

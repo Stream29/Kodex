@@ -142,7 +142,7 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
         val row = jdbc.prepareStatement(
             """
             SELECT a.agent_id, ${rootAgentIdSql("a.agent_id")}, parent_agent_id,
-                   revert_clock, turn_clock
+                   revert_clock, turn_clock, turn_open
             FROM agents a
             WHERE agent_id = ?
             ${mode.sqlClause}
@@ -156,6 +156,7 @@ public fun JdbcTransaction.lockAgentsAscending(locks: Map<AgentId, RowLockMode>)
                     parentAgentId = rs.getInt(3).let { if (rs.wasNull()) null else AgentId(it) },
                     revertClock = RevertClock(rs.getLong(4)),
                     turnClock = TurnClock(rs.getLong(5)),
+                    turnOpen = rs.getBoolean(6),
                 )
             }
         }

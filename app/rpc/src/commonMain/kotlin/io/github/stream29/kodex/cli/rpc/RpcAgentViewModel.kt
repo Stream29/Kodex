@@ -391,7 +391,7 @@ internal class RpcAgentViewModel(
         val current = head.value
         val expected = RevertClock(generation)
         if (current.revertClock != expected) throw RevertClockMismatchException(expected, current.revertClock)
-        require(untilExclusive > 0 && untilExclusive - 1 <= current.headIndex)
+        require(untilExclusive > 1L && untilExclusive - 1 <= current.headIndex)
     }
 
     private fun operate(requiresCore: Boolean = true, action: suspend () -> Unit) {

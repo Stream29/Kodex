@@ -7,14 +7,15 @@ import io.github.stream29.kodex.acp.backend.acpEnvironmentChangeConflict
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
+import io.github.stream29.kodex.eventbus.postgres.sessionCatalogChannel
+import java.sql.Connection
 import java.sql.ResultSet
 import java.sql.Timestamp
 import java.util.UUID
-import javax.sql.DataSource
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
@@ -24,28 +25,33 @@ private fun clientConfigIdOrNew(id: String?): String =
 
 /** PostgreSQL implementation of [AcpClientConfigStore] backed by `acp_client_configs`. */
 public class PostgresAcpClientConfigStore(
-    private val dataSource: DataSource,
+    private val database: PostgresDatabase,
+    private val notifyChannel: String? = sessionCatalogChannel(database.schema),
 ) : AcpClientConfigStore {
     private val configListSerializer = ListSerializer(AcpConfigOption.serializer())
     private val stringListSerializer = ListSerializer(String.serializer())
     private val stringMapSerializer = MapSerializer(String.serializer(), String.serializer())
 
-    override suspend fun listClientConfigs(): List<AcpClientConfig> = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement("SELECT * FROM acp_client_configs ORDER BY name, config_id").use { ps ->
-                ps.executeQuery().use { rs ->
-                    buildList { while (rs.next()) add(readClientConfig(rs)) }
-                }
+    private suspend fun <T> withReadOnlyConnection(
+        read: Connection.() -> T,
+    ): T = database.suspendTransaction {
+        val jdbc = connection.connection as Connection
+        jdbc.isReadOnly = true
+        jdbc.read()
+    }
+
+    override suspend fun listClientConfigs(): List<AcpClientConfig> = withReadOnlyConnection {
+        prepareStatement("SELECT * FROM acp_client_configs ORDER BY name, config_id").use { ps ->
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(readClientConfig(rs)) }
             }
         }
     }
 
-    override suspend fun getClientConfig(id: String): AcpClientConfig? = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement("SELECT * FROM acp_client_configs WHERE config_id = ?").use { ps ->
-                ps.setString(1, id)
-                ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
-            }
+    override suspend fun getClientConfig(id: String): AcpClientConfig? = withReadOnlyConnection {
+        prepareStatement("SELECT * FROM acp_client_configs WHERE config_id = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
         }
     }
 
@@ -56,10 +62,11 @@ public class PostgresAcpClientConfigStore(
         command: String,
         args: List<String>,
         defaults: Map<String, String>,
-    ): AcpClientConfig = withContext(Dispatchers.IO) {
+    ): AcpClientConfig {
         val resolvedId = clientConfigIdOrNew(id)
-        dataSource.connection.use { conn ->
-            conn.prepareStatement(
+        return database.suspendTransaction {
+            val conn = connection.connection as Connection
+            val saved = conn.prepareStatement(
                 """
                 INSERT INTO acp_client_configs(config_id, name, environment_id, command, args_json, defaults_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -91,39 +98,43 @@ public class PostgresAcpClientConfigStore(
                     readClientConfig(rs)
                 }
             }
+            notifyChannel?.let(::pgNotifyChannel)
+            saved
         }
     }
 
-    override suspend fun deleteClientConfig(id: String): Boolean = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
-                ps.setString(1, id)
-                ps.executeUpdate() > 0
-            }
+    override suspend fun deleteClientConfig(id: String): Boolean = database.suspendTransaction {
+        val conn = connection.connection as Connection
+        val deleted = conn.prepareStatement("DELETE FROM acp_client_configs WHERE config_id = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeUpdate() > 0
         }
+        if (deleted) notifyChannel?.let(::pgNotifyChannel)
+        deleted
     }
 
     override suspend fun cacheClientConfigOptions(
         observed: AcpClientConfig,
         options: List<AcpConfigOption>,
-    ): AcpClientConfig? = withContext(Dispatchers.IO) {
-        dataSource.connection.use { conn ->
-            conn.prepareStatement(
-                """
-                UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
-                WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
-                RETURNING *
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, AcpContractJson.encodeToString(configListSerializer, options))
-                ps.setTimestamp(2, Timestamp(Clock.System.now().toEpochMilliseconds()))
-                ps.setString(3, observed.id)
-                ps.setString(4, observed.environmentId)
-                ps.setString(5, observed.command)
-                ps.setString(6, AcpContractJson.encodeToString(stringListSerializer, observed.args))
-                ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
-            }
+    ): AcpClientConfig? = database.suspendTransaction {
+        val conn = connection.connection as Connection
+        val updated = conn.prepareStatement(
+            """
+            UPDATE acp_client_configs SET cached_config_options_json = ?, updated_at = ?
+            WHERE config_id = ? AND environment_id = ? AND command = ? AND args_json::jsonb = ?::jsonb
+            RETURNING *
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, AcpContractJson.encodeToString(configListSerializer, options))
+            ps.setTimestamp(2, Timestamp(Clock.System.now().toEpochMilliseconds()))
+            ps.setString(3, observed.id)
+            ps.setString(4, observed.environmentId)
+            ps.setString(5, observed.command)
+            ps.setString(6, AcpContractJson.encodeToString(stringListSerializer, observed.args))
+            ps.executeQuery().use { rs -> if (rs.next()) readClientConfig(rs) else null }
         }
+        if (updated != null) notifyChannel?.let(::pgNotifyChannel)
+        updated
     }
 
     private fun readClientConfig(rs: ResultSet): AcpClientConfig = AcpClientConfig(

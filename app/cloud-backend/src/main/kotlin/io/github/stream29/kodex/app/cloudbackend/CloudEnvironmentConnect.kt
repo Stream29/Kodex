@@ -19,6 +19,7 @@ import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
 import io.github.stream29.kodex.environment.host.posixSingleQuote
 import io.github.stream29.kodex.environment.host.psSingleQuote
+import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -52,12 +53,20 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -99,13 +108,11 @@ internal sealed interface CliAssetResolution {
 }
 
 internal class CloudCliAssetService(
+    parentScope: CoroutineScope,
     private val cliAssetsDir: File?,
     private val releaseBaseUrl: String?,
     private val version: String,
-    private val httpClient: HttpClient = HttpClient.newBuilder()
-        .followRedirects(HttpClient.Redirect.NORMAL)
-        .connectTimeout(JavaDuration.ofSeconds(15))
-        .build(),
+    httpClient: HttpClient? = null,
     private val assetClassLoader: ClassLoader = CloudCliAssetService::class.java.classLoader,
 ) {
     internal enum class CoreSourceEncoding { Raw, Gzip, Zstd }
@@ -118,7 +125,44 @@ internal class CloudCliAssetService(
         val etag: String = "\"${MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()}\""
     }
 
-    private val fetchLocks = ConcurrentHashMap<String, Mutex>()
+    private class FetchSlot {
+        var inFlight: Deferred<CliAssetResolution>? = null
+    }
+
+    private val ownsHttpClient: Boolean = httpClient == null
+    private val httpClientClosed = AtomicBoolean(false)
+    private val httpClient: HttpClient = httpClient ?: HttpClient.newBuilder()
+        .followRedirects(HttpClient.Redirect.NORMAL)
+        .connectTimeout(JavaDuration.ofSeconds(15))
+        .build()
+    private val fetchScope: CoroutineScope = CoroutineScope(
+        parentScope.coroutineContext +
+            SupervisorJob(parentScope.coroutineContext[Job]) +
+            CoroutineName("cloud-cli-asset-fetch"),
+    )
+
+    private val archiveSpecs: List<AssetSpec> = ArchiveSuffixes.values.map { suffix ->
+        AssetSpec(
+            canonicalName = archiveCanonicalName(suffix),
+            aliasName = archiveAliasName(suffix),
+            isChecksums = false,
+        )
+    }
+    private val checksumSpec = AssetSpec(
+        canonicalName = "kodex-$version-SHA256SUMS.txt",
+        aliasName = "SHA256SUMS.txt",
+        isChecksums = true,
+    )
+    private val canonicalSpecs: List<AssetSpec> = archiveSpecs + checksumSpec
+    private val assetsByRequestName: Map<String, AssetSpec> = buildMap {
+        for (spec in canonicalSpecs) {
+            put(spec.canonicalName, spec)
+            put(spec.aliasName, spec)
+        }
+    }
+    private val allowedCoreNames: Set<String> = ArchiveSuffixes.keys.mapTo(linkedSetOf(), ::coreName)
+    private val fetchSlots: Map<String, FetchSlot> =
+        canonicalSpecs.associate { it.canonicalName to FetchSlot() }
     private val manifestLock = Mutex()
     private var localManifest: Pair<Map<String, FileStamp>, Manifest?>? = null
     private val embeddedManifest by lazy {
@@ -128,12 +172,24 @@ internal class CloudCliAssetService(
         embeddedManifest?.let { Json.decodeFromString<EnvironmentCliManifest>(it.bytes.decodeToString()).targets }.orEmpty()
     }
 
+    suspend fun close() {
+        try {
+            fetchScope.cancelAndJoin()
+        } finally {
+            if (ownsHttpClient && httpClientClosed.compareAndSet(false, true)) {
+                withContext(NonCancellable + Dispatchers.IO) {
+                    httpClient.close()
+                }
+            }
+        }
+    }
+
     suspend fun resolveManifest(): Manifest? = withContext(Dispatchers.IO) {
         val dir = cliAssetsDir ?: return@withContext embeddedManifest
         manifestLock.withLock {
             val files = ArchiveSuffixes.flatMap { (target, suffix) ->
                 val core = coreName(target)
-                listOf(core, "$core.gz", "$core.zst", "kodex-$version-$suffix", "kodex-$suffix")
+                listOf(core, "$core.gz", "$core.zst") + archiveCandidateNames(suffix)
             }.mapNotNull { name ->
                 val file = File(dir, name)
                 val attrs = try {
@@ -151,8 +207,8 @@ internal class CloudCliAssetService(
                     val gzip = "$name.gz" in files
                     val zstd = "$name.zst" in files
                     val stagedCore = name in files || gzip || zstd
-                    val archive = "kodex-$version-$suffix"
-                    val stagedArchive = listOf(archive, "kodex-$suffix").firstOrNull { it in files }
+                    val archive = archiveCanonicalName(suffix)
+                    val stagedArchive = archiveCandidateNames(suffix).firstOrNull { it in files }
                     if (!stagedCore && stagedArchive == null) continue
                     val embedded = embeddedTargets[target]
                     if (embedded == null && (!stagedCore || stagedArchive == null)) continue
@@ -185,7 +241,7 @@ internal class CloudCliAssetService(
         }
     }
 
-    fun isCoreName(name: String): Boolean = CorePattern.matches(name) && !name.contains("..")
+    fun isCoreName(name: String): Boolean = name in allowedCoreNames
 
     fun resolveCore(name: String, acceptGzip: Boolean): CoreAsset? {
         if (!isCoreName(name)) return null
@@ -236,35 +292,94 @@ internal class CloudCliAssetService(
             }
         }
 
-        for (name in candidateNames) {
-            val resourceBytes = resource(name)?.use { it.readBytes() }
-            if (resourceBytes != null) return CliAssetResolution.Bytes(resourceBytes, contentType)
-        }
-
-        if (spec.isChecksums && cliAssetsDir != null) {
-            val localArchives = listLocalArchiveNames(cliAssetsDir)
-            if (localArchives.isNotEmpty()) {
-                val manifest = localArchives.joinToString("\n") { archive ->
-                    val digest = sha256File(File(cliAssetsDir, archive))
-                    "$digest  $archive"
-                } + "\n"
-                return CliAssetResolution.Bytes(manifest.encodeToByteArray(), ContentType.Text.Plain)
+        if (spec.isChecksums) {
+            val embeddedBytes = candidateNames.firstNotNullOfOrNull { name ->
+                resource(name)?.use { it.readBytes() }
+            }
+            val localOverrides = cliAssetsDir?.let { dir ->
+                ArchiveSuffixes.values.mapNotNull { suffix ->
+                    val file = selectLocalArchive(dir, suffix) ?: return@mapNotNull null
+                    LocalArchiveOverride(
+                        canonicalName = archiveCanonicalName(suffix),
+                        aliasName = archiveAliasName(suffix),
+                        sha256 = sha256File(file),
+                    )
+                }
+            }.orEmpty()
+            when {
+                embeddedBytes != null && localOverrides.isEmpty() ->
+                    return CliAssetResolution.Bytes(embeddedBytes, ContentType.Text.Plain)
+                embeddedBytes != null ->
+                    return CliAssetResolution.Bytes(
+                        mergeChecksums(embeddedBytes.decodeToString(), localOverrides).encodeToByteArray(),
+                        ContentType.Text.Plain,
+                    )
+                localOverrides.isNotEmpty() ->
+                    return CliAssetResolution.Bytes(
+                        mergeChecksums(null, localOverrides).encodeToByteArray(),
+                        ContentType.Text.Plain,
+                    )
+            }
+        } else {
+            for (name in candidateNames) {
+                val resourceBytes = resource(name)?.use { it.readBytes() }
+                if (resourceBytes != null) return CliAssetResolution.Bytes(resourceBytes, contentType)
             }
         }
 
         val remoteBase = releaseBaseUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
         if (remoteBase != null && cliAssetsDir != null) {
-            val lock = fetchLocks.computeIfAbsent(spec.canonicalName) { Mutex() }
-            return lock.withLock {
-                val cached = File(cliAssetsDir, spec.canonicalName)
-                if (cached.isStagedFile()) return@withLock CliAssetResolution.LocalFile(cached, contentType)
-                runInterruptible {
-                    downloadAndCache(remoteBase, spec.canonicalName, cliAssetsDir, contentType)
-                }
-            }
+            return fetchOrJoin(spec, remoteBase, cliAssetsDir, contentType)
         }
 
         return CliAssetResolution.Missing(spec.canonicalName)
+    }
+
+    private suspend fun fetchOrJoin(
+        spec: AssetSpec,
+        remoteBase: String,
+        dir: File,
+        contentType: ContentType,
+    ): CliAssetResolution {
+        val slot = checkNotNull(fetchSlots[spec.canonicalName]) {
+            "Missing fetch slot for ${spec.canonicalName}"
+        }
+        val task = synchronized(slot) {
+            slot.inFlight?.takeIf { !it.isCompleted } ?: fetchScope.async(
+                context = Dispatchers.IO,
+                start = CoroutineStart.LAZY,
+            ) {
+                try {
+                    val cached = File(dir, spec.canonicalName)
+                    if (cached.isStagedFile()) {
+                        CliAssetResolution.LocalFile(cached, contentType)
+                    } else {
+                        runInterruptible {
+                            downloadAndCache(remoteBase, spec.canonicalName, dir, contentType)
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    CliAssetResolution.Failed(
+                        spec.canonicalName,
+                        HttpStatusCode.InternalServerError,
+                        "CLI asset cache failed: ${failure.assetDiagnostic()}",
+                    )
+                }
+            }.also { created ->
+                slot.inFlight = created
+                created.invokeOnCompletion {
+                    synchronized(slot) {
+                        if (slot.inFlight === created) {
+                            slot.inFlight = null
+                        }
+                    }
+                }
+                created.start()
+            }
+        }
+        return task.await()
     }
 
     private fun downloadAndCache(
@@ -352,18 +467,52 @@ internal class CloudCliAssetService(
         false
     }
 
-    private fun listLocalArchiveNames(dir: File): List<String> = try {
-        Files.newDirectoryStream(dir.toPath()).use { entries ->
-            entries.asSequence()
-                .map(Path::toFile)
-                .filter { it.name.endsWith(".tar.gz") || it.name.endsWith(".zip") }
-                .filter { it.isStagedFile() }
-                .map { it.name }
-                .sorted()
-                .toList()
+    private fun archiveCanonicalName(suffix: String): String = "kodex-$version-$suffix"
+
+    private fun archiveAliasName(suffix: String): String = "kodex-$suffix"
+
+    private fun archiveCandidateNames(suffix: String): List<String> =
+        listOf(archiveCanonicalName(suffix), archiveAliasName(suffix))
+
+    private fun selectLocalArchive(dir: File, suffix: String): File? =
+        archiveCandidateNames(suffix).firstNotNullOfOrNull { name ->
+            File(dir, name).takeIf { it.isStagedFile() }
         }
-    } catch (_: java.nio.file.NoSuchFileException) {
-        emptyList()
+
+    private data class LocalArchiveOverride(
+        val canonicalName: String,
+        val aliasName: String,
+        val sha256: String,
+    )
+
+    private fun mergeChecksums(embeddedText: String?, overrides: List<LocalArchiveOverride>): String {
+        val byName = buildMap {
+            for (item in overrides) {
+                put(item.canonicalName, item)
+                put(item.aliasName, item)
+            }
+        }
+        val emitted = mutableSetOf<String>()
+        val lines = buildList {
+            for (line in embeddedText.orEmpty().lineSequence()) {
+                if (line.isBlank()) continue
+                val match = ChecksumEntryPattern.matchEntire(line)
+                val override = match?.let { byName[it.groupValues[2]] }
+                if (override != null) {
+                    if (emitted.add(override.canonicalName)) {
+                        add("${override.sha256}  ${override.canonicalName}")
+                    }
+                } else {
+                    add(line)
+                }
+            }
+            for (item in overrides.sortedBy { it.canonicalName }) {
+                if (emitted.add(item.canonicalName)) {
+                    add("${item.sha256}  ${item.canonicalName}")
+                }
+            }
+        }
+        return lines.joinToString("\n", postfix = "\n")
     }
 
     private data class AssetSpec(
@@ -372,29 +521,7 @@ internal class CloudCliAssetService(
         val isChecksums: Boolean,
     )
 
-    private fun parseAssetSpec(raw: String): AssetSpec? {
-        if (raw.contains('/') || raw.contains('\\') || raw.contains("..") || raw.isBlank()) return null
-        val archiveMatch = ArchivePattern.matchEntire(raw)
-        if (archiveMatch != null) {
-            val suffix = archiveMatch.groupValues[2]
-            val ver = archiveMatch.groupValues[1].ifBlank { version }
-            return AssetSpec(
-                canonicalName = "kodex-$ver-$suffix",
-                aliasName = "kodex-$suffix",
-                isChecksums = false,
-            )
-        }
-        val checksumMatch = ChecksumPattern.matchEntire(raw)
-        if (checksumMatch != null) {
-            val ver = checksumMatch.groupValues[1].ifBlank { version }
-            return AssetSpec(
-                canonicalName = "kodex-$ver-SHA256SUMS.txt",
-                aliasName = "SHA256SUMS.txt",
-                isChecksums = true,
-            )
-        }
-        return null
-    }
+    private fun parseAssetSpec(raw: String): AssetSpec? = assetsByRequestName[raw]
 
     private companion object {
         val ArchiveSuffixes = linkedMapOf(
@@ -403,9 +530,7 @@ internal class CloudCliAssetService(
             "macos-arm64" to "macos-arm64.tar.gz",
             "windows-x64" to "windows-x64.zip",
         )
-        val CorePattern = Regex("kodex-core-[0-9A-Za-z._-]+-(?:linux-x64|linux-arm64|macos-arm64|windows-x64\\.exe)")
-        val ArchivePattern = Regex("^kodex-(?:([0-9A-Za-z._-]+)-)?(linux-x64\\.tar\\.gz|linux-arm64\\.tar\\.gz|macos-arm64\\.tar\\.gz|windows-x64\\.zip)$")
-        val ChecksumPattern = Regex("^(?:kodex-([0-9A-Za-z._-]+)-)?SHA256SUMS\\.txt$")
+        val ChecksumEntryPattern = Regex("""^([0-9A-Fa-f]{64})[ \t]+\*?(\S+)\s*$""")
     }
 }
 

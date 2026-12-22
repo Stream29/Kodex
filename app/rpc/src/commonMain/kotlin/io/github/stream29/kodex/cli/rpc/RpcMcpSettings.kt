@@ -66,6 +66,7 @@ internal class RpcMcpSettings(
         )
     }
 
+    suspend fun defaultOAuthRedirectUri(): String { owner.ensureActive(); return rpc.getMcpOAuthRedirectUri().redirectUri }
     suspend fun reconnect(name: String) { owner.ensureActive(); rpc.reconnectMcpServer(name) }
     suspend fun logout(name: String) { owner.ensureActive(); rpc.logoutMcpServer(name) }
     override fun close() { owner.cancel() }

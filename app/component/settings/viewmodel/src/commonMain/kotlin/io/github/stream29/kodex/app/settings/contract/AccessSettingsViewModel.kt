@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.settings.contract
 import io.github.stream29.kodex.env.protocol.daemonRegistrationCommand
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.rpc.models.*
@@ -131,7 +133,17 @@ private class AccessSettingsPageOwner(
             knownSecrets = listOf(currentPassword, newPassword),
             onFailure = onResult,
         ) {
-            val result = source.changePassword(ChangeAccessPassword(currentPassword, newPassword))
+            val result = try {
+                source.changePassword(ChangeAccessPassword(currentPassword, newPassword))
+            } catch (failure: BusinessCallException) {
+                val reported = (failure.failure as? BusinessCallFailure.Reported)?.error
+                if (reported?.code == BusinessErrorCode.BUSY && reported.effect == BusinessEffect.NotApplied) {
+                    currentCoroutineContext().ensureActive()
+                    onResult("The authentication service is busy. Your password was not changed. Try again shortly.")
+                    return@runOperation
+                }
+                throw failure
+            }
             currentCoroutineContext().ensureActive()
             onResult(when (result) {
                 AccessPasswordChangeResult.Changed -> null

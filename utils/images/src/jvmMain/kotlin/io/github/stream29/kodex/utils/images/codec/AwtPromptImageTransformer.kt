@@ -4,7 +4,7 @@ import io.github.stream29.kodex.utils.images.EncodedImage
 import io.github.stream29.kodex.utils.images.ImageMimeType
 import io.github.stream29.kodex.utils.images.PromptImageTransformRequest
 import io.github.stream29.kodex.utils.images.PromptImageTransformer
-import kotlinx.coroutines.CancellationException
+import kotlin.coroutines.cancellation.CancellationException
 import java.awt.Color
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage

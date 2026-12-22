@@ -20,14 +20,24 @@ public actual fun agentPageStatusMetrics(
 ): AgentStatusMetrics? {
     val effectiveUsed = usedTokens ?: llmRequestMeta?.totalTokens
     if (effectiveUsed == null && sample == null) return null
-    val window = llmRequestMeta?.contextWindowTokens ?: (runner as? AgentRunnerSettings.Responses)?.let { responses ->
-        val config = responses.providerConfig
-        val entry = providerCatalog.firstOrNull { it.provider.id == config.providerId }
-        if (entry != null) {
-            entry.resolveModel(config.model).effectiveContextWindow()
-        } else {
-            models.contextWindow(config.model)
+    val window = when (runner) {
+        is AgentRunnerSettings.Responses -> {
+            val config = runner.providerConfig
+            val entry = providerCatalog.firstOrNull { it.provider.id == config.providerId }
+            val catalogWindow = if (entry != null) {
+                entry.resolveModel(config.model).effectiveContextWindow()
+            } else {
+                models.contextWindow(config.model)
+            }
+            catalogWindow?.takeIf { it > 0L } ?: llmRequestMeta?.contextWindowTokens
         }
+        is AgentRunnerSettings.Gemini -> {
+            val config = runner.providerConfig
+            val entry = providerCatalog.firstOrNull { it.provider.id == config.providerId }
+            val catalogWindow = entry?.resolveModel(config.model)?.effectiveContextWindow()
+            catalogWindow?.takeIf { it > 0L } ?: llmRequestMeta?.contextWindowTokens
+        }
+        is AgentRunnerSettings.Acp -> llmRequestMeta?.contextWindowTokens
     }
     return AgentStatusMetrics(effectiveUsed, window, sample)
 }

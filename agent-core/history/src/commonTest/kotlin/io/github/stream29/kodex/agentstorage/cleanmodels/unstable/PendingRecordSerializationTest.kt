@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -17,8 +19,10 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 private val pendingHierarchyJson = Json
@@ -144,8 +148,32 @@ val pendingToolEventHierarchySerializationTest by testSuite {
         val mailboxWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
             """{"type":"await_event","call_id":"await","arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt"}""",
         )
-        assertIs<PendingAwait>(mailboxWait)
-        assertEquals(timeoutAt, mailboxWait.timeoutAt)
+        val mailboxAwait = assertIs<PendingAwait>(mailboxWait)
+        assertEquals(timeoutAt, mailboxAwait.timeoutAt)
+        assertNull(mailboxAwait.immediateOutcome)
+        assertFalse(mailboxAwait.hasImmediateOutcome)
+        val mailboxJson = pendingHierarchyJson.encodeToJsonElement(PendingAwaitRecord.serializer(), mailboxAwait).jsonObject
+        assertNull(mailboxJson["immediate_outcome"])
+
+        val frozenOutcome = EventOutcome.Occurred(
+            eventId = "agent:42:completed",
+            occurredAt = startedAt,
+            payloadJson = """{"owner_agent_id":7,"auth_scope":{"agent_id":42},"body":{"type":"subagent_completed","child_agent_id":42,"parent_agent_id":7,"outcome":"success","source_event_id":"completion-commit:9"}}""",
+            ownerAgentId = AgentId(7),
+        )
+        val frozenAwait: PendingAwaitRecord = PendingAwait(
+            callId = "await_frozen",
+            itemId = ResponseItemId("item_await_frozen"),
+            arguments = AwaitEventArguments(message = "Wait for child", timeoutSeconds = 5, eventIds = listOf("agent:42:completed")),
+            timeoutAt = timeoutAt,
+            immediateOutcome = frozenOutcome,
+        )
+        assertTrue(frozenAwait.hasImmediateOutcome)
+        val frozenEncoded = pendingHierarchyJson.encodeToString<PendingAwaitRecord>(frozenAwait)
+        val frozenElement = pendingHierarchyJson.parseToJsonElement(frozenEncoded).jsonObject
+        assertTrue("immediate_outcome" in frozenElement)
+        assertEquals(frozenAwait, pendingHierarchyJson.decodeFromString<PendingAwaitRecord>(frozenEncoded))
+        assertEquals(frozenAwait, pendingHierarchyJson.decodeFromString<PendingRecord>(pendingHierarchyJson.encodeToString<PendingRecord>(frozenAwait)))
 
         val source = """
             {"type":"spawn_terminal_await","call_id":"spawn","item_id":"item_spawn",
@@ -154,6 +182,7 @@ val pendingToolEventHierarchySerializationTest by testSuite {
         """.trimIndent()
         val spawnWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(source)
         assertEquals(timeoutAt, spawnWait.timeoutAt)
+        assertFalse(spawnWait.hasImmediateOutcome)
         assertEquals(
             PendingSpawnTerminalAwait("spawn", ResponseItemId("item_spawn"), spawnArguments, terminalRef, startedAt, timeoutAt),
             assertIs<PendingSpawnTerminalAwait>(spawnWait),

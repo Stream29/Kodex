@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.composition.TurnReportedFailures
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -40,7 +41,8 @@ private val turnPersistenceLogger = KotlinLogging.logger {}
 private val NonMainTrackWireTypes = CommitType.NonMainTrackCommitTypes.map { it.wireName }.toTypedArray()
 
 private fun AgentState.toWatchdogAgentPhase(): WatchdogAgentPhase = when (this) {
-    AgentState.Empty, is AgentState.Completed, is AgentState.AwaitPending -> WatchdogAgentPhase.Parked
+    AgentState.Empty, is AgentState.Completed -> WatchdogAgentPhase.Parked
+    is AgentState.AwaitPending -> if (hasImmediateOutcome) WatchdogAgentPhase.NeedsResume else WatchdogAgentPhase.Parked
     is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
     AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     AgentState.Resuming -> WatchdogAgentPhase.Resuming
@@ -140,9 +142,13 @@ public suspend fun handleCloudTurnWakeup(
         if (recovery.liveTurn != null) return
         // A released Stop is work even when no control was queued.
         if (recovery.retainedState?.phase !is TurnPhase.Cancelling &&
-            turnStore.listRawControlsWithVersion(agentId).entries.isEmpty() &&
-            sessionRepository.readAgentState(agentId) != AgentState.Resuming
-        ) return
+            turnStore.listRawControlsWithVersion(agentId).entries.isEmpty()
+        ) {
+            val state = sessionRepository.readAgentState(agentId)
+            if (state != AgentState.Resuming &&
+                !(state is AgentState.AwaitPending && state.hasImmediateOutcome)
+            ) return
+        }
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()
         val reportedFailures = TurnReportedFailures()

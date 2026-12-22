@@ -22,9 +22,11 @@ import kotlinx.coroutines.CancellationException
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
 import okio.Buffer
+import okio.BufferedSink
 import okio.BufferedSource
 import okio.Source
 import okio.Timeout
@@ -48,6 +50,7 @@ import java.util.zip.ZipException
 internal const val DefaultZstdCompressionLevel: Int = 3
 internal const val InternalResponsesCompressionMarkerHeader: String = "X-Kodex-Internal-Responses-Compression"
 internal const val InternalResponseEncodingMarkerHeader: String = "X-Kodex-Internal-Response-Encoding"
+internal const val InternalOneShotRequestBodyHeader: String = "X-Kodex-Internal-One-Shot-Body"
 internal const val UnsupportedContentEncodingErrorCode: String = "unsupported_content_encoding"
 
 internal object OpenAiHttpEncoding {
@@ -85,6 +88,8 @@ internal val OpenAiResponseDecodingFailureStoreKey: AttributeKey<OpenAiResponseD
     AttributeKey("OpenAiResponseDecodingFailureStore")
 internal val OpenAiResponseAttemptTokenRefKey: AttributeKey<AtomicReference<String?>> =
     AttributeKey("OpenAiResponseAttemptTokenRef")
+internal val OpenAiOneShotRequestBodyKey: AttributeKey<Unit> =
+    AttributeKey("OpenAiOneShotRequestBody")
 
 private val ResponsesCompressionAttemptCounter: AtomicLong = AtomicLong(0L)
 
@@ -533,9 +538,17 @@ internal class OpenAiResponsesCompressionInterceptor(
         val incomingRequest = chain.request()
         val attemptToken = incomingRequest.header(InternalResponsesCompressionMarkerHeader)
         val hasInternalMarker = attemptToken != null
-        val outboundRequest = if (hasInternalMarker) {
+        val isOneShotBody = incomingRequest.header(InternalOneShotRequestBodyHeader) != null
+        val outboundRequest = if (hasInternalMarker || isOneShotBody) {
             incomingRequest.newBuilder()
                 .removeHeader(InternalResponsesCompressionMarkerHeader)
+                .removeHeader(InternalOneShotRequestBodyHeader)
+                .apply {
+                    val body = incomingRequest.body
+                    if (isOneShotBody && body != null) {
+                        method(incomingRequest.method, OneShotRequestBody(body))
+                    }
+                }
                 .build()
         } else {
             incomingRequest
@@ -671,6 +684,20 @@ internal class OpenAiResponsesCompressionInterceptor(
             onDecodeFailure = { failure -> decodingFailures.record(attemptToken, failure) },
         )
         return builder.body(wrappedBody).build()
+    }
+}
+
+private class OneShotRequestBody(
+    private val delegate: RequestBody,
+) : RequestBody() {
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun isOneShot(): Boolean = true
+
+    override fun writeTo(sink: BufferedSink) {
+        delegate.writeTo(sink)
     }
 }
 

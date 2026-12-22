@@ -136,7 +136,9 @@ private fun coreDdlForSchema(schema: String): List<String> {
                 revert_clock BIGINT NOT NULL DEFAULT 0 CHECK (revert_clock >= 0),
                 ask_clock BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_ask_clock_check CHECK (ask_clock >= 0),
                 terminal_session_clock BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_terminal_session_clock_check CHECK (terminal_session_clock >= 0),
+                terminal_auth_floor BIGINT NOT NULL DEFAULT 0 CONSTRAINT agents_terminal_auth_floor_check CHECK (terminal_auth_floor >= 0 AND terminal_auth_floor <= terminal_session_clock),
                 turn_clock BIGINT NOT NULL DEFAULT 0 CHECK (turn_clock >= 0),
+                turn_open BOOLEAN NOT NULL DEFAULT FALSE CONSTRAINT agents_turn_open_check CHECK (NOT turn_open OR turn_clock > 0),
                 cwd_environment TEXT NOT NULL CONSTRAINT agents_cwd_environment_check CHECK (cwd_environment ~ '[^[:space:]]'),
                 cwd_path TEXT NOT NULL CONSTRAINT agents_cwd_path_check CHECK (cwd_path ~ '[^[:space:]]'),
                 provider_config JSONB NOT NULL,
@@ -163,6 +165,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add("CREATE INDEX idx_agents_roots_cwd ON $s.agents(cwd_environment, cwd_path, agent_id) WHERE parent_agent_id IS NULL")
         add("CREATE INDEX idx_agents_acp_client_config ON $s.agents ((provider_config->>'clientConfigId')) WHERE provider_config->>'type' = 'acp'")
         add("CREATE INDEX idx_agents_responses_provider ON $s.agents ((provider_config->>'providerId')) WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL")
+        add("CREATE INDEX idx_agents_turn_open ON $s.agents(agent_id) WHERE turn_open")
         add(
             """
             CREATE TABLE $s.acp_client_configs (
@@ -227,7 +230,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 19
+public const val PostgresSchemaVersion: Int = 20
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -381,9 +384,9 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "agents",
         "agent_id:int4!", "parent_agent_id:int4", "session_type:text!", "name:text",
         "created_at:timestamptz", "updated_at:timestamptz", "archived_at:timestamptz",
-        "revert_clock:int8!", "turn_clock:int8!",
+        "revert_clock:int8!", "turn_clock:int8!", "turn_open:bool!",
         "cwd_environment:text!", "cwd_path:text!", "provider_config:jsonb!",
-        "ask_clock:int8!", "terminal_session_clock:int8!",
+        "ask_clock:int8!", "terminal_session_clock:int8!", "terminal_auth_floor:int8!",
     )
     requireTable(
         "agent_commits",
@@ -457,9 +460,11 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireCheck("agents", "agents_session_type_check", listOf("Subagent", "Root.Active", "Root.Scheduled", "Root.Archived", "parent_agent_id", "archived_at"))
     requireCheck("agents", "agents_ask_clock_check")
     requireCheck("agents", "agents_terminal_session_clock_check")
+    requireCheck("agents", "agents_terminal_auth_floor_check", listOf("terminal_session_clock"))
     requireCheck("agents", "agents_revert_clock_check", listOf(">= 0"))
     rejectConstraint("agents", "agents_turn_barrier_check")
     requireCheck("agents", "agents_turn_clock_check")
+    requireCheck("agents", "agents_turn_open_check", listOf("turn_open", "turn_clock"))
     requireCheck("agents", "agents_cwd_environment_check")
     requireCheck("agents", "agents_cwd_path_check")
     requireCheck("agents", "agents_provider_config_check", listOf("'responses'", "'acp'", "'gemini_interactions'", "'model'"))
@@ -490,7 +495,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireIndexes(
         "agents",
         "idx_agents_parent", "idx_agents_unarchived_updated", "idx_agents_roots", "idx_agents_roots_cwd",
-        "idx_agents_acp_client_config", "idx_agents_responses_provider",
+        "idx_agents_acp_client_config", "idx_agents_responses_provider", "idx_agents_turn_open",
     )
     rejectIndex("agents", "idx_agents_roots_completion")
     rejectIndex("agents", "idx_agents_unclosed_turn")
@@ -500,7 +505,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireIndexes("scheduled_jobs", "idx_jobs_due", "idx_jobs_expired", "idx_jobs_dead")
     requireIndexes("schedules", "idx_schedules_root_agent_id")
     rejectIndex("schedules", "idx_schedules_trigger_at")
-    requireIndexes("pending_events", "idx_pending_events_gc")
+    requireIndexes("pending_events", "idx_pending_events_gc", "idx_pending_events_empty_gc")
     requireUniqueIndex("agent_commits", "idx_agent_commits_one_lifecycle_decision", listOf("Completed.Success", "Completed.Failure", "Resume"))
     requireIndexes("pg_wakeup_outbox", "idx_pg_wakeup_outbox_live_head", "idx_pg_wakeup_outbox_dead_letter")
     rejectIndex("pg_wakeup_outbox", "idx_pg_wakeup_outbox_deliver_after")

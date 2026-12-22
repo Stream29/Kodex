@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentsession.AgentControlOperations
 import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
+import io.github.stream29.kodex.auth.AuthRevocationScope
 import io.github.stream29.kodex.auth.BusinessCredential
 import io.github.stream29.kodex.auth.BusinessCredentialKey
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -207,9 +208,12 @@ internal class CloudBusinessSubscriptions(
         }
     }
 
-    suspend fun reverifyActive(browserOnly: Boolean = false) = coroutineScope {
+    suspend fun reverifyActive(scope: AuthRevocationScope = AuthRevocationScope.All) = coroutineScope {
         val snapshot = synchronized(lock) {
-            groups.values.filter { !browserOnly || it.credential.key is BusinessCredentialKey.Browser }
+            when (scope) {
+                AuthRevocationScope.All -> groups.values.toList()
+                AuthRevocationScope.AgentCli -> groups.values.filter { it.credential.key is BusinessCredentialKey.AgentCli }
+            }
         }
         // Bound simultaneous storage work; one lookup per group, not per reader.
         for (batch in snapshot.chunked(8)) {

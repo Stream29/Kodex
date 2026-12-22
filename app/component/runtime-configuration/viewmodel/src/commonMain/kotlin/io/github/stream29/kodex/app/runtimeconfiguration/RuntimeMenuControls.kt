@@ -182,7 +182,7 @@ private fun buildAcpRoot(client: AcpClientConfig, active: RuntimeRunnerConfigura
     val key = AcpClientMenuKey(client.id)
     val online = client.online && active?.online != false
     val options = if (online) acpOptions(client, active) else emptyList()
-    val overrides = active?.configOverrides ?: client.defaults
+    val overrides = active?.configOverrides ?: emptyMap()
     val retry = active?.probeError?.takeIf { online }?.let { message ->
         RuntimeMenuOption.Leaf(
             key = RuntimeMenuSelection.RetryAcpProbe,
@@ -229,7 +229,8 @@ private fun buildAcpChoices(
     return option.options.map { choice ->
         val selected = selectedPath && choice.value == currentValue
         val label = choice.name.ifBlank { choice.value }
-        val updated = if (active != null && choice.value == currentValue) overrides else overrides + (option.id to choice.value)
+        val unchangedDefault = if (active != null) choice.value == currentValue else choice.value == client.defaults[option.id]
+        val updated = if (unchangedDefault) overrides else overrides + (option.id to choice.value)
         if (nextChoice == null) {
             RuntimeMenuOption.Leaf(
                 key = choice.value,
@@ -267,8 +268,14 @@ private fun acpOptions(client: AcpClientConfig?, active: RuntimeRunnerConfigurat
         .sortedBy { it.category != "model" }
 
 private fun AcpConfigOption.effectiveValue(client: AcpClientConfig?, active: RuntimeRunnerConfiguration.Acp?): String =
-    resolveAcpOptionValue(this, active?.configOverrides.orEmpty(), client?.defaults.orEmpty(),
-        active?.lastKnownConfigOptions.orEmpty(), active?.configOptions.orEmpty())
+    resolveAcpOptionValue(
+        this,
+        active?.configOverrides.orEmpty(),
+        client?.defaults.orEmpty(),
+        active?.lastKnownConfigOptions.orEmpty(),
+        active?.configOptions.orEmpty(),
+        frozenDefaultModel = active?.frozenDefaultModel,
+    )
 
 private fun AcpConfigOption.preferredChoice(client: AcpClientConfig, active: RuntimeRunnerConfiguration.Acp?): String =
     effectiveValue(client, active).takeIf { value -> options.any { it.value == value } } ?: options.first().value

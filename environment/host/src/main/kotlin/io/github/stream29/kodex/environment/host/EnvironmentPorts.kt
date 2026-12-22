@@ -65,9 +65,16 @@ public interface EnvironmentStore {
     public fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord?
 }
 
+/** One live daemon connection `(environmentId, tokenId)` pair to reverify in batch. */
+public data class ActiveConnectionAuthCheck(
+    public val environmentId: EnvironmentId,
+    public val tokenId: String,
+)
+
 public interface EnvironmentAuthPort {
     public val backendInstanceId: BackendInstanceId
     public fun isTokenActive(tokenId: String): Boolean
+    public fun findRevokedConnections(connections: Collection<ActiveConnectionAuthCheck>): Set<ActiveConnectionAuthCheck>
     public suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration)
     public suspend fun consumeEnrollment(token: String): StoredEnvironmentEnrollment?
     public suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String): Pair<String, String>

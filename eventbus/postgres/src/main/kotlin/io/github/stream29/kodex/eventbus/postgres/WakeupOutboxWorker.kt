@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.eventbus.postgres
 
-import io.github.stream29.kodex.eventbus.contract.*
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
@@ -16,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.sql.Connection
@@ -28,6 +28,17 @@ import kotlin.uuid.Uuid
 private val logger = KotlinLogging.logger {}
 
 public const val ADMISSION_WINDOW_EXPIRED_DEAD_LETTER: String = "ADMISSION_WINDOW_EXPIRED"
+public const val DELIVERY_ATTEMPTS_EXHAUSTED_DEAD_LETTER: String = "DELIVERY_ATTEMPTS_EXHAUSTED"
+
+private data class WakeupOutboxEntry(
+    val id: Long,
+    val agentId: AgentId,
+    val commandId: String,
+    val payloadJson: String,
+    val claimToken: String,
+    val attempts: Int,
+    val notAfterMs: Long,
+)
 
 /** Claim and confirm in separate short transactions, never holding a connection during delivery. */
 @OptIn(ExperimentalUuidApi::class)
@@ -43,9 +54,7 @@ public class WakeupOutboxWorker(
     private val outboxSweepInterval: Duration = 2.seconds,
     private val deliveryTimeout: Duration = 3.seconds,
     private val onDeadLetterAlert: ((AgentId, String, String) -> Unit)? = null,
-    deliverOverride: WakeupControlSink? = null,
 ) : AutoCloseable {
-    private val sink = deliverOverride ?: WakeupControlSink(::deliverToTurnStore)
     private val deduplicationTtlMs: Long = turnStore.deduplicationTtlMs
 
     init {
@@ -60,7 +69,6 @@ public class WakeupOutboxWorker(
         require(deliveryTimeout.isFinite() && deliveryTimeout.isPositive())
     }
 
-    private val schema = database.schema
     private val wakeSignal = Channel<Unit>(Channel.CONFLATED)
 
     private val forwarderJob: Job? = wakeups?.let { flow ->
@@ -153,10 +161,21 @@ public class WakeupOutboxWorker(
 
         if (claimed.isEmpty()) return 0
 
-        // 3. Deliver OUTSIDE PG transaction; confirm each entry in one short PG transaction.
-        for (entry in claimed) {
-            currentCoroutineContext().ensureActive()
-            processClaimedEntry(entry)
+        // 3. Deliver per-agent heads concurrently OUTSIDE the claim transaction; isolate per-row failures.
+        supervisorScope {
+            for (entry in claimed) {
+                launch {
+                    try {
+                        processClaimedEntry(entry)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        logger.warn(error) {
+                            "Wakeup outbox row ${entry.id} (${entry.commandId}) for agent ${entry.agentId} failed during settlement; leaving for claim expiry retry."
+                        }
+                    }
+                }
+            }
         }
         return claimed.size
     }
@@ -170,14 +189,19 @@ public class WakeupOutboxWorker(
             return
         }
 
-        val outcome = try {
+        val outcome: ControlAdmission? = try {
             withTimeoutOrNull(deliveryTimeout) {
                 val ask = (decoded as? TurnControl.Steer)?.events?.singleOrNull() as? StableSubagentAskEvent
                 if (ask != null && !database.suspendTransaction { database.agentLocks.isPendingSubagentAsk(this, entry.agentId, ask) }) {
                     // An answer, cancellation or revert won before admission. Discard the obsolete notice.
-                    WakeupDeliveryOutcome.Admitted
+                    ControlAdmission.AlreadyAccepted
                 } else {
-                    sink.deliver(entry, decoded)
+                    turnStore.enqueueControl(
+                        agentId = entry.agentId,
+                        control = decoded,
+                        deduplicationScope = ControlDeduplicationScope.System,
+                        notAfterMs = entry.notAfterMs,
+                    )
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -188,26 +212,12 @@ public class WakeupOutboxWorker(
         }
 
         when (outcome) {
-            WakeupDeliveryOutcome.Admitted -> ackOutboxRow(entry)
-            WakeupDeliveryOutcome.Conflict -> markDeadLetter(entry, "CONTROL_CONFLICT")
-            WakeupDeliveryOutcome.WindowExpired -> markDeadLetter(entry, ADMISSION_WINDOW_EXPIRED_DEAD_LETTER)
+            ControlAdmission.Accepted, ControlAdmission.AlreadyAccepted -> ackOutboxRow(entry)
+            ControlAdmission.PayloadConflict -> markDeadLetter(entry, "CONTROL_CONFLICT")
+            ControlAdmission.WindowExpired -> markDeadLetter(entry, ADMISSION_WINDOW_EXPIRED_DEAD_LETTER)
             null -> handleTransientDeliveryFailure(entry)
         }
     }
-
-    private suspend fun deliverToTurnStore(entry: WakeupOutboxEntry, command: TurnControl): WakeupDeliveryOutcome =
-        when (
-            turnStore.enqueueControl(
-                agentId = entry.agentId,
-                control = command,
-                deduplicationScope = ControlDeduplicationScope.System,
-                notAfterMs = entry.notAfterMs,
-            )
-        ) {
-            ControlAdmission.Accepted, ControlAdmission.AlreadyAccepted -> WakeupDeliveryOutcome.Admitted
-            ControlAdmission.WindowExpired -> WakeupDeliveryOutcome.WindowExpired
-            ControlAdmission.PayloadConflict -> WakeupDeliveryOutcome.Conflict
-        }
 
     private suspend fun ackOutboxRow(entry: WakeupOutboxEntry) {
         database.suspendTransaction { (connection.connection as Connection).deleteClaim(entry) }
@@ -223,7 +233,7 @@ public class WakeupOutboxWorker(
 
     private suspend fun handleTransientDeliveryFailure(entry: WakeupOutboxEntry) {
         if (entry.attempts >= maxAttempts) {
-            markDeadLetter(entry, "DELIVERY_ATTEMPTS_EXHAUSTED")
+            markDeadLetter(entry, DELIVERY_ATTEMPTS_EXHAUSTED_DEAD_LETTER)
             return
         }
         val backoffMs = (100L shl (entry.attempts - 1).coerceAtMost(8)).coerceAtMost(5_000L)
@@ -268,10 +278,6 @@ public class WakeupOutboxWorker(
         }
     }
 
-    public fun triggerWake() {
-        wakeSignal.trySend(Unit)
-    }
-
     public suspend fun closeAndJoin() {
         withContext(NonCancellable) {
             forwarderJob?.cancelAndJoin()
@@ -291,12 +297,13 @@ public data class OutboxDeadLetterRecord(
     public val commandId: String,
     public val attempts: Int,
     public val error: String,
+    public val notAfterMs: Long? = null,
 )
 
 public fun Connection.scanActionableOutboxDeadLetters(limit: Int = 100): List<OutboxDeadLetterRecord> =
     prepareStatement(
         """
-        SELECT id, agent_id, command_id, attempts, dead_letter_error
+        SELECT id, agent_id, command_id, attempts, dead_letter_error, not_after_ms
         FROM pg_wakeup_outbox
         WHERE dead_letter_error IS NOT NULL
         ORDER BY id ASC
@@ -314,6 +321,7 @@ public fun Connection.scanActionableOutboxDeadLetters(limit: Int = 100): List<Ou
                             commandId = rs.getString(3),
                             attempts = rs.getInt(4),
                             error = rs.getString(5),
+                            notAfterMs = (rs.getObject(6) as? Number)?.toLong(),
                         ),
                     )
                 }
@@ -321,7 +329,12 @@ public fun Connection.scanActionableOutboxDeadLetters(limit: Int = 100): List<Ou
         }
     }
 
-public fun Connection.redriveOutboxDeadLetter(schema: String, outboxRowId: Long): Boolean {
+public fun Connection.redriveOutboxDeadLetter(
+    schema: String,
+    outboxRowId: Long,
+    currentRedisTimeMs: Long,
+): Boolean {
+    require(currentRedisTimeMs >= 0L) { "currentRedisTimeMs must be non-negative: $currentRedisTimeMs" }
     val updated = prepareStatement(
         """
         UPDATE pg_wakeup_outbox
@@ -331,10 +344,13 @@ public fun Connection.redriveOutboxDeadLetter(schema: String, outboxRowId: Long)
             attempts = 0,
             next_attempt_at = statement_timestamp()
         WHERE id = ?
-          AND dead_letter_error IS NOT NULL
+          AND dead_letter_error = ?
+          AND (not_after_ms IS NULL OR not_after_ms > ?)
         """.trimIndent(),
     ).use { stmt ->
         stmt.setLong(1, outboxRowId)
+        stmt.setString(2, DELIVERY_ATTEMPTS_EXHAUSTED_DEAD_LETTER)
+        stmt.setLong(3, currentRedisTimeMs)
         stmt.executeUpdate()
     }
     if (updated == 1) pgNotifyChannel(outboxReadyChannel(schema))

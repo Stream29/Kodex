@@ -41,9 +41,15 @@ public interface SpawnTerminalClient : AutoCloseable {
     ): SpawnTerminalStart
 
     /**
+     * Returns the current instant from the same clock authority used to validate
+     * terminal prepare deadlines, leases, and retention, or `null` to fall back to the caller clock.
+     */
+    public suspend fun currentClockNow(): Instant? = null
+
+    /**
      * Starts and registers a terminal with caller-allocated [terminalId], [dispatchTicket], and
-     * PostgreSQL-durable [prepareDeadline]. Implementations backed by a distributed ticket store
-     * enforce [prepareDeadline] inside their reservation and dispatch CAS scripts.
+     * caller-computed [prepareDeadline]. Implementations backed by a distributed ticket store
+     * enforce [prepareDeadline] inside their single-step dispatch claim CAS script.
      */
     public suspend fun spawnTerminal(
         arguments: SpawnTerminalArguments,
@@ -157,4 +163,7 @@ public sealed interface BoundTerminalRecoveryResult {
 
     /** Dispatch outcome cannot be proven; fail closed without re-spawning. */
     public data class UnknownOutcome(public val message: String) : BoundTerminalRecoveryResult
+
+    /** Recovery storage is unavailable or adjudication outcome is unknown; retain pending binding and retry by the same identity. */
+    public data class Unavailable(public val message: String) : BoundTerminalRecoveryResult
 }

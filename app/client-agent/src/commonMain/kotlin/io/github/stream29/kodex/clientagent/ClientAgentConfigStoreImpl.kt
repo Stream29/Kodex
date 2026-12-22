@@ -68,7 +68,14 @@ public actual object ClientAgentConfigStore {
     public actual suspend fun loadAuth(path: Path, fileSystem: CoroutineFileSystem): KodexAuthSnapshot? =
         loadAuthFromFileSystem(path, fileSystem)
 
-    public actual fun decodeAuth(yamlText: String, sourcePath: Path?): KodexAuthSnapshot {
+    public actual fun decodeAuth(yamlText: String, sourcePath: Path?): KodexAuthSnapshot =
+        decodeAuthInternal(yamlText, sourcePath, allowInsecureLoopback = false)
+
+    private fun decodeAuthInternal(
+        yamlText: String,
+        sourcePath: Path?,
+        allowInsecureLoopback: Boolean,
+    ): KodexAuthSnapshot {
         if (yamlText.isBlank()) return KodexAuthSnapshot()
         val parsed = try {
             KodexAuthYaml.decodeFromString(KodexAuthYamlFile.serializer(), yamlText)
@@ -88,6 +95,9 @@ public actual object ClientAgentConfigStore {
             val url = rawUrl ?: throw IllegalArgumentException(
                 "Missing 'backend_url' for daemon configuration${sourcePath?.let { " in $it" } ?: ""}.",
             )
+            val savedConsent = daemonSection.insecureLoopbackUrl?.let {
+                it == normalizeAuthEndpoint(url, sourcePath)
+            } ?: daemonSection.allowInsecureLoopback
             ClientAgentConfig(
                 backendUrl = url,
                 token = validateAuthTokenValue(daemonSection.token),
@@ -96,9 +106,7 @@ public actual object ClientAgentConfigStore {
                 expectedBackendInstanceId = daemonSection.expectedBackendInstanceId?.let(::BackendInstanceId),
                 hostname = daemonSection.hostname ?: defaultHostname(),
                 osPlatform = daemonSection.osPlatform ?: currentOsPlatform(),
-                allowInsecureLoopback = daemonSection.insecureLoopbackUrl?.let {
-                    it == normalizeAuthEndpoint(url, sourcePath)
-                } ?: daemonSection.allowInsecureLoopback,
+                allowInsecureLoopback = allowInsecureLoopback || savedConsent,
                 reconnectDelayMillis = daemonSection.reconnectDelayMillis,
                 agentConfigFile = sourcePath,
             )
@@ -217,9 +225,10 @@ public actual object ClientAgentConfigStore {
     internal suspend fun loadAuthFromFileSystem(
         path: Path,
         fileSystem: CoroutineFileSystem,
+        allowInsecureLoopback: Boolean = false,
     ): KodexAuthSnapshot? {
         val text = fileSystem.readAuthOrNull(path) ?: return null
-        return decodeAuth(text, path).also { snapshot ->
+        return decodeAuthInternal(text, path, allowInsecureLoopback).also { snapshot ->
             val url = snapshot.backendUrl
             if (url != null) normalizeAuthEndpoint(url, path)
             require(snapshot.clientToken == null || url != null) { "Missing 'backend_url' in $path." }
@@ -229,8 +238,9 @@ public actual object ClientAgentConfigStore {
     internal suspend fun loadFromFileSystem(
         path: Path,
         fileSystem: CoroutineFileSystem,
+        allowInsecureLoopback: Boolean = false,
     ): ClientAgentConfig {
-        val snapshot = loadAuthFromFileSystem(path, fileSystem)
+        val snapshot = loadAuthFromFileSystem(path, fileSystem, allowInsecureLoopback)
         return snapshot?.daemon ?: throw IllegalStateException(
             "Daemon configuration is missing in $path. Use the environment's /connect.sh command or `kodex daemon enroll`.",
         )

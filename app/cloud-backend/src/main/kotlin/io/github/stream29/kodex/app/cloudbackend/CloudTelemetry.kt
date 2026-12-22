@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.auth.isLoopbackHost
 import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.common.AttributeKey
 import io.opentelemetry.api.common.Attributes
@@ -90,16 +91,40 @@ internal class CloudTelemetry private constructor(
 
     override fun close() {
         clear(this)
-        // Flush traces while the meter can still record failures. Never wait indefinitely at shutdown.
-        runCatching { sdk.sdkTracerProvider.shutdown().join(4, TimeUnit.SECONDS) }
-        runCatching { sdk.sdkMeterProvider.shutdown().join(4, TimeUnit.SECONDS) }
-        runCatching { diagnostics.close() }
+        // Flush traces and local diagnostics while the meter can still record failures. Never wait indefinitely at shutdown.
+        runCleanupIsolated { sdk.sdkTracerProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+        runCleanupIsolated { diagnostics.close() }
+        runCleanupIsolated { sdk.sdkMeterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
     }
 
     companion object {
         private const val SCOPE = "io.github.stream29.kodex.cloud-backend"
+        private const val SHUTDOWN_TIMEOUT_SECONDS = 4L
         private val current = AtomicReference<CloudTelemetry?>(null)
         fun active(): CloudTelemetry? = current.get()
+
+        private fun runCleanupIsolated(block: () -> Unit) {
+            try {
+                block()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Throwable) {
+            }
+        }
+
+        private fun runCleanupWithSuppressed(primary: Throwable, cleanup: (() -> Unit)?) {
+            if (cleanup == null) return
+            try {
+                cleanup()
+            } catch (cleanupFailure: Throwable) {
+                if (cleanupFailure is InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                if (cleanupFailure !== primary) {
+                    primary.addSuppressed(cleanupFailure)
+                }
+            }
+        }
 
         fun create(
             enabled: Boolean,
@@ -113,54 +138,102 @@ internal class CloudTelemetry private constructor(
             metricInterval: Duration = Duration.ofSeconds(10),
         ): CloudTelemetry? {
             if (!enabled) return null
-            require(!endpoint.isNullOrBlank()) { "KODEX_OTEL_EXPORTER_OTLP_ENDPOINT is required when telemetry is enabled." }
-            val uri = URI(endpoint)
-            val isLoopback = uri.host in setOf("127.0.0.1", "localhost", "[::1]")
-            require(uri.scheme == "https" || (uri.scheme == "http" && isLoopback)) {
+            require(rootSampleRatio.isFinite() && rootSampleRatio in 0.0..1.0) {
+                "KODEX_OTEL_ROOT_SAMPLE_RATIO must be a finite number between 0.0 and 1.0, got $rootSampleRatio."
+            }
+            require(spanQueueSize > 0) {
+                "Telemetry spanQueueSize must be positive, got $spanQueueSize."
+            }
+            require(metricInterval > Duration.ZERO) {
+                "Telemetry metricInterval must be positive, got $metricInterval."
+            }
+            val trimmedEndpoint = endpoint?.trim().orEmpty()
+            require(trimmedEndpoint.isNotEmpty()) {
+                "KODEX_OTEL_EXPORTER_OTLP_ENDPOINT is required when telemetry is enabled."
+            }
+            val uri = URI.create(trimmedEndpoint)
+            require(uri.rawQuery == null && uri.rawFragment == null) {
+                "OTLP endpoint must not include a query string or fragment."
+            }
+            val host = uri.host
+            require(!host.isNullOrBlank()) {
+                "OTLP endpoint must include a host."
+            }
+            val scheme = uri.scheme?.lowercase()
+            require(scheme == "https" || (scheme == "http" && isLoopbackHost(host))) {
                 "OTLP endpoint must use HTTPS except for loopback development/test receivers."
             }
+            val normalizedEndpoint = "$scheme://${uri.rawAuthority}${uri.rawPath.orEmpty().trimEnd('/')}"
+            check(current.get() == null) { "Cloud telemetry is already active in this process." }
             val resource = Resource.getDefault().merge(Resource.create(Attributes.builder()
                 .put("service.name", "kodex-cloud-backend")
                 .put("service.instance.id", UUID.randomUUID().toString())
                 .put("service.version", version)
                 .put("deployment.environment.name", environment)
                 .build()))
-            val normalizedEndpoint = endpoint.trimEnd('/')
-            val spanExporter = OtlpHttpSpanExporter.builder().setEndpoint("$normalizedEndpoint/v1/traces")
-                .setTimeout(Duration.ofSeconds(3)).apply {
-                    if (!bearerToken.isNullOrBlank()) addHeader("Authorization", "Bearer $bearerToken")
-                }.build()
-            val metricExporter = OtlpHttpMetricExporter.builder().setEndpoint("$normalizedEndpoint/v1/metrics")
-                .setTimeout(Duration.ofSeconds(3)).apply {
-                    if (!bearerToken.isNullOrBlank()) addHeader("Authorization", "Bearer $bearerToken")
-                }.build()
-            val meterProvider = SdkMeterProvider.builder().setResource(resource)
-                .registerMetricReader(PeriodicMetricReader.builder(metricExporter)
-                    .setInterval(metricInterval).build())
-                .build()
-            val dropped = meterProvider.get(SCOPE).counterBuilder("kodex.telemetry.dropped").setUnit("{item}").build()
-            val failureAttrs = Attributes.builder().put("signal", "traces").put("reason", "export_failure").build()
-            val countingExporter = object : SpanExporter by spanExporter {
-                override fun export(spans: Collection<SpanData>) = spanExporter.export(spans).also { receipt ->
-                    val count = spans.size.toLong()
-                    receipt.whenComplete { if (!receipt.isSuccess) dropped.add(count, failureAttrs, Context.root()) }
+
+            var traceCleanup: (() -> Unit)? = null
+            var metricCleanup: (() -> Unit)? = null
+            var diagnosticsCleanup: (() -> Unit)? = null
+            try {
+                val spanExporter = OtlpHttpSpanExporter.builder().setEndpoint("$normalizedEndpoint/v1/traces")
+                    .setTimeout(Duration.ofSeconds(3)).apply {
+                        if (!bearerToken.isNullOrBlank()) addHeader("Authorization", "Bearer $bearerToken")
+                    }.build()
+                traceCleanup = { spanExporter.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val metricExporter = OtlpHttpMetricExporter.builder().setEndpoint("$normalizedEndpoint/v1/metrics")
+                    .setTimeout(Duration.ofSeconds(3)).apply {
+                        if (!bearerToken.isNullOrBlank()) addHeader("Authorization", "Bearer $bearerToken")
+                    }.build()
+                metricCleanup = { metricExporter.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val metricReader = PeriodicMetricReader.builder(metricExporter)
+                    .setInterval(metricInterval).build()
+                metricCleanup = { metricReader.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val meterProvider = SdkMeterProvider.builder().setResource(resource)
+                    .registerMetricReader(metricReader)
+                    .build()
+                metricCleanup = { meterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val dropped = meterProvider.get(SCOPE).counterBuilder("kodex.telemetry.dropped").setUnit("{item}").build()
+                val failureAttrs = Attributes.builder().put("signal", "traces").put("reason", "export_failure").build()
+                val countingExporter = object : SpanExporter by spanExporter {
+                    override fun export(spans: Collection<SpanData>) = spanExporter.export(spans).also { receipt ->
+                        val count = spans.size.toLong()
+                        receipt.whenComplete { if (!receipt.isSuccess) dropped.add(count, failureAttrs, Context.root()) }
+                    }
                 }
-            }
-            val tracerProvider = SdkTracerProvider.builder()
-                .setResource(resource)
-                .setSampler(Sampler.parentBased(Sampler.traceIdRatioBased(rootSampleRatio)))
-                .addSpanProcessor(BatchSpanProcessor.builder(countingExporter)
+                val spanProcessor = BatchSpanProcessor.builder(countingExporter)
                     .setMeterProvider(queueDropMeter(meterProvider, dropped))
                     .setMaxQueueSize(spanQueueSize).setMaxExportBatchSize(minOf(256, spanQueueSize))
                     .setScheduleDelay(1, TimeUnit.SECONDS)
-                    .setExporterTimeout(3, TimeUnit.SECONDS).build())
-                .build()
-            val sdk = OpenTelemetrySdk.builder().setTracerProvider(tracerProvider)
-                .setMeterProvider(meterProvider)
-                .setPropagators(ContextPropagators.create(W3CTraceContextPropagator.getInstance()))
-                .build()
-            return CloudTelemetry(sdk, CloudTelemetryDiagnostics(diagnosticDirectory)).also {
-                check(current.compareAndSet(null, it)) { "Cloud telemetry is already active in this process." }
+                    .setExporterTimeout(3, TimeUnit.SECONDS).build()
+                traceCleanup = { spanProcessor.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val tracerProvider = SdkTracerProvider.builder()
+                    .setResource(resource)
+                    .setSampler(Sampler.parentBased(Sampler.traceIdRatioBased(rootSampleRatio)))
+                    .addSpanProcessor(spanProcessor)
+                    .build()
+                traceCleanup = { tracerProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+
+                val sdk = OpenTelemetrySdk.builder().setTracerProvider(tracerProvider)
+                    .setMeterProvider(meterProvider)
+                    .setPropagators(ContextPropagators.create(W3CTraceContextPropagator.getInstance()))
+                    .build()
+                val diagnostics = CloudTelemetryDiagnostics(diagnosticDirectory, dropped)
+                diagnosticsCleanup = { diagnostics.close() }
+
+                val instance = CloudTelemetry(sdk, diagnostics)
+                check(current.compareAndSet(null, instance)) { "Cloud telemetry is already active in this process." }
+                return instance
+            } catch (failure: Throwable) {
+                runCleanupWithSuppressed(failure, traceCleanup)
+                runCleanupWithSuppressed(failure, diagnosticsCleanup)
+                runCleanupWithSuppressed(failure, metricCleanup)
+                throw failure
             }
         }
 

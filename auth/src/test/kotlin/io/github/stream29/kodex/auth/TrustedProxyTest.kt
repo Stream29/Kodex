@@ -38,4 +38,13 @@ val trustedProxyTest by testSuite {
         assertFalse(originsMatch("https://kodex.example.com/path", "https://kodex.example.com"))
         assertFalse(originsMatch("null", "https://kodex.example.com"))
     }
+
+    test("isLoopbackHost accepts IPv4, IPv6, and localhost loopbacks and rejects non-loopback hosts") {
+        for (host in listOf("localhost", "LOCALHOST", "127.0.0.1", "127.255.0.1", "::1", "[::1]", "0:0:0:0:0:0:0:1", "[::ffff:127.0.0.1]")) {
+            assertTrue(isLoopbackHost(host), "Expected loopback for '$host'")
+        }
+        for (host in listOf("", "   ", "0.0.0.0", "192.168.1.1", "::", "2001:db8::1", "localhost.evil.com", "example.com")) {
+            assertFalse(isLoopbackHost(host), "Expected non-loopback for '$host'")
+        }
+    }
 }

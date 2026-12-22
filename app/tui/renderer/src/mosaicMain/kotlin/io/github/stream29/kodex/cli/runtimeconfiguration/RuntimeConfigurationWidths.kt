@@ -47,6 +47,7 @@ internal fun runtimeConfigurationButtonWidths(
                 clientConfigId = runner.providerConfig.clientConfigId,
                 configOverrides = runner.providerConfig.configOverrides,
                 lastKnownConfigOptions = runner.lastKnownConfigOptions,
+                frozenDefaultModel = runner.frozenDefaultModel,
             ),
         ),
     )

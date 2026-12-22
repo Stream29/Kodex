@@ -64,7 +64,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
@@ -462,12 +461,18 @@ public class PostgresKodexSessionRepository internal constructor(
         untilExclusive: Long?,
         expectedRevertClock: RevertClock?,
     ): AgentForkCopy? {
-        val running = turnStore.getTurnState(sourceAgentId) is TurnState.Active
         val outcome = dbTransaction {
-            executeAgentForkInTransaction(sourceAgentId, running, untilExclusive, expectedRevertClock)
+            executeAgentForkInTransaction(
+                sourceAgentId = sourceAgentId,
+                readSourceTurnState = { turnStore.getTurnState(sourceAgentId) },
+                untilExclusive = untilExclusive,
+                expectedRevertClock = expectedRevertClock,
+                timestamp = dependencies.agent.clock.now(),
+            )
         } ?: return null
+        enqueueHead(outcome.targetAgent, outcome.finalHead)
         publishCatalogChange()
-        return AgentForkCopy(outcome.targetAgent, outcome.settings)
+        return AgentForkCopy(outcome.targetAgent, outcome.boundarySettings)
     }
 
     /** Compatibility for callers still passing their execution owner during the RPC migration. */

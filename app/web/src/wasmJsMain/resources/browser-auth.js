@@ -151,6 +151,9 @@ let moduleFailure = null;
 let wasmPreloaded = false;
 let swRegistrationPromise = null;
 let swWarmPromise = null;
+let fontDonationEpoch = 0;
+let swWarmForceUpdatePending = false;
+let swWarmGeneralPending = false;
 let mermaidLoad = null;
 let swRegisteredController = null;
 let recoveredFromRecoveryUrl = false;
@@ -455,52 +458,141 @@ navigator?.serviceWorker?.addEventListener?.("message", (event) => {
     }
 });
 
-function collectSubmittedFontBuffersObject() {
-    if (submittedFontBuffers.size === 0) return null;
-    const out = {};
-    for (const [url, buf] of submittedFontBuffers.entries()) {
-        out[url] = buf.slice(0);
+function isFirstVisitFontDonationEligible() {
+    return !initiallyControlled && !isRecoveringEntry && !recoveredFromRecoveryUrl;
+}
+
+function canSendShellWarmUp() {
+    return canUseShellSw() &&
+        !hasDeviceParam &&
+        !deviceCode &&
+        !isRecoveryQueryPresent() &&
+        isAuthenticatedForPrewarm() &&
+        !signingOut;
+}
+
+function isOwnShellServiceWorker(registration) {
+    const active = registration?.active;
+    if (!active || typeof active.scriptURL !== "string" || typeof registration?.scope !== "string") {
+        return false;
     }
-    return out;
+    try {
+        const activeUrl = new URL(active.scriptURL);
+        const scopeUrl = new URL(registration.scope);
+        return activeUrl.origin === base.origin &&
+            scopeUrl.origin === base.origin &&
+            activeUrl.href === swScriptUrl &&
+            scopeUrl.href === base.href;
+    } catch {
+        return false;
+    }
+}
+
+function runOrQueueShellWarmUp({ forceUpdate = false, general = false } = {}) {
+    if (!canSendShellWarmUp()) return;
+    if (forceUpdate) swWarmForceUpdatePending = true;
+    if (general) swWarmGeneralPending = true;
+    if (swWarmPromise) return swWarmPromise;
+
+    let finished = false;
+    let run;
+    run = (async () => {
+        try {
+            while (true) {
+                const runForceUpdate = swWarmForceUpdatePending;
+                const runGeneral = swWarmGeneralPending;
+                swWarmForceUpdatePending = false;
+                swWarmGeneralPending = false;
+
+                if (!canSendShellWarmUp()) return;
+                const reg = (await ensureSwRegistration()) ?? (await navigator.serviceWorker.ready);
+                if (!canSendShellWarmUp()) return;
+                if (runForceUpdate && typeof reg?.update === "function" && typeof reg?.scope === "string") {
+                    try {
+                        const regScopeUrl = new URL(reg.scope);
+                        if (regScopeUrl.origin === base.origin && regScopeUrl.href === base.href) {
+                            await reg.update().catch(() => {});
+                        }
+                    } catch {
+                        // Ignore malformed registration scope.
+                    }
+                }
+                if (!canSendShellWarmUp()) return;
+                const readyReg = await navigator.serviceWorker.ready;
+                if (!canSendShellWarmUp() || !isOwnShellServiceWorker(readyReg)) return;
+
+                const firstVisitUncontrolled = isFirstVisitFontDonationEligible();
+                const runGeneralNow = runGeneral || swWarmGeneralPending;
+                swWarmGeneralPending = false;
+                if (!runGeneralNow && !runForceUpdate && (!firstVisitUncontrolled || submittedFontBuffers.size === 0)) {
+                    return;
+                }
+
+                const snapshotEpoch = fontDonationEpoch;
+                let sentEntries = [];
+                let donatedBuffers = null;
+                if (firstVisitUncontrolled && submittedFontBuffers.size > 0) {
+                    sentEntries = [...submittedFontBuffers.entries()];
+                    donatedBuffers = {};
+                    for (const [url, buf] of sentEntries) {
+                        donatedBuffers[url] = buf.slice(0);
+                    }
+                }
+
+                const reply = await postSwMessageWithReply(readyReg.active, {
+                    type: "warm-release",
+                    release: docRelease,
+                    protocol: docProtocol,
+                    firstVisitUncontrolled,
+                    fontBuffers: donatedBuffers,
+                }, 15_000);
+
+                const committedMatch = reply?.type === "warm-release-result" &&
+                    reply?.ok === true &&
+                    reply?.committed === true &&
+                    reply?.release === docRelease;
+                if (committedMatch) {
+                    for (const [url, sentBuf] of sentEntries) {
+                        if (submittedFontBuffers.get(url) === sentBuf) {
+                            submittedFontBuffers.delete(url);
+                        }
+                    }
+                    swWarmGeneralPending = false;
+                }
+
+                const hasNewFonts = fontDonationEpoch !== snapshotEpoch &&
+                    isFirstVisitFontDonationEligible() &&
+                    submittedFontBuffers.size > 0;
+                if (!swWarmForceUpdatePending && !swWarmGeneralPending && !hasNewFonts) {
+                    return reply;
+                }
+            }
+        } catch {
+            // SW warm-up is strictly best-effort and never blocks the app.
+        } finally {
+            finished = true;
+            swWarmForceUpdatePending = false;
+            swWarmGeneralPending = false;
+            if (swWarmPromise === run) {
+                swWarmPromise = null;
+            }
+        }
+    })();
+
+    if (!finished) {
+        swWarmPromise = run;
+    }
+    return run;
 }
 
 function schedulePostAuthWarmUp(forceUpdate = false) {
-    if (!canUseShellSw() || hasDeviceParam || deviceCode || isRecoveryQueryPresent()) return;
-    if (swWarmPromise && !forceUpdate) return swWarmPromise;
-    const regPromise = ensureSwRegistration();
-    swWarmPromise = (async () => {
-        try {
-            const registration = (await regPromise) ?? (await navigator.serviceWorker.ready);
-            if (forceUpdate && typeof registration?.update === "function") {
-                await registration.update().catch(() => {});
-            }
-            const readyReg = await navigator.serviceWorker.ready;
-            const active = readyReg?.active;
-            if (!active || active.scriptURL !== swScriptUrl || readyReg.scope !== base.href) return;
-            const donatedBuffers = collectSubmittedFontBuffersObject();
-            const reply = await postSwMessageWithReply(active, {
-                type: "warm-release",
-                release: docRelease,
-                protocol: docProtocol,
-                firstVisitUncontrolled: !initiallyControlled && !isRecoveringEntry,
-                fontBuffers: donatedBuffers,
-            }, 15_000);
-            if (reply?.ok && donatedBuffers) {
-                for (const url of Object.keys(donatedBuffers)) {
-                    submittedFontBuffers.delete(url);
-                }
-            }
-            return reply;
-        } catch {
-            // SW warm-up is strictly best-effort and never blocks the app.
-        }
-    })();
-    return swWarmPromise;
+    if (!canSendShellWarmUp()) return;
+    return runOrQueueShellWarmUp({ forceUpdate: Boolean(forceUpdate), general: true });
 }
 
 function submitStartupFontBuffer(pathOrUrl, buffer) {
     if (!isProductionManifest || !(buffer instanceof ArrayBuffer)) return false;
-    if (initiallyControlled || isRecoveringEntry || !canUseShellSw()) return false;
+    if (!canUseShellSw() || hasDeviceParam || deviceCode || !isFirstVisitFontDonationEligible()) return false;
     const canonicalUrl = resolveCanonicalAssetUrl(pathOrUrl);
     if (!canonicalUrl) return false;
     const asset = [...shellManifest.assetsByPath.values()].find(
@@ -510,26 +602,9 @@ function submitStartupFontBuffer(pathOrUrl, buffer) {
     if (buffer.byteLength !== asset.bytes) return false;
     const copy = buffer.slice(0);
     submittedFontBuffers.set(canonicalUrl, copy);
-    if (authAdmitted) {
-        void (async () => {
-            try {
-                const readyReg = await navigator.serviceWorker.ready;
-                const active = readyReg?.active;
-                if (!active) return;
-                const reply = await postSwMessageWithReply(active, {
-                    type: "warm-release",
-                    release: docRelease,
-                    protocol: docProtocol,
-                    firstVisitUncontrolled: true,
-                    fontBuffers: { [canonicalUrl]: copy.slice(0) },
-                }, 10_000);
-                if (reply?.ok) {
-                    submittedFontBuffers.delete(canonicalUrl);
-                }
-            } catch {
-                // Best-effort font buffer donation only.
-            }
-        })();
+    fontDonationEpoch++;
+    if (canSendShellWarmUp()) {
+        void runOrQueueShellWarmUp({ forceUpdate: false, general: false });
     }
     return true;
 }
@@ -2416,7 +2491,9 @@ async function confirmedLogin(result) {
     issueHandoffAndAdmit(gen, status);
 }
 
-const passwordFailure = (status) => status === 401 ? "The username or password is incorrect." : "Password sign-in failed.";
+const passwordFailure = (status) => status === 401 ? "The username or password is incorrect."
+    : status === 503 ? "Authentication service is busy. Try again shortly."
+    : "Password sign-in failed.";
 const passkeyFailure = () => "Passkey sign-in failed. Try again or use your password.";
 
 async function getPasskey({ mediation, signal } = {}) {
@@ -2507,6 +2584,7 @@ function renderGate(status, message = "", {
                     await post("setup", { bootstrap_code, username, password }, (status) => {
                         needsSignIn = status === 409;
                         return status === 401 ? "The bootstrap code was not accepted."
+                            : status === 503 ? "Authentication service is busy. Try again shortly."
                             : "Could not set up Kodex. Use a username without spaces and a password of 12–1024 characters.";
                     }, { readJson: false });
                 } catch (error) {

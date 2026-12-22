@@ -170,6 +170,7 @@ public sealed interface AgentRunnerSettings {
     public data class Acp(
         override val providerConfig: AgentProviderConfig.Acp,
         public val lastKnownConfigOptions: List<AcpConfigOption> = emptyList(),
+        public val frozenDefaultModel: String? = null,
     ) : AgentRunnerSettings
 }
 

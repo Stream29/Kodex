@@ -257,8 +257,6 @@ internal open class ServeCommand(
     private val createClient: (() -> ModelClient)? = null,
     private val enableTurnWakeupWorker: Boolean = true,
     private val enableTurnWatchdog: Boolean = true,
-    private val telemetryQueueSize: Int = 2048,
-    private val telemetryMetricInterval: java.time.Duration = java.time.Duration.ofSeconds(10),
 ) : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
 
@@ -439,26 +437,32 @@ internal open class ServeCommand(
             bearerToken = System.getenv("KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN"),
             version = CloudBackendBuildInfo.version,
             environment = System.getenv("KODEX_DEPLOYMENT_ENVIRONMENT")?.takeIf { it.isNotBlank() } ?: "unknown",
-            diagnosticDirectory = java.nio.file.Path.of(
-                System.getenv("KODEX_OTEL_DIAGNOSTIC_DIR")
-                    ?: "${System.getProperty("user.home")}/.kodex/otel-diagnostics",
-            ),
-            rootSampleRatio = System.getenv("KODEX_OTEL_ROOT_SAMPLE_RATIO")?.toDouble() ?: 1.0,
-            spanQueueSize = telemetryQueueSize,
-            metricInterval = telemetryMetricInterval,
+            diagnosticDirectory = System.getenv("KODEX_OTEL_DIAGNOSTIC_DIR")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.let(java.nio.file.Path::of)
+                ?: java.nio.file.Path.of(System.getProperty("user.home"), ".kodex", "otel-diagnostics"),
+            rootSampleRatio = System.getenv("KODEX_OTEL_ROOT_SAMPLE_RATIO")
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?.toDouble()
+                ?: 1.0,
         ) else null
-        // Serve owns shutdown; Ktor's independent hook can disconnect tools before their turns drain.
-        System.setProperty("io.ktor.server.engine.ShutdownHook", "false")
-        val shutdownSignal = CompletableDeferred<Unit>()
         val shutdownComplete = CountDownLatch(1)
-        val hook = Thread({
-            shutdownSignal.complete(Unit)
-            // The JVM may halt as soon as its hooks return, even if the server is still draining.
-            shutdownComplete.await()
-        }, "kodex-cloud-shutdown")
-        Runtime.getRuntime().addShutdownHook(hook)
+        var registeredHook: Thread? = null
 
         try {
+            // Serve owns shutdown; Ktor's independent hook can disconnect tools before their turns drain.
+            System.setProperty("io.ktor.server.engine.ShutdownHook", "false")
+            val shutdownSignal = CompletableDeferred<Unit>()
+            val hook = Thread({
+                shutdownSignal.complete(Unit)
+                // The JVM may halt as soon as its hooks return, even if the server is still draining.
+                shutdownComplete.await()
+            }, "kodex-cloud-shutdown")
+            Runtime.getRuntime().addShutdownHook(hook)
+            registeredHook = hook
+
             openPostgresDatabase().use { database ->
                 ensureKodexPostgresSchema(database)
                 pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
@@ -531,7 +535,9 @@ internal open class ServeCommand(
                 telemetry?.close()
             } finally {
                 shutdownComplete.countDown()
-                runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+                registeredHook?.let { hook ->
+                    runCatching { Runtime.getRuntime().removeShutdownHook(hook) }
+                }
             }
         }
     }

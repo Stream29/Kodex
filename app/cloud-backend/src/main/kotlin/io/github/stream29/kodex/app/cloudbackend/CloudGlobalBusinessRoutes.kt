@@ -43,7 +43,6 @@ import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -118,7 +117,19 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     }
 
     stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }
-    unary(G.compareAndSetSettings) { _, b -> globalOutcome { admission.run { edits.updateBackend(b.expect, b.update, providers, acp) } } }
+    unary(G.compareAndSetSettings) { _, b ->
+        globalOutcome {
+            admission.run {
+                edits.updateBackend(
+                    b.expect,
+                    b.update,
+                    providers,
+                    acp,
+                    hookRejection = BusinessErrorCode.INVALID_SETTINGS,
+                )
+            }
+        }
+    }
     unary(G.reportFrontendError) { _, b -> admission.run { reportFrontendError(b.message) } }
 
     // G89–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
@@ -271,8 +282,6 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)
 } catch (failure: SessionNotFound) {
     rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND, cause = failure)
-} catch (failure: CacheNonceMismatch) {
-    rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH, cause = failure)
 } catch (failure: RevertClockMismatchException) {
     rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = failure)
 } catch (failure: AskAnswerRejected) {

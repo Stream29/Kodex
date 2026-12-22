@@ -56,3 +56,19 @@ internal inline fun <T> Connection.readAgentStateRow(
     }
 
 public fun Connection.readAgentState(agentId: AgentId): AgentState? = readAgentStateRow(agentId) { agentState() }
+
+public data class AgentHistoryBoundary(
+    public val stateType: CommitType?,
+    public val pending: List<PendingRecord>,
+)
+
+/** Reads the effective state commit type and pending snapshot at or before [throughIndex]. */
+public fun Connection.readAgentHistoryBoundary(
+    agentId: AgentId,
+    throughIndex: Long = Long.MAX_VALUE,
+): AgentHistoryBoundary? = readAgentStateRow(agentId, throughIndex) {
+    AgentHistoryBoundary(
+        stateType = getString("state_type")?.let(CommitType::fromWireName),
+        pending = effectivePending(),
+    )
+}

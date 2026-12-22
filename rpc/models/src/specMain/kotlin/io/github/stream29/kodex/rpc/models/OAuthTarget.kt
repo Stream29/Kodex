@@ -40,3 +40,13 @@ public sealed interface OAuthTarget {
         }
     }
 }
+
+/** Authoritative MCP OAuth browser callback URI currently served by this backend. */
+@Serializable
+public data class McpOAuthRedirectUri(
+    @SerialName("redirect_uri") public val redirectUri: String,
+) {
+    init {
+        require(redirectUri.isNotBlank()) { "An MCP OAuth redirect URI must not be blank." }
+    }
+}

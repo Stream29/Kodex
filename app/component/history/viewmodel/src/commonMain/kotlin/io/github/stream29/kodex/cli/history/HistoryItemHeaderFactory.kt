@@ -25,6 +25,7 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
+import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -32,17 +33,15 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration
 
-internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHeader {
-    val paths = diff.hunks.map { hunk -> hunk.path }
-    return PatchHistoryItemHeader(
-        target = paths.toPatchHistoryTarget(),
+internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHeader =
+    PatchHistoryItemHeader(
+        target = diff.toPatchHistoryTarget(),
         status = when (result) {
             is StablePatchToolExecutionResult.Success -> PatchHistoryItemStatus.Completed
             is StablePatchToolExecutionResult.Failure -> PatchHistoryItemStatus.Failed
         },
         elapsed = elapsed,
     )
-}
 
 /** Produces only the lightweight presentation retained before a tool is expanded. */
 internal fun ExpandableToolCommit.toHistoryHeader(
@@ -65,12 +64,14 @@ internal fun ExpandableToolCommit.toHistoryHeader(
         elapsed = elapsed,
     )
 
+    is StablePatch ->
+        error("Patch uses a specialized history header.")
+
     is StableAwait,
     is StableInvalidToolCall,
     is StableServerToolSearch,
     is StableWebSearchCall,
     is StableImageGenerationCall,
-    is StablePatch,
     is StableFallbackJsonTool,
     is StableReadMedia -> {
         val status = historyToolStatus()
@@ -105,7 +106,8 @@ private fun ExpandableToolCommit.historyToolSummary(
     is StableSpawnTerminal ->
         error("Spawn terminal uses a specialized history header.")
 
-    is StablePatch -> "Apply patch"
+    is StablePatch ->
+        error("Patch uses a specialized history header.")
     is StableFallbackJsonTool -> functionToolSummary(name, namespace, failed)
     is StableAcpToolCall -> error("ACP uses a specialized summary.")
     is StableReadMedia -> arguments.historySummary()
@@ -123,10 +125,8 @@ private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
     is StableSpawnTerminal ->
         error("Spawn terminal uses a specialized history header.")
 
-    is StablePatch -> when (result) {
-        is StablePatchToolExecutionResult.Success -> "completed"
-        is StablePatchToolExecutionResult.Failure -> "failed"
-    }
+    is StablePatch ->
+        error("Patch uses a specialized history header.")
 
     is StableFallbackJsonTool -> success.successHistoryStatus()
     is StableAcpToolCall -> acpHistoryStatus(status, summary, "completed")
@@ -293,8 +293,8 @@ private fun Boolean?.successHistoryStatus(): String = when (this) {
     null -> "completed"
 }
 
-private fun List<String>.toPatchHistoryTarget(): PatchHistoryItemTarget {
-    val distinctPaths = distinct()
+public actual fun Patch.toPatchHistoryTarget(): PatchHistoryItemTarget {
+    val distinctPaths = hunks.map { hunk -> hunk.path }.distinct()
     if (distinctPaths.size != 1) return PatchHistoryItemTarget.FileCount(distinctPaths.size)
     val path = distinctPaths.single()
     val filename = path.substringAfterLast('/').substringAfterLast('\\')

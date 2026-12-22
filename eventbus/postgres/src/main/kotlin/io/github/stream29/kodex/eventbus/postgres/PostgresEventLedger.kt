@@ -37,19 +37,24 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         stmt.executeQuery().use { if (it.next()) it.event(eventId) else null }
     }
 
-    override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = jdbc.prepareStatement(
+    override fun listen(eventId: String, agentId: AgentId): PendingEvent? = jdbc.prepareStatement(
         """INSERT INTO pending_events AS p(event_id, listeners) VALUES (?, ARRAY[?]::integer[])
            ON CONFLICT (event_id) DO UPDATE SET
              listeners = CASE WHEN p.payload IS NULL AND NOT p.listeners @> excluded.listeners
                               THEN p.listeners || excluded.listeners ELSE p.listeners END,
              updated_at = now()
-           RETURNING payload""",
+           RETURNING payload, deadline""",
     ).use { stmt ->
         stmt.setString(1, eventId)
         stmt.setInt(2, agentId.value)
         stmt.executeQuery().use { rows ->
             check(rows.next())
-            rows.getString(1)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) }
+            val payload = rows.getString(1)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) }
+                ?: return null
+            val deadline = checkNotNull(rows.getObject(2, OffsetDateTime::class.java)) {
+                "Occurred pending_events row $eventId is missing deadline."
+            }.toInstant().toKotlinInstant()
+            PendingEvent(eventId, emptyList(), payload, deadline)
         }
     }
 
@@ -104,7 +109,7 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
             enqueueDirectWakeup(agent, steer, now)
         }
         jdbc.prepareStatement("SELECT pg_catalog.pg_notify(?, ?)").use {
-            it.setString(1, PendingEventsChannel)
+            it.setString(1, pendingEventsChannel(schema))
             it.setString(2, eventId)
             it.executeQuery().close()
         }
@@ -118,11 +123,19 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         }
     }
 
-    override fun gc(now: Instant): Int = jdbc.prepareStatement(
-        "DELETE FROM pending_events WHERE payload IS NOT NULL AND deadline <= ?",
-    ).use {
-        it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
-        it.executeUpdate()
+    override fun gc(now: Instant): Int {
+        val expired = jdbc.prepareStatement(
+            "DELETE FROM pending_events WHERE payload IS NOT NULL AND deadline <= ?",
+        ).use {
+            it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+            it.executeUpdate()
+        }
+        val empty = jdbc.prepareStatement(
+            "DELETE FROM pending_events WHERE payload IS NULL AND listeners = '{}'::integer[]",
+        ).use {
+            it.executeUpdate()
+        }
+        return expired + empty
     }
 
     override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?) {

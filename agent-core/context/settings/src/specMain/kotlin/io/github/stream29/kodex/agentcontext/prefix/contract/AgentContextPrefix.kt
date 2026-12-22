@@ -24,6 +24,8 @@ public data class AgentSessionMeta(
  * @property workingDirectoryMissing The daemon reported that the configured path is missing or is not a directory.
  * @property agentPath Stored Agent IDs from root to the current Agent, or empty if unavailable.
  * @property availableShells Available shell names registered on the bound environment (empty when offline or unavailable).
+ * @property contextScanTruncated `true` when scan limits, the 32 KiB project instruction budget (on the daemon or
+ * backend fallback), or isolated optional source/skill errors caused context to be omitted or truncated.
  */
 public data class AgentContextPrefix(
     public val cwd: String,

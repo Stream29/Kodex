@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -17,6 +20,10 @@ public data class PendingAwait(
     public val arguments: AwaitEventArguments,
     @SerialName("timeout_at")
     override val timeoutAt: Instant? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("immediate_outcome")
+    public val immediateOutcome: EventOutcome.Occurred? = null,
 ) : PendingAwaitRecord {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {

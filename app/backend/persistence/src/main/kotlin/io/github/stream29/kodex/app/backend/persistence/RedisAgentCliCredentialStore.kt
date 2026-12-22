@@ -31,7 +31,11 @@ public suspend fun AgentCliCredentialRegistry.revokeByEnvironment(
     environmentId: EnvironmentId, generation: ConnectionGeneration? = null,
 ): Set<String> = revokeByEnvironment(environmentId.value, generation?.value)
 
-internal data class AgentCliHostAgent(val environmentId: String, val acp: Boolean = false)
+internal data class AgentCliHostAgent(
+    val environmentId: String,
+    val acp: Boolean = false,
+    val terminalAuthFloor: Long = 0L,
+)
 
 /** Reads current host state without loading the Agent or acquiring an execution lease. */
 public class CloudAgentCliHostLiveness internal constructor(
@@ -50,13 +54,18 @@ public class CloudAgentCliHostLiveness internal constructor(
     ) : this(
         readAgent = { agentId ->
             database.suspendTransaction {
-                AgentsTable.select(AgentsTable.cwdEnvironment, AgentsTable.providerConfig)
+                AgentsTable.select(
+                    AgentsTable.cwdEnvironment,
+                    AgentsTable.providerConfig,
+                    AgentsTable.terminalAuthFloor,
+                )
                     .where { AgentsTable.agentId eq agentId.value }
                     .singleOrNull()
                     ?.let {
                         AgentCliHostAgent(
-                            it[AgentsTable.cwdEnvironment],
-                            it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
+                            environmentId = it[AgentsTable.cwdEnvironment],
+                            acp = it[AgentsTable.providerConfig] is AgentProviderConfig.Acp,
+                            terminalAuthFloor = it[AgentsTable.terminalAuthFloor],
                         )
                     }
             }
@@ -76,13 +85,21 @@ public class CloudAgentCliHostLiveness internal constructor(
     )
 
     override suspend fun isLiveHost(host: AgentCliHostKey): Boolean {
+        val terminalId = host.terminalId
+        if (terminalId != null) {
+            if (host.connectionGeneration != null) return false
+            val parsed = terminalId.parseAgentAddressOrNull() ?: return false
+            if (parsed.agentId != host.agentId.value) return false
+            val agent = readAgent(host.agentId) ?: return false
+            if (parsed.sequence <= agent.terminalAuthFloor) return false
+            return hasLiveTerminal(host)
+        }
         val generation = host.connectionGeneration
-        if (host.terminalId == null && (generation == null || activeGeneration(host.environmentId) != generation)) {
+        if (generation == null || activeGeneration(host.environmentId) != generation) {
             return false
         }
         val agent = readAgent(host.agentId) ?: return false
         if (agent.environmentId != host.environmentId.value) return false
-        if (host.terminalId != null) return hasLiveTerminal(host)
         // Another ACP invocation can hold a valid turn lease for this same Agent.
         val live = if (agent.acp) hasLiveBridge(host) else readTurnState(host.agentId) is TurnState.Active
         return live && activeGeneration(host.environmentId) == generation
@@ -115,6 +132,10 @@ public class RedisAgentCliCredentialStore(
     override suspend fun revokeId(id: String): List<String> = execute(RevokeId, id)
     override suspend fun revokeIndex(index: String, generation: Long?): List<String> =
         execute(RevokeIndex, index, generation?.toString().orEmpty())
+    override suspend fun revokeAgentTerminalsUpTo(agentId: AgentId, maxSequence: Long): List<String> {
+        require(maxSequence >= 0L) { "maxSequence must be non-negative: $maxSequence" }
+        return execute(RevokeAgentTerminalsUpTo, agentId.value.toString(), maxSequence.toString())
+    }
     override suspend fun activeCount(): Int = execute(Count).single().toInt()
 
     private fun credential(row: List<String>) = ActiveAgentCliCredential(
@@ -208,6 +229,27 @@ public class RedisAgentCliCredentialStore(
             for _, id in ipairs(redis.call('ZRANGE', root .. ARGV[1], 0, -1)) do
                 local row = byId(id)
                 if row and (ARGV[2] == '' or row[5] == ARGV[2]) then revoke(id, row) end
+            end
+            return publish()
+        """)
+        val RevokeAgentTerminalsUpTo = RedisLuaScript(Mutation + """
+            local maxLong = '9223372036854775807'
+            local function shouldRevokeTerminal(term, targetAgent, maxSeq)
+                local owner, seq = string.match(term, '^([0-9]+):([0-9]+)$')
+                if not owner or not seq then return true end
+                if owner ~= '0' and string.sub(owner, 1, 1) == '0' then return true end
+                if string.sub(seq, 1, 1) == '0' then return true end
+                if #seq > #maxLong or (#seq == #maxLong and seq > maxLong) then return true end
+                if owner ~= targetAgent then return true end
+                if maxSeq == '0' then return false end
+                if #seq ~= #maxSeq then return #seq < #maxSeq end
+                return seq <= maxSeq
+            end
+            for _, id in ipairs(redis.call('ZRANGE', root .. 'agent:' .. ARGV[1], 0, -1)) do
+                local row = byId(id)
+                if row and row[6] ~= '' and shouldRevokeTerminal(row[6], ARGV[1], ARGV[2]) then
+                    revoke(id, row)
+                end
             end
             return publish()
         """)

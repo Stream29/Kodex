@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentsession
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProblem
@@ -590,11 +589,62 @@ private suspend fun KodexAgentStorage.readCore(
     val hasPendingAsk = latestAsk?.entries?.any(AskUserEntry::isPending) == true
     val pendingSnapshotIndex = stoppablePendingSnapshotIndexAt(head, frontier, hasPendingAsk)
     val checkpoint = latest(setOf(CommitType.CompactionPoint))
-    val meta = latest(setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
-    val response = meta as? LlmRequestMeta.Response ?: if (meta == null) null else
-        getCommitsIn((checkpoint?.commitIndex ?: 1L)..index, setOf(CommitType.LogProviderRequest), clock)
-            .lastOrNull { (checkpoint == null || it.position > checkpoint.position) && it.commit is LlmRequestMeta.Response }
-            ?.commit as? LlmRequestMeta.Response
+    val latestMeta = latest(setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
+    val meta: LlmRequestMeta? = when {
+        latestMeta == null -> null
+        latestMeta.totalTokens != null -> latestMeta
+        else -> {
+            val lower = checkpoint?.commitIndex ?: 1L
+            var upper = index
+            var known: LlmRequestMeta? = null
+            while (upper >= lower && known == null) {
+                val page = getLastCommitsIn(
+                    lower..upper,
+                    setOf(CommitType.LogProviderRequest),
+                    limit = 8,
+                    expectedRevertClock = clock,
+                )
+                if (page.isEmpty()) break
+                for (row in page.asReversed()) {
+                    if (checkpoint != null && row.position <= checkpoint.position) continue
+                    val candidate = row.commit as? LlmRequestMeta ?: continue
+                    if (candidate.totalTokens != null) {
+                        known = candidate
+                        break
+                    }
+                }
+                upper = page.first().commitIndex - 1L
+            }
+            known?.let {
+                LlmRequestMeta.Usage(
+                    totalTokens = it.totalTokens,
+                    contextWindowTokens = latestMeta.contextWindowTokens ?: it.contextWindowTokens,
+                )
+            } ?: latestMeta
+        }
+    }
+    val response: LlmRequestMeta.Response? = latestMeta as? LlmRequestMeta.Response ?: run {
+        var upper = index
+        var found: LlmRequestMeta.Response? = null
+        while (upper >= 1L && found == null) {
+            val page = getLastCommitsIn(
+                1L..upper,
+                setOf(CommitType.LogProviderRequest),
+                limit = 8,
+                expectedRevertClock = clock,
+            )
+            if (page.isEmpty()) break
+            for (row in page.asReversed()) {
+                val candidate = row.commit as? LlmRequestMeta.Response
+                if (candidate != null) {
+                    found = candidate
+                    break
+                }
+            }
+            upper = page.first().commitIndex - 1L
+        }
+        found
+    }
     val state = frontier.toSnapshot()
     return AgentCoreView(
         state = if (running) state.copy(value = AgentStateValue.Running(state.value)) else state,

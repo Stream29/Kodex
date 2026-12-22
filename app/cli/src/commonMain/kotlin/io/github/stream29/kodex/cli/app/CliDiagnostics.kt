@@ -26,9 +26,10 @@ private val CredentialHeader = Regex(
     """(?im)(\b(?:proxy-authorization|authorization|cookie|set-cookie)["']?[ \t]*:[ \t]*)("(?:\\.|[^"\\\r\n])*"|'[^'\r\n]*')|(\b(?:cookie|set-cookie)[ \t]*:[ \t]*|^[ \t]*(?:proxy-authorization|authorization)[ \t]*:[ \t]*)[^\r\n]+""",
 )
 private val CloudCredentialField = Regex(
-    """(?i)(\b(?:device[_-]?code|poll[_-]?code|user[_-]?code|private[_-]?key|ticket|x-kodex-connect-csrf|clientToken|enrollmentToken|accessToken|refreshToken|clientSecret|codeVerifier|apiKey)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s&,;}\]<>]+)""",
+    """(?i)(\b(?:device[_-]?code|poll[_-]?code|user[_-]?code|private[_-]?key|ticket|x-kodex-connect-csrf|(?:agent|client|enrollment|access|refresh)[_-]?token|client[_-]?secret|code[_-]?verifier|api[_-]?key)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s&,;}\]<>]+)""",
 )
-private val IssuedCloudCredential = Regex("""\bkdx_(?:cli_)?[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])""")
+private val IssuedCloudCredential =
+    Regex("""\b(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
 
 internal fun String.redactCliDiagnostic(credentials: List<String> = emptyList()): String {
     val known = credentials.filter(String::isNotEmpty).flatMap {

@@ -425,6 +425,11 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Long?
 
+    /**
+     * Reverts history to retain commit groups at or before [commitIndex], which must lie in
+     * `1L..headIndex` and preserve initialization `Snapshot.LlmSettings` at `commitIndex = 1L`
+     * (empty-history watermark `0L` and read-only boundary semantics remain unchanged).
+     */
     public suspend fun revertTo(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,

@@ -19,7 +19,6 @@ public data class BoundPendingSpawnTerminal(
 public data class TerminalAwaitTransition(
     public val commitIndex: Long,
     public val pendingAwait: PendingSpawnTerminalAwait,
-    public val immediateOutcome: EventOutcome?,
 )
 
 public data class BuiltinAwaitBatchSettlementResult(
@@ -38,8 +37,6 @@ public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
         expectedLeaseId: String?,
         pending: PendingSpawnTerminal,
         dispatchTicket: String,
-        environmentId: String,
-        prepareDeadline: Instant,
         timestamp: Instant,
     ): BoundPendingSpawnTerminal
 

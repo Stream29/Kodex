@@ -275,9 +275,11 @@ private class InMemoryTimeline(
     }
 
     fun revertTo(commitIndex: Long, resume: Boolean, commandId: String?, timestamp: Instant = Clock.System.now()) {
+        require(commitIndex >= 1L) { "Revert boundary $commitIndex must be >= 1." }
         check(nonce.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
         val end = if (commitIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(commitIndex + 1)
         val retained = groups.subList(0, end).asReversed()
+        val hasInitialSettings = groups.firstOrNull { it.index == 1L }?.records?.any { it.commit is KodexAgentSettings } == true
         val retainedPending = retained.firstNotNullOfOrNull { group ->
             group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.commit as? Snapshot.PendingTools
         }?.items.orEmpty()
@@ -293,7 +295,7 @@ private class InMemoryTimeline(
         }
         val decision = revertExecutionDecision(
             resume, retainedState?.commitType,
-            retainedSettings = resume && retained.any { group -> group.records.any { it.commit is KodexAgentSettings } },
+            retainedSettings = hasInitialSettings,
             hasReplayableHistory = resume && retained.any { group -> group.records.any { it.commit.commitType in CommitType.StateHistoryCommitTypes && !it.commit.commitType.isLifecycleDecision } },
             hasPending = retainedPending.isNotEmpty(),
         )
@@ -801,9 +803,11 @@ public actual class InMemoryKodexAgentStorage private constructor(
         commandId: String?,
         verifyLease: (() -> Unit)?,
     ): TimelineHead = access {
-        require(commitIndex >= 0) { "Revert boundary $commitIndex must be non-negative." }
+        require(commitIndex >= 1L) { "Revert boundary $commitIndex must be >= 1." }
         requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
-        require(commitIndex <= headIndex) { "Revert boundary $commitIndex exceeds the current history head." }
+        if (commitIndex > headIndex) {
+            throw InvalidHistoryBoundaryException(commitIndex, head())
+        }
         verifyLease?.invoke()
         revertTo(commitIndex, resume, commandId)
         onUnstableChanged(latestPendingCommit())

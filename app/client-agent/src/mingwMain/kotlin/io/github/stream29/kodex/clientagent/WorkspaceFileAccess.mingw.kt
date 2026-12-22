@@ -44,3 +44,7 @@ internal actual suspend fun isWorkspaceReadable(path: Path, directory: Boolean):
         true
     }
 }
+
+internal actual suspend fun copyWorkspaceFileMode(source: Path, destination: Path) {
+    // Windows relies on inherited ACLs rather than POSIX executable mode bits.
+}

@@ -2,14 +2,11 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.pruneWindowWithHandoff
 import io.github.stream29.kodex.agentstate.contract.pureHandoffCheckpoint
 import io.github.stream29.kodex.agentstate.contract.repairWindowForLocalFallback
 import io.github.stream29.kodex.agentstate.contract.switchCommits
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
@@ -164,12 +161,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             runner = AgentRunnerSettings.fresh(geminiConfig),
             autoCompactionTokenLimit = 1024L,
         )
-        val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
         val geminiProvider = GeminiLlmProvider(
             resolveTarget = { null },
             toolSpecs = emptyList(),
-            prefixSource = prefix,
-            localTools = testResponsesProvider(OfflineModelClient),
         )
         assertTrue(geminiProvider.switchCodec.canReplay(listOf(nestedPruned), geminiSettings))
         assertTrue(geminiProvider.switchCodec.canReplay(listOf(nestedRepaired), geminiSettings))

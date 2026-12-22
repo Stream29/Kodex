@@ -36,20 +36,15 @@ public suspend fun OpenAiClient.generateImageForCli(
     arguments: ImageGenToolArguments,
     imageModel: String? = null,
     target: ProviderTarget,
-): GeneratedImagePayload =
-    try {
-        val resolvedModel = imageModel?.trim()?.takeIf(String::isNotBlank)?.let(::OpenAiModelId)
-            ?: ImageGenDefaultModel
-        ImageGenerationToolClient(
-            client = this,
-            model = resolvedModel,
-            target = target,
-        ).generatePayload(arguments)
-    } catch (failure: ImagePayloadInputRejected) {
-        throw AgentImageInputUnsupported(failure.message.orEmpty())
-    } catch (failure: ImagePayloadProviderFailed) {
-        throw AgentProviderFailed(failure.message.orEmpty())
-    }
+): GeneratedImagePayload {
+    val resolvedModel = imageModel?.trim()?.takeIf(String::isNotBlank)?.let(::OpenAiModelId)
+        ?: ImageGenDefaultModel
+    return ImageGenerationToolClient(
+        client = this,
+        model = resolvedModel,
+        target = target,
+    ).generatePayload(arguments)
+}
 
 public class AgentProviderFailed(message: String) : IllegalStateException(message)
 public class AgentImageInputUnsupported(message: String) : IllegalArgumentException(message)

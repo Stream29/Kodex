@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -7,6 +8,8 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.ReconcileResult
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
+import io.github.stream29.kodex.agentsession.AcpClientBinding
+import io.github.stream29.kodex.agentsession.resolveAcpClientBinding
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
@@ -16,12 +19,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.CancellationException
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.select
+
+private val reconfigureLogger = KotlinLogging.logger {}
 
 /** Reads provider/environment bindings and validates a directory without mutating execution. */
 internal class CloudExecutionTargetValidator(
@@ -36,18 +45,41 @@ internal class CloudExecutionTargetValidator(
         config: AgentProviderConfig,
         explicit: ResponsesExplicitFields = ResponsesExplicitFields(),
         responsesOptions: AgentRunnerSettings.Responses? = null,
+        acpOptions: AgentRunnerSettings.Acp? = null,
     ): Validation {
         var normalizedOptions = responsesOptions
+        var normalizedAcpOptions = acpOptions
         val normalizedConfig = when (config) {
             is AgentProviderConfig.Acp -> {
-                // The RPC module's binding helper is internal; enforce the same profile/host invariant here.
-                val client = findAcpClient(config.clientConfigId)
-                if (client == null || client.environmentId != cwd.environmentId) {
-                    return Validation.Rejected(SwitchLlmRejection.AcpEnvironmentMismatch,
-                        "ACP client '${config.clientConfigId}' is missing or is not bound to the target environment.")
+                val client = when (
+                    val binding = resolveAcpClientBinding(
+                        config.clientConfigId,
+                        cwd.environmentId,
+                        findAcpClient(config.clientConfigId),
+                    )
+                ) {
+                    is AcpClientBinding.Valid -> binding.config
+                    is AcpClientBinding.Unknown ->
+                        return Validation.Rejected(SwitchLlmRejection.AcpEnvironmentMismatch, binding.message)
+                    is AcpClientBinding.EnvironmentMismatch ->
+                        return Validation.Rejected(SwitchLlmRejection.AcpEnvironmentMismatch, binding.message)
+                    AcpClientBinding.Unavailable ->
+                        return Validation.Rejected(SwitchLlmRejection.AcpEnvironmentMismatch, AcpClientBinding.Unavailable.message)
                 }
-                val previousClient = (previous.runner.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId
-                if (previousClient == client.id) config else config.copy(configOverrides = client.defaults + config.configOverrides)
+                val previousAcp = previous.runner as? AgentRunnerSettings.Acp
+                val sameClient = previousAcp?.providerConfig?.clientConfigId == client.id
+                val frozenDefaultModel = when {
+                    "model" in config.configOverrides -> null
+                    sameClient -> if (acpOptions != null) acpOptions.frozenDefaultModel else previousAcp.frozenDefaultModel
+                    else -> client.defaults["model"]
+                }
+                normalizedAcpOptions = AgentRunnerSettings.Acp(
+                    providerConfig = config,
+                    lastKnownConfigOptions = acpOptions?.lastKnownConfigOptions
+                        ?: previousAcp?.takeIf { sameClient }?.lastKnownConfigOptions.orEmpty(),
+                    frozenDefaultModel = frozenDefaultModel,
+                )
+                config
             }
             is AgentProviderConfig.Gemini -> resolveGemini(config) ?: return Validation.Rejected(
                 SwitchLlmRejection.Unsupported,
@@ -73,7 +105,7 @@ internal class CloudExecutionTargetValidator(
                 selected
             }
         }
-        if (cwd == previous.cwd) return Validation.Accepted(cwd, normalizedConfig, normalizedOptions)
+        if (cwd == previous.cwd) return Validation.Accepted(cwd, normalizedConfig, normalizedOptions, normalizedAcpOptions)
         val hub = bridge.currentHub()
             ?: return Validation.Rejected(SwitchLlmRejection.TargetUnavailable, "No execution environment is connected.")
         val id = try {
@@ -106,7 +138,7 @@ internal class CloudExecutionTargetValidator(
             }
             return Validation.Accepted(
                 cwd.copy(path = (validation as DirectoryValidationResult.Directory).path),
-                normalizedConfig, normalizedOptions, releaseGuard = { lock.unlock() },
+                normalizedConfig, normalizedOptions, normalizedAcpOptions, releaseGuard = { lock.unlock() },
             ).also { handoff = true }
         } finally {
             if (!handoff) lock.unlock()
@@ -116,6 +148,7 @@ internal class CloudExecutionTargetValidator(
 
 internal class CloudExecutionReconfigureHooks(
     private val validator: CloudExecutionTargetValidator,
+    private val database: PostgresDatabase,
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val acpBridges: DefaultAcpBridgeRegistry,
 ) : ExecutionReconfigureHooks {
@@ -130,7 +163,8 @@ internal class CloudExecutionReconfigureHooks(
         continuation: Continuation?,
         explicit: ResponsesExplicitFields,
         responsesOptions: AgentRunnerSettings.Responses?,
-    ): Validation = validator.validate(previous, targetCwd, targetConfig, explicit, responsesOptions)
+        acpOptions: AgentRunnerSettings.Acp?,
+    ): Validation = validator.validate(previous, targetCwd, targetConfig, explicit, responsesOptions, acpOptions)
 
     override suspend fun reconcileBeforeCommit(
         agentId: AgentId,
@@ -140,8 +174,10 @@ internal class CloudExecutionReconfigureHooks(
         continuationReused: Boolean,
     ): ReconcileResult {
         if (!continuationReused) return ReconcileResult.Ready()
-        val old = previous.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
-        val next = target.runner.providerConfig as? AgentProviderConfig.Acp ?: return ReconcileResult.Ready()
+        val oldRunner = previous.runner as? AgentRunnerSettings.Acp ?: return ReconcileResult.Ready()
+        val nextRunner = target.runner as? AgentRunnerSettings.Acp ?: return ReconcileResult.Ready()
+        val old = oldRunner.providerConfig
+        val next = nextRunner.providerConfig
         val cursor = continuation as? Continuation.Acp ?: return ReconcileResult.Ready()
         if (old.clientConfigId != next.clientConfigId ||
             previous.cwd != target.cwd ||
@@ -153,7 +189,12 @@ internal class CloudExecutionReconfigureHooks(
         }
         val key = AcpBridgeKey(agentId, target.cwd, next.clientConfigId)
         val reconciled = try {
-            acpBridges.reconcileLiveConfigOptions(key, cursor.externalSessionId, next.configOverrides)
+            acpBridges.reconcileLiveConfigOptions(
+                key,
+                cursor.externalSessionId,
+                next.configOverrides,
+                nextRunner.frozenDefaultModel,
+            )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -169,6 +210,7 @@ internal class CloudExecutionReconfigureHooks(
                         key = key,
                         externalSessionId = cursor.externalSessionId,
                         previousOverrides = old.configOverrides,
+                        previousFrozenDefaultModel = oldRunner.frozenDefaultModel,
                         nextOverrides = next.configOverrides,
                         commitOutcomeUnknown = commitOutcomeUnknown,
                     )
@@ -183,12 +225,18 @@ internal class CloudExecutionReconfigureHooks(
         key: AcpBridgeKey,
         externalSessionId: String,
         previousOverrides: Map<String, String>,
+        previousFrozenDefaultModel: String?,
         nextOverrides: Map<String, String>,
         commitOutcomeUnknown: Boolean,
     ) {
         if (!commitOutcomeUnknown && previousOverrides.keys.containsAll(nextOverrides.keys)) {
             try {
-                acpBridges.reconcileLiveConfigOptions(key, externalSessionId, previousOverrides)
+                acpBridges.reconcileLiveConfigOptions(
+                    key,
+                    externalSessionId,
+                    previousOverrides,
+                    previousFrozenDefaultModel,
+                )
                 return
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -199,6 +247,24 @@ internal class CloudExecutionReconfigureHooks(
         acpBridges.retireLiveAttachmentIfMatches(key, externalSessionId)
     }
 
+    private suspend fun revokeRetiredTerminalCredentialsBestEffort(agentId: AgentId) {
+        try {
+            val floor = database.suspendTransaction {
+                AgentsTable.select(AgentsTable.terminalAuthFloor)
+                    .where { AgentsTable.agentId eq agentId.value }
+                    .singleOrNull()
+                    ?.get(AgentsTable.terminalAuthFloor)
+            } ?: return
+            bridge.currentHub()?.agentCliRegistry?.revokeAgentTerminalsUpTo(agentId, floor)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            reconfigureLogger.warn(failure) {
+                "Failed to revoke retired terminal credentials for agent ${agentId.value}."
+            }
+        }
+    }
+
     override suspend fun onReconfigured(
         agentId: AgentId,
         previous: KodexAgentSettings,
@@ -207,10 +273,15 @@ internal class CloudExecutionReconfigureHooks(
     ) {
         try {
             if (applied.cwd.environmentId != previous.cwd.environmentId) {
+                revokeRetiredTerminalCredentialsBestEffort(agentId)
                 bridge.currentHub()?.retireAgentEnvironment(agentId, EnvironmentId(previous.cwd.environmentId))
             }
         } finally {
             if (previous.runner is AgentRunnerSettings.Acp && !continuationReused) acpBridges.closeAgent(agentId)
         }
+    }
+
+    override suspend fun onEnvironmentReverted(agentId: AgentId) {
+        revokeRetiredTerminalCredentialsBestEffort(agentId)
     }
 }

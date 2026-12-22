@@ -41,3 +41,15 @@ public expect fun ByteArray.detectImageInfo(): ImageInfo?
  * @throws InvalidImageException if a recognized container has invalid dimension headers.
  */
 public expect fun ByteArray.requireImageInfo(): ImageInfo
+
+/**
+ * Detects image dimensions from a RIFF/WEBP container header (`VP8X`, `VP8L`, or `VP8 `).
+ * This inspects container and chunk headers only; it does not certify that a codec can decode
+ * the full pixel data.
+ *
+ * @return The detected WebP dimensions, or `null` when this byte array does not match the
+ * RIFF/WEBP signature.
+ * @throws InvalidImageException if a RIFF/WEBP container is truncated, has invalid chunk bounds,
+ * uses an unsupported or non-keyframe bitstream header, or declares non-positive dimensions.
+ */
+public expect fun ByteArray.detectWebpDimensions(): ImageDimensions?

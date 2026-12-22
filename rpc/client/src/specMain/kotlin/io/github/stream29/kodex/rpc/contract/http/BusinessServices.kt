@@ -87,6 +87,8 @@ public interface GlobalBusiness {
     public suspend fun deleteAcpClientConfig(id: String): Boolean
     public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
 
+    /** Returns the backend's current authoritative MCP OAuth callback URI for draft defaults. */
+    public suspend fun getMcpOAuthRedirectUri(): McpOAuthRedirectUri
     /** One start; a lost reply cannot be recovered by retrying start or looking up the target. */
     public suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
     /** Each subscription starts with the current state of [ref] and ends after a terminal value. */

@@ -26,12 +26,14 @@ internal fun createBoundRuntimeConfigurationViewModel(
                 target.executionUnavailable.value as? ExecutionUnavailableReason.ProviderUnavailable,
             )
             is AgentProviderConfig.Acp -> {
+                val acpRunner = settings.runner as AgentRunnerSettings.Acp
                 val client = target.onlineAcpClients.value.firstOrNull { it.id == provider.clientConfigId }
                 RuntimeRunnerConfiguration.Acp(
                     clientConfigId = provider.clientConfigId,
                     clientName = client?.name,
                     configOverrides = provider.configOverrides,
-                    lastKnownConfigOptions = (settings.runner as AgentRunnerSettings.Acp).lastKnownConfigOptions,
+                    lastKnownConfigOptions = acpRunner.lastKnownConfigOptions,
+                    frozenDefaultModel = acpRunner.frozenDefaultModel,
                     unavailableReason = target.executionUnavailable.value as? ExecutionUnavailableReason.AcpClientUnavailable,
                     online = client?.online ?: (target.acpClients.value == null),
                 )

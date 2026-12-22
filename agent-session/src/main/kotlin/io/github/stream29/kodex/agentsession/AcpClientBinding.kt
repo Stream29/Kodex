@@ -34,12 +34,20 @@ public sealed interface AcpClientBinding {
     }
 }
 
+public fun resolveAcpClientBinding(
+    clientConfigId: String,
+    environmentId: String,
+    config: AcpClientConfig?,
+): AcpClientBinding {
+    if (config == null || config.id != clientConfigId) return AcpClientBinding.Unknown(clientConfigId)
+    return if (config.environmentId == environmentId) AcpClientBinding.Valid(config)
+    else AcpClientBinding.EnvironmentMismatch(config, environmentId)
+}
+
 public suspend fun AcpClientConfigLookup?.resolveBinding(
     clientConfigId: String,
     environmentId: String,
 ): AcpClientBinding {
     if (this == null) return AcpClientBinding.Unavailable
-    val config = getClientConfig(clientConfigId) ?: return AcpClientBinding.Unknown(clientConfigId)
-    return if (config.environmentId == environmentId) AcpClientBinding.Valid(config)
-    else AcpClientBinding.EnvironmentMismatch(config, environmentId)
+    return resolveAcpClientBinding(clientConfigId, environmentId, getClientConfig(clientConfigId))
 }

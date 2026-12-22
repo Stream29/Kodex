@@ -5,13 +5,15 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.*
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
@@ -61,6 +63,30 @@ val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCom
         assertTrue(pruned.items.any { it == testUserMessage("kept text") })
         assertIs<CompactionPoint.Handoff>(pruned.items.last())
     }
+
+    test("GeminiLlmProvider settles PendingSpawnTerminalAwait directly via shared completeLocalToolCall") {
+        val storage = geminiStorage(AgentId(604), autoCompactionTokenLimit = null)
+        storage.appendTestCommits(testUserMessage("run command"))
+        val host = TestProviderHost(storage).also { it.acquire() }
+        val args = SpawnTerminalArguments(cmd = "echo hi", name = "hi", timeout = 30L)
+        val pending = PendingSpawnTerminalAwait(
+            callId = "call-term-1",
+            arguments = args,
+            terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+            startedAt = Instant.parse("2026-12-20T03:00:00Z"),
+            timeoutAt = Instant.parse("2026-12-20T03:00:30Z"),
+        )
+        host.addPending(pending)
+        val completed = StableSpawnTerminal(
+            callId = "call-term-1",
+            arguments = args,
+            result = StableSpawnTerminalResult.Failure("done"),
+        )
+        val settledIndex = geminiProvider().completeToolCall(host, completed)
+        assertTrue(settledIndex > 0L)
+        assertEquals(AgentState.ToolCompleted, storage.testState())
+        assertTrue(storage.getCommitsIn(1L..settledIndex).any { it.commit == completed })
+    }
 }
 
 private fun geminiStorage(agentId: AgentId, autoCompactionTokenLimit: Long?): InMemoryKodexAgentStorage =
@@ -78,8 +104,6 @@ private fun geminiPrefix(): AgentContextPrefixSource = AgentContextPrefixSource 
 private fun geminiProvider(): GeminiLlmProvider = GeminiLlmProvider(
     resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = false) },
     toolSpecs = emptyList(),
-    prefixSource = geminiPrefix(),
-    localTools = testResponsesProvider(OfflineModelClient),
 )
 
 private fun geminiCompleted(text: String): GeminiInteractionsResponse = GeminiInteractionsResponse(

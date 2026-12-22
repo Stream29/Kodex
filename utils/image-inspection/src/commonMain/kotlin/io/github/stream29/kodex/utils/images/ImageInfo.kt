@@ -15,6 +15,38 @@ public actual fun ByteArray.detectImageInfo(): ImageInfo? {
 public actual fun ByteArray.requireImageInfo(): ImageInfo =
     detectImageInfo() ?: throw UnsupportedImageFormatException()
 
+public actual fun ByteArray.detectWebpDimensions(): ImageDimensions? {
+    if (!hasAsciiAt(0, "RIFF") || !hasAsciiAt(8, "WEBP")) return null
+    if (size < 20) invalidImage("truncated WebP header")
+    val riffSize = u32LE(4)
+    if (riffSize < 12L) invalidImage("invalid WebP RIFF size")
+    val riffEnd = riffSize + 8L
+    if (riffEnd > size.toLong()) invalidImage("truncated WebP RIFF container")
+    val chunkSize = u32LE(16)
+    val paddedChunkEnd = 20L + chunkSize + (chunkSize and 1L)
+    if (paddedChunkEnd > riffEnd) invalidImage("truncated WebP chunk")
+    return when {
+        hasAsciiAt(12, "VP8X") -> {
+            if (chunkSize != 10L) invalidImage("invalid WebP VP8X chunk size")
+            dimensionsFromInts(u24LE(24) + 1, u24LE(27) + 1, "WebP")
+        }
+        hasAsciiAt(12, "VP8L") -> {
+            if (chunkSize < 5L || u8(20) != 0x2f) invalidImage("invalid WebP VP8L header")
+            val bits = u32LE(21)
+            dimensionsFromLongs((bits and 0x3fffL) + 1L, ((bits ushr 14) and 0x3fffL) + 1L, "WebP")
+        }
+        hasAsciiAt(12, "VP8 ") -> {
+            if (chunkSize < 10L) invalidImage("truncated WebP VP8 header")
+            if ((u8(20) and 1) != 0) invalidImage("non-keyframe WebP VP8 stream")
+            if (u8(23) != 0x9d || u8(24) != 0x01 || u8(25) != 0x2a) {
+                invalidImage("invalid WebP VP8 start code")
+            }
+            dimensionsFromInts(u16LE(26) and 0x3fff, u16LE(28) and 0x3fff, "WebP")
+        }
+        else -> invalidImage("unsupported WebP chunk header")
+    }
+}
+
 private fun ByteArray.pngDimensions(): ImageDimensions {
     if (size < 24) invalidImage("truncated PNG header")
     if (!hasAsciiAt(12, "IHDR")) invalidImage("missing PNG IHDR chunk")

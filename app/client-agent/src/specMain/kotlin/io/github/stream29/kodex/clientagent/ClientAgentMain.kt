@@ -13,6 +13,7 @@ public data class ClientAgentDaemonOptions(
     public val configPath: String? = null,
     public val allowInsecureLocal: Boolean = false,
     public val reconnectDelayMillis: Long? = null,
+    public val autoUpdateHandoff: Boolean = false,
 ) {
     override fun toString(): String =
         "ClientAgentDaemonOptions(" +
@@ -24,7 +25,8 @@ public data class ClientAgentDaemonOptions(
             "hostname=$hostname, " +
             "configPath=$configPath, " +
             "allowInsecureLocal=$allowInsecureLocal, " +
-            "reconnectDelayMillis=$reconnectDelayMillis" +
+            "reconnectDelayMillis=$reconnectDelayMillis, " +
+            "autoUpdateHandoff=$autoUpdateHandoff" +
             ")"
 }
 
@@ -41,6 +43,10 @@ public expect suspend fun executeClientAgentRegister(
 /**
  * Runs the Client Agent outbound WebSocket daemon (`kodex daemon run`),
  * returning the process exit code.
+ *
+ * Returns [io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode] only when
+ * [ClientAgentDaemonOptions.autoUpdateHandoff] is enabled, the first accepted shutdown reason is
+ * `"auto-update"`, no shutdown signal was observed, and drain/resource teardown has completed.
  */
 public expect suspend fun executeClientAgentRun(
     options: ClientAgentDaemonOptions,

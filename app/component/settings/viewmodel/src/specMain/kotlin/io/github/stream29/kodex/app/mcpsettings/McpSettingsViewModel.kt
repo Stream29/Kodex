@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.mcp.contract.DefaultMcpOAuthRedirectUri
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +71,8 @@ public interface McpSettingsDependencies {
     public fun captureEditor(serverName: String?): McpEditHandle?
     /** @throws Exception Unexpected capture failure; missing target returns null. */
     public fun captureServer(serverName: String): McpServerHandle?
+    /** Optional backend-provided default redirect URI for newly added or previously non-OAuth drafts. */
+    public suspend fun defaultOAuthRedirectUri(): String? = null
     /**
      * Start existing protocol for exact name. Null means absent/non-OAuth target. Cancellation
      * before return MUST clean listener/known attempt. No browser is opened inside the adapter.
@@ -112,7 +113,7 @@ public data class McpEditorDraft(
     public val oauthEnabled: Boolean = false,
     public val oauthClientId: String = "",
     public val oauthClientSecret: String = "",
-    public val oauthRedirect: String = DefaultMcpOAuthRedirectUri,
+    public val oauthRedirect: String = "",
     public val oauthAuthorizationEndpoint: String = "",
     public val oauthTokenEndpoint: String = "",
     public val oauthResource: String = "",
@@ -145,6 +146,7 @@ public sealed interface McpSettingsDialog {
         public val draft: McpEditorDraft,
         public val error: String? = null,
         public val saving: Boolean = false,
+        public val defaultOAuthRedirectUri: String? = null,
     ) : McpSettingsDialog
     public data class Deleting(
         public val token: McpDialogToken,

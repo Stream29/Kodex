@@ -98,4 +98,20 @@ class EnvironmentPathAndUrlTest {
         assertFailsWith<IllegalArgumentException> { validateRemoteBackendUrl("https://kodex.example.com:99999") }
         assertFailsWith<IllegalArgumentException> { validateRemoteBackendUrl("https://kodex.example.com /rpc") }
     }
+
+    @Test
+    fun parseNormalizedBackendEndpointNormalizesPathPrefixDefaultPortsAndIpv6() {
+        val prefixed = parseNormalizedBackendEndpoint("HTTPS://KODEX.Example.COM:443/sub/")
+        assertEquals("https://kodex.example.com/sub", prefixed.httpBaseUrl)
+        assertEquals("/sub", prefixed.basePath)
+
+        val customPort = parseNormalizedBackendEndpoint("https://kodex.example.com:8443/prefix/")
+        assertEquals("https://kodex.example.com:8443/prefix", customPort.httpBaseUrl)
+
+        val ipv6Default = parseNormalizedBackendEndpoint("http://[::1]:80/")
+        assertEquals("http://[::1]", ipv6Default.httpBaseUrl)
+
+        val ipv6Custom = parseNormalizedBackendEndpoint("http://[::1]:8080")
+        assertEquals("http://[::1]:8080", ipv6Custom.httpBaseUrl)
+    }
 }

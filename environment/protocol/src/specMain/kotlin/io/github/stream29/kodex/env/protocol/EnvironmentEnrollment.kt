@@ -10,6 +10,15 @@ public const val EnvironmentCliDownloadPrefix: String = "/downloads/cli"
 public const val EnvironmentCliManifestPath: String = "$EnvironmentCliDownloadPrefix/manifest.json"
 public const val EnvironmentCliManifestSchemaVersion: Int = 1
 
+/** Boolean flag passed only by unsupervised `daemon enroll` installs so `daemon run` hands off on auto-update drain. */
+public const val DaemonAutoUpdateHandoffFlag: String = "--auto-update-handoff"
+
+/** Dedicated exit status returned by marked `daemon run` only after a clean auto-update drain and teardown. */
+public const val DaemonAutoUpdateRestartExitCode: Int = 85
+
+/** Set to `"1"` only by a Windows launcher armed with the auto-update restart loop; cleared otherwise. */
+public const val LauncherDaemonAutoUpdateHandoffEnvVar: String = "KODEX_LAUNCHER_DAEMON_AUTO_UPDATE_HANDOFF"
+
 @Serializable
 public data class EnvironmentCliManifest(
     @SerialName("schema_version") public val schemaVersion: Int,

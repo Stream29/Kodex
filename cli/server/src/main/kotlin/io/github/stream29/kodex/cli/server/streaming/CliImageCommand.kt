@@ -3,21 +3,39 @@
 package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.rpc.models.*
-import io.ktor.http.HttpStatusCode
+import io.github.stream29.kodex.utils.images.InvalidImageException
+import io.github.stream29.kodex.utils.images.PromptImageMode
+import io.github.stream29.kodex.utils.images.PromptImageTransformRequest
+import io.github.stream29.kodex.utils.images.PromptImages
+import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
+import io.github.stream29.kodex.utils.images.codec.ImageCodecException
+import io.github.stream29.kodex.utils.images.codec.UnsupportedImageCodecException
+import io.github.stream29.kodex.utils.images.detectImageInfo
+import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
+import io.github.stream29.kodex.utils.images.detectWebpDimensions
+import io.github.stream29.kodex.utils.images.planPromptImage
+import io.github.stream29.kodex.utils.images.toPromptImage
 import kotlin.io.encoding.Base64
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 
-internal const val CliImageMaxReferenceImages: Int = 5
+private const val CliImageMaxSourceBytes: Long = 64L * 1024 * 1024
+private const val CliImageMinResizeDimension: Int = 256
+private const val CliImageMaxResizeAttempts: Int = 6
 
-internal class CliImageFailure(
-    message: String,
-    val status: HttpStatusCode = HttpStatusCode.BadGateway,
-) : RuntimeException(message)
+internal fun encodedBase64Length(rawByteCount: Long): Long {
+    require(rawByteCount >= 0L) { "rawByteCount must not be negative." }
+    return ((rawByteCount + 2L) / 3L) * 4L
+}
+
+internal fun maxRawBytesForEncodedBudget(remainingEncodedBytes: Long): Long =
+    if (remainingEncodedBytes < 4L) 0L else (remainingEncodedBytes / 4L) * 3L
 
 /** Receives reference bytes in memory; no path is opened on the cloud host. */
 public fun interface CliImageBackend {
@@ -28,149 +46,115 @@ public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: 
     command(CliCommandId.Image) { args ->
         val prompt = args.option("--prompt")?.trim()?.takeIf { it.isNotEmpty() }
             ?: cliUsage("Missing or blank --prompt.")
-        val gifRequested = args.flag("--gif")
-        val frameCountRaw = args.option("--frame-count")
-        val frameDurationMsRaw = args.option("--frame-duration-ms")
-        if ((frameCountRaw != null || frameDurationMsRaw != null) && !gifRequested) {
-            cliUsage("--frame-count and --frame-duration-ms require --gif.")
-        }
-        val frameCount = frameCountRaw?.let { raw ->
-            val parsed = raw.trim().toIntOrNull()
-                ?: cliUsage("Invalid --frame-count '$raw'; expected an integer between $MinImageGifFrameCount and $MaxImageGifFrameCount.")
-            if (parsed !in MinImageGifFrameCount..MaxImageGifFrameCount) {
-                cliUsage("--frame-count must be between $MinImageGifFrameCount and $MaxImageGifFrameCount (got $parsed).")
-            }
-            parsed
-        }
-        val frameDurationMs = frameDurationMsRaw?.let { raw ->
-            val parsed = raw.trim().toIntOrNull()
-                ?: cliUsage("Invalid --frame-duration-ms '$raw'; expected an integer between $MinImageGifFrameDurationMs and $MaxImageGifFrameDurationMs.")
-            if (parsed !in MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs) {
-                cliUsage("--frame-duration-ms must be between $MinImageGifFrameDurationMs and $MaxImageGifFrameDurationMs (got $parsed).")
-            }
-            parsed
-        }
-        val gif = if (gifRequested) {
-            ImageGifOptions(frameCount = frameCount, frameDurationMs = frameDurationMs)
+        val gif = if (args.flag("--gif")) {
+            ImageGifOptions(
+                frameCount = args.option("--frame-count")?.trim()?.toInt(),
+                frameDurationMs = args.option("--frame-duration-ms")?.trim()?.toInt(),
+            )
         } else {
             null
         }
         val paths = args.values("--image")
-        if (paths.size > CliImageMaxReferenceImages) {
-            cliUsage("At most $CliImageMaxReferenceImages reference images are supported (got ${paths.size}).")
-        }
         val targetAgentId = optionalAgentTarget(args)
         val target = media.target(args.option("--env"), targetAgentId)
-        var remainingBytes = MaxMediaPayloadBytes.toLong()
+        var remainingEncodedBytes = MaxMediaPayloadBytes.toLong()
         val referencedImages = paths.mapIndexed { index, path ->
-            if (remainingBytes <= 0) cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte limit.")
-            val bytes = media.readReference(target, path, remainingBytes)
-            if (bytes.isEmpty()) cliUsage("Reference image #${index + 1} is empty.")
-            remainingBytes -= bytes.size
-            val mimeType = sniffImageMimeType(bytes)
+            if (remainingEncodedBytes < 4L) {
+                cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte Base64 encoded payload limit.")
+            }
+            val sourceBytes = media.readReference(
+                target = target,
+                rawPath = path,
+                maxBytes = CliImageMaxSourceBytes,
+                exceededMessage = "Reference image #${index + 1} exceeds the $CliImageMaxSourceBytes-byte source file read limit.",
+            )
+            if (sourceBytes.isEmpty()) cliUsage("Reference image #${index + 1} is empty.")
+            val maxFinalRawBytes = maxRawBytesForEncodedBudget(remainingEncodedBytes)
+            val prepared = prepareReferenceImage(index, sourceBytes, maxFinalRawBytes)
+            if (prepared.bytes.isEmpty()) cliUsage("Reference image #${index + 1} is empty.")
+            val encodedLength = encodedBase64Length(prepared.bytes.size.toLong())
+            if (encodedLength > remainingEncodedBytes) {
+                cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte Base64 encoded payload limit.")
+            }
+            val encoded = Base64.Default.encode(prepared.bytes)
+            remainingEncodedBytes -= encoded.length.toLong()
             ReferencedImageInput(
-                base64 = Base64.Default.encode(bytes),
-                mimeType = mimeType,
-                fileName = "input-${index + 1}.${imageExtensionForMimeType(mimeType)}",
+                base64 = encoded,
+                mimeType = prepared.mimeType,
             )
         }
         val arguments = ImageGenToolArguments(
             prompt = prompt,
             referencedImages = referencedImages,
-            referencedImagePaths = null,
-            numLastImagesToInclude = null,
             gif = gif,
         )
 
-        val payload = try {
-            backend.generateImage(targetAgentId, arguments)
-        } catch (failed: CliImageFailure) {
-            return@command CliResult.Text(
-                body = "${failed.message ?: "Image generation failed."}\n",
-                exitCode = 1,
-                status = failed.status,
-            )
-        } catch (rejected: IllegalArgumentException) {
-            val original = generateSequence<Throwable>(rejected) { it.cause }.firstOrNull { it is GlobalOperationRejected }
-            if (original is GlobalOperationRejected) {
-                throw BusinessRejected(original.code, original.effect)
-            }
-            return@command CliResult.Text(
-                body = "${rejected.message ?: "Image request failed."}\n",
-                exitCode = 1,
-                status = HttpStatusCode.BadRequest,
-            )
-        }
-
+        val payload = backend.generateImage(targetAgentId, arguments)
         val bytes = decodeCliMediaBase64(payload.base64)
-            ?: return@command CliResult.Text(
-                body = "Generated image payload is empty, invalid, or exceeds the 10 MiB limit.\n",
-                exitCode = 1,
-                status = HttpStatusCode.BadGateway,
+            ?: throw BusinessRejected(
+                BusinessErrorCode.PROVIDER_FAILED,
+                BusinessEffect.Unknown,
+                message = "Generated image payload is empty, invalid, or exceeds the 10 MiB limit.",
             )
-        val extension = imageExtensionForMimeType(normalizeImageMediaType(payload.mimeType, bytes))
+        val extension = imageExtensionForMimeType(payload.mimeType)
         val path = media.save(target, "media/generated/global/${Uuid.random()}-image.$extension", bytes)
         CliResult.Text("$path\n")
     }
 }
 
-private fun normalizeImageMediaType(rawMimeType: String, bytes: ByteArray): String =
-    when (rawMimeType.trim().lowercase()) {
-        "image/png" -> if (sniffImageMimeType(bytes) == "image/gif") "image/gif" else "image/png"
-        "image/jpeg", "image/jpg" -> "image/jpeg"
-        "image/webp" -> "image/webp"
-        "image/gif" -> "image/gif"
-        else -> sniffImageMimeType(bytes)
-    }
+private class PreparedReferenceImage(
+    val bytes: ByteArray,
+    val mimeType: String,
+)
 
-private fun sniffImageMimeType(bytes: ByteArray): String {
-    if (bytes.size >= 8 &&
-        bytes[0] == 0x89.toByte() &&
-        bytes[1] == 0x50.toByte() &&
-        bytes[2] == 0x4E.toByte() &&
-        bytes[3] == 0x47.toByte() &&
-        bytes[4] == 0x0D.toByte() &&
-        bytes[5] == 0x0A.toByte() &&
-        bytes[6] == 0x1A.toByte() &&
-        bytes[7] == 0x0A.toByte()
-    ) {
-        return "image/png"
+private suspend fun prepareReferenceImage(
+    index: Int,
+    sourceBytes: ByteArray,
+    maxFinalRawBytes: Long,
+): PreparedReferenceImage {
+    val label = "Reference image #${index + 1}"
+    try {
+        val info = sourceBytes.detectImageInfo()
+        if (info != null) {
+            var prepared = sourceBytes.toPromptImage(PromptImageMode.Original, HostPromptImageTransformer)
+            var preparedBytes = prepared.bytes
+            if (preparedBytes.size.toLong() > maxFinalRawBytes) {
+                var currentMaxSide = maxOf(info.dimensions.width, info.dimensions.height)
+                for (attempt in 0 until CliImageMaxResizeAttempts) {
+                    val targetMaxSide = if (currentMaxSide > PromptImages.MaxDimension) {
+                        PromptImages.MaxDimension
+                    } else {
+                        maxOf(CliImageMinResizeDimension, (currentMaxSide * 3) / 4)
+                    }
+                    val plan = info.planPromptImage(targetMaxSide)
+                    if (plan.outputDimensions == prepared.dimensions) break
+                    prepared = HostPromptImageTransformer.transform(PromptImageTransformRequest(sourceBytes, plan))
+                    preparedBytes = prepared.bytes
+                    currentMaxSide = maxOf(prepared.dimensions.width, prepared.dimensions.height)
+                    if (preparedBytes.size.toLong() <= maxFinalRawBytes) break
+                }
+            }
+            return PreparedReferenceImage(bytes = preparedBytes, mimeType = prepared.mimeType.mime)
+        }
+        if (sourceBytes.detectRawMediaMimeType() == "image/webp") {
+            sourceBytes.detectWebpDimensions()
+            return PreparedReferenceImage(bytes = sourceBytes, mimeType = "image/webp")
+        }
+        cliUsage("$label is not a supported image format (supported: PNG, JPEG, GIF, WebP).")
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: InvalidImageException) {
+        cliUsage("$label is invalid: ${failure.reason}.")
+    } catch (_: ImageCodecException) {
+        cliUsage("$label could not be decoded or encoded.")
+    } catch (failure: UnsupportedImageCodecException) {
+        cliUsage("$label uses an unsupported codec capability (${failure.mimeType.mime}).")
     }
-    if (bytes.size >= 3 &&
-        bytes[0] == 0xFF.toByte() &&
-        bytes[1] == 0xD8.toByte() &&
-        bytes[2] == 0xFF.toByte()
-    ) {
-        return "image/jpeg"
-    }
-    if (bytes.size >= 12 &&
-        bytes[0] == 'R'.code.toByte() &&
-        bytes[1] == 'I'.code.toByte() &&
-        bytes[2] == 'F'.code.toByte() &&
-        bytes[3] == 'F'.code.toByte() &&
-        bytes[8] == 'W'.code.toByte() &&
-        bytes[9] == 'E'.code.toByte() &&
-        bytes[10] == 'B'.code.toByte() &&
-        bytes[11] == 'P'.code.toByte()
-    ) {
-        return "image/webp"
-    }
-    if (bytes.size >= 6 &&
-        bytes[0] == 'G'.code.toByte() &&
-        bytes[1] == 'I'.code.toByte() &&
-        bytes[2] == 'F'.code.toByte() &&
-        bytes[3] == '8'.code.toByte() &&
-        (bytes[4] == '7'.code.toByte() || bytes[4] == '9'.code.toByte()) &&
-        bytes[5] == 'a'.code.toByte()
-    ) {
-        return "image/gif"
-    }
-    return "image/png"
 }
 
-private fun imageExtensionForMimeType(mediaType: String): String = when (mediaType.lowercase()) {
+private fun imageExtensionForMimeType(mediaType: String): String = when (mediaType.trim().lowercase()) {
+    "image/gif" -> "gif"
     "image/jpeg", "image/jpg" -> "jpg"
     "image/webp" -> "webp"
-    "image/gif" -> "gif"
     else -> "png"
 }

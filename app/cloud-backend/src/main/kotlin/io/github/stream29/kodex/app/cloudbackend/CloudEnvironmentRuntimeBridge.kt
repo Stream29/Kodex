@@ -26,11 +26,13 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.terminal.TerminalStore
+import io.github.stream29.kodex.terminal.TerminalTicketFreezeOutcome
 import io.github.stream29.kodex.tool.applypatch.createRemoteApplyPatchTool
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.readmedia.createRemoteReadMediaTool
@@ -116,16 +118,6 @@ public class CloudEnvironmentRuntimeBridge(
         return hub.channel.inventory.revoke(environmentId)
     }
 
-    public suspend fun invokeEnvironmentHook(
-        hook: io.github.stream29.kodex.rpc.models.NotificationHook,
-        payloadJson: String,
-    ) {
-        val hub = currentHub() ?: return
-        hub.invokeRemoteHook(hook, payloadJson)?.let { message ->
-            remoteToolLogger.warn { "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': $message" }
-        }
-    }
-
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
         val hub = currentHub() ?: return null
         return hub.channel.inventory.rename(environmentId, displayName)
@@ -146,9 +138,19 @@ public class CloudEnvironmentRuntimeBridge(
             return RemoteWorkspaceTarget(id, workspace.path, gateway) to hub?.let { TerminalShellPort(it.shellCatalog.resolver::lowerLaunch) }
         }
         val tools = listOf(createRemoteApplyPatchTool { target().first }, createRemoteReadMediaTool({ target().first }))
-        return tools to RemoteSpawnTerminalClient(::target, ::currentTerminalStore, clock) {
-            currentDatabase()?.terminalRecovery(currentTerminalStore() as? RedisEnvironmentTerminalStore)
+        val remoteClient = RemoteSpawnTerminalClient(::target, ::currentTerminalStore, clock) {
+            val database = currentDatabase()
+            val store = currentTerminalStore() as? RedisEnvironmentTerminalStore
+            if (database != null && store != null) database.terminalRecovery(store) else null
         }
+        // Cloud persists `arguments.notifyOnExit` during ticket claim, and runtime settlement
+        // only invokes `disableExitNotification` for `notifyOnExit = false` awaits; skip the redundant
+        // Redis Lua round-trip here while keeping `RemoteSpawnTerminalClient.disableExitNotification`
+        // intact for direct callers.
+        val runtimeClient = object : SpawnTerminalClient by remoteClient {
+            override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) = Unit
+        }
+        return tools to runtimeClient
     }
 
     internal suspend fun provideRemoteContext(
@@ -264,18 +266,29 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
     }
 }
 
-private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore?): TerminalRecovery = TerminalRecovery(
+private fun PostgresDatabase.terminalRecovery(store: RedisEnvironmentTerminalStore): TerminalRecovery = TerminalRecovery(
     root = { owner -> suspendTransaction { lookupRootAgentId(owner) } },
-    state = { ref ->
-        val binding = store?.dispatchTicket(ref)
-        val exit = suspendTransaction {
+    adjudicate = { ref, dispatchTicket ->
+        suspend fun readExit(): DynamicEventBody.TerminalExited? = suspendTransaction {
             PostgresEventLedger(this, schema).read(DynamicEventId.Exited(ref).encode())?.payload?.body
-        }
-        when {
-            exit is DynamicEventBody.TerminalExited -> BoundTerminalState.Exited(exit)
-            binding == null -> BoundTerminalState.Retired
-            binding.second -> BoundTerminalState.Preparing(binding.first, null)
-            else -> BoundTerminalState.Running(binding.first)
+        } as? DynamicEventBody.TerminalExited
+
+        val initialExit = readExit()
+        if (initialExit != null) {
+            BoundTerminalState.Exited(initialExit)
+        } else {
+            val outcome = store.freezePreparingTicket(ref, dispatchTicket)
+            val committedExit = readExit()
+            if (committedExit != null) {
+                BoundTerminalState.Exited(committedExit)
+            } else {
+                when (outcome) {
+                    TerminalTicketFreezeOutcome.Frozen -> BoundTerminalState.Frozen
+                    TerminalTicketFreezeOutcome.Dispatching -> BoundTerminalState.Running(dispatchTicket)
+                    TerminalTicketFreezeOutcome.TerminatedPendingAck -> BoundTerminalState.TerminatedPendingAck
+                    TerminalTicketFreezeOutcome.ForeignTicket -> BoundTerminalState.ForeignTicket
+                }
+            }
         }
     },
 )

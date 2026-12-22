@@ -7,6 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
+import io.github.stream29.kodex.rpc.models.MaxImageReferenceImages
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import kotlin.time.Duration.Companion.seconds
 
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
@@ -278,13 +283,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(AgentRevert, "Enqueue a history truncation at the observed epoch.", listOf(
         agent, resumeChoice,
-        opt("until-exclusive", "INDEX", "First commit index to exclude."),
+        opt("until-exclusive", "INDEX", "First commit index to exclude (must be >= 2)."),
         opt("expected-epoch", "EPOCH", "Use revert_clock from agent status."),
     )) {
         required("--agent", "--until-exclusive", "--expected-epoch")
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(option("--until-exclusive")?.toLongOrNull()?.let { it >= 1L } == true) {
-            "--until-exclusive must be a positive commit index."
+        requireSyntax(option("--until-exclusive")?.toLongOrNull()?.let { it > 1L } == true) {
+            "--until-exclusive must be >= 2 to preserve initialization at commit index 1."
         }
         requireSyntax(option("--expected-epoch")?.toLongOrNull()?.let { it >= 0L } == true) {
             "--expected-epoch must be a non-negative integer."
@@ -373,19 +378,23 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     )) { required("--name") },
     CliLeaf(Image, "Generate or edit a PNG or animated GIF image via the backend; no Agent required.", listOf(
         opt("prompt", "PROMPT", "Image generation or edit prompt.", "p"),
-        opt("image", "PATH", "Daemon file path for a reference image (repeatable; optional ENV:PATH override).", "i", repeat = true),
+        opt("image", "PATH", "Daemon file path for a reference image (repeatable, at most $MaxImageReferenceImages; optional ENV:PATH override).", "i", repeat = true),
         env, agent,
-        flag("gif", "Request looping animated GIF output (2-16 frames; defaults to 9 frames, 200 ms/frame)."),
-        opt("frame-count", "N", "Animated GIF frame count (2-16; requires --gif)."),
-        opt("frame-duration-ms", "MS", "Animated GIF duration per frame in milliseconds (20-2000; requires --gif)."),
+        flag("gif", "Request looping animated GIF output ($MinImageGifFrameCount-$MaxImageGifFrameCount frames; defaults to 9 frames, 200 ms/frame)."),
+        opt("frame-count", "N", "Animated GIF frame count ($MinImageGifFrameCount-$MaxImageGifFrameCount; requires --gif)."),
+        opt("frame-duration-ms", "MS", "Animated GIF duration per frame in milliseconds ($MinImageGifFrameDurationMs-$MaxImageGifFrameDurationMs; requires --gif)."),
     )) {
         required("--prompt")
         nonBlank("--prompt")
+        val imageCount = values("--image").size
+        requireSyntax(imageCount <= MaxImageReferenceImages) {
+            "At most $MaxImageReferenceImages reference images are supported (got $imageCount)."
+        }
         requireSyntax(flag("--gif") || !(flag("--frame-count") || flag("--frame-duration-ms"))) {
             "--frame-count and --frame-duration-ms require --gif."
         }
-        intRange("--frame-count", 2..16)
-        intRange("--frame-duration-ms", 20..2000)
+        intRange("--frame-count", MinImageGifFrameCount..MaxImageGifFrameCount)
+        intRange("--frame-duration-ms", MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs)
     },
     CliLeaf(McpList, "List all configured MCP servers and their connection/auth states."),
     CliLeaf(McpStatus, "Show sanitized status and published tools for one configured MCP server.", operands = server),

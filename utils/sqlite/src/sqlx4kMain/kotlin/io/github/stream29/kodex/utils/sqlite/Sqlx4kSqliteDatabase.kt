@@ -18,6 +18,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 
+private const val SqliteErrorCode = 1
 private const val SqliteCorruptCode = 11
 private const val SqliteFullCode = 13
 private const val SqliteConstraintCode = 19
@@ -75,12 +76,9 @@ internal class Sqlx4kSqliteDatabase(
         try {
             activeConnection.executeWithResult("BEGIN IMMEDIATE").getOrThrow()
         } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                // Cancellation may race with SQLite beginning the transaction; reset safely.
-                val rollback = runCatching { activeConnection.executeWithResult("ROLLBACK").getOrThrow() }
-                if (rollback.isFailure && !isNoActiveTransactionError(rollback.exceptionOrNull())) {
-                    runCatching { closeResourcesLocked() }
-                }
+            val rollbackFailure = rollbackOrCloseLocked(activeConnection)
+            if (rollbackFailure != null && rollbackFailure !== cancelled) {
+                cancelled.addSuppressed(rollbackFailure)
             }
             throw cancelled
         } catch (failure: Throwable) {
@@ -88,28 +86,37 @@ internal class Sqlx4kSqliteDatabase(
             throw classifySqlx4kFailure(failure)
         }
 
-        var primaryFailure: Throwable? = null
         try {
             val results = statements.map { executeStatement(activeConnection, it) }
             activeConnection.executeWithResult("COMMIT").getOrThrow()
             return@withLock SqlBatchResult(results, durability)
         } catch (failure: Throwable) {
-            primaryFailure = failure
-            withContext(NonCancellable) {
-                val rollbackResult = runCatching {
-                    activeConnection.executeWithResult("ROLLBACK").getOrThrow()
-                }
-                if (rollbackResult.isFailure) {
-                    val rollbackFailure = rollbackResult.exceptionOrNull()!!
-                    val closeResult = runCatching { closeResourcesLocked() }
-                    closeResult.exceptionOrNull()?.let { rollbackFailure.addSuppressed(it) }
-                    primaryFailure.addSuppressed(rollbackFailure)
-                }
+            val rollbackFailure = rollbackOrCloseLocked(activeConnection)
+            val thrown = if (failure is CancellationException) failure else classifySqlx4kFailure(failure)
+            if (rollbackFailure != null && rollbackFailure !== thrown) {
+                thrown.addSuppressed(rollbackFailure)
             }
-            if (failure is CancellationException) throw failure
-            throw classifySqlx4kFailure(failure)
+            throw thrown
         }
     }
+
+    private suspend fun rollbackOrCloseLocked(activeConnection: Connection): Throwable? =
+        withContext(NonCancellable) {
+            val rollbackFailure = runCatching {
+                activeConnection.executeWithResult("ROLLBACK").getOrThrow()
+            }.exceptionOrNull() ?: return@withContext null
+            if (isNoActiveTransactionError(rollbackFailure)) {
+                return@withContext null
+            }
+            runCatching { closeResourcesLocked() }
+                .exceptionOrNull()
+                ?.let { closeFailure ->
+                    if (closeFailure !== rollbackFailure) {
+                        rollbackFailure.addSuppressed(closeFailure)
+                    }
+                }
+            rollbackFailure
+        }
 
     override suspend fun closeAsync() {
         withContext(NonCancellable) {
@@ -418,7 +425,11 @@ private fun isRebuildableFailure(failure: Throwable): Boolean {
 }
 
 private fun isNoActiveTransactionError(failure: Throwable?): Boolean {
-    val message = failure?.message?.lowercase() ?: return false
+    val sqlError = failure?.let(::findSqlError) ?: return false
+    if (sqlError.code != SQLError.Code.Database) return false
+    val primaryCode = extractSqlitePrimaryCode(sqlError)
+    if (primaryCode != null && primaryCode != SqliteErrorCode) return false
+    val message = sqlError.message?.lowercase() ?: return false
     return "no transaction is active" in message
 }
 

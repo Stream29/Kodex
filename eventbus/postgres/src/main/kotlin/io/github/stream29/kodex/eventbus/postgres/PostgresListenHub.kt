@@ -9,6 +9,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -55,10 +57,14 @@ public class PostgresListenHub(
     private val schedulerReady = schedulerWakeupChannel(schema)
     private val schedulerDead = schedulerDeadLetterChannel(schema)
     private val outboxReady = outboxReadyChannel(schema)
-    private val dynamicEvents = io.github.stream29.kodex.eventbus.contract.PendingEventsChannel
+    private val dynamicEvents = pendingEventsChannel(schema)
     private val schedulesChanged = schedulesChangedChannel(schema)
     private val sessionCatalog = sessionCatalogChannel(schema)
     private val allChannels = allSharedListenChannels(schema)
+
+    private val dynamicWaitersLock = Any()
+    private val allDynamicWaiters = LinkedHashSet<Channel<Unit>>()
+    private val dynamicWaitersByEventId = HashMap<String, MutableSet<Channel<Unit>>>()
 
     private val _status = MutableStateFlow(PostgresListenStatus.Stopped)
     public val status: StateFlow<PostgresListenStatus> = _status.asStateFlow()
@@ -76,6 +82,43 @@ public class PostgresListenHub(
     public val dynamicEventWakeups: Flow<Unit> = _dynamicEventWakeups.asSharedFlow()
     public val scheduleWakeups: Flow<Unit> = _scheduleWakeups.asSharedFlow()
     public val catalogWakeups: Flow<Unit> = _catalogWakeups.asSharedFlow()
+
+    /**
+     * Synchronously registers a conflated wakeup channel for canonical [eventIds] before running
+     * [block], and unregisters all entries (pruning empty buckets) on normal exit, failure, or cancellation.
+     */
+    public suspend fun <T> withDynamicEventWakeups(
+        eventIds: Collection<String>,
+        block: suspend (ReceiveChannel<Unit>) -> T,
+    ): T {
+        require(eventIds.isNotEmpty()) { "eventIds must not be empty." }
+        val keys = LinkedHashSet<String>(eventIds.size)
+        for (eventId in eventIds) {
+            require(eventId.isNotBlank()) { "eventId must not be blank." }
+            keys += eventId
+        }
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        synchronized(dynamicWaitersLock) {
+            allDynamicWaiters.add(wake)
+            for (id in keys) {
+                dynamicWaitersByEventId.getOrPut(id) { HashSet() }.add(wake)
+            }
+        }
+        return try {
+            block(wake)
+        } finally {
+            synchronized(dynamicWaitersLock) {
+                allDynamicWaiters.remove(wake)
+                for (id in keys) {
+                    val bucket = dynamicWaitersByEventId[id]
+                    if (bucket != null && bucket.remove(wake) && bucket.isEmpty()) {
+                        dynamicWaitersByEventId.remove(id)
+                    }
+                }
+            }
+            wake.close()
+        }
+    }
 
     private val job: Job = scope.launch(database.ioDispatcher) {
         try {
@@ -129,7 +172,7 @@ public class PostgresListenHub(
                     val notifications = pg.getNotifications(ListenSocketWaitMillis)
                     if (notifications.isNullOrEmpty()) continue
                     for (note in notifications) {
-                        dispatch(note.name)
+                        dispatch(note.name, note.parameter)
                     }
                 }
             } finally {
@@ -148,7 +191,7 @@ public class PostgresListenHub(
         }
     }
 
-    private fun dispatch(channelName: String) {
+    private fun dispatch(channelName: String, payload: String?) {
         when (channelName) {
             schedulerReady -> _schedulerWakeups.tryEmit(Unit)
             schedulerDead -> {
@@ -156,9 +199,20 @@ public class PostgresListenHub(
                 _schedulerDeadLetters.tryEmit(Unit)
             }
             outboxReady -> _outboxWakeups.tryEmit(Unit)
-            dynamicEvents -> _dynamicEventWakeups.tryEmit(Unit)
+            dynamicEvents -> notifyDynamicEvent(payload)
             schedulesChanged -> _scheduleWakeups.tryEmit(Unit)
             sessionCatalog -> _catalogWakeups.tryEmit(Unit)
+        }
+    }
+
+    private fun notifyDynamicEvent(payload: String?) {
+        _dynamicEventWakeups.tryEmit(Unit)
+        if (payload.isNullOrEmpty()) return
+        val waiters = synchronized(dynamicWaitersLock) {
+            dynamicWaitersByEventId[payload]?.toTypedArray()
+        } ?: return
+        for (waiter in waiters) {
+            waiter.trySend(Unit)
         }
     }
 
@@ -169,6 +223,12 @@ public class PostgresListenHub(
         _dynamicEventWakeups.tryEmit(Unit)
         _scheduleWakeups.tryEmit(Unit)
         _catalogWakeups.tryEmit(Unit)
+        val waiters = synchronized(dynamicWaitersLock) {
+            if (allDynamicWaiters.isEmpty()) null else allDynamicWaiters.toTypedArray()
+        } ?: return
+        for (waiter in waiters) {
+            waiter.trySend(Unit)
+        }
     }
 
     public suspend fun closeAndJoin() {

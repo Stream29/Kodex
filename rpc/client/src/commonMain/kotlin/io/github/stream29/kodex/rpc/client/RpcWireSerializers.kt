@@ -9,14 +9,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -42,12 +39,9 @@ import kotlinx.serialization.modules.contextual
 // Kotlin 2.4.20 production Wasm can lose interface serializer lookup via associated objects.
 // Register transport roots, including collection elements, using their unchanged serializers.
 public actual val RpcWireSerializers: SerializersModule = SerializersModule {
-    contextual(SettingsAuthenticationState::class, SettingsAuthenticationState.serializer())
     contextual(SettingsAccountUsageState::class, SettingsAccountUsageState.serializer())
     contextual(Notification::class, Notification.serializer())
     contextual(SubagentSpawnResult::class, SubagentSpawnResult.serializer())
-    contextual(CloudOpenAiCredentialStatus::class, CloudOpenAiCredentialStatus.serializer())
-    contextual(CloudOpenAiCredentialSummary::class, CloudOpenAiCredentialSummary.serializer())
     contextual(ProviderSummary::class, ProviderSummary.serializer())
     contextual(ProviderCatalogEntry::class, ProviderCatalogEntry.serializer())
     contextual(ProviderCompactionStrategy::class, ProviderCompactionStrategy.serializer())

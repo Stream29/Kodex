@@ -27,8 +27,8 @@ public data class PendingEvent(
 public interface EventLedger {
     public fun read(eventId: String): PendingEvent?
 
-    /** Return an existing result immediately; otherwise add the agent once. */
-    public fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload?
+    /** Return an existing occurred event immediately; otherwise add the agent once and return null. */
+    public fun listen(eventId: String, agentId: AgentId): PendingEvent?
 
     public fun unlisten(eventId: String, agentId: AgentId)
 
@@ -38,34 +38,8 @@ public interface EventLedger {
     /** Reset the completion event when the next turn starts. */
     public fun resetCompletion(agentId: AgentId)
 
-    /** Delete only occurred events whose deadline has passed. */
+    /** Delete expired occurred events and unreferenced empty pending rows (`payload IS NULL AND listeners = '{}'`). */
     public fun gc(now: Instant): Int
 
     public fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant? = null)
-}
-
-public data class WakeupOutboxEntry(
-    public val id: Long,
-    public val agentId: AgentId,
-    public val commandId: String,
-    public val payloadJson: String,
-    public val claimToken: String,
-    public val attempts: Int,
-    public val notAfterMs: Long?,
-)
-
-/** Admission result for a claimed outbox entry. */
-public sealed interface WakeupDeliveryOutcome {
-    /** Admitted (`Accepted` or `AlreadyAccepted`) in Redis; relay may ACK-delete the outbox row. */
-    public data object Admitted : WakeupDeliveryOutcome
-
-    /** Redis `TIME > not_after_ms` and command was unseen in System dedup (Lua `WindowExpired`). */
-    public data object WindowExpired : WakeupDeliveryOutcome
-
-    /** Permanent payload conflict in Redis (`ControlAdmission.Conflict`). */
-    public data object Conflict : WakeupDeliveryOutcome
-}
-
-public fun interface WakeupControlSink {
-    public suspend fun deliver(entry: WakeupOutboxEntry, command: TurnControl): WakeupDeliveryOutcome
 }

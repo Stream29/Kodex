@@ -37,9 +37,7 @@ public actual fun validateMcpConfigurationUpdate(
                     require(
                         previous?.url == configuration.url &&
                             previousOAuth != null &&
-                            previousOAuth.client == oauth.client &&
-                            previousOAuth.resource == oauth.resource &&
-                            previousOAuth.scopes == oauth.scopes
+                            previousOAuth.loginIdentity() == oauth.loginIdentity()
                     ) { "MCP credentials must be reauthorized after a server identity change." }
                 }
             }

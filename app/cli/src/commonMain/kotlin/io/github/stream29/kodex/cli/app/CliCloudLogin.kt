@@ -186,16 +186,56 @@ internal suspend fun resolveClientLoginBackendUrl(
     return url?.let(::parseCloudBackendUrl)
 }
 
+internal const val KodexTuiSignInBackendUrlEnvironmentVariable: String = "KODEX_TUI_SIGN_IN_BACKEND_URL"
+internal const val KodexTuiSignInModeEnvironmentVariable: String = "KODEX_TUI_SIGN_IN_MODE"
+
+internal enum class TuiSignInMode(val wireValue: String, val onlyIfAbsent: Boolean) {
+    Initial("initial", onlyIfAbsent = false),
+    AfterSignOut("relogin", onlyIfAbsent = true),
+    ;
+
+    companion object {
+        fun fromWireValue(value: String): TuiSignInMode? = entries.firstOrNull { it.wireValue == value }
+    }
+}
+
+internal data class TuiSignInHandoff(
+    val backendUrl: String,
+    val mode: TuiSignInMode,
+)
+
+internal fun tuiSignInHandoffEnv(backendUrl: String, mode: TuiSignInMode): Map<String, String> = mapOf(
+    KodexTuiSignInBackendUrlEnvironmentVariable to backendUrl,
+    KodexTuiSignInModeEnvironmentVariable to mode.wireValue,
+)
+
+internal fun resolveTuiSignInHandoff(
+    env: (String) -> String? = ::environmentVariable,
+): TuiSignInHandoff? {
+    if (env("KODEX_LAUNCHER_RETRIED") != "1") return null
+    val rawUrl = env(KodexTuiSignInBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    val rawMode = env(KodexTuiSignInModeEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
+    if (rawUrl == null && rawMode == null) return null
+    if (rawUrl == null || rawMode == null) {
+        error("Invalid TUI sign-in recovery context.")
+    }
+    val mode = TuiSignInMode.fromWireValue(rawMode)
+        ?: error("Invalid TUI sign-in recovery context.")
+    val validatedUrl = validateBackendEndpoint(parseCloudBackendUrl(rawUrl), allowCliLoopback(env)).httpBaseUrl
+    return TuiSignInHandoff(backendUrl = validatedUrl, mode = mode)
+}
+
 internal suspend fun resolveTuiCloudBackendConfig(
     home: Path,
     env: (String) -> String? = ::environmentVariable,
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
     preflight: suspend (String, String) -> Unit = ::preflightCloudBackendSession,
     login: CliCloudLogin = CliCloudLogin(),
 ): CloudBackendConfig {
     val configured = try {
         resolveCloudBackendConfig(env = env, defaultHome = { home }, fileSystem = fileSystem)
-    } catch (missing: MissingCloudBackendConfigurationException) {
+    } catch (_: MissingCloudBackendConfigurationException) {
         null
     }
     if (configured != null) {
@@ -209,7 +249,16 @@ internal suspend fun resolveTuiCloudBackendConfig(
     val path = resolveClientConfigPath(env = env, defaultHome = { home })
     val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(null, path, env, fileSystem)
         ?: login.promptForBackendUrl()
-    return signInTui(url, path, env, fileSystem, preflight, login)
+    return signInTui(
+        url = url,
+        path = path,
+        env = env,
+        fileSystem = fileSystem,
+        preflightProtocol = preflightProtocol,
+        preflight = preflight,
+        login = login,
+        mode = TuiSignInMode.Initial,
+    )
 }
 
 /** Explicitly sign in rather than resolving any existing credential after local sign-out. */
@@ -218,15 +267,32 @@ internal suspend fun signInTui(
     path: Path,
     env: (String) -> String? = ::environmentVariable,
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
+    preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
     preflight: suspend (String, String) -> Unit,
     login: CliCloudLogin,
-    onlyIfAbsent: Boolean = false,
+    mode: TuiSignInMode = TuiSignInMode.Initial,
 ): CloudBackendConfig {
+    val allowLoopback = allowCliLoopback(env)
+    val normalizedUrl = validateBackendEndpoint(parseCloudBackendUrl(url), allowLoopback).httpBaseUrl
+    withLauncherPreflight(normalizedUrl, extraEnv = tuiSignInHandoffEnv(normalizedUrl, mode)) {
+        preflightProtocol(normalizedUrl)
+    }
     val token = login.login(
-        url, CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"),
-        allowInsecureLoopback = allowCliLoopback(env),
+        normalizedUrl,
+        CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"),
+        allowInsecureLoopback = allowLoopback,
     )
-    withLauncherPreflight(url) { preflight(url, token) }
-    val saved = ClientAgentConfigStore.saveClientAuth(path, url, validateBackendTokenValue(token), fileSystem, onlyIfAbsent)
-    return CloudBackendConfig(url, token, saved?.let { CloudCredentialSource.File(it) } ?: CloudCredentialSource.Unsaved)
+    preflight(normalizedUrl, token)
+    val saved = ClientAgentConfigStore.saveClientAuth(
+        path,
+        normalizedUrl,
+        validateBackendTokenValue(token),
+        fileSystem,
+        onlyIfAbsent = mode.onlyIfAbsent,
+    )
+    return CloudBackendConfig(
+        normalizedUrl,
+        token,
+        saved?.let { CloudCredentialSource.File(it) } ?: CloudCredentialSource.Unsaved,
+    )
 }

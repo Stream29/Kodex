@@ -15,10 +15,12 @@ import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentCommandObservation
+import io.github.stream29.kodex.app.agent.contract.AgentCommandSettlement
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.app.agent.contract.AgentObservationRound
 import io.github.stream29.kodex.app.agent.contract.AskUserTrackSnapshot
+import io.github.stream29.kodex.app.agent.contract.observeAgentCommand
 import io.github.stream29.kodex.app.application.contract.createTrailingRefreshScheduler
 import io.github.stream29.kodex.app.session.contract.AgentSessionSubscriptions
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -43,9 +45,7 @@ import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -61,20 +61,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
-import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
-import kotlin.uuid.Uuid
 
 internal fun SharedFlow<AgentTurnError>.forAgent(agentId: AgentId): Flow<TurnError> =
     mapNotNull { if (it.agentId == agentId) it.error else null }
@@ -154,6 +148,15 @@ internal class BuiltInSessionCore(
         override val turnState = turn.asStateFlow()
         override val controls = queue.asStateFlow()
         override val turnErrors = liveErrors?.forAgent(agentId) ?: emptyFlow()
+        override fun captureObservationRound(): AgentObservationRound {
+            val round = activeRound()
+            return object : AgentObservationRound {
+                override val lost: Deferred<*> = round.failure
+                override fun ensureCurrent() {
+                    check(round === activeRound()) { "The Agent subscriptions changed before admission." }
+                }
+            }
+        }
         override fun observeStreamingContent(cursor: StreamingCursor) =
             runtime.observeStreamingContent(agentId, cursor)
     }
@@ -218,65 +221,17 @@ internal class BuiltInSessionCore(
     }
 
     /** Observe live rejections before admission, without waiting for a transport registration. */
-    @OptIn(ExperimentalCoroutinesApi::class)
-    suspend fun observeCommand(
+    suspend fun <T> observeCommand(
         write: suspend (commandId: String, before: TimelineHead) -> TurnControlAccepted,
-        extraObservation: Flow<Any?>? = null,
-        effect: suspend (before: TimelineHead, now: TimelineHead, turn: TurnState) -> Boolean,
-    ): TimelineHead = supervisorScope {
-        val commandId = Uuid.random().toString()
-        val round = activeRound()
-        val before = subscriptions.head.value
-        val queueBefore = subscriptions.controls.value.version
-        val rejection = CompletableDeferred<TurnError>()
-        val tap = launch(start = CoroutineStart.UNDISPATCHED) {
-            subscriptions.turnErrors.collect { if (it.commandId == commandId) rejection.complete(it) }
-        }
-        try {
-            check(round === activeRound()) { "The Agent subscriptions changed before admission." }
-            val accepted = write(commandId, before)
-            check(accepted.commandId == commandId) { "Admission returned a different command ID." }
-            val settlement = async {
-                var seenQueued = false
-                combine(
-                    subscriptions.head, subscriptions.controls, subscriptions.turnState,
-                    publishedCore, extraObservation ?: flowOf(null),
-                ) { head, queue, turn, _, _ ->
-                    val queued = queue.commands.any { it.commandId == commandId }
-                    seenQueued = seenQueued || queued
-                    val left = !queued && (seenQueued || queue.version < queueBefore || queue.version - queueBefore >= 2)
-                    Triple(head, turn, left)
-                }.transformLatest { (head, turn, left) ->
-                    if (head.revertClock != before.revertClock) throw AgentTimelineControlOutcomeUnknown(commandId)
-                    val applied = try {
-                        effect(before, head, turn)
-                    } catch (_: RevertClockMismatchException) {
-                        false
-                    } catch (_: CacheNonceMismatch) {
-                        false
-                    }
-                    if (applied) {
-                        emit(head)
-                    } else if (left && turn == TurnState.NotActive) {
-                        // Claim precedes execution; Head and TurnErrors are independent of the queue.
-                        delay(2.seconds)
-                        throw AgentTimelineControlOutcomeUnknown(commandId)
-                    }
-                }.first()
-            }
-            try {
-                select {
-                    rejection.onAwait { throw AgentTimelineControlRejected(it) }
-                    round.failure.onAwait { throw AgentTimelineControlOutcomeUnknown(commandId) }
-                    settlement.onAwait { it }
-                }
-            } finally {
-                settlement.cancel()
-            }
-        } finally {
-            tap.cancel()
-        }
-    }
+        extraObservation: StateFlow<*>? = null,
+        evaluate: suspend (AgentCommandObservation) -> AgentCommandSettlement<T>,
+    ): T = observeAgentCommand(
+        observations = subscriptions,
+        publishedCore = publishedCore,
+        admit = write,
+        extraObservation = extraObservation,
+        evaluate = evaluate,
+    )
 
     private suspend fun coordinate() = coroutineScope {
         val outage = RpcOutage(this, notifications)

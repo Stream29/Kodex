@@ -6,6 +6,8 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.protocol.matchEnvironment
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -37,7 +39,11 @@ public data class AcpEnvironmentDescriptor(
 /** Live environment lookup and transport factory. */
 public interface AcpEnvironmentBridgeProvider {
     public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
-    public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor?
+    public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
+        when (val match = listAcpEnvironments().matchEnvironment(name, { it.environmentId }) { it.displayName }) {
+            is CwdEnvironmentMatch.Unique -> match.environment
+            else -> null
+        }
     public fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor?
     public fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> = emptyFlow()
     public suspend fun openTransport(

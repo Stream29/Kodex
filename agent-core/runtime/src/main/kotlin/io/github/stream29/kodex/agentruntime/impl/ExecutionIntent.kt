@@ -26,7 +26,7 @@ internal fun KodexAgentSettings.resolveIntent(
     val providerId = responses?.providerConfig?.providerId ?: defaultProviderId
     val change = intent.runnerChangeOrNull()
     val next = when (change) {
-        is ExecutionRunnerTarget -> change.bind(providerId)
+        is ExecutionRunnerTarget -> change.bind(providerId, acp)
         is RunnerPatch.ResponsesPatch -> {
             val base = responses ?: responsesEntry?.let { AgentRunnerSettings.Responses(it) } ?: return null
             change.applyTo(base)
@@ -75,6 +75,7 @@ internal fun KodexAgentSettings.resolveIntent(
         },
         autoCompactionTokenLimit = limitIntent?.limit,
         updateAutoCompactionTokenLimit = limitIntent != null,
+        acpOptions = next as? AgentRunnerSettings.Acp,
     )
 }
 
@@ -94,7 +95,10 @@ private fun String.isAbsoluteOrHome(): Boolean =
 private fun String.hasDriveRoot(): Boolean =
     length >= 3 && this[0].isLetter() && this[1] == ':' && this[2] in "/\\"
 
-private fun ExecutionRunnerTarget.bind(providerIdFallback: String?): AgentRunnerSettings? = when (this) {
+private fun ExecutionRunnerTarget.bind(
+    providerIdFallback: String?,
+    currentAcp: AgentRunnerSettings.Acp? = null,
+): AgentRunnerSettings? = when (this) {
     is ExecutionRunnerTarget.Responses -> (providerId ?: providerIdFallback)?.takeIf(String::isNotBlank)?.let {
         AgentRunnerSettings.Responses(
             AgentProviderConfig.Responses(it, model, reasoning.effort, serviceTier),
@@ -103,8 +107,12 @@ private fun ExecutionRunnerTarget.bind(providerIdFallback: String?): AgentRunner
             text = text, promptCacheKey = promptCacheKey,
         )
     }
-    is ExecutionRunnerTarget.Acp -> clientConfigId.takeIf(String::isNotBlank)?.let {
-        AgentRunnerSettings.Acp(AgentProviderConfig.Acp(it, configOverrides))
+    is ExecutionRunnerTarget.Acp -> clientConfigId.takeIf(String::isNotBlank)?.let { id ->
+        val sameClient = currentAcp?.takeIf { it.providerConfig.clientConfigId == id }
+        AgentRunnerSettings.Acp(
+            providerConfig = AgentProviderConfig.Acp(id, configOverrides),
+            frozenDefaultModel = if ("model" in configOverrides) null else sameClient?.frozenDefaultModel,
+        )
     }
     is ExecutionRunnerTarget.Gemini -> providerId.takeIf(String::isNotBlank)?.let {
         AgentRunnerSettings.Gemini(AgentProviderConfig.Gemini(it, model))

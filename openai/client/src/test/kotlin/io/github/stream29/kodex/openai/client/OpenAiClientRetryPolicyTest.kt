@@ -1,14 +1,29 @@
 package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
+import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.ktor.client.plugins.HttpRequestTimeoutException
 import io.ktor.http.HttpStatusCode
+import io.ktor.serialization.ContentConvertException
+import java.io.EOFException
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.channels.UnresolvedAddressException
+import javax.net.ssl.SSLException
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.io.IOException
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
+import kotlinx.serialization.SerializationException
 
 val openAiClientRetryPolicyTest by testSuite {
     test("retryable statuses are transient only") {
@@ -100,6 +115,72 @@ val openAiClientRetryPolicyTest by testSuite {
             )
             assertFalse(non400.isRetryableOpenAiException(retry), "HTTP $status")
         }
+    }
+
+    test("device code poll transient status classification covers 408, 429, and 5xx only") {
+        for (status in listOf(408, 429, 500, 502, 503, 504, 599)) {
+            assertTrue(HttpStatusCode.fromValue(status).isTransientDeviceCodePollStatus(), "HTTP $status")
+        }
+        for (status in listOf(200, 400, 401, 403, 404, 405, 410, 422)) {
+            assertFalse(HttpStatusCode.fromValue(status).isTransientDeviceCodePollStatus(), "HTTP $status")
+        }
+    }
+
+    test("device code poll transient transport classification excludes cancellation, decode, and contract errors") {
+        for (transient in listOf<Throwable>(
+            HttpRequestTimeoutException("https://auth.openai.com/api/accounts/deviceauth/token", 30_000L),
+            IOException("reset"),
+            UnknownHostException("dns"),
+            ConnectException("refused"),
+            SocketTimeoutException("read timed out"),
+            EOFException("eof"),
+            SSLException("tls"),
+            UnresolvedAddressException(),
+        )) {
+            assertTrue(transient.isTransientDeviceCodePollTransportFailure(), transient::class.simpleName)
+        }
+        for (nonTransient in listOf<Throwable>(
+            CancellationException("cancelled"),
+            SerializationException("bad json"),
+            ContentConvertException("bad content"),
+            UnsupportedOperationException("no transformation"),
+            IllegalArgumentException("blank"),
+            IllegalStateException("illegal"),
+        )) {
+            assertFalse(nonTransient.isTransientDeviceCodePollTransportFailure(), nonTransient::class.simpleName)
+        }
+    }
+
+    test("device code poll Retry-After mapping preserves valid delays and HTTP dates while dropping negative or invalid values") {
+        assertEquals(
+            OpenAiDeviceCodePoll.TransientFailure.RetryAfter.Delay(0.seconds),
+            OpenAiRetryAfter.Delay(0.seconds).toDeviceCodePollRetryAfter(),
+        )
+        assertEquals(
+            OpenAiDeviceCodePoll.TransientFailure.RetryAfter.Delay(45.seconds),
+            parseRetryAfterHeader("45")?.toDeviceCodePollRetryAfter(),
+        )
+        assertNull(OpenAiRetryAfter.Delay((-1).seconds).toDeviceCodePollRetryAfter())
+        assertNull(parseRetryAfterHeader("-5")?.toDeviceCodePollRetryAfter())
+        assertNull(parseRetryAfterHeader("not-a-date")?.toDeviceCodePollRetryAfter())
+        assertNull(parseRetryAfterHeader("   ")?.toDeviceCodePollRetryAfter())
+        val expectedInstant = Instant.parse("2030-05-01T12:30:00Z")
+        assertEquals(
+            OpenAiDeviceCodePoll.TransientFailure.RetryAfter.Until(expectedInstant),
+            parseRetryAfterHeader("Wed, 01 May 2030 12:30:00 GMT")?.toDeviceCodePollRetryAfter(),
+        )
+    }
+
+    test("refresh error code parser extracts bounded validated codes without raw body text") {
+        assertEquals("invalid_grant", parseRefreshErrorCode("""{"error":"INVALID_GRANT","error_description":"secret"}"""))
+        assertEquals("refresh_token_reused", parseRefreshErrorCode("""{"error":{"code":"refresh_token_reused","type":"invalid_request"}}"""))
+        assertEquals("refresh_token_expired", parseRefreshErrorCode("""{"error":{"type":"refresh_token_expired","message":"expired"}}"""))
+        assertEquals("account.deactivated-1", parseRefreshErrorCode("""{"error":"account.deactivated-1"}"""))
+        assertNull(parseRefreshErrorCode("""{"error":"has spaces and raw details"}"""))
+        assertNull(parseRefreshErrorCode("""{"error":"${"a".repeat(65)}"}"""))
+        assertNull(parseRefreshErrorCode("""{"message":"invalid_grant"}"""))
+        assertNull(parseRefreshErrorCode("not json"))
+        assertNull(parseRefreshErrorCode(""))
     }
 }
 

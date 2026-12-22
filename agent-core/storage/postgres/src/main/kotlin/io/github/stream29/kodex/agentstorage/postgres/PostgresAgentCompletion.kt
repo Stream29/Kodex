@@ -13,14 +13,10 @@ import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
-import java.time.OffsetDateTime
-import kotlin.time.Instant
-import kotlin.time.toKotlinInstant
 
 internal data class EffectiveCompletion(
     val state: AgentState.Completed,
     val commitId: Long,
-    public val createdAt: Instant,
 ) {
     val outcome: AgentCompletionOutcome get() = when (state) {
         AgentState.Completed.Success -> AgentCompletionOutcome.Success
@@ -28,20 +24,7 @@ internal data class EffectiveCompletion(
     }
     val reason: String? get() = (state as? AgentState.Completed.Failure)?.reason
     val eventId: String get() = "completion-commit:$commitId"
-
-    fun waitPayload(source: LockedAgentMetadata): DynamicEventRecordPayload =
-        completionPayload(source, eventId, outcome, reason, owner = null)
 }
-
-internal fun Connection.readEffectiveCompletion(agentId: AgentId): EffectiveCompletion? =
-    readAgentStateRow(agentId) {
-        val completed = agentState() as? AgentState.Completed ?: return@readAgentStateRow null
-        EffectiveCompletion(
-            completed,
-            getLong("state_id"),
-            getObject("state_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
-        )
-    }
 
 private fun completionPayload(
     source: LockedAgentMetadata,
@@ -78,7 +61,7 @@ internal fun JdbcTransaction.publishBatchCompletionInTx(
             return@readAgentStateRow null
         }
         val completed = agentState() as? AgentState.Completed ?: return@readAgentStateRow null
-        EffectiveCompletion(completed, getLong("state_id"), getObject("state_at", OffsetDateTime::class.java).toInstant().toKotlinInstant())
+        EffectiveCompletion(completed, getLong("state_id"))
     } ?: return
     PostgresEventLedger(this, schema).emit(
         DynamicEventId.Completed(source.agentId).encode(),

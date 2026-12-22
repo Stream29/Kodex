@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.auth.sha256Hex
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.environment.host.ActiveConnectionAuthCheck
 import io.github.stream29.kodex.environment.host.EnvironmentAuthPort
 import io.github.stream29.kodex.environment.host.StoredEnvironmentEnrollment
 import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
@@ -25,6 +26,9 @@ public class CloudEnvironmentAuth(
 
     override val backendInstanceId: BackendInstanceId = tokenStore.getBackendInstanceId()
     override fun isTokenActive(tokenId: String): Boolean = tokenStore.isTokenActive(tokenId)
+    override fun findRevokedConnections(
+        connections: Collection<ActiveConnectionAuthCheck>,
+    ): Set<ActiveConnectionAuthCheck> = tokenStore.findRevokedConnections(connections)
 
     override suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration) {
         val key = "$keyPrefix:${sha256Hex(token)}"

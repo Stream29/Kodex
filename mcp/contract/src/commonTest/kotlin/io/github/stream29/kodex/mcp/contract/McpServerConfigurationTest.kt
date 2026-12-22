@@ -144,4 +144,102 @@ val mcpServerConfigurationTest by testSuite {
             ).validatedName(),
         )
     }
+
+    test("legacy OAuth client JSON without redirect_uri retains DefaultMcpOAuthRedirectUri") {
+        val legacyJson = """{"type":"streamable_http","url":"https://example.test/mcp","oauth":{"type":"uninitialized","client":{}}}"""
+        val decoded = Json.decodeFromString<McpServerConfiguration>(legacyJson) as McpServerConfiguration.StreamableHttp
+        assertEquals(DefaultMcpOAuthRedirectUri, decoded.oauth?.client?.redirectUri)
+    }
+
+    test("loginIdentity and invalidatedMcpOAuthServerNames uphold identity, preservation, and redaction invariants") {
+        val baseClient = McpOAuthClient(
+            clientId = "cid",
+            clientSecret = McpSecret("client-secret-plain"),
+            redirectUri = "https://kodex.example.test/oauth/mcp/callback",
+            authorizationEndpoint = "https://auth.example.test/authorize",
+            tokenEndpoint = "https://auth.example.test/token",
+        )
+        val baseOAuth = McpOAuthConfiguration.Initialized(
+            client = baseClient,
+            resource = "https://mcp.example.test/mcp",
+            scopes = listOf("read", "write"),
+            resolvedAuthorizationEndpoint = "https://auth.example.test/authorize",
+            resolvedTokenEndpoint = "https://auth.example.test/token",
+            tokenEndpointAuthMethod = McpOAuthTokenEndpointAuthMethod.ClientSecretPost,
+            accessToken = McpSecret("access-1"),
+            refreshToken = McpSecret("refresh-1"),
+            expiresAtEpochSeconds = 1_000L,
+        )
+        val baseServer = McpServerConfiguration.StreamableHttp(
+            url = "https://mcp.example.test/mcp",
+            headers = mapOf("X-Api" to McpSecret("h1")),
+            oauth = baseOAuth,
+            enabled = true,
+            description = "initial",
+        )
+        val plainHttp = McpServerConfiguration.StreamableHttp(url = "https://plain.example.test/mcp")
+        val stdioServer = McpServerConfiguration.Stdio(command = "example-mcp", environmentId = "dev")
+
+        assertFalse("client-secret-plain" in baseOAuth.loginIdentity().toString())
+        assertTrue("<redacted>" in baseOAuth.loginIdentity().toString())
+
+        val before = mapOf("srv" to baseServer, "plain" to plainHttp, "stdio" to stdioServer)
+        // Reflexivity
+        assertEquals(emptySet(), invalidatedMcpOAuthServerNames(before, before))
+
+        // Preservation truth table
+        val preservedVariants = listOf(
+            before + ("srv" to baseServer.copy(enabled = false)),
+            before + ("srv" to baseServer.copy(description = "updated")),
+            before + ("srv" to baseServer.copy(headers = mapOf("X-Api" to McpSecret("h2")))),
+            before + ("added" to baseServer),
+            before + ("plain" to plainHttp.copy(oauth = McpOAuthConfiguration.Uninitialized(baseClient))),
+            before + (
+                "srv" to baseServer.copy(
+                    oauth = baseOAuth.copy(
+                        resolvedAuthorizationEndpoint = "https://auth2.example.test/authorize",
+                        resolvedTokenEndpoint = "https://auth2.example.test/token",
+                        tokenEndpointAuthMethod = McpOAuthTokenEndpointAuthMethod.ClientSecretBasic,
+                        accessToken = McpSecret("access-2"),
+                        refreshToken = McpSecret("refresh-2"),
+                        expiresAtEpochSeconds = 2_000L,
+                    ),
+                )
+            ),
+            before + (
+                "srv" to baseServer.copy(
+                    oauth = McpOAuthConfiguration.Uninitialized(
+                        client = baseClient,
+                        resource = baseOAuth.resource,
+                        scopes = baseOAuth.scopes,
+                    ),
+                )
+            ),
+        )
+        for (after in preservedVariants) {
+            assertEquals(emptySet(), invalidatedMcpOAuthServerNames(before, after))
+        }
+
+        // Invalidation truth table
+        val invalidatedVariants = listOf(
+            before - "srv", // deleted
+            (before - "srv") + ("srv-renamed" to baseServer), // renamed: only old name invalidated
+            before + ("srv" to stdioServer), // switched to Stdio
+            before + ("srv" to baseServer.copy(oauth = null)), // oauth removed
+            before + ("srv" to baseServer.copy(url = "https://other.example.test/mcp")), // url changed
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(client = baseClient.copy(clientId = "cid-2")))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(client = baseClient.copy(clientSecret = McpSecret("other"))))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(client = baseClient.copy(redirectUri = "https://other.test/cb")))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(client = baseClient.copy(authorizationEndpoint = "https://other/auth")))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(client = baseClient.copy(tokenEndpoint = "https://other/token")))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(resource = "https://other.example.test/mcp"))),
+            before + ("srv" to baseServer.copy(oauth = baseOAuth.copy(scopes = listOf("read")))),
+        )
+        for (after in invalidatedVariants) {
+            val result = invalidatedMcpOAuthServerNames(before, after)
+            assertEquals(setOf("srv"), result)
+            // Subset invariant: result only contains names that had StreamableHttp + oauth in before
+            assertTrue(result.all { name -> (before[name] as? McpServerConfiguration.StreamableHttp)?.oauth != null })
+        }
+    }
 }

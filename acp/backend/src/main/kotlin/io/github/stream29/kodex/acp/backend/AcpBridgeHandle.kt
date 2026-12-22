@@ -274,6 +274,9 @@ public class AcpBridgeHandle(
         }
     }
 
+    internal fun currentAttachmentIdentity(): Any? =
+        synchronized(attachmentStateLock) { attachment?.identity }
+
     internal fun currentAttachmentIdentity(externalSessionId: String): Any? =
         synchronized(attachmentStateLock) {
             attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }?.identity
@@ -449,6 +452,7 @@ public class AcpBridgeHandle(
         cwd: String,
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
+        frozenDefaultModel: String? = null,
         newSessionHistoryPrompt: String? = null,
         staticSystemPrompt: String? = null,
         coldAttachTimeout: Duration? = null,
@@ -461,6 +465,7 @@ public class AcpBridgeHandle(
                     cwd = cwd,
                     expectedExternalSessionId = expectedExternalSessionId,
                     configOverrides = configOverrides,
+                    frozenDefaultModel = frozenDefaultModel,
                     newSessionHistoryPrompt = newSessionHistoryPrompt,
                     staticSystemPrompt = staticSystemPrompt,
                     coldAttachTimeout = coldAttachTimeout,
@@ -478,6 +483,7 @@ public class AcpBridgeHandle(
         cwd: String,
         expectedExternalSessionId: String?,
         configOverrides: Map<String, String>,
+        frozenDefaultModel: String?,
         newSessionHistoryPrompt: String?,
         staticSystemPrompt: String?,
         coldAttachTimeout: Duration?,
@@ -511,6 +517,7 @@ public class AcpBridgeHandle(
             val options = reconcileConfigOverrides(
                 active = reusableCurrent,
                 overrides = configOverrides,
+                frozenDefaultModel = frozenDefaultModel,
                 requireActiveModelAtEnd = true,
                 operation = "reusedSession",
                 beforeWrite = {},
@@ -776,6 +783,7 @@ public class AcpBridgeHandle(
             val planned = buildConfigPlan(
                 clientConfig = clientConfig,
                 configOverrides = configOverrides,
+                frozenDefaultModel = frozenDefaultModel,
                 includeDefaults = expectedExternalSessionId == null,
                 includeAgyFixedMode = isAgy,
                 isAgy = isAgy,
@@ -871,10 +879,11 @@ public class AcpBridgeHandle(
             }
             currentCoroutineContext().ensureActive()
             if (isAgy) {
-                val (expectedModelTarget, expectedModelSource) = expectedModelForAttach(
-                    clientConfig = clientConfig,
-                    expectedExternalSessionId = expectedExternalSessionId,
+                val (expectedModelTarget, expectedModelSource) = resolveExpectedAcpModel(
                     configOverrides = configOverrides,
+                    frozenDefaultModel = frozenDefaultModel,
+                    clientDefaults = clientConfig.defaults,
+                    allowRuntimeDefault = expectedExternalSessionId == null,
                 )
                 try {
                     requireAgyActiveModelReady(
@@ -1051,6 +1060,7 @@ public class AcpBridgeHandle(
     internal suspend fun compactNative(
         externalSessionId: String,
         expectedModelTarget: String?,
+        expectedModelSource: AcpConfigOptionSource? = expectedModelTarget?.let { AcpConfigOptionSource.PersistedOverride },
         rearmStaticSystemPrompt: String? = null,
     ): AcpV1PromptResult {
         val active = mutex.withLock {
@@ -1059,7 +1069,6 @@ public class AcpBridgeHandle(
             }
         } ?: throw attachmentInterrupted(externalSessionId)
         val isAgy = isAgyCommand(active.client.command)
-        val modelSource = expectedModelTarget?.let { AcpConfigOptionSource.PersistedOverride }
         fun verifyAgyBeforeCompact() {
             if (isAgy) {
                 requireAgyActiveModelReady(
@@ -1067,7 +1076,7 @@ public class AcpBridgeHandle(
                     externalSessionId = externalSessionId,
                     observedOptions = active.bridge.observedConfigOptions(externalSessionId),
                     expectedModelTarget = expectedModelTarget,
-                    expectedModelSource = modelSource,
+                    expectedModelSource = expectedModelSource,
                     operation = "compactNative",
                 )
             }
@@ -1548,6 +1557,7 @@ public class AcpBridgeHandle(
         cwd: AgentCwd,
         externalSessionId: String,
         overrides: Map<String, String>,
+        frozenDefaultModel: String? = null,
         beforeWrite: suspend () -> Unit,
     ): List<AcpConfigOption>? = mutex.withLock {
         val active = attachment ?: return@withLock null
@@ -1582,6 +1592,7 @@ public class AcpBridgeHandle(
         reconcileConfigOverrides(
             active = active,
             overrides = overrides,
+            frozenDefaultModel = frozenDefaultModel,
             requireActiveModelAtEnd = false,
             operation = "reconcileLiveConfigOptions",
             beforeWrite = beforeWrite,
@@ -1591,6 +1602,7 @@ public class AcpBridgeHandle(
     private suspend fun reconcileConfigOverrides(
         active: LiveAttachment,
         overrides: Map<String, String>,
+        frozenDefaultModel: String?,
         requireActiveModelAtEnd: Boolean,
         operation: String,
         beforeWrite: suspend () -> Unit,
@@ -1599,6 +1611,7 @@ public class AcpBridgeHandle(
         val planned = buildConfigPlan(
             clientConfig = active.client,
             configOverrides = overrides,
+            frozenDefaultModel = frozenDefaultModel,
             includeDefaults = false,
             includeAgyFixedMode = false,
             isAgy = isAgy,
@@ -1647,38 +1660,47 @@ public class AcpBridgeHandle(
     private fun buildConfigPlan(
         clientConfig: AcpClientConfig,
         configOverrides: Map<String, String>,
+        frozenDefaultModel: String?,
         includeDefaults: Boolean,
         includeAgyFixedMode: Boolean,
         isAgy: Boolean,
     ): List<PlannedConfigOption> = buildList {
+        val (expectedModel, expectedModelSource) = resolveExpectedAcpModel(
+            configOverrides = configOverrides,
+            frozenDefaultModel = frozenDefaultModel,
+            clientDefaults = clientConfig.defaults,
+            allowRuntimeDefault = includeDefaults,
+        )
+        if (expectedModel != null && expectedModelSource != null) {
+            add(PlannedConfigOption("model", expectedModel, expectedModelSource))
+        }
+        for ((cfgId, value) in configOverrides) {
+            if (cfgId == "model") continue
+            if (isAgy && cfgId == "mode") continue
+            add(PlannedConfigOption(cfgId, value, AcpConfigOptionSource.PersistedOverride))
+        }
         if (includeDefaults) {
             for ((cfgId, value) in clientConfig.defaults) {
-                if (cfgId in configOverrides) continue
+                if (cfgId == "model" || cfgId in configOverrides) continue
                 if (isAgy && cfgId == "mode") continue
                 add(PlannedConfigOption(cfgId, value, AcpConfigOptionSource.RuntimeDefault))
             }
-        }
-        for ((cfgId, value) in configOverrides) {
-            if (isAgy && cfgId == "mode") continue
-            add(PlannedConfigOption(cfgId, value, AcpConfigOptionSource.PersistedOverride))
         }
         if (isAgy && includeAgyFixedMode) {
             add(PlannedConfigOption("mode", "accept-edits", AcpConfigOptionSource.AgyFixedMode))
         }
     }
 
-    private fun expectedModelForAttach(
-        clientConfig: AcpClientConfig,
-        expectedExternalSessionId: String?,
-        configOverrides: Map<String, String>,
-    ): Pair<String?, AcpConfigOptionSource?> {
-        if ("model" in configOverrides) {
-            return configOverrides["model"] to AcpConfigOptionSource.PersistedOverride
-        }
-        if (expectedExternalSessionId == null && "model" in clientConfig.defaults) {
-            return clientConfig.defaults["model"] to AcpConfigOptionSource.RuntimeDefault
-        }
-        return null to null
+    private fun mustFailConfigOption(
+        source: AcpConfigOptionSource,
+        isAgy: Boolean,
+        cfgId: String,
+    ): Boolean = when (source) {
+        AcpConfigOptionSource.PersistedOverride,
+        AcpConfigOptionSource.FrozenDefault,
+        -> true
+        AcpConfigOptionSource.RuntimeDefault -> isAgy && cfgId == "model"
+        AcpConfigOptionSource.AgyFixedMode -> false
     }
 
     private suspend fun applyConfigPlan(
@@ -1715,19 +1737,23 @@ public class AcpBridgeHandle(
             val cfgId = entry.id
             val targetValue = entry.value
             val source = entry.source
+            val mustFail = mustFailConfigOption(source, isAgy, cfgId)
 
-            if (isAgy && cfgId != "mode") {
+            if (source != AcpConfigOptionSource.AgyFixedMode) {
                 val currentObservedOptions = bridge.observedConfigOptions(externalSessionId)
                 val optionMeta = currentObservedOptions?.lastOrNull { it.id == cfgId }
                 val availableChoices = optionMeta?.validChoiceValues().orEmpty()
                 val observedValue = bridge.knownConfigOptionValue(externalSessionId, cfgId)
 
                 if (targetValue.isBlank()) {
-                    if (cfgId == "model" || source == AcpConfigOptionSource.PersistedOverride) {
-                        val detail = if (cfgId == "model" && source == AcpConfigOptionSource.RuntimeDefault) {
-                            "ACP client default model is blank; update the client default model."
-                        } else {
-                            "Target value for ACP config option '$cfgId' must not be blank."
+                    if (mustFail) {
+                        val detail = when (source) {
+                            AcpConfigOptionSource.FrozenDefault ->
+                                "Session frozen default model is blank; select another model explicitly or unset the session model."
+                            AcpConfigOptionSource.RuntimeDefault ->
+                                "ACP client default model is blank; update the client default model."
+                            else ->
+                                "Target value for ACP config option '$cfgId' must not be blank."
                         }
                         throw buildConfigOptionRejection(
                             operation = operation,
@@ -1748,13 +1774,16 @@ public class AcpBridgeHandle(
                     continue
                 }
 
-                val mustBeInCatalog = cfgId == "model" || availableChoices.isNotEmpty()
+                val mustBeInCatalog = (isAgy && cfgId == "model") || availableChoices.isNotEmpty()
                 if (mustBeInCatalog && targetValue !in availableChoices) {
-                    if (cfgId == "model" || source == AcpConfigOptionSource.PersistedOverride) {
-                        val detail = if (cfgId == "model" && source == AcpConfigOptionSource.RuntimeDefault) {
-                            "ACP client default model '$targetValue' is not available on this bridge; update the client default model."
-                        } else {
-                            "Target value '$targetValue' for ACP config option '$cfgId' is not in this bridge's available choices."
+                    if (mustFail) {
+                        val detail = when (source) {
+                            AcpConfigOptionSource.FrozenDefault ->
+                                "Session frozen default model '$targetValue' is not available on this bridge; select another model explicitly or unset the session model."
+                            AcpConfigOptionSource.RuntimeDefault ->
+                                "ACP client default model '$targetValue' is not available on this bridge; update the client default model."
+                            else ->
+                                "Target value '$targetValue' for ACP config option '$cfgId' is not in this bridge's available choices."
                         }
                         throw buildConfigOptionRejection(
                             operation = operation,
@@ -1858,16 +1887,14 @@ public class AcpBridgeHandle(
                     }
                 }
 
-                val mustFail = when (source) {
-                    AcpConfigOptionSource.PersistedOverride -> true
-                    AcpConfigOptionSource.RuntimeDefault -> isAgy && cfgId == "model"
-                    AcpConfigOptionSource.AgyFixedMode -> false
-                }
                 if (mustFail) {
-                    val detail = if (isAgy && cfgId == "model" && source == AcpConfigOptionSource.RuntimeDefault) {
-                        "ACP client default model '$targetValue' was rejected; update the client default model."
-                    } else {
-                        "ACP session rejected config option '$cfgId'."
+                    val detail = when (source) {
+                        AcpConfigOptionSource.FrozenDefault ->
+                            "Session frozen default model '$targetValue' was rejected by this bridge; select another model explicitly or unset the session model."
+                        AcpConfigOptionSource.RuntimeDefault ->
+                            "ACP client default model '$targetValue' was rejected; update the client default model."
+                        else ->
+                            "ACP session rejected config option '$cfgId'."
                     }
                     throw buildConfigOptionRejection(
                         operation = operation,
@@ -1897,16 +1924,14 @@ public class AcpBridgeHandle(
             if (freshObserved != null && freshObserved != targetValue) {
                 val latestOptions = bridge.observedConfigOptions(externalSessionId)
                 val latestChoices = latestOptions?.lastOrNull { it.id == cfgId }?.validChoiceValues().orEmpty()
-                val mustFail = when (source) {
-                    AcpConfigOptionSource.PersistedOverride -> true
-                    AcpConfigOptionSource.RuntimeDefault -> isAgy && cfgId == "model"
-                    AcpConfigOptionSource.AgyFixedMode -> false
-                }
                 if (mustFail) {
-                    val detail = if (isAgy && cfgId == "model" && source == AcpConfigOptionSource.RuntimeDefault) {
-                        "ACP client default model '$targetValue' was not applied (observed '$freshObserved'); update the client default model."
-                    } else {
-                        "ACP session did not apply config option '$cfgId': expected '$targetValue', observed '$freshObserved'."
+                    val detail = when (source) {
+                        AcpConfigOptionSource.FrozenDefault ->
+                            "Session frozen default model '$targetValue' was not applied (observed '$freshObserved'); select another model explicitly or unset the session model."
+                        AcpConfigOptionSource.RuntimeDefault ->
+                            "ACP client default model '$targetValue' was not applied (observed '$freshObserved'); update the client default model."
+                        else ->
+                            "ACP session did not apply config option '$cfgId': expected '$targetValue', observed '$freshObserved'."
                     }
                     throw buildConfigOptionRejection(
                         operation = operation,

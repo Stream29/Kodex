@@ -27,12 +27,26 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -277,9 +291,31 @@ private suspend fun ProviderHost.switchAt(
     return SwitchLlmResult.Applied(commitIndex, compacted = compacted, continuationReused = continuationReused)
 }
 
+internal suspend fun ProviderHost.completeLocalToolCall(completed: AgentCommit.CompletedTool): Long {
+    val frontier = ownedFrontier()
+    val callId = requireNotNull(completed.callId) { "Completed local tools must carry a call id." }
+    val pending = storage.pendingAt(frontier).filterIsInstance<PendingToolCall>().singleOrNull { it.callId == callId }
+    require(pending != null && pending.matches(completed)) {
+        "Completed tool ${completed::class.simpleName} does not match pending call $callId."
+    }
+    return settlePending(pending, completed)
+}
+
 private suspend fun ProviderHost.ownedFrontier(): MainTrackFrontier {
     requireActiveTurn()
     return currentFrontier()
+}
+
+private suspend fun KodexAgentStorage.pendingAt(frontier: MainTrackFrontier): List<PendingRecord> =
+    (getEffectivePendingCommitAt(frontier.mainTrackIndex, frontier.revertClock)?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+
+private fun PendingToolCall.matches(completed: AgentCommit.CompletedTool): Boolean = when (this) {
+    is PendingSpawnTerminal -> completed is StableSpawnTerminal
+    is PendingPatch -> completed is StablePatch
+    is PendingReadMedia -> completed is StableReadMedia
+    is PendingAwait -> completed is StableAwait
+    is PendingSpawnTerminalAwait -> completed is StableSpawnTerminal
+    is PendingInvalidToolCall -> completed is StableInvalidToolCall
 }
 
 private suspend fun KodexAgentStorage.settingsAt(frontier: MainTrackFrontier): KodexAgentSettings =
@@ -291,7 +327,23 @@ private suspend fun KodexAgentStorage.settingsAtOrNull(frontier: MainTrackFronti
 
 private fun KodexAgentSettings.switchRunner(request: SwitchLlmRequest): AgentRunnerSettings =
     when (val target = request.providerConfig) {
-        is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(target)
+        is AgentProviderConfig.Acp -> {
+            val source = runner as? AgentRunnerSettings.Acp
+            val sameBinding = source?.takeIf {
+                cwd == request.cwd && it.providerConfig.clientConfigId == target.clientConfigId
+            }
+            val base = request.acpOptions
+            val frozenDefaultModel = when {
+                "model" in target.configOverrides -> null
+                base != null -> base.frozenDefaultModel
+                else -> source?.takeIf { it.providerConfig.clientConfigId == target.clientConfigId }?.frozenDefaultModel
+            }
+            AgentRunnerSettings.Acp(
+                providerConfig = target,
+                lastKnownConfigOptions = sameBinding?.lastKnownConfigOptions.orEmpty(),
+                frozenDefaultModel = frozenDefaultModel,
+            )
+        }
         is AgentProviderConfig.Gemini -> AgentRunnerSettings.Gemini(target)
         is AgentProviderConfig.Responses -> {
             val source = runner as? AgentRunnerSettings.Responses

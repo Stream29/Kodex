@@ -71,7 +71,6 @@ internal suspend fun <T, F> SuspendMutableStateFlow<T>.editField(
 
 public actual class RpcGlobalSettings private constructor(
     public actual val settings: SuspendMutableStateFlow<BackendSettings>,
-    public actual val providers: StateFlow<List<ProviderSummary>>,
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -81,6 +80,9 @@ public actual class RpcGlobalSettings private constructor(
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     private val onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
 ) : AutoCloseable {
+    public actual val providers: StateFlow<List<ProviderSummary>> =
+        providerCatalogs.projectState { entries -> entries.map { it.provider } }
+
     public actual val models: StateFlow<List<ModelInfo>> = providerCatalogs.projectState { catalogs ->
         catalogs
             .filter { ProviderCapability.Llm in it.provider.capabilities }
@@ -333,7 +335,6 @@ public actual class RpcGlobalSettings private constructor(
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
                 val settings = async { local.resilientRpcStateIn("Settings", rpc::getSettingsFlow, notifications) }
-                val providers = async { local.resilientRpcStateIn("Providers", rpc::getProvidersFlow, notifications) }
                 val providerCatalogs = async { local.resilientRpcStateIn(
                     "Provider catalogs",
                     rpc::getProviderCatalogsFlow,
@@ -342,7 +343,7 @@ public actual class RpcGlobalSettings private constructor(
                 val mcp = async { local.resilientRpcStateIn("MCP servers", rpc::getMcpServersFlow, notifications) }
                 val environmentReads = async { local.resilientRpcStateIn("Environments", rpc::getEnvironmentsFlow, notifications) }
                 // A stream can cancel independently while another has not produced its first value.
-                awaitAll(settings, providers, providerCatalogs, mcp, environmentReads)
+                awaitAll(settings, providerCatalogs, mcp, environmentReads)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 val environments = environmentReads.await()
@@ -351,7 +352,6 @@ public actual class RpcGlobalSettings private constructor(
                         owner.ensureActive()
                         rpc.compareAndSetSettings(expect, update)
                     },
-                    providers = providers.await(),
                     providerCatalogs = providerCatalogs.await(),
                     mcp = mcp.await(),
                     environments = environments,

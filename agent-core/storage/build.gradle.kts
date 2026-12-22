@@ -12,6 +12,7 @@ kotlin {
         named("specMain") {
             dependencies {
                 api(libs.kotlinx.coroutines.core)
+                api(libs.kotlinx.serialization.json)
                 api(project(":agent-core-history"))
                 api(project(":openai-models"))
             }

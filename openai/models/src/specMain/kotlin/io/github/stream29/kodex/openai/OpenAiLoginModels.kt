@@ -2,6 +2,8 @@ package io.github.stream29.kodex.openai
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlin.time.Duration
+import kotlin.time.Instant
 
 /** Result returned by an OAuth token exchange or refresh operation. */
 public typealias OpenAiLoginResult<Success> = OpenAiResult<Success, OpenAiLoginError>
@@ -18,20 +20,13 @@ public data class OpenAiLoginError(
     public val statusCode: Int,
     /** Stable human-readable description for logs and presentation. */
     public val message: String,
+    /** Optional validated lowercase structured error code extracted from a refresh error body. */
+    public val errorCode: String? = null,
+    /** Optional non-negative relative Retry-After delay in seconds. */
+    public val retryAfterDelaySeconds: Long? = null,
+    /** Optional absolute Retry-After deadline parsed from an HTTP-date header. */
+    public val retryAfterUntil: Instant? = null,
 )
-
-/** Parameters required to build an OpenAI OAuth authorization URL. */
-public data class OpenAiLoginAuthorization(
-    public val redirectUri: String,
-    public val codeChallenge: String,
-    public val state: String,
-) {
-    init {
-        require(redirectUri.isNotBlank()) { "redirectUri must not be blank." }
-        require(codeChallenge.isNotBlank()) { "codeChallenge must not be blank." }
-        require(state.isNotBlank()) { "state must not be blank." }
-    }
-}
 
 /** Authorization-code and PKCE verifier received by the local login flow. */
 public data class OpenAiAuthorizationCodeExchange(
@@ -100,6 +95,20 @@ public data class OpenAiDeviceCodeAuthorization(
 /** Result of a single poll against the OpenAI device authorization token endpoint. */
 public sealed interface OpenAiDeviceCodePoll {
     public data object Pending : OpenAiDeviceCodePoll
+
+    public data class TransientFailure(
+        public val retryAfter: RetryAfter? = null,
+    ) : OpenAiDeviceCodePoll {
+        public sealed interface RetryAfter {
+            public data class Delay(public val duration: Duration) : RetryAfter {
+                init {
+                    require(!duration.isNegative()) { "Retry-After delay must not be negative." }
+                }
+            }
+
+            public data class Until(public val instant: Instant) : RetryAfter
+        }
+    }
 
     public data class Authorized(
         public val authorization: OpenAiDeviceCodeAuthorization,

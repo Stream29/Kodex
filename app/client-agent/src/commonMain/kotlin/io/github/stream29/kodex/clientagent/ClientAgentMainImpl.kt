@@ -1,7 +1,12 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
@@ -18,6 +23,9 @@ import kotlinx.io.files.Path
 
 private const val SignalPollIntervalMillis: Long = 50L
 private const val GracefulShutdownTimeoutMillis: Long = 5_000L
+
+internal fun allowDaemonLoopback(explicitFlag: Boolean, env: (String) -> String?): Boolean =
+    explicitFlag || env(AllowInsecureLoopbackEnvironmentVariable) == "1"
 
 public actual suspend fun executeClientAgentRegister(
     options: ClientAgentDaemonOptions,
@@ -48,7 +56,8 @@ public actual suspend fun executeClientAgentRegister(
                 displayName = options.displayName,
                 expectedBackendInstanceId = options.expectedBackendInstanceId,
                 hostname = options.hostname,
-                allowInsecureLoopback = options.allowInsecureLocal || (sameTargetBase?.allowInsecureLoopback == true),
+                allowInsecureLoopback = allowDaemonLoopback(options.allowInsecureLocal, effectiveEnv) ||
+                    (sameTargetBase?.allowInsecureLoopback == true),
                 reconnectDelayMillis = options.reconnectDelayMillis ?: sameTargetBase?.reconnectDelayMillis ?: 1_000L,
                 agentConfigFile = configPath,
                 env = effectiveEnv,
@@ -95,10 +104,15 @@ internal suspend fun runDaemonLoop(
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String?,
     protocolVersion: String,
-    createDaemon: CoroutineScope.(ClientAgentConfig) -> ClientAgentDaemon = { config ->
-        ClientAgentDaemon(this, config, null, null, protocolVersion, env)
+    createDaemon: CoroutineScope.(ClientAgentConfig, Boolean) -> ClientAgentDaemon = { config, disableAutoUpdate ->
+        if (disableAutoUpdate) {
+            ClientAgentDaemon(this, config, null, null, protocolVersion, env, createAutoUpdater = { null })
+        } else {
+            ClientAgentDaemon(this, config, null, null, protocolVersion, env)
+        }
     },
 ): Int = coroutineScope {
+    val explicitLoopback = allowDaemonLoopback(options.allowInsecureLocal, env)
     val explicitConfigPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
     if (explicitConfigPath != null) {
         require(SystemCoroutineFileSystem.exists(explicitConfigPath)) {
@@ -107,10 +121,18 @@ internal suspend fun runDaemonLoop(
     }
     val defaultConfigPath = defaultKodexAuthFile(env)
     val baseConfig = when {
-        explicitConfigPath != null -> ClientAgentConfigStore.load(explicitConfigPath)
+        explicitConfigPath != null -> ClientAgentConfigStore.loadFromFileSystem(
+            explicitConfigPath,
+            SystemCoroutineFileSystem,
+            allowInsecureLoopback = explicitLoopback,
+        )
         SystemCoroutineFileSystem.exists(defaultConfigPath) &&
             (options.backendUrl == null || options.token == null || options.envId == null || options.displayName == null) -> {
-            ClientAgentConfigStore.load(defaultConfigPath)
+            ClientAgentConfigStore.loadFromFileSystem(
+                defaultConfigPath,
+                SystemCoroutineFileSystem,
+                allowInsecureLoopback = explicitLoopback,
+            )
         }
         else -> null
     }
@@ -125,14 +147,40 @@ internal suspend fun runDaemonLoop(
         displayName = options.displayName,
         expectedBackendInstanceId = options.expectedBackendInstanceId,
         hostname = options.hostname,
-        allowInsecureLoopback = options.allowInsecureLocal || (saved?.allowInsecureLoopback == true),
+        allowInsecureLoopback = explicitLoopback || (saved?.allowInsecureLoopback == true),
         reconnectDelayMillis = options.reconnectDelayMillis ?: saved?.reconnectDelayMillis ?: 1_000L,
         agentConfigFile = explicitConfigPath ?: saved?.agentConfigFile,
         env = env,
     )
 
+    val disableAutoUpdater = options.autoUpdateHandoff && when {
+        env("KODEX_NO_AUTO_UPDATE") == "1" -> true
+        config.osPlatform == OsPlatform.Windows -> {
+            val supported = env(LauncherDaemonAutoUpdateHandoffEnvVar) == "1"
+            if (!supported) {
+                output(
+                    "Warning: disabling daemon auto-update because this Windows launcher does not support " +
+                        "$DaemonAutoUpdateHandoffFlag; update kodex.exe and retry.",
+                    true,
+                )
+            }
+            !supported
+        }
+        else -> {
+            val launcherBin = env("KODEX_LAUNCHER_BIN")?.trim()?.takeIf(String::isNotEmpty)
+            val supported = launcherBin != null && Path(launcherBin).isAbsolute
+            if (!supported) {
+                output(
+                    "Warning: disabling daemon auto-update because KODEX_LAUNCHER_BIN is missing or not an absolute path.",
+                    true,
+                )
+            }
+            !supported
+        }
+    }
+
     val signalRegistration = installDaemonShutdownSignalHandler()
-    val daemon = createDaemon(config)
+    val daemon = createDaemon(config, disableAutoUpdater)
     val statusLogJob = launch {
         daemon.state.collect { state ->
             when (state) {
@@ -166,18 +214,12 @@ internal suspend fun runDaemonLoop(
         }
     }
 
+    var terminal: ClientAgentSessionState? = null
+    var shutdownSignalObserved = false
     daemon.start()
     try {
-        val terminal = daemon.state.first { state ->
+        terminal = daemon.state.first { state ->
             state is ClientAgentSessionState.Rejected || state is ClientAgentSessionState.Closed
-        }
-        when (terminal) {
-            is ClientAgentSessionState.Rejected -> {
-                output("Handshake rejected (${terminal.code}): ${terminal.message}", true)
-                1
-            }
-            is ClientAgentSessionState.Closed -> 0
-            else -> 0
         }
     } finally {
         withContext(NonCancellable) {
@@ -185,9 +227,29 @@ internal suspend fun runDaemonLoop(
             withTimeoutOrNull(GracefulShutdownTimeoutMillis) {
                 daemon.shutdown("cli-exit")
             }
+            // Sample before closing signalRegistration so late signals arriving during drain suppress handoff.
+            shutdownSignalObserved = isDaemonShutdownSignalRequested()
             statusLogJob.cancel()
             runCatching { signalRegistration.close() }
         }
+    }
+    when (val end = terminal) {
+        is ClientAgentSessionState.Rejected -> {
+            output("Handshake rejected (${end.code}): ${end.message}", true)
+            1
+        }
+        ClientAgentSessionState.Closed -> {
+            if (options.autoUpdateHandoff &&
+                env("KODEX_NO_AUTO_UPDATE") != "1" &&
+                !shutdownSignalObserved &&
+                daemon.acceptedShutdownReason == AutoUpdateDrainReason
+            ) {
+                DaemonAutoUpdateRestartExitCode
+            } else {
+                0
+            }
+        }
+        else -> 0
     }
 }
 

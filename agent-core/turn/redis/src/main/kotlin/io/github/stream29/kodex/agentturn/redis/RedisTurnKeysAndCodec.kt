@@ -34,10 +34,6 @@ internal class RedisTurnKeys(
         deduplicationScope: ControlDeduplicationScope,
         commandId: String,
     ): String = "${agentPrefix(agentId)}:admission:${deduplicationScope.wireName}:$commandId"
-    fun legacyAdmissionKey(
-        agentId: AgentId,
-        commandId: String,
-    ): String = "${agentPrefix(agentId)}:admission:$commandId"
     fun wakeupQueuedKey(agentId: AgentId): String = "${agentPrefix(agentId)}:wakeup_queued"
     fun controlsChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:controls"
     fun turnChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:turn"

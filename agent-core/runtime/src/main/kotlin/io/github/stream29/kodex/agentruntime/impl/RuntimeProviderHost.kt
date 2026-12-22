@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
@@ -158,7 +159,7 @@ private fun PendingAwaitRecord.targetEventIds(): List<String> = when (this) {
 }
 
 internal fun List<PendingRecord>.hasActiveBuiltinAwaitFor(eventId: String): Boolean =
-    any { record -> record is PendingAwaitRecord && eventId in record.targetEventIds() }
+    any { record -> record is PendingAwaitRecord && !record.hasImmediateOutcome && eventId in record.targetEventIds() }
 
 internal fun TurnControl.Steer.pureListenerObservedEventIdOrNull(self: AgentId): String? {
     if (ownerAgentId == self) return null
@@ -224,6 +225,7 @@ internal class RuntimeProviderHost(
     private val streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
     private val turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
     private val readBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
+    private val isSubagent: Boolean = false,
 ) : ProviderHost, AcpHistoryBounds {
     override suspend fun readAcpHistoryBound(frontier: MainTrackFrontier): Long? = readBound?.invoke(agentId, frontier)
 
@@ -755,8 +757,6 @@ internal class RuntimeProviderHost(
     suspend fun bindPendingSpawnTerminal(
         pending: PendingSpawnTerminal,
         dispatchTicket: String,
-        environmentId: String,
-        prepareDeadline: Instant,
     ): BoundPendingSpawnTerminal = writes.withLock {
         val current = ownedFrontier()
         val now = clock.now()
@@ -768,8 +768,6 @@ internal class RuntimeProviderHost(
                 expectedLeaseId = leaseId.value,
                 pending = pending,
                 dispatchTicket = dispatchTicket,
-                environmentId = environmentId,
-                prepareDeadline = prepareDeadline,
                 timestamp = now,
             )
         } else {
@@ -803,8 +801,9 @@ internal class RuntimeProviderHost(
         oldPending: PendingSpawnTerminal,
         startedAt: Instant,
         timeoutSeconds: Long,
+        cleanup: Boolean = false,
     ): TerminalAwaitTransition = writes.withLock {
-        val current = ownedFrontier()
+        val current = ownedFrontier(cleanup)
         val now = clock.now()
         val dynamic = mutableStorage as? DynamicEventAgentStorage
         if (dynamic != null) {
@@ -836,7 +835,7 @@ internal class RuntimeProviderHost(
                 expectedLeaseId = leaseId.value,
             )
             notifyLocalWrite()
-            TerminalAwaitTransition(idx, newPending, immediateOutcome = null)
+            TerminalAwaitTransition(idx, newPending)
         }
     }
 
@@ -925,8 +924,10 @@ internal class RuntimeProviderHost(
             creation.entry
         }
         notifyLocalWrite()
-        notifyCallbacks("ask user notification") {
-            onAskUserCreated(agentId, leaseId, current.revertClock, entry)
+        if (!isSubagent && entry.isPending) {
+            notifyCallbacks("ask user notification") {
+                onAskUserCreated(agentId, leaseId, current.revertClock, entry.askId)
+            }
         }
         entry
     }

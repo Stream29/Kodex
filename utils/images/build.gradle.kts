@@ -10,8 +10,6 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             api(project(":utils-image-inspection"))
-            api(project(":utils-kotlinx-io-coroutines"))
-            api(libs.kotlinx.io.core)
         }
     }
 }

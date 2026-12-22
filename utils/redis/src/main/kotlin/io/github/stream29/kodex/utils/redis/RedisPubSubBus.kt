@@ -88,10 +88,35 @@ public class RedisPubSubBus internal constructor(
         val handle: RedisPubSubConnectionHandle,
     )
 
+    private class Subscriber(
+        private val onEvent: (RedisPubSubEvent) -> Unit,
+        private val onClose: () -> Unit,
+    ) {
+        private val closed = AtomicBoolean(false)
+
+        fun deliver(event: RedisPubSubEvent) {
+            if (closed.get()) return
+            try {
+                onEvent(event)
+            } catch (error: Exception) {
+                pubSubLogger.warn(error) { "RedisPubSubBus subscriber onEvent callback failed." }
+            }
+        }
+
+        fun close() {
+            if (!closed.compareAndSet(false, true)) return
+            try {
+                onClose()
+            } catch (error: Exception) {
+                pubSubLogger.warn(error) { "RedisPubSubBus subscriber onClose callback failed." }
+            }
+        }
+    }
+
     private val closed = AtomicBoolean(false)
     private val mutex = Mutex()
     private val generationCounter = AtomicLong(0L)
-    private val subscribersByChannel = ConcurrentHashMap<String, CopyOnWriteArraySet<Channel<RedisPubSubEvent>>>()
+    private val subscribersByChannel = ConcurrentHashMap<String, CopyOnWriteArraySet<Subscriber>>()
     private val reconnectSignals = Channel<Long>(capacity = Channel.CONFLATED)
     private val supervisor = SupervisorJob()
     private val supervisorScope = CoroutineScope(supervisor + Dispatchers.IO)
@@ -131,18 +156,21 @@ public class RedisPubSubBus internal constructor(
     /**
      * Subscribes to [channelName] (issuing Redis `SUBSCRIBE` only when refcount transitions 0 -> 1),
      * awaits wire confirmation before invoking [block], and unsubscribes on exit (1 -> 0).
-     * Completing [until] ends this local receive channel without affecting other subscribers.
+     *
+     * [onEvent] and [onClose] may execute synchronously on Netty event-loop or shutdown threads and
+     * must remain strictly non-blocking. Completing [until] closes this subscription's callback
+     * stream once without affecting other subscribers.
      */
     public suspend fun <T> withSubscription(
         channelName: String,
-        capacity: Int = 64,
-        onBufferOverflow: BufferOverflow = BufferOverflow.DROP_OLDEST,
+        onEvent: (RedisPubSubEvent) -> Unit,
+        onClose: () -> Unit = {},
         until: Job? = null,
-        block: suspend (ReceiveChannel<RedisPubSubEvent>) -> T,
+        block: suspend () -> T,
     ): T {
         checkNotClosed()
-        val localChannel = Channel<RedisPubSubEvent>(capacity = capacity, onBufferOverflow = onBufferOverflow)
-        val stop = until?.invokeOnCompletion { localChannel.close() }
+        val subscriber = Subscriber(onEvent = onEvent, onClose = onClose)
+        val stop = until?.invokeOnCompletion { subscriber.close() }
         return try {
             // Keep wire operations off the collector's dispatcher. Synchronous client shutdown
             // can then wait for the mutex even when called from a single-threaded owner.
@@ -151,7 +179,7 @@ public class RedisPubSubBus internal constructor(
                     checkNotClosed()
                     val managed = ensureConnectionLocked()
                     val bucket = subscribersByChannel.computeIfAbsent(channelName) { CopyOnWriteArraySet() }
-                    bucket.add(localChannel)
+                    bucket.add(subscriber)
                     if (bucket.size == 1) {
                         try {
                             withTimeout(wireConfirmTimeoutMs) { managed.handle.subscribe(channelName) }
@@ -170,21 +198,44 @@ public class RedisPubSubBus internal constructor(
                 }
             }
             checkNotClosed()
-            block(localChannel)
+            block()
         } finally {
             stop?.dispose()
-            localChannel.close()
+            subscriber.close()
             if (!closed.get()) {
                 withContext(NonCancellable + Dispatchers.IO) {
                     mutex.withLock {
                         val bucket = subscribersByChannel[channelName]
-                        if (bucket != null && bucket.remove(localChannel) && bucket.isEmpty()) {
+                        if (bucket != null && bucket.remove(subscriber) && bucket.isEmpty()) {
                             subscribersByChannel.remove(channelName, bucket)
                             unsubscribeLocked(channelName)
                         }
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Subscribes to [channelName] (issuing Redis `SUBSCRIBE` only when refcount transitions 0 -> 1),
+     * awaits wire confirmation before invoking [block], and unsubscribes on exit (1 -> 0).
+     * Completing [until] ends this local receive channel without affecting other subscribers.
+     */
+    public suspend fun <T> withSubscription(
+        channelName: String,
+        capacity: Int = 64,
+        onBufferOverflow: BufferOverflow = BufferOverflow.DROP_OLDEST,
+        until: Job? = null,
+        block: suspend (ReceiveChannel<RedisPubSubEvent>) -> T,
+    ): T {
+        val localChannel = Channel<RedisPubSubEvent>(capacity = capacity, onBufferOverflow = onBufferOverflow)
+        return withSubscription(
+            channelName = channelName,
+            onEvent = { localChannel.trySend(it) },
+            onClose = { localChannel.close() },
+            until = until,
+        ) {
+            block(localChannel)
         }
     }
 
@@ -296,7 +347,7 @@ public class RedisPubSubBus internal constructor(
                 if (listeners != null) {
                     val event = RedisPubSubEvent.Message(message)
                     for (listener in listeners) {
-                        listener.trySend(event)
+                        listener.deliver(event)
                     }
                 }
             },
@@ -311,7 +362,7 @@ public class RedisPubSubBus internal constructor(
     private fun notifyAllSubscribersDirty() {
         for (bucket in subscribersByChannel.values) {
             for (listener in bucket) {
-                listener.trySend(RedisPubSubEvent.Reconnected)
+                listener.deliver(RedisPubSubEvent.Reconnected)
             }
         }
     }
@@ -323,7 +374,7 @@ public class RedisPubSubBus internal constructor(
             supervisor.cancelAndJoin()
             mutex.withLock {
                 for (bucket in subscribersByChannel.values) {
-                    for (channel in bucket) channel.close()
+                    for (subscriber in bucket) subscriber.close()
                 }
                 subscribersByChannel.clear()
                 retireConnectionLocked()

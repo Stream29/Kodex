@@ -261,7 +261,7 @@ public actual fun ApplicationHistoryMenuContent(
     val placed = renderer.isHistoryPlaced(current.placement)
     LaunchedEffect(current, targetMatches, placed) { if (!targetMatches || !placed) onDismiss(current) }
     if (!targetMatches || !placed) return
-    val text = message?.message.revertAndEditText()?.takeIf { current.storageIndex > 0 }
+    val text = message?.message.revertAndEditText()?.takeIf { current.storageIndex > 1 }
     val timestamp = if (canEdit) rememberApplicationMenuTimestamp(current) { message?.readTimestamp() } else null
     val entries = buildList {
         if (canEdit) {

@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
-import io.github.stream29.kodex.provider.AgentImageInputUnsupported
-import io.github.stream29.kodex.provider.AgentProviderFailed
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
@@ -15,7 +13,6 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
@@ -23,16 +20,11 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.agentsession.AgentControlOperations
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.AskOperations
-import io.github.stream29.kodex.agentsession.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
-import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
-import io.github.stream29.kodex.agentsession.AgentTurnBusy
-import io.github.stream29.kodex.agentsession.AgentWorkingDirectoryInvalid
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -122,13 +114,7 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is RevertClockMismatchException -> (
             if (CACHE_NONCE_MISMATCH in allowed) CACHE_NONCE_MISMATCH else REVERT_CLOCK_MISMATCH
         ) to BusinessEffect.NotApplied
-        is CacheNonceMismatch -> CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
-        is AgentWorkingDirectoryInvalid -> INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
-        is AgentHistoryBoundaryInvalid, is InvalidHistoryBoundaryException -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
-        is AgentTurnBusy -> TURN_BUSY to BusinessEffect.NotApplied
-        is AgentImageInputUnsupported -> UNSUPPORTED_IMAGE_INPUT to BusinessEffect.NotApplied
-        is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
-        is AgentProviderFailed, is OpenAiResponseResultException -> PROVIDER_FAILED to null
+        is InvalidHistoryBoundaryException -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
         else -> return this
     }

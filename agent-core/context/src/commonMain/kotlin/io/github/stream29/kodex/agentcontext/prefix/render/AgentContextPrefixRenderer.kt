@@ -20,7 +20,11 @@ public actual fun AgentContextPrefix.render(): String {
         if (workingDirectoryMissing) renderMissingWorkingDirectory() else null,
         if (contextScanTruncated) promptXml {
             tag("degraded_context") {
-                text("The daemon reached a context scan limit. Some instructions or skills may be missing.")
+                text(
+                    "Workspace context is incomplete because the daemon reached a context scan limit, " +
+                        "truncated project instructions to the 32 KiB budget, or skipped unreadable/invalid optional sources or skills. " +
+                        "Some instructions or skills may be missing.",
+                )
             }
         } else null,
         renderToolCliInstructions(),

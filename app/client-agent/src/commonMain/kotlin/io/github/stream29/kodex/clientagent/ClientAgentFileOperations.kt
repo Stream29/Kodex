@@ -190,8 +190,8 @@ internal class ClientAgentFileOperations(
     }
 
     suspend fun move(operation: EnvironmentOperation.MoveFile): FileStat {
-        val source = canonicalEntry(operation.sourcePath, operation.workingDirectory)
-        val destination = canonicalEntry(operation.destinationPath, operation.workingDirectory)
+        val source = resolver.canonicalEntry(operation.sourcePath, operation.workingDirectory)
+        val destination = resolver.canonicalEntry(operation.destinationPath, operation.workingDirectory)
         return FilePublicationLocks.withPaths(lockKey(source.physical), lockKey(destination.physical)) {
             require(existsAsEntry(source)) { "Move source does not exist: ${source.logical}" }
             if (source.physical != destination.physical) {
@@ -203,7 +203,7 @@ internal class ClientAgentFileOperations(
     }
 
     suspend fun delete(operation: EnvironmentOperation.DeleteFile): FileDeleted {
-        val target = canonicalEntry(operation.path, operation.workingDirectory)
+        val target = resolver.canonicalEntry(operation.path, operation.workingDirectory)
         return FilePublicationLocks.withPaths(lockKey(target.physical)) {
             if (!existsAsEntry(target)) {
                 require(!operation.mustExist) { "Path does not exist: ${target.logical}" }
@@ -219,16 +219,6 @@ internal class ClientAgentFileOperations(
         stat(requested).requireReadableFile()
         return openFile(fs.resolve(requested.physical))
     }
-
-    private suspend fun canonicalEntry(path: String, workingDirectory: String?): ResolvedEnvironmentPath {
-        val entry = resolver.resolveEntry(path, workingDirectory)
-        val parent = entry.physical.parent ?: return entry
-        if (resolver.contextMetadataOrNull(parent)?.isDirectory != true) return entry
-        return entry.copy(physical = Path(fs.resolve(parent), entry.physical.name))
-    }
-
-    private fun lockKey(path: Path): String =
-        if (currentOsPlatform() == OsPlatform.Windows) path.toString().lowercase() else path.toString()
 
     private suspend fun deleteTree(path: Path) {
         currentCoroutineContext().ensureActive()
@@ -359,8 +349,15 @@ private fun kindOf(metadata: FileMetadata?): FileKind = when {
     else -> FileKind.Other
 }
 
-/** Global per-path mutexes: serialize publication within this process without retaining unused keys. */
-private object FilePublicationLocks {
+internal fun lockKey(path: Path): String =
+    if (currentOsPlatform() == OsPlatform.Windows) path.toString().lowercase() else path.toString()
+
+/**
+ * Global per-path mutexes shared across in-process `WriteFile`, `MoveFile`, `DeleteFile`, and
+ * `ApplyPatch` publication on matching lock keys without retaining unused keys. External
+ * cross-process modifications are detected separately via lock-time baseline re-verification.
+ */
+internal object FilePublicationLocks {
     private class Lock(val mutex: Mutex = Mutex(), var users: Int = 0)
     private val registry = Mutex()
     private val locks = mutableMapOf<String, Lock>()
@@ -386,6 +383,7 @@ private object FilePublicationLocks {
 
 internal expect suspend fun isWorkspaceSymlink(path: Path): Boolean
 internal expect suspend fun isWorkspaceReadable(path: Path, directory: Boolean): Boolean
+internal expect suspend fun copyWorkspaceFileMode(source: Path, destination: Path)
 internal expect suspend fun launchWorkspaceFile(path: Path): LocalFileOpened
 
 internal suspend fun openFileOnHost(

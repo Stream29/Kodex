@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.OpenAiStreamException
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
@@ -725,6 +726,250 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         assertEquals(1, revertClient.attempts)
         assertTrue(revertStorage.getCommitsIn(1L..revertStorage.currentHead().headIndex).none { it.commit is CompactionPoint })
     }
+
+    test("OpenAiRetryableStreamException wrapper follows retry truth table, preserves cause and diagnostics, and shares one batch budget") {
+        val target = ProviderTarget("https://example.invalid", "test-token", protocol = OpenAiResponsesProtocol.CodexApi)
+        val model = OpenAiModelId("summary-model")
+        val input = listOf(summaryUserItem("retryable wrapper truth table"))
+
+        fun retryableError(
+            status: Int?,
+            reason: OpenAiFailureReason?,
+            termination: OpenAiFailureTermination = OpenAiFailureTermination.HttpError,
+            code: String? = null,
+            message: String? = "wrapped failure",
+            requestId: String? = "req-wrap",
+            oaiRequestId: String? = "oai-wrap",
+            cfRay: String? = "cf-wrap",
+            retryAfter: OpenAiRetryAfter? = null,
+        ): OpenAiRetryableStreamException = OpenAiRetryableStreamException(
+            diagnostic = OpenAiFailureDiagnostic(
+                termination = termination,
+                reason = reason,
+                httpStatus = status,
+                requestId = requestId,
+                oaiRequestId = oaiRequestId,
+                cfRay = cfRay,
+                errorCode = code,
+                errorMessage = message,
+            ),
+            retryAfter = retryAfter,
+        )
+
+        data class WrapperCase(
+            val label: String,
+            val retryable: Boolean,
+            val throwOnCreate: Boolean,
+            val emitOutputBeforeThrow: Boolean = false,
+            val expectedDelayMs: Long? = null,
+            val exceptionFactory: () -> OpenAiRetryableStreamException,
+        )
+
+        val cases = listOf(
+            WrapperCase("create-http-500-server-error", retryable = true, throwOnCreate = true) {
+                retryableError(500, OpenAiFailureReason.ServerError, code = "server_error")
+            },
+            WrapperCase("flow-http-502-server-error-with-retry-after", retryable = true, throwOnCreate = false, expectedDelayMs = 5_000L) {
+                retryableError(502, OpenAiFailureReason.ServerError, code = "upstream_error", retryAfter = OpenAiRetryAfter.Delay(5.seconds))
+            },
+            WrapperCase("create-http-503-deadline-exceeded", retryable = true, throwOnCreate = true) {
+                retryableError(503, OpenAiFailureReason.ServerError, code = "Outbound.DeadlineExceeded")
+            },
+            WrapperCase("create-http-502-no-reason", retryable = false, throwOnCreate = true) {
+                retryableError(502, null)
+            },
+            WrapperCase("flow-http-503-no-reason", retryable = false, throwOnCreate = false) {
+                retryableError(503, null)
+            },
+            WrapperCase("create-http-400-upstream-error", retryable = false, throwOnCreate = true) {
+                retryableError(400, OpenAiFailureReason.ServerError, code = "upstream_error")
+            },
+            WrapperCase("flow-http-429-rate-limit", retryable = false, throwOnCreate = false) {
+                retryableError(429, OpenAiFailureReason.RateLimitExceeded, code = "rate_limit_exceeded")
+            },
+            WrapperCase("flow-http-503-overloaded", retryable = false, throwOnCreate = false) {
+                retryableError(503, OpenAiFailureReason.ServerOverloaded, code = "server_is_overloaded")
+            },
+            WrapperCase("flow-transport-error", retryable = false, throwOnCreate = false) {
+                retryableError(null, null, termination = OpenAiFailureTermination.TransportError)
+            },
+            WrapperCase("post-output-http-503-server-error", retryable = false, throwOnCreate = false, emitOutputBeforeThrow = true) {
+                retryableError(503, OpenAiFailureReason.ServerError, code = "server_error")
+            },
+        )
+
+        for (case in cases) {
+            for (maxRetries in listOf(0, 1)) {
+                val delays = mutableListOf<Long>()
+                var guardCalls = 0
+                val thrown = case.exceptionFactory()
+                val client = ScriptedLocalSummaryClient(
+                    onCreate = { attempt, _ ->
+                        if (attempt == 1 && case.throwOnCreate) throw thrown
+                    },
+                    onAttempt = { attempt, _, onHeaders ->
+                        if (attempt == 1) {
+                            onHeaders(OpenAiResponseHeaders(null, "hdr-req-1", httpStatus = 200))
+                            emit(observed(ResponsesStreamEvent.Created(Response(id = "resp-wrap-1", status = "in_progress"))))
+                            if (case.emitOutputBeforeThrow) {
+                                emit(observed(ResponsesStreamEvent.OutputTextDelta("item-1", 0L, 0L, "partial")))
+                            }
+                            throw thrown
+                        } else {
+                            emit(observed(summaryCompleted("wrapper-retried-ok")))
+                        }
+                    },
+                )
+                val expectRetry = maxRetries > 0 && case.retryable
+                if (expectRetry) {
+                    val result = requestLocalCompactionSummary(
+                        client, target, model, input,
+                        maxTransientRetries = maxRetries,
+                        clock = OracleClock,
+                        retryDelay = { delays += it },
+                        beforeAttempt = { guardCalls++ },
+                    )
+                    assertEquals("wrapper-retried-ok", result, "${case.label}/max=$maxRetries")
+                    assertEquals(2, client.attempts, "${case.label}/max=$maxRetries")
+                    assertEquals(2, guardCalls, "${case.label}/max=$maxRetries")
+                    assertEquals(1, delays.size, "${case.label}/max=$maxRetries")
+                    case.expectedDelayMs?.let { assertEquals(it, delays.single(), case.label) }
+                } else {
+                    val failure = assertFailsWith<LocalSummaryFailure>("${case.label}/max=$maxRetries") {
+                        requestLocalCompactionSummary(
+                            client, target, model, input,
+                            maxTransientRetries = maxRetries,
+                            clock = OracleClock,
+                            retryDelay = { delays += it },
+                            beforeAttempt = { guardCalls++ },
+                        )
+                    }
+                    assertEquals(1, client.attempts, "${case.label}/max=$maxRetries")
+                    assertEquals(1, guardCalls, "${case.label}/max=$maxRetries")
+                    assertTrue(delays.isEmpty(), "${case.label}/max=$maxRetries")
+                    assertEquals(0, failure.retries, "${case.label}/max=$maxRetries")
+                    assertTrue(failure.cause === thrown, "${case.label}/max=$maxRetries: cause lost")
+                    assertEquals(case.emitOutputBeforeThrow, failure.observedOutput, "${case.label}/max=$maxRetries")
+                    assertEquals(thrown.diagnostic.termination, failure.failureDiagnostic.termination, case.label)
+                    assertEquals(thrown.diagnostic.reason, failure.failureDiagnostic.reason, case.label)
+                    assertEquals("oai-wrap", failure.failureDiagnostic.oaiRequestId, case.label)
+                    assertEquals("cf-wrap", failure.failureDiagnostic.cfRay, case.label)
+                    assertEquals(thrown.diagnostic.errorCode, failure.failureDiagnostic.errorCode, case.label)
+                    assertEquals("wrapped failure", failure.failureDiagnostic.errorMessage, case.label)
+                    if (!case.throwOnCreate) {
+                        assertEquals("resp-wrap-1", failure.failureDiagnostic.responseId, case.label)
+                        assertEquals("in_progress", failure.lastResponseStatus, case.label)
+                    }
+                }
+            }
+        }
+
+        // Double failure preserves second attempt's cause, diagnostics, retries=1 (through withRetries), and no stale state leakage.
+        val firstErr = retryableError(502, OpenAiFailureReason.ServerError, code = "upstream_error", requestId = "req-1", oaiRequestId = "oai-1", cfRay = "cf-1", message = "first")
+        val secondErr = retryableError(503, OpenAiFailureReason.ServerError, code = "Outbound.DeadlineExceeded", requestId = "req-2", oaiRequestId = "oai-2", cfRay = "cf-2", message = "second")
+        val doubleFailClient = ScriptedLocalSummaryClient(
+            onCreate = { attempt, _ ->
+                if (attempt == 2) throw secondErr
+            },
+            onAttempt = { _, _, onHeaders ->
+                onHeaders(OpenAiResponseHeaders(null, "hdr-stale", httpStatus = 200))
+                emit(observed(ResponsesStreamEvent.Created(Response(id = "resp-stale", status = "in_progress"))))
+                throw firstErr
+            },
+        )
+        val doubleFailure = assertFailsWith<LocalSummaryFailure> {
+            requestLocalCompactionSummary(
+                doubleFailClient, target, model, input,
+                maxTransientRetries = 1,
+                clock = OracleClock,
+                retryDelay = {},
+            )
+        }
+        assertEquals(2, doubleFailClient.attempts)
+        assertEquals(1, doubleFailure.retries)
+        assertTrue(doubleFailure.cause === secondErr)
+        assertEquals(503, doubleFailure.failureDiagnostic.httpStatus)
+        assertEquals("req-2", doubleFailure.failureDiagnostic.requestId)
+        assertEquals("oai-2", doubleFailure.failureDiagnostic.oaiRequestId)
+        assertEquals("cf-2", doubleFailure.failureDiagnostic.cfRay)
+        assertEquals("Outbound.DeadlineExceeded", doubleFailure.failureDiagnostic.errorCode)
+        assertEquals("second", doubleFailure.failureDiagnostic.errorMessage)
+        assertNull(doubleFailure.failureDiagnostic.responseId)
+        assertNull(doubleFailure.lastResponseStatus)
+        assertFalse(doubleFailure.observedOutput)
+        val rebuilt = doubleFailure.withRetries(3)
+        assertTrue(rebuilt.cause === secondErr)
+        assertEquals(3, rebuilt.retries)
+        assertEquals(doubleFailure.failureDiagnostic, rebuilt.failureDiagnostic)
+
+        // Shared multi-batch budget + ContextLengthExceeded split invariance with wrapped HTTP 5xx ServerError.
+        val groupItems = listOf(
+            summaryUserItem("W0-" + "a".repeat(320)),
+            summaryUserItem("W1-" + "b".repeat(320)),
+            summaryUserItem("W2-" + "c".repeat(320)),
+        )
+        val singleGroupBudget = estimateLocalSummaryTokens(listOf(groupItems[0])) + 5L
+        val seenBatches = mutableListOf<String>()
+        val batchSecondErr = retryableError(503, OpenAiFailureReason.ServerError, code = "server_error", message = "batch2-exhausted")
+        val batchClient = ScriptedLocalSummaryClient(
+            onCreate = { attempt, batchInput ->
+                if (attempt == 2) {
+                    seenBatches += summaryInputTag(batchInput)
+                    throw retryableError(502, OpenAiFailureReason.ServerError, code = "upstream_error")
+                }
+                if (attempt == 4) {
+                    seenBatches += summaryInputTag(batchInput)
+                    throw batchSecondErr
+                }
+            },
+            onAttempt = { attempt, batchInput, _ ->
+                seenBatches += summaryInputTag(batchInput)
+                when (attempt) {
+                    1 -> emit(observed(summaryCompleted("w0")))
+                    3 -> emit(observed(summaryCompleted("w1")))
+                    else -> error("Unexpected attempt $attempt")
+                }
+            },
+        )
+        val batchFailure = assertFailsWith<LocalSummaryFailure> {
+            requestLocalCompactionSummary(
+                batchClient, target, model, groupItems,
+                budget = singleGroupBudget,
+                maxTransientRetries = 1,
+                clock = OracleClock,
+                retryDelay = {},
+            )
+        }
+        assertEquals(4, batchClient.attempts)
+        assertEquals(listOf("W0", "W1", "W1", "W2"), seenBatches)
+        assertEquals(1, batchFailure.retries)
+        assertTrue(batchFailure.cause === batchSecondErr)
+
+        // ContextLengthExceeded split neither consumes nor resets the shared budget for wrapped HTTP 5xx ServerError.
+        val splitItems = listOf(
+            summaryUserItem("C0-" + "x".repeat(260)),
+            summaryUserItem("C1-" + "y".repeat(260)),
+        )
+        val splitClient = ScriptedLocalSummaryClient(
+            onCreate = { attempt, _ ->
+                if (attempt == 2) throw retryableError(500, OpenAiFailureReason.ServerError, code = "server_error")
+            },
+            onAttempt = { attempt, _, _ ->
+                when (attempt) {
+                    1 -> emit(observed(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "context_length_exceeded", message = "too big")))))
+                    3 -> emit(observed(summaryCompleted("c0")))
+                    4 -> emit(observed(summaryCompleted("c1")))
+                    5 -> emit(observed(summaryCompleted("c-merged")))
+                    else -> error("Unexpected attempt $attempt")
+                }
+            },
+        )
+        assertEquals(
+            "c-merged",
+            requestLocalCompactionSummary(splitClient, target, model, splitItems, budget = null, maxTransientRetries = 1, clock = OracleClock, retryDelay = {}),
+        )
+        assertEquals(5, splitClient.attempts)
+    }
 }
 
 private fun summaryUserItem(text: String): ResponseItem.Message =
@@ -749,6 +994,7 @@ private fun summaryInputTag(input: List<ResponseItem>): String {
 
 private class ScriptedLocalSummaryClient(
     private val onRemoteV2: suspend () -> RemoteCompactionV2Response = { error("Unexpected remote compaction") },
+    private val onCreate: suspend (Int, List<ResponseItem>) -> Unit = { _, _ -> },
     private val onAttempt: suspend FlowCollector<ObservedResponseEvent>.(Int, List<ResponseItem>, suspend (OpenAiResponseHeaders) -> Unit) -> Unit,
 ) : OpenAiClient by OfflineModelClient {
     var attempts: Int = 0
@@ -766,8 +1012,11 @@ private class ScriptedLocalSummaryClient(
         text: TextControls, installationId: String?, sessionId: String?, threadId: String?, turnId: String?,
         windowId: String?, threadSource: String?, turnTrigger: String?, turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit, target: ProviderTarget,
-    ): Flow<ResponsesStreamEvent> = flow {
-        attempts += 1
-        onAttempt(this, attempts, input, onResponseHeaders)
-    }.asObservedWireFlow()
+    ): Flow<ResponsesStreamEvent> {
+        val attempt = ++attempts
+        onCreate(attempt, input)
+        return flow {
+            onAttempt(this, attempt, input, onResponseHeaders)
+        }.asObservedWireFlow()
+    }
 }

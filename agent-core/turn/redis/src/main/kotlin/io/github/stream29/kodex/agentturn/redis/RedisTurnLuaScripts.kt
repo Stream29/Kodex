@@ -57,8 +57,7 @@ internal fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     """
     $CLOCK
     local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
-    local stream, queued, turnEvents, controlEvents, admission, legacyAdmission = unpack(KEYS, 7, 12)
-    local activeTurnsEvents = KEYS[13]
+    local stream, queued, turnEvents, controlEvents, admission, activeTurnsEvents = unpack(KEYS, 7, 12)
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
 
@@ -107,18 +106,8 @@ internal fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       redis.call('PUBLISH', controlEvents, 'changed')
     end
 
-    local function existingAdmissionFingerprint()
-      local existing = redis.call('GET', admission)
-      if existing then return existing end
-      if legacyAdmission and legacyAdmission ~= '' then
-        local legacy = redis.call('GET', legacyAdmission)
-        if legacy then return legacy end
-      end
-      return nil
-    end
-
     local function appendUnseen(raw, fingerprint, notAfterMs)
-      local existing = existingAdmissionFingerprint()
+      local existing = redis.call('GET', admission)
       if existing then
         if existing ~= fingerprint then return 'PayloadConflict' end
         return 'AlreadyAccepted'
@@ -284,10 +273,6 @@ internal val LUA_ENQUEUE_CONTROL = turnScript("""
       queueWakeup()
     end
     return 'Accepted'
-""")
-
-internal val LUA_HAS_ADMISSION_RECORD = turnScript("""
-    return existingAdmissionFingerprint() and 1 or 0
 """)
 
 internal val LUA_CURRENT_TIME_MS = RedisLuaScript("""

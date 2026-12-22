@@ -21,9 +21,14 @@ public actual fun McpEditorContent(
         val transport = draft.transport
         val dismiss = { if (!editor.saving) onDismiss() }
         var oauthAdvancedExpanded by remember(editor.token) { mutableStateOf(false) }
+        val hasCustomRedirect = when {
+            draft.oauthRedirect.isBlank() -> false
+            editor.defaultOAuthRedirectUri != null -> draft.oauthRedirect != editor.defaultOAuthRedirectUri
+            else -> !draft.oauthRedirect.endsWith("/oauth/mcp/callback")
+        }
         val hasCustomOAuthOverrides = draft.oauthClientId.isNotBlank() ||
             draft.oauthClientSecret.isNotBlank() ||
-            draft.oauthRedirect != DefaultMcpOAuthRedirectUri ||
+            hasCustomRedirect ||
             draft.oauthAuthorizationEndpoint.isNotBlank() ||
             draft.oauthTokenEndpoint.isNotBlank() ||
             draft.oauthResource.isNotBlank() ||

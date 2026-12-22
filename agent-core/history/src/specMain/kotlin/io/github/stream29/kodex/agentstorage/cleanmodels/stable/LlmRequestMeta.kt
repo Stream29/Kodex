@@ -8,22 +8,41 @@ import kotlinx.serialization.Serializable
 /**
  * Persisted LLM request metadata and usage snapshot, capturing token consumption,
  * latency, retry records, and request-level diagnostics.
+ *
+ * @property totalTokens Context total token count reported by the provider, or `null` when
+ * the provider did not report a valid context total (distinct from a genuine `0`).
+ * @property contextWindowTokens Effective or reported context window capacity in tokens,
+ * or `null` when unknown.
  */
 @Serializable
 public sealed interface LlmRequestMeta : AgentCommit {
-    public val totalTokens: Long
+    public val totalTokens: Long?
     public val contextWindowTokens: Long? get() = null
 
-    /** Usage-only snapshot (e.g., ACP `usage_update` or legacy usage-only records). */
+    /**
+     * Usage-only snapshot (e.g., ACP `usage_update`, legacy usage-only records, or metadata
+     * without a valid TPS sample).
+     *
+     * @property totalTokens Reported context total token count, or `null` when unavailable
+     * (distinct from a genuine `0`).
+     * @property contextWindowTokens Effective or reported context window capacity in tokens,
+     * or `null` when unknown.
+     */
     @Serializable
     @SerialName("Log.ProviderRequest.Usage")
     public data class Usage(
         @SerialName("total_tokens")
-        override val totalTokens: Long,
+        override val totalTokens: Long? = null,
         @SerialName("context_window_tokens")
         override val contextWindowTokens: Long? = null,
     ) : LlmRequestMeta {
         init {
+            require(totalTokens != null || contextWindowTokens != null) {
+                "Usage requires at least one of total_tokens or context_window_tokens."
+            }
+            require(totalTokens == null || totalTokens >= 0) {
+                "Usage total_tokens must be nonnegative when present."
+            }
             require(contextWindowTokens == null || contextWindowTokens > 0) {
                 "Usage context_window_tokens must be positive when present."
             }
@@ -39,11 +58,24 @@ public sealed interface LlmRequestMeta : AgentCommit {
         PromptTurn,
     }
 
+    /**
+     * Completed LLM response measurement snapshot with positive elapsed time and non-negative output tokens.
+     *
+     * @property totalTokens Reported context total token count, or `null` when the provider
+     * did not report a valid context total (distinct from a genuine `0`).
+     * @property usage Structured token usage breakdown, or `null` when omitted or incomplete.
+     * @property diagnostics Request-level diagnostic snapshot, or `null` when not recorded.
+     * @property latencyMs Legacy millisecond latency field, or `null` when unset.
+     * @property contextWindowTokens Effective or reported context window capacity in tokens,
+     * or `null` when unknown.
+     * @property ttftNanoseconds Successful WS/SSE attempt duration from send invocation to the
+     * first meaningful inbound event, or `null` when unavailable.
+     */
     @Serializable
     @SerialName("Log.ProviderRequest.Response")
     public data class Response(
         @SerialName("total_tokens")
-        override val totalTokens: Long,
+        override val totalTokens: Long? = null,
         @SerialName("elapsed_ns")
         public val elapsedNanoseconds: Long,
         @SerialName("output_tokens")
@@ -62,6 +94,9 @@ public sealed interface LlmRequestMeta : AgentCommit {
         public val ttftNanoseconds: Long? = null,
     ) : LlmRequestMeta {
         init {
+            require(totalTokens == null || totalTokens >= 0) {
+                "Response total_tokens must be nonnegative when present."
+            }
             require(elapsedNanoseconds > 0) { "Response elapsed_ns must be positive." }
             require(ttftNanoseconds == null || ttftNanoseconds > 0) {
                 "Response ttft_ns must be positive when present."

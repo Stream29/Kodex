@@ -4,6 +4,7 @@ const SQLITE_CORRUPT = 11;
 const SQLITE_FULL = 13;
 const SQLITE_CONSTRAINT = 19;
 const SQLITE_NOTADB = 26;
+const FATAL_ERROR = Symbol('sqliteFatalError');
 
 const textDecoder = new TextDecoder('utf-8');
 const textEncoder = new TextEncoder();
@@ -12,6 +13,34 @@ let sqlite;
 let pool;
 let database;
 let persistent = false;
+let terminated = false;
+
+function makeFatalError(cause) {
+    return { [FATAL_ERROR]: true, cause };
+}
+
+function isFatalError(error) {
+    return Boolean(error && typeof error === 'object' && error[FATAL_ERROR] === true);
+}
+
+function isInAutocommitMode() {
+    const dbPtr = database?.pointer;
+    const getAutocommit = sqlite?.capi?.sqlite3_get_autocommit;
+    if (!dbPtr || typeof getAutocommit !== 'function') return null;
+    try {
+        return getAutocommit(dbPtr) !== 0;
+    } catch {
+        return null;
+    }
+}
+
+function cleanupResources() {
+    try { database?.close(); } catch { /* ignore */ }
+    database = undefined;
+    try { pool?.pauseVfs(); } catch { /* ignore */ }
+    pool = undefined;
+    persistent = false;
+}
 
 function classifyError(error) {
     if (
@@ -302,30 +331,51 @@ function executeSingleStatement({ sql, params, expectRows }) {
 }
 
 function execBatch(statements, transactional) {
-    if (!database) {
-        throw { kind: 'io', sqliteCode: null, message: 'SQLite database is not initialized.' };
+    if (terminated || !database || !database.pointer) {
+        throw makeFatalError({ kind: 'io', sqliteCode: null, message: 'SQLite database is not initialized.' });
     }
     const list = Array.isArray(statements) ? statements : [];
     if (list.length === 0) return [];
     if (!transactional) {
-        return list.map(executeSingleStatement);
+        try {
+            return list.map(executeSingleStatement);
+        } catch (err) {
+            if (isInAutocommitMode() === null) {
+                throw makeFatalError(err);
+            }
+            throw err;
+        }
     }
-    execNoParams('BEGIN IMMEDIATE');
-    let inTx = true;
+    let inTx = false;
     try {
+        execNoParams('BEGIN IMMEDIATE');
+        inTx = true;
         const results = list.map(executeSingleStatement);
         execNoParams('COMMIT');
         inTx = false;
         return results;
     } catch (err) {
         if (inTx) {
-            try {
-                execNoParams('ROLLBACK');
-            } catch {
-                // Unknown transaction state: tear down database handle so no dirty state leaks.
-                try { database?.close(); } catch { /* ignore */ }
-                database = undefined;
+            const autocommit = isInAutocommitMode();
+            if (autocommit === true) {
+                // SQLite already rolled back the transaction automatically; handle remains usable.
+                throw err;
             }
+            if (autocommit === false) {
+                try {
+                    execNoParams('ROLLBACK');
+                } catch {
+                    // Verify autocommit state below before deciding whether handle is still usable.
+                }
+                if (isInAutocommitMode() === true) {
+                    throw err;
+                }
+            }
+            // Unknown transaction state or broken handle: tear down worker fatally without downgrading.
+            throw makeFatalError(err);
+        }
+        if (isInAutocommitMode() === null) {
+            throw makeFatalError(err);
         }
         throw err;
     }
@@ -335,16 +385,17 @@ function execBatch(statements, transactional) {
 let queue = Promise.resolve();
 self.onmessage = ({ data: message }) => {
     queue = queue.then(async () => {
+        if (terminated || !message || typeof message !== 'object') return;
         const { id, type } = message;
+        let shouldClose = false;
         try {
             let result;
             if (type === 'initialize') {
                 result = await initialize(message.config);
             } else if (type === 'close') {
-                try { database?.close(); } catch { /* ignore */ }
-                database = undefined;
-                try { pool?.pauseVfs(); } catch { /* ignore */ }
-                pool = undefined;
+                cleanupResources();
+                terminated = true;
+                shouldClose = true;
                 result = null;
             } else if (type === 'exec') {
                 result = execBatch(message.statements, Boolean(message.transactional));
@@ -353,8 +404,17 @@ self.onmessage = ({ data: message }) => {
             }
             self.postMessage({ id, ok: true, result });
         } catch (error) {
-            self.postMessage({ id, ok: false, error: classifyError(error) });
+            const fatal = type === 'initialize' || isFatalError(error);
+            const cause = isFatalError(error) ? error.cause : error;
+            if (fatal) {
+                cleanupResources();
+                terminated = true;
+                shouldClose = true;
+                self.postMessage({ id, ok: false, error: classifyError(cause), fatal: true });
+            } else {
+                self.postMessage({ id, ok: false, error: classifyError(cause) });
+            }
         }
-        if (type === 'close') self.close();
+        if (shouldClose) self.close();
     });
 };

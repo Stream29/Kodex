@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Target
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Workspace
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -78,6 +79,43 @@ val executionIntentTest by testSuite {
         assertEquals(
             acp.copy(configOverrides = acp.configOverrides - "remove"),
             acpSettings.resolveIntent(AcpOptions(mapOf("remove" to null)), epoch, null)?.providerConfig,
+        )
+
+        val frozen = testSettings.copy(
+            runner = AgentRunnerSettings.Acp(
+                providerConfig = AgentProviderConfig.Acp("client", mapOf("keep" to "x")),
+                frozenDefaultModel = "model-a",
+            ),
+        )
+        // Non-model patches, workspace changes, and auto-compaction changes retain frozenDefaultModel.
+        assertEquals(
+            "model-a",
+            frozen.resolveIntent(AcpOptions(mapOf("thought_level" to "high")), epoch, null)?.acpOptions?.frozenDefaultModel,
+        )
+        assertEquals(
+            "model-a",
+            frozen.resolveIntent(Workspace(ExecutionWorkspace("child")), epoch, null)?.acpOptions?.frozenDefaultModel,
+        )
+        assertEquals(
+            "model-a",
+            frozen.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null)?.acpOptions?.frozenDefaultModel,
+        )
+        // Explicit model set or explicit model unset clears frozenDefaultModel.
+        val setModel = assertNotNull(frozen.resolveIntent(AcpOptions(mapOf("model" to "model-b")), epoch, null))
+        assertEquals(mapOf("keep" to "x", "model" to "model-b"), (setModel.providerConfig as AgentProviderConfig.Acp).configOverrides)
+        assertNull(setModel.acpOptions?.frozenDefaultModel)
+        val unsetModel = assertNotNull(frozen.resolveIntent(AcpOptions(mapOf("model" to null)), epoch, null))
+        assertEquals(mapOf("keep" to "x"), (unsetModel.providerConfig as AgentProviderConfig.Acp).configOverrides)
+        assertNull(unsetModel.acpOptions?.frozenDefaultModel)
+        // Same-client ExecutionRunnerTarget keeps frozenDefaultModel only when model is absent.
+        assertEquals(
+            "model-a",
+            frozen.resolveIntent(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("keep" to "y"))), epoch, null)
+                ?.acpOptions?.frozenDefaultModel,
+        )
+        assertNull(
+            frozen.resolveIntent(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("model" to "model-b"))), epoch, null)
+                ?.acpOptions?.frozenDefaultModel,
         )
     }
 

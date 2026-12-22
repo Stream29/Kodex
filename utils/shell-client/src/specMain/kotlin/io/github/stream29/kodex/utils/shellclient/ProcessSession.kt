@@ -13,6 +13,7 @@ public data class RawProcessCommand(
     public val workingDirectory: Path = Path("."),
     public val environment: Map<String, String> = emptyMap(),
     public val tty: Boolean = false,
+    public val requireOutputAck: Boolean = false,
 ) {
     init {
         require(executable.isNotBlank() && '\u0000' !in executable && argv.none { '\u0000' in it }) {

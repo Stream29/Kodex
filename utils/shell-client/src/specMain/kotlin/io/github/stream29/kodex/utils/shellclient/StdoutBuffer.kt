@@ -43,6 +43,43 @@ public interface StdoutBuffer {
         offset: ULong = 0uL,
         limit: UInt = UInt.MAX_VALUE,
     ): StdoutSlice
+
+    /**
+     * Monotonically advances the acknowledged output cursor to [offset] so output writers
+     * blocked by acknowledgement backpressure can continue appending without evicting
+     * unacknowledged bytes.
+     *
+     * Returns `false` without mutating state if [offset] exceeds the current total byte count.
+     * When acknowledgement backpressure is disabled or has been released, returns `true` as a
+     * no-op for any `offset <= currentTotalByteCount`.
+     *
+     * @throws kotlinx.coroutines.CancellationException when the caller or nonterminal owner is cancelled,
+     * or when the buffer has been aborted.
+     */
+    public suspend fun acknowledgeOutput(offset: ULong): Boolean
+
+    /**
+     * Atomically checks whether `[offset, currentTotalByteCount)` is contiguously readable
+     * without any omitted middle bytes, and if acknowledgement backpressure is still active,
+     * rewinds the acknowledged cursor to [offset] so subsequent appends will not evict bytes
+     * at or after [offset].
+     *
+     * Returns `false` without mutating state if [offset] falls in an omitted gap, falls in the
+     * leading `head` after middle bytes have already been omitted, or exceeds the current total
+     * byte count.
+     *
+     * @throws kotlinx.coroutines.CancellationException when the caller or nonterminal owner is cancelled,
+     * or when the buffer has been aborted.
+     */
+    public suspend fun tryRewindAcknowledgedOutput(offset: ULong): Boolean
+
+    /**
+     * Permanently disables acknowledgement backpressure for this buffer and immediately wakes
+     * all blocked output writers so the buffer falls back to bounded head/tail retention.
+     *
+     * Non-suspending and idempotent.
+     */
+    public fun releaseOutputBackpressure()
 }
 
 /**

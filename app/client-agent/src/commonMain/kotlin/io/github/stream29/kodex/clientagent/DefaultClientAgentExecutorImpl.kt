@@ -8,8 +8,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
+import io.github.stream29.kodex.tool.applypatch.applyWith
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -22,6 +23,7 @@ import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.resolveDefaultHostCommandShell
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -30,6 +32,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -157,24 +160,33 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     public actual override suspend fun cleanupDisconnected() {
-        val processesToTerminate = mutableListOf<ProcessSession>()
-        val terminalsToCleanup = mutableListOf<ManagedTerminal>()
+        val processesToTerminate: List<ProcessSession>
+        val terminalsToCleanup: List<ManagedTerminal>
         processMutex.withLock {
-            processesToTerminate += inFlightCallProcesses.values
+            processesToTerminate = inFlightCallProcesses.values.toList()
             inFlightCallProcesses.clear()
-            terminalsToCleanup += activeTerminals.values
-            activeTerminals.clear()
+            terminalsToCleanup = activeTerminals.values.toList()
+        }
+        for (process in processesToTerminate) {
+            terminateAndAwaitProcess(process)
         }
         for (terminal in terminalsToCleanup) {
-            terminal.killed = true
-            terminal.stdinClosed = true
-            terminal.reporterJob?.cancel()
-            processesToTerminate += terminal.process
-        }
-        val unique = linkedSetOf<ProcessSession>()
-        unique += processesToTerminate
-        for (process in unique) {
-            terminateAndAwaitProcess(process)
+            try {
+                when (val outcome = terminateManagedTerminal(terminal, fromReporter = false)) {
+                    TerminationOutcome.Confirmed -> Unit
+                    is TerminationOutcome.Unconfirmed -> ExecutorLogger.warn {
+                        "Terminal ${terminal.terminalId.value} termination during disconnect cleanup was not confirmed; " +
+                            "retaining registration: ${outcome.message}"
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                ExecutorLogger.warn {
+                    "Failed to terminate terminal ${terminal.terminalId.value} during disconnect cleanup: " +
+                        failure.safeClientAgentCause()
+                }
+            }
         }
     }
 
@@ -209,6 +221,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         } else {
             operation.env + injectedEnv
         }
+        val transport = terminalReportTransport
         val process = shellClient.launchShellCommand(
             shell = operation.shellSpec,
             command = operation.command,
@@ -216,56 +229,97 @@ public actual class DefaultClientAgentExecutor internal constructor(
             environment = mergedEnv,
             tty = operation.tty,
             login = operation.login,
+            requireOutputAck = transport != null,
         )
 
-        val managed = ManagedTerminal(operation.terminalId, process)
-
-        val duplicate = processMutex.withLock {
-            if (operation.terminalId in activeTerminals) {
-                true
-            } else {
-                activeTerminals[operation.terminalId] = managed
-                false
+        var handedOff = false
+        var duplicate = false
+        try {
+            val managed = ManagedTerminal(operation.terminalId, process)
+            duplicate = processMutex.withLock {
+                if (!ownerScope.isActive) {
+                    throw CancellationException("Client agent executor is closed")
+                }
+                if (operation.terminalId in activeTerminals) {
+                    true
+                } else {
+                    val lifecycleJob = ownerScope.launch(start = CoroutineStart.LAZY) {
+                        watchManagedTerminal(managed)
+                    }
+                    val reporterJob = transport?.let { activeTransport ->
+                        ownerScope.launch(start = CoroutineStart.LAZY) {
+                            runManagedTerminalReporter(managed, activeTransport)
+                        }
+                    }
+                    managed.lifecycleJob = lifecycleJob
+                    managed.reporterJob = reporterJob
+                    activeTerminals[operation.terminalId] = managed
+                    lifecycleJob.start()
+                    reporterJob?.start()
+                    handedOff = true
+                    false
+                }
             }
+        } catch (failure: Throwable) {
+            if (!handedOff) {
+                withContext(NonCancellable) {
+                    process.stdout.releaseOutputBackpressure()
+                    terminateAndAwaitProcess(process, context = "unhanded terminal ${operation.terminalId.value}")
+                }
+            }
+            throw failure
         }
         if (duplicate) {
-            terminateAndAwaitProcess(process, context = "duplicate terminal ${operation.terminalId}")
+            withContext(NonCancellable) {
+                process.stdout.releaseOutputBackpressure()
+                terminateAndAwaitProcess(process, context = "duplicate terminal ${operation.terminalId.value}")
+            }
             throw ClientAgentToolException(
                 code = "DUPLICATE_TERMINAL",
                 message = "Terminal ${operation.terminalId.value} is already running on this environment",
             )
         }
 
-        val transport = terminalReportTransport
-        managed.reporterJob = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            try {
-                if (transport != null) {
-                    runTerminalReportLoop(
-                        terminalId = managed.terminalId,
-                        process = process,
-                        transport = transport,
-                        isKilled = { managed.killed },
-                        onGone = { killManagedTerminal(managed, fromReporter = true) },
-                        heartbeatMillis = terminalReportHeartbeatMillis,
-                    )
-                } else {
-                    try {
-                        process.exitCode.await()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // Ignore exit await failure when reporter transport is absent.
-                    }
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    managed.stdinClosed = true
-                    evictTerminalIfSame(managed)
-                }
-            }
-        }
-
         return EnvironmentOperationResult.SpawnTerminalStarted
+    }
+
+    private suspend fun watchManagedTerminal(managed: ManagedTerminal) {
+        try {
+            managed.process.exitCode.await()
+            managed.process.scope.coroutineContext[Job]?.join()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ExecutorLogger.warn {
+                "Could not confirm exit cleanup for terminal ${managed.terminalId.value}; retaining registration: " +
+                    failure.safeClientAgentCause()
+            }
+            return
+        }
+        withContext(NonCancellable) {
+            managed.stdinClosed = true
+            evictTerminalIfSame(managed)
+        }
+    }
+
+    private suspend fun runManagedTerminalReporter(
+        managed: ManagedTerminal,
+        transport: TerminalReportTransport,
+    ) {
+        try {
+            runTerminalReportLoop(
+                terminalId = managed.terminalId,
+                process = managed.process,
+                transport = transport,
+                isKilled = { managed.killed },
+                onGone = { handleReporterGone(managed) },
+                heartbeatMillis = terminalReportHeartbeatMillis,
+            )
+        } finally {
+            // Release output backpressure so a live process is never stalled if HTTP reporting stops;
+            // do not set stdinClosed or evict activeTerminals because stopping HTTP reporting does not exit the process.
+            managed.process.stdout.releaseOutputBackpressure()
+        }
     }
 
     private suspend fun executeWriteTerminal(
@@ -332,30 +386,114 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private suspend fun executeKillTerminal(
         operation: EnvironmentOperation.KillTerminal,
     ): EnvironmentOperationResult.KillTerminalAccepted {
-        val managed = processMutex.withLock { activeTerminals.remove(operation.terminalId) }
+        val managed = processMutex.withLock { activeTerminals[operation.terminalId] }
         if (managed != null) {
-            killManagedTerminal(managed, fromReporter = false)
+            when (val outcome = terminateManagedTerminal(managed, fromReporter = false)) {
+                TerminationOutcome.Confirmed -> Unit
+                is TerminationOutcome.Unconfirmed -> throw ClientAgentToolException(
+                    code = "TERMINAL_KILL_UNCONFIRMED",
+                    message = outcome.message,
+                    cause = outcome.cause,
+                )
+            }
         }
         return EnvironmentOperationResult.KillTerminalAccepted
     }
 
-    private suspend fun killManagedTerminal(managed: ManagedTerminal, fromReporter: Boolean) {
-        withContext(NonCancellable) {
+    private suspend fun handleReporterGone(managed: ManagedTerminal) {
+        when (val outcome = terminateManagedTerminal(managed, fromReporter = true)) {
+            TerminationOutcome.Confirmed -> Unit
+            is TerminationOutcome.Unconfirmed -> ExecutorLogger.warn {
+                "Terminal ${managed.terminalId.value} termination after 410 Gone was not confirmed; " +
+                    "retaining registration: ${outcome.message}"
+            }
+        }
+    }
+
+    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+    private suspend fun terminateManagedTerminal(
+        managed: ManagedTerminal,
+        fromReporter: Boolean,
+    ): TerminationOutcome {
+        val attempt: CompletableDeferred<TerminationOutcome>
+        val isLeader: Boolean
+        val reporterToCancel: Job?
+        val closedOutcome = processMutex.withLock {
             managed.killed = true
             managed.stdinClosed = true
-            if (!fromReporter) {
-                managed.reporterJob?.cancel()
+            reporterToCancel = if (!fromReporter) managed.reporterJob else null
+            val existing = managed.activeTermination
+            if (existing != null) {
+                attempt = existing
+                isLeader = false
+                null
+            } else if (!ownerScope.isActive) {
+                attempt = CompletableDeferred()
+                isLeader = false
+                TerminationOutcome.Unconfirmed("Client agent executor is closed")
+            } else {
+                val created = CompletableDeferred<TerminationOutcome>()
+                managed.activeTermination = created
+                attempt = created
+                isLeader = true
+                null
             }
-            evictTerminalIfSame(managed)
-            terminateAndAwaitProcess(managed.process, context = "terminal ${managed.terminalId.value}")
+        }
+        if (closedOutcome != null) {
+            managed.process.stdout.releaseOutputBackpressure()
+            reporterToCancel?.cancel()
+            return closedOutcome
+        }
+        if (reporterToCancel != null) {
+            reporterToCancel.cancel()
+        }
+        if (isLeader) {
+            ownerScope.launch(start = CoroutineStart.ATOMIC) {
+                val outcome = try {
+                    // Release output backpressure before terminating/awaiting process exit so
+                    // platform output readers can drain and complete exitCode without deadlocking.
+                    managed.process.stdout.releaseOutputBackpressure()
+                    terminateAndAwaitProcess(
+                        managed.process,
+                        context = "terminal ${managed.terminalId.value}",
+                        reportFailureToCaller = true,
+                    )
+                    TerminationOutcome.Confirmed
+                } catch (cancelled: CancellationException) {
+                    TerminationOutcome.Unconfirmed(
+                        message = "Termination of terminal ${managed.terminalId.value} was cancelled before exit confirmation",
+                        cause = cancelled,
+                    )
+                } catch (failure: Exception) {
+                    TerminationOutcome.Unconfirmed(
+                        message = "Could not confirm termination of terminal ${managed.terminalId.value}: ${failure.safeClientAgentCause()}",
+                        cause = failure,
+                    )
+                }
+                withContext(NonCancellable) {
+                    processMutex.withLock {
+                        if (outcome is TerminationOutcome.Confirmed) {
+                            evictTerminalIfSameLocked(managed)
+                        } else if (managed.activeTermination === attempt) {
+                            managed.activeTermination = null
+                        }
+                    }
+                    attempt.complete(outcome)
+                }
+            }
+        }
+        return attempt.await()
+    }
+
+    private fun evictTerminalIfSameLocked(managed: ManagedTerminal) {
+        if (activeTerminals[managed.terminalId] === managed) {
+            activeTerminals.remove(managed.terminalId)
         }
     }
 
     private suspend fun evictTerminalIfSame(managed: ManagedTerminal) {
         processMutex.withLock {
-            if (activeTerminals[managed.terminalId] === managed) {
-                activeTerminals.remove(managed.terminalId)
-            }
+            evictTerminalIfSameLocked(managed)
         }
     }
 
@@ -435,13 +573,30 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private suspend fun executeApplyPatch(
         operation: EnvironmentOperation.ApplyPatch,
     ): EnvironmentOperationResult.PatchApplied {
-        val resolvedWorkdir = pathResolver.resolveWorkingDirectory(operation.workingDirectory)
         val parsed = operation.patch.parsePatch()
-        val client = ApplyPatchToolClient(
-            workingDirectoryProvider = { resolvedWorkdir.physical },
-            fileSystem = fileSystem,
+        var needsWorkingDirectory = false
+        for (hunk in parsed.hunks) {
+            if (!pathResolver.isSelfContainedPath(hunk.path)) {
+                needsWorkingDirectory = true
+            }
+            if (hunk is UpdateFileHunk) {
+                val movePath = hunk.movePath
+                if (movePath != null && !pathResolver.isSelfContainedPath(movePath)) {
+                    needsWorkingDirectory = true
+                }
+            }
+        }
+        val resolvedWorkdirLogical = if (needsWorkingDirectory) {
+            pathResolver.resolveWorkingDirectory(operation.workingDirectory).logical
+        } else {
+            null
+        }
+        val result = parsed.applyWith(
+            DaemonPatchFilePort(
+                pathResolver = pathResolver,
+                workingDirectoryLogical = resolvedWorkdirLogical,
+            ),
         )
-        val result = client.apply(parsed)
         val affected = result.affectedPaths.added + result.affectedPaths.modified + result.affectedPaths.deleted
         val summary = buildString {
             append("Applied patch: ")
@@ -518,6 +673,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         context: String = "shell process",
         reportFailureToCaller: Boolean = false,
     ): Int? {
+        process.stdout.releaseOutputBackpressure()
         val closeFailure = try {
             process.close()
             null
@@ -564,6 +720,11 @@ public actual fun CoroutineScope.DefaultClientAgentExecutor(
     fileSystem = fileSystem,
 )
 
+private sealed interface TerminationOutcome {
+    data object Confirmed : TerminationOutcome
+    data class Unconfirmed(val message: String, val cause: Throwable? = null) : TerminationOutcome
+}
+
 private class ManagedTerminal(
     val terminalId: EnvironmentTerminalRef,
     val process: ProcessSession,
@@ -576,7 +737,11 @@ private class ManagedTerminal(
     @Volatile
     var stdinClosed: Boolean = false
 
+    var lifecycleJob: Job? = null
+
     var reporterJob: Job? = null
+
+    var activeTermination: CompletableDeferred<TerminationOutcome>? = null
 
     fun isStdinUnavailable(): Boolean = killed || stdinClosed || process.exitCode.isCompleted
 

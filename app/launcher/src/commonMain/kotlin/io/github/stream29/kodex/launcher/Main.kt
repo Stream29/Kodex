@@ -2,8 +2,10 @@
 
 package io.github.stream29.kodex.launcher
 
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
+import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
 import io.github.stream29.kodex.utils.osenvironment.ProcessHandoffException
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -119,6 +121,7 @@ internal fun runLauncher(
         return 0
     }
 
+    val windowsDaemonHandoff = platform.windows && options.autoUpdate && options.daemonAutoUpdateHandoff
     val ownPath = ownExecutablePath() ?: error("Could not resolve the launcher executable path.")
     fun launch(entry: BackendCore): Int = handoff(
         cache.binary(entry.sha256).toString(),
@@ -129,20 +132,41 @@ internal fun runLauncher(
             "KODEX_BACKEND_ORIGIN_HASH" to entry.origin,
             "KODEX_LAUNCHER_FORCE_UPDATE" to null,
             "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
+            LauncherDaemonAutoUpdateHandoffEnvVar to if (windowsDaemonHandoff) "1" else null,
         ),
     )
 
-    return try {
-        launch(selected)
-    } catch (failure: ProcessHandoffException) {
-        val diagnostic = "Could not launch ${cache.binary(selected.sha256)} (SHA-256 ${selected.sha256}, " +
-            "OS error ${failure.platformError}). Check file permissions or quarantine."
-        if (!platform.windows || previous == null || previous.sha256 == selected.sha256 ||
-            previous.businessProtocol != selected.businessProtocol || !cache.hasBinary(previous)
-        ) error(diagnostic)
-        stderr("Kodex launcher: $diagnostic Trying the previous cached core.")
-        runCatching { cache.rollback(selected, previous) }
-        launch(previous)
+    var current = selected
+    var rollbackCandidate = previous
+    while (true) {
+        val exitCode = try {
+            launch(current)
+        } catch (failure: ProcessHandoffException) {
+            val diagnostic = "Could not launch ${cache.binary(current.sha256)} (SHA-256 ${current.sha256}, " +
+                "OS error ${failure.platformError}). Check file permissions or quarantine."
+            val fallback = rollbackCandidate
+            if (!platform.windows || fallback == null || fallback.sha256 == current.sha256 ||
+                fallback.businessProtocol != current.businessProtocol || !cache.hasBinary(fallback)
+            ) error(diagnostic)
+            stderr("Kodex launcher: $diagnostic Trying the previous cached core.")
+            runCatching { cache.rollback(current, fallback) }
+            current = fallback
+            rollbackCandidate = null
+            continue
+        }
+        if (!windowsDaemonHandoff || exitCode != DaemonAutoUpdateRestartExitCode) {
+            return exitCode
+        }
+        val next = cache.cached(options.backendUrl() ?: backend)
+        if (next == null || next.sha256 == current.sha256) {
+            stderr(
+                "Kodex launcher: Daemon requested auto-update handoff, but no newer cached core is available " +
+                    "(current SHA-256 ${current.sha256}).",
+            )
+            return 1
+        }
+        rollbackCandidate = current
+        current = next
     }
 }
 

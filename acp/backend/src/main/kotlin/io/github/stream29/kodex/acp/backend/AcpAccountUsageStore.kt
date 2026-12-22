@@ -36,6 +36,8 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration
 
+private const val StoreClosedMessage = "ACP account usage store is closed."
+
 public class AcpClientNotFoundException(public val clientId: String) :
     NoSuchElementException("ACP client profile '$clientId' was not found.")
 
@@ -88,9 +90,13 @@ public class AcpAccountUsageStore(
         probe.job.start()
         return try {
             probe.result.await()
-        } catch (_: SlotReplacedCancellationException) {
+        } catch (retired: SlotRetiredCancellationException) {
             currentCoroutineContext().ensureActive()
-            getUsage(clientId)
+            when (retired.reason) {
+                SlotRetirementReason.Replaced -> getUsage(clientId)
+                SlotRetirementReason.Deleted -> throw AcpClientNotFoundException(clientId)
+                SlotRetirementReason.Closed -> throw IllegalStateException(StoreClosedMessage)
+            }
         }
     }
 
@@ -132,7 +138,7 @@ public class AcpAccountUsageStore(
         clientId: String,
         action: (Slot, AcpAccountUsageState) -> T,
     ): T = catalog.withLock {
-        check(lifetime.isActive) { "ACP account usage store is closed." }
+        check(lifetime.isActive) { StoreClosedMessage }
         val client = getClientConfig(clientId)
         val existing = evictIfStaleLocked(clientId, client)
         if (client == null) throw AcpClientNotFoundException(clientId)
@@ -266,8 +272,10 @@ public class AcpAccountUsageStore(
         Closed,
     }
 
-    private class SlotReplacedCancellationException(clientId: String) :
-        CancellationException("Usage slot for ACP client '$clientId' was replaced.")
+    private class SlotRetiredCancellationException(
+        val reason: SlotRetirementReason,
+        message: String,
+    ) : CancellationException(message)
 
     private class Slot(val client: AcpClientConfig, initial: AcpAccountUsageState) {
         val launchKey: AcpLaunchKey = client.launchKey()
@@ -278,9 +286,18 @@ public class AcpAccountUsageStore(
             state.value = null
             inFlight?.let {
                 val cause = when (reason) {
-                    SlotRetirementReason.Replaced -> SlotReplacedCancellationException(client.id)
-                    SlotRetirementReason.Deleted -> CancellationException("Usage slot for ACP client '${client.id}' was removed.")
-                    SlotRetirementReason.Closed -> CancellationException("ACP account usage store was closed.")
+                    SlotRetirementReason.Replaced -> SlotRetiredCancellationException(
+                        reason,
+                        "Usage slot for ACP client '${client.id}' was replaced.",
+                    )
+                    SlotRetirementReason.Deleted -> SlotRetiredCancellationException(
+                        reason,
+                        "Usage slot for ACP client '${client.id}' was removed.",
+                    )
+                    SlotRetirementReason.Closed -> SlotRetiredCancellationException(
+                        reason,
+                        StoreClosedMessage,
+                    )
                 }
                 it.result.cancel(cause)
                 it.job.cancel(cause)

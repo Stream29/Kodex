@@ -104,7 +104,7 @@ public actual class ClientAgentDaemon internal constructor(
     private val protocolVersion: String,
     private val env: (String) -> String? = ::environmentVariable,
     createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = {
-        ClientAgentAutoUpdater.create(config.backendUrl, it, env)
+        ClientAgentAutoUpdater.create(config.backendUrl, it, env, allowInsecureLoopback = config.allowInsecureLoopback)
     },
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
     private val createAcpHost: (CoroutineScope) -> ClientAgentAcpHost = { ClientAgentAcpHost(it) },
@@ -149,6 +149,7 @@ public actual class ClientAgentDaemon internal constructor(
     private var stdioMcpHost: ClientAgentStdioMcpHost? = null
     private var acpHost: ClientAgentAcpHost? = null
     private val drainReason = MutableStateFlow<String?>(null)
+    internal val acceptedShutdownReason: String? get() = drainReason.value
     private val supervisorJob = daemonScope.launch(start = CoroutineStart.LAZY) {
         try {
             coroutineScope {
@@ -1015,7 +1016,8 @@ internal fun Throwable.safeClientAgentCause(
     }
 }
 
-private val ClientTokenInDiagnostic = Regex("""kdx_[A-Za-z0-9_-]{43}""")
+private val ClientTokenInDiagnostic =
+    Regex("""\b(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
 private val BearerCredential = Regex("""(?i)(\bBearer[ \t]+)[^\s"',;]+""")
 private val AuthHeaderInDiagnostic = Regex("""(?i)(\b(?:Cookie|Set-Cookie)[ \t]*:[ \t]*)[^\r\n]+""")
 private val UrlUserInfoInDiagnostic = Regex("""(?i)(\b[a-z][a-z0-9+.-]*://)[^/\s@]+@""")
@@ -1099,7 +1101,7 @@ internal fun httpBaseUrlFromAgentBackendUrl(backendUrl: String): String? =
     }.getOrNull()
 
 private val DaemonLogger = KotlinLogging.logger {}
-private const val AutoUpdateDrainReason = "auto-update"
+internal const val AutoUpdateDrainReason = "auto-update"
 private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
 private const val ShellDiscoveryTimeoutMillis: Long = 15_000L

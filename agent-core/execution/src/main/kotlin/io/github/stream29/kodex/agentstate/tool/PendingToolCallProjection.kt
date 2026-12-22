@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.eventbus.contract.parseDynamicEventId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -59,6 +60,7 @@ private fun ResponseItem.FunctionCall.toPendingToolDraft(): PendingToolDraft {
         namespace == null && name == AwaitEventTools.Name ->
             try {
                 val decoded = decodeAwaitEventArguments(arguments)
+                decoded.eventIds?.forEach { parseDynamicEventId(it) }
                 PendingToolDraft.Await(
                     PendingAwaitIntent(
                         callId = callId,

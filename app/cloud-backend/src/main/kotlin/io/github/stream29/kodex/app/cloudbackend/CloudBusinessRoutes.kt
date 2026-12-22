@@ -525,16 +525,6 @@ internal class BusinessObservation(
     private val observe: (BusinessObservationEvent) -> Unit,
     private val preserveBinaryPreflightRejection: Boolean = false,
 ) {
-    constructor(
-        spec: BusinessHttpRoute<*, *, *>,
-        requestId: String,
-        method: String = spec.method.name,
-        observe: (BusinessObservationEvent) -> Unit,
-    ) : this(
-        spec.id, spec.pathTemplate, requestId, method, spec.response.event != null,
-        spec.recovery == BusinessRecovery.NeverReplay, observe,
-    )
-
     val start: TimeMark = TimeSource.Monotonic.markNow()
     private var terminal = false
     private var admitted = false

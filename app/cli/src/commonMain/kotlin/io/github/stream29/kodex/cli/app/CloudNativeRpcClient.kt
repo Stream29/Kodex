@@ -119,15 +119,7 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     )
 }
 
-/**
- * Verifies authentication and the business protocol via `GET <backendUrl>/api/v1/auth/session`.
- */
-internal suspend fun preflightCloudBackendSession(
-    backendUrl: String,
-    token: String,
-) {
-    val endpoint = validateBackendEndpoint(backendUrl, allowCliLoopback())
-    val validatedToken = validateBackendTokenValue(token)
+private suspend fun withPreflightHttpClient(block: suspend (HttpClient) -> Unit) {
     val http = createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
@@ -137,12 +129,7 @@ internal suspend fun preflightCloudBackendSession(
     }
     try {
         withContext(Dispatchers.Default) {
-            checkCloudBackendSession(
-                http,
-                endpoint.httpBaseUrl,
-                validatedToken,
-                GeneratedKodexApplicationVersion,
-            )
+            block(http)
         }
     } finally {
         withContext(NonCancellable) {
@@ -156,7 +143,112 @@ internal suspend fun preflightCloudBackendSession(
     }
 }
 
+/**
+ * Verifies authentication and the business protocol via `GET <backendUrl>/api/v1/auth/session`.
+ */
+internal suspend fun preflightCloudBackendSession(
+    backendUrl: String,
+    token: String,
+) {
+    val endpoint = validateBackendEndpoint(backendUrl, allowCliLoopback())
+    val validatedToken = validateBackendTokenValue(token)
+    withPreflightHttpClient { http ->
+        checkCloudBackendSession(
+            http,
+            endpoint.httpBaseUrl,
+            validatedToken,
+            GeneratedKodexApplicationVersion,
+        )
+    }
+}
+
 private const val CloudSessionPath = "/api/v1/auth/session"
+private const val CloudHealthPath = "/healthz"
+
+/**
+ * Verifies backend business protocol compatibility anonymously via `GET <backendUrl>/healthz`
+ * before starting interactive sign-in.
+ */
+internal suspend fun preflightCloudBackendProtocol(
+    backendUrl: String,
+    allowInsecureLoopback: Boolean = allowCliLoopback(),
+) {
+    val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback)
+    withPreflightHttpClient { http ->
+        checkCloudBackendHealth(http, endpoint.httpBaseUrl, GeneratedKodexApplicationVersion)
+    }
+}
+
+internal suspend fun checkCloudBackendHealth(
+    http: HttpClient,
+    backendUrl: String,
+    protocolVersion: String,
+) {
+    var receivedHeaders = false
+    try {
+        http.prepareGet(backendUrl + CloudHealthPath) {
+            expectSuccess = false
+        }.execute { response ->
+            receivedHeaders = true
+            checkCloudBackendHealthResponse(
+                statusCode = response.status.value,
+                protocolVersion = protocolVersion,
+                requestId = response.headers["X-Request-Id"],
+            ) {
+                response.readCliDiagnosticBody()
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        if (receivedHeaders) throw failure
+        throw TemporaryCloudPreflightFailure(
+            "Could not reach cloud backend at $backendUrl (GET $backendUrl$CloudHealthPath)",
+            failure,
+            null,
+        )
+    }
+}
+
+internal suspend fun checkCloudBackendHealthResponse(
+    statusCode: Int,
+    protocolVersion: String,
+    requestId: String? = null,
+    readBody: suspend () -> String,
+) {
+    val correlation = requestId?.let { "; requestId=$it".redactCliDiagnostic() }.orEmpty()
+    val summary = "Cloud backend protocol preflight GET $CloudHealthPath (HTTP $statusCode$correlation)"
+    fun rejection(detail: String, cause: Exception? = null): IllegalStateException = when (statusCode) {
+        426 -> BackendPreflightProtocolMismatch(
+            "$summary rejected this client's protocol. Expected protocol $protocolVersion.$detail",
+        ).apply {
+            if (cause != null) addSuppressed(CliCredentialFailure("Response body read failed.", cause, null))
+        }
+        502, 503, 504 -> TemporaryCloudPreflightFailure("$summary failed.$detail", cause, null)
+        else -> CliCredentialFailure("$summary failed.$detail", cause, null)
+    }
+    val body = try {
+        readBody()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        throw rejection(" Could not read response body.", failure)
+    }
+    if (statusCode !in 200..299) {
+        val detail = "".withCliResponseDetail(body, null)
+        throw rejection(detail)
+    }
+    val root = decodePreflightJsonObject(summary, "health payload", body)
+    val observed = root["business_protocol"]
+    val protocol = (observed as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf(String::isNotEmpty)
+        ?: error("$summary expected a non-blank string 'business_protocol' field in the health payload.")
+    if (protocol != protocolVersion) {
+        val received = protocol.redactCliDiagnostic()
+        throw BackendPreflightProtocolMismatch(
+            "$summary observed business protocol '$received'; expected '$protocolVersion'.",
+        )
+    }
+}
 
 internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String, protocolVersion: String) {
     var receivedHeaders = false
@@ -181,6 +273,27 @@ internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: Stri
 
 @OptIn(ExperimentalSerializationApi::class)
 private val SessionDiagnosticJson = Json { exceptionsWithDebugInfo = false }
+
+@OptIn(ExperimentalSerializationApi::class)
+private fun decodePreflightJsonObject(summary: String, payloadLabel: String, body: String): JsonObject {
+    val parsed = try {
+        SessionDiagnosticJson.parseToJsonElement(body)
+    } catch (failure: JsonDecodingException) {
+        // A parser message may quote an unlabelled credential from the payload.
+        val location = if (failure.offset >= 0) " at offset ${failure.offset}" else ""
+        val reason = when {
+            failure.shortMessage.startsWith("Unexpected end") || failure.shortMessage == "EOF" -> "unexpected end of JSON"
+            failure.shortMessage.startsWith("Expected") -> "unexpected JSON token"
+            failure.shortMessage.startsWith("Failed to parse") -> "invalid JSON literal"
+            else -> "invalid JSON syntax"
+        }
+        throw IllegalStateException(
+            "$summary could not decode the $payloadLabel.",
+            IllegalArgumentException("JsonDecodingException$location: $reason"),
+        )
+    }
+    return parsed as? JsonObject ?: error("$summary expected a JSON object for the $payloadLabel.")
+}
 
 @OptIn(ExperimentalSerializationApi::class)
 internal suspend fun checkCloudBackendSessionResponse(
@@ -216,23 +329,7 @@ internal suspend fun checkCloudBackendSessionResponse(
         val detail = "".withCliResponseDetail(body, credential)
         throw rejection(detail)
     }
-    val parsed = try {
-        SessionDiagnosticJson.parseToJsonElement(body)
-    } catch (failure: JsonDecodingException) {
-        // A parser message may quote an unlabelled credential from the auth payload.
-        val location = if (failure.offset >= 0) " at offset ${failure.offset}" else ""
-        val reason = when {
-            failure.shortMessage.startsWith("Unexpected end") || failure.shortMessage == "EOF" -> "unexpected end of JSON"
-            failure.shortMessage.startsWith("Expected") -> "unexpected JSON token"
-            failure.shortMessage.startsWith("Failed to parse") -> "invalid JSON literal"
-            else -> "invalid JSON syntax"
-        }
-        throw IllegalStateException(
-            "$summary could not decode the session payload.",
-            IllegalArgumentException("JsonDecodingException$location: $reason"),
-        )
-    }
-    val root = parsed as? JsonObject ?: error("$summary expected a JSON object for the session payload.")
+    val root = decodePreflightJsonObject(summary, "session payload", body)
     val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
         ?: error("$summary expected a boolean 'authenticated' field in the session payload.")
     if (!authenticated) {

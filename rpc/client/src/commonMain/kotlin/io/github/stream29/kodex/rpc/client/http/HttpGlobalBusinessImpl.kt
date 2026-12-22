@@ -91,6 +91,7 @@ private class HttpGlobalBusiness(
     override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
         call(G.probeAcpClientConfigOptions, B.ProbeAcpClientConfig(id, cwd))
 
+    override suspend fun getMcpOAuthRedirectUri() = call(G.getMcpOAuthRedirectUri)
     override suspend fun startOAuthAttempt(target: OAuthTarget) = call(G.startOAuthAttempt, B.StartOAuth(target))
     override fun observeOAuthAttempt(ref: AttemptRef) = http.oauthAttemptStates(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) =

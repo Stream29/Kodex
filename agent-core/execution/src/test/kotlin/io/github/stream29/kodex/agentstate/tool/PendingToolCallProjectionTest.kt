@@ -73,6 +73,25 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
             ),
             draft.intent.anchor(CallTimestamp),
         )
+        val canonicalIds = listOf(
+            "terminal:AAAAAAAAAAAAAAAAAAAAAA:exited",
+            "agent:42:completed",
+            "agent:7:ask:0:3:resolved",
+            "agent:7:stopped:2",
+        )
+        val withIdsCall = functionCall(
+            AwaitEventTools.Name,
+            """{"message":"Wait for events","timeout":5,"event_ids":["terminal:AAAAAAAAAAAAAAAAAAAAAA:exited","agent:42:completed","agent:7:ask:0:3:resolved","agent:7:stopped:2"]}""",
+        )
+        val withIdsDraft = assertIs<PendingToolDraft.Await>(withIdsCall.toPendingToolDraft())
+        assertEquals(
+            PendingAwaitIntent(
+                withIdsCall.callId,
+                ItemId,
+                AwaitEventArguments("Wait for events", 5, eventIds = canonicalIds),
+            ),
+            withIdsDraft.intent,
+        )
         val message = """"message":"Wait for work""""
         for (args in listOf(
             "[]", "{}", "{$message}", """{"timeout":3}""",
@@ -83,6 +102,10 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
             """{$message,"timeout":3.0}""", """{$message,"timeout":3e0}""", """{$message,"timeout":null}""",
             """{"message":" ","timeout":3}""", """{"message":"line\u2029break","timeout":3}""",
             """{"message":42,"timeout":3}""",
+            """{$message,"timeout":3,"event_ids":["agent:42:done"]}""",
+            """{$message,"timeout":3,"event_ids":["agent:0:stopped:0"]}""",
+            """{$message,"timeout":3,"event_ids":["terminal:bad ref:exited"]}""",
+            """{$message,"timeout":3,"event_ids":["agent:1:completed","agent:42:done"]}""",
         )) {
             assertInvalidArguments(AwaitEventTools.Name, args)
         }

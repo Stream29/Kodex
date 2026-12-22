@@ -102,7 +102,7 @@ private class DefaultNewSessionSettingsViewModel(
             val client = snapshot.acpClients.firstOrNull { it.id == clientConfigId && it.online } ?: return@edit
             val current = snapshot.settings.providerConfig as? AgentProviderConfig.Acp
             saveProvider(snapshot, current?.takeIf { it.clientConfigId == client.id }
-                ?: AgentProviderConfig.Acp(client.id, client.defaults))
+                ?: AgentProviderConfig.Acp(client.id))
         }
     }
 

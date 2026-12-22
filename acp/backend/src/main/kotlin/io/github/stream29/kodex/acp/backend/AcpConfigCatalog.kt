@@ -14,8 +14,21 @@ private const val MaxDiagnosticChoiceCount = 24
 
 internal enum class AcpConfigOptionSource(val label: String) {
     PersistedOverride("persisted configOverrides"),
+    FrozenDefault("frozen default model"),
     RuntimeDefault("runtime clientConfig.defaults"),
     AgyFixedMode("agy fixed mode"),
+}
+
+internal fun resolveExpectedAcpModel(
+    configOverrides: Map<String, String>,
+    frozenDefaultModel: String?,
+    clientDefaults: Map<String, String>,
+    allowRuntimeDefault: Boolean,
+): Pair<String?, AcpConfigOptionSource?> = when {
+    "model" in configOverrides -> configOverrides["model"] to AcpConfigOptionSource.PersistedOverride
+    frozenDefaultModel != null -> frozenDefaultModel to AcpConfigOptionSource.FrozenDefault
+    allowRuntimeDefault && "model" in clientDefaults -> clientDefaults["model"] to AcpConfigOptionSource.RuntimeDefault
+    else -> null to null
 }
 
 internal data class AgyModelCatalogSnapshot(
@@ -317,6 +330,8 @@ internal fun requireAgyActiveModelReady(
         val detail = when {
             expectedModelTarget != null && expectedModelSource == AcpConfigOptionSource.RuntimeDefault ->
                 "agy active model is unconfirmed (no echo or blank currentValue) for runtime default model; update the ACP client default model or select a model explicitly."
+            expectedModelTarget != null && expectedModelSource == AcpConfigOptionSource.FrozenDefault ->
+                "agy active model is unconfirmed (no echo or blank currentValue) for session frozen default model '$expectedModelTarget'; select another model explicitly or unset the session model."
             expectedModelTarget != null ->
                 "agy active model is unconfirmed (no echo or blank currentValue) after requesting model '$expectedModelTarget'; refusing to send."
             else ->
@@ -334,10 +349,13 @@ internal fun requireAgyActiveModelReady(
         )
     }
     if (active !in catalog.availableModelIds) {
-        val detail = if (expectedModelSource == AcpConfigOptionSource.RuntimeDefault) {
-            "agy active model '$active' is not in this bridge's available model choices; update the ACP client default model."
-        } else {
-            "agy active model '$active' is not in this bridge's available model choices; refusing to send."
+        val detail = when (expectedModelSource) {
+            AcpConfigOptionSource.RuntimeDefault ->
+                "agy active model '$active' is not in this bridge's available model choices; update the ACP client default model."
+            AcpConfigOptionSource.FrozenDefault ->
+                "agy active model '$active' is not in this bridge's available model choices for session frozen default model '$expectedModelTarget'; select another model explicitly or unset the session model."
+            else ->
+                "agy active model '$active' is not in this bridge's available model choices; refusing to send."
         }
         throw buildConfigOptionRejection(
             operation = operation,
@@ -351,10 +369,13 @@ internal fun requireAgyActiveModelReady(
         )
     }
     if (expectedModelTarget != null && active != expectedModelTarget) {
-        val detail = if (expectedModelSource == AcpConfigOptionSource.RuntimeDefault) {
-            "agy active model '$active' does not match runtime default model '$expectedModelTarget'; update the ACP client default model."
-        } else {
-            "agy active model '$active' does not match expected model '$expectedModelTarget'; refusing to send."
+        val detail = when (expectedModelSource) {
+            AcpConfigOptionSource.RuntimeDefault ->
+                "agy active model '$active' does not match runtime default model '$expectedModelTarget'; update the ACP client default model."
+            AcpConfigOptionSource.FrozenDefault ->
+                "agy active model '$active' does not match session frozen default model '$expectedModelTarget'; select another model explicitly or unset the session model."
+            else ->
+                "agy active model '$active' does not match expected model '$expectedModelTarget'; refusing to send."
         }
         throw buildConfigOptionRejection(
             operation = operation,

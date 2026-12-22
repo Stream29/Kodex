@@ -11,6 +11,7 @@ import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
@@ -214,6 +215,7 @@ internal suspend fun executeCliDaemonCommand(
         configPath = args.option("--config")?.trim(),
         allowInsecureLocal = args.flag("--allow-insecure-local"),
         reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
+        autoUpdateHandoff = args.flag(DaemonAutoUpdateHandoffFlag),
     )
     return when (command.id) {
         LocalCliCommandId.DaemonRegister -> {
@@ -284,7 +286,7 @@ private suspend fun authorizeDaemonRegistration(
     val path = options.configPath?.let(::Path) ?: defaultKodexAuthFile(env)
     val existing = ClientAgentConfigStore.loadAuth(path)?.daemon
     val sameTarget = existing?.takeIf { it.matchesTarget(backendUrl, id.value) }
-    val allowInsecure = options.allowInsecureLocal || (sameTarget?.allowInsecureLoopback == true)
+    val allowInsecure = options.allowInsecureLocal || allowCliLoopback(env) || (sameTarget?.allowInsecureLoopback == true)
     val authUrl = validateBackendEndpoint(backendUrl, allowInsecure, stripAgentConnectSuffix = true).httpBaseUrl
     val displayName = options.displayName ?: sameTarget?.displayName
         ?: env("KODEX_AGENT_NAME")?.trim()?.takeIf(String::isNotEmpty) ?: id.value

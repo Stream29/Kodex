@@ -174,6 +174,23 @@ val agentCommitSerializationTest by testSuite {
             """{"cwd":{"environmentId":"env-mac","path":"/repo"},"name":"ACP Task","runner":{"type":"acp","providerConfig":{"clientConfigId":"agy-mac","configOverrides":{"model":"claude"}},"externalSessionId":"ext-123"}}""",
         )
         assertEquals(acpSettings, legacyAcp)
+        assertEquals(null, assertIs<AgentRunnerSettings.Acp>(legacyAcp.runner).frozenDefaultModel)
+
+        val frozenAcpSettings = KodexAgentSettings(
+            cwd = AgentCwd("env-mac", "/repo"),
+            runner = AgentRunnerSettings.Acp(
+                providerConfig = AgentProviderConfig.Acp("agy-mac"),
+                frozenDefaultModel = "gemini-4-neon",
+            ),
+        )
+        val encodedFrozen = OpenAiJsonCodec.encodeToJsonElement(KodexAgentSettings.serializer(), frozenAcpSettings)
+        assertEquals(
+            JsonPrimitive("gemini-4-neon"),
+            encodedFrozen.jsonObject.getValue("runner").jsonObject["frozenDefaultModel"],
+        )
+        assertEquals(frozenAcpSettings, OpenAiJsonCodec.decodeFromJsonElement(KodexAgentSettings.serializer(), encodedFrozen))
+        assertEquals(frozenAcpSettings, CommitType.SnapshotLlmSettings.decodePayloadJson(frozenAcpSettings.encodePayloadJson()))
+        assertFalse("frozenDefaultModel" in acpRunner)
         val legacyResponses = OpenAiJsonCodec.decodeFromString(
             KodexAgentSettings.serializer(),
             """{"cwd":{"environmentId":"env-1","path":"."},"runner":{"type":"responses","providerConfig":{"providerId":"test-provider","model":"test-model"},"turnState":"ts-1","previousResponseId":"resp_1"}}""",

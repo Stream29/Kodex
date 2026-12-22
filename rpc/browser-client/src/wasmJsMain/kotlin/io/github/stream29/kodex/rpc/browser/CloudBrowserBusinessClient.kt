@@ -28,6 +28,19 @@ public actual suspend fun <R> withCloudBrowserBusinessClient(
     block(businessHttpClient(protocolVersion, BrowserBusinessTransport))
 }
 
+public actual fun resolveBrowserBackendUrl(target: String): String {
+    if (!target.startsWith("/") || target.startsWith("//") || '\\' in target || '#' in target ||
+        target.any { it.isISOControl() || it.isWhitespace() }
+    ) {
+        throw IllegalStateException("Invalid browser backend target path: $target")
+    }
+    val outcome = resolveBrowserBackendUrlJs(target)
+    if (outcome.startsWith("OK:")) return outcome.removePrefix("OK:")
+    throw IllegalStateException(
+        outcome.removePrefix("ERR:").ifEmpty { "Could not resolve browser backend URL." },
+    )
+}
+
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         val controller = newAbortController()
@@ -35,8 +48,9 @@ private object BrowserBusinessTransport : BusinessHttpTransport {
         try {
             // Browser supplies the exact Origin and Fetch Metadata. No script-supplied Origin,
             // credentials, CORS fallback, or redirects (including same-origin method-changing ones).
+            val url = resolveBrowserBackendUrl(request.target)
             val response = fetchBusiness(
-                request.target, request.method.name, request.body, request.accept, BusinessJsonContentType,
+                url, request.method.name, request.body, request.accept, BusinessJsonContentType,
                 BusinessProtocolHeader, request.protocol, request.requestId,
                 BusinessCommandNonceHeader, request.commandNonce, controller,
             ).await()
@@ -101,17 +115,69 @@ private external fun newAbortController(): JsAny
 @JsFun("(controller) => controller.abort()")
 private external fun abort(controller: JsAny)
 
-@JsFun("""(target, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, controller) => {
+@JsFun("""(target) => {
+    try {
+        const currentOrigin = globalThis.location?.origin;
+        if (typeof currentOrigin !== 'string' || currentOrigin.length === 0 || currentOrigin === 'null') {
+            return 'ERR:Browser location origin is unavailable.';
+        }
+        const rawBase = globalThis.kodexBrowserAuth?.baseUrl;
+        if (typeof rawBase !== 'string' || rawBase.length === 0 || rawBase !== rawBase.trim() || /[\x00-\x1f\x7f\s]/.test(rawBase)) {
+            return 'ERR:Browser deployment base URL (kodexBrowserAuth.baseUrl) is missing or invalid.';
+        }
+        if (rawBase.endsWith('/') || rawBase.includes('?') || rawBase.includes('#') || rawBase.includes('\\')) {
+            return 'ERR:Browser deployment base URL must not contain a trailing slash, query, fragment, or backslash.';
+        }
+        let parsedBase;
+        try {
+            parsedBase = new URL(rawBase);
+        } catch (e) {
+            return 'ERR:Browser deployment base URL is malformed: ' + (e?.message ?? String(e));
+        }
+        if ((parsedBase.protocol !== 'http:' && parsedBase.protocol !== 'https:') ||
+            parsedBase.username !== '' || parsedBase.password !== '' ||
+            parsedBase.search !== '' || parsedBase.hash !== '') {
+            return 'ERR:Browser deployment base URL must be a clean http(s) URL without credentials, query, or fragment.';
+        }
+        if (parsedBase.origin !== currentOrigin) {
+            return 'ERR:Browser deployment base URL is not same-origin with current location.';
+        }
+        const basePrefix = parsedBase.pathname === '/' ? '' : parsedBase.pathname;
+        if (basePrefix.endsWith('/')) {
+            return 'ERR:Browser deployment base path must not end with a slash.';
+        }
+        let resolved;
+        try {
+            resolved = new URL(parsedBase.origin + basePrefix + target);
+        } catch (e) {
+            return 'ERR:Could not construct browser backend URL: ' + (e?.message ?? String(e));
+        }
+        if (resolved.origin !== currentOrigin ||
+            resolved.username !== '' || resolved.password !== '' ||
+            resolved.hash !== '') {
+            return 'ERR:Resolved browser backend URL failed same-origin or syntax validation.';
+        }
+        if (!resolved.pathname.startsWith(basePrefix + '/')) {
+            return 'ERR:Resolved browser backend URL escapes the deployment base path.';
+        }
+        return 'OK:' + resolved.href;
+    } catch (e) {
+        return 'ERR:' + (e?.message ?? String(e));
+    }
+}""")
+private external fun resolveBrowserBackendUrlJs(target: String): String
+
+@JsFun("""(url, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, controller) => {
     const headers = { Accept: accept, [protocolHeader]: protocol, 'X-Request-ID': id };
     if (body !== null) headers['Content-Type'] = json;
     if (nonce !== null) headers[nonceHeader] = nonce;
-    return fetch(new URL(target, window.location.origin), {
+    return fetch(url, {
         method, headers, body, mode: 'same-origin', credentials: 'same-origin',
         redirect: 'error', cache: 'no-store', signal: controller.signal
     });
 }""")
 private external fun fetchBusiness(
-    target: String, method: String, body: String?, accept: String, json: String,
+    url: String, method: String, body: String?, accept: String, json: String,
     protocolHeader: String, protocol: String, requestId: String, nonceHeader: String, nonce: String?, controller: JsAny,
 ): Promise<JsAny>
 

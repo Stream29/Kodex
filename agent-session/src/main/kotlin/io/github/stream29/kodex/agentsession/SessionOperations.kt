@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreation
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
+import io.github.stream29.kodex.agentstorage.contract.ext.withFreshHistoryIdentity
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -341,8 +342,8 @@ public class SessionOperations(
         checkAdmission()
         return mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
             withContext(NonCancellable) {
-                val copy = try {
-                    repository.createAgentFork(agentId, boundary, epoch) ?: throw AgentNotFound()
+                try {
+                    repository.createAgentFork(agentId, boundary, epoch)?.rootAgentId ?: throw AgentNotFound()
                 } catch (failure: AgentForkRejected) {
                     val code = when (failure) {
                         is AgentForkRejected.Running -> BusinessErrorCode.TURN_BUSY
@@ -351,19 +352,6 @@ public class SessionOperations(
                         else BusinessErrorCode.INVALID_HISTORY_BOUNDARY
                     }
                     throw AgentOperationRejected(code, checkNotNull(failure.message))
-                }
-                val (root, settings) = copy
-                try {
-                    val storage = repository.getAgentStorage(root) as MutableKodexAgentStorage
-                    val frontier = storage.currentMainTrackFrontier()
-                    val forked = settings.copy(name = "").withFreshHistoryIdentity()
-                    storage.commitIfAt(
-                        frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(forked),
-                    )
-                    root
-                } catch (failure: Throwable) {
-                    runCatching { repository.delete(root) }.onFailure(failure::addSuppressed)
-                    throw failure
                 }
             }
         }

@@ -9,6 +9,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Paths
+import java.nio.file.attribute.PosixFileAttributeView
 
 internal actual suspend fun isWorkspaceSymlink(path: Path): Boolean = withContext(Dispatchers.IO) {
     Files.isSymbolicLink(Paths.get(path.toString()))
@@ -17,6 +18,23 @@ internal actual suspend fun isWorkspaceSymlink(path: Path): Boolean = withContex
 internal actual suspend fun isWorkspaceReadable(path: Path, directory: Boolean): Boolean = withContext(Dispatchers.IO) {
     val nioPath = Paths.get(path.toString())
     Files.isReadable(nioPath) && (!directory || Files.isExecutable(nioPath))
+}
+
+internal actual suspend fun copyWorkspaceFileMode(source: Path, destination: Path) {
+    withContext(Dispatchers.IO) {
+        val sourcePath = Paths.get(source.toString())
+        val destinationPath = Paths.get(destination.toString())
+        if (!Files.exists(sourcePath)) return@withContext
+        try {
+            val sourceView = Files.getFileAttributeView(sourcePath, PosixFileAttributeView::class.java)
+            val destinationView = Files.getFileAttributeView(destinationPath, PosixFileAttributeView::class.java)
+            if (sourceView != null && destinationView != null) {
+                destinationView.setPermissions(sourceView.readAttributes().permissions())
+            }
+        } catch (_: UnsupportedOperationException) {
+            // Non-POSIX filesystems rely on inherited ACLs.
+        }
+    }
 }
 
 internal actual suspend fun launchWorkspaceFile(path: Path): LocalFileOpened = withContext(Dispatchers.IO) {

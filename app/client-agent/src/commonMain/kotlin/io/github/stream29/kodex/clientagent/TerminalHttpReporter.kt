@@ -4,13 +4,13 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
 import io.github.stream29.kodex.env.protocol.DefaultTerminalReportChunkBytes
 import io.github.stream29.kodex.env.protocol.DefaultTerminalReportHeartbeatMillis
+import io.github.stream29.kodex.env.protocol.MaxTerminalReportDecodedBytes
 import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
 import io.github.stream29.kodex.env.protocol.TerminalReportExitCodeHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.zlib.ZlibFormat
 import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
 import io.ktor.client.HttpClient
@@ -221,8 +221,10 @@ internal suspend fun runTerminalReportLoop(
     initialRetryDelayMillis: Long = InitialRetryDelayMillis,
     maxRetryDelayMillis: Long = MaxRetryDelayMillis,
 ) {
-    var localReadCursor = 0uL
-    var remoteOffset = 0uL
+    require(chunkBytes in 1u..MaxTerminalReportDecodedBytes.toUInt()) {
+        "chunkBytes must be in 1..$MaxTerminalReportDecodedBytes: $chunkBytes"
+    }
+    var confirmedOffset = 0uL
     var lastSentMark = TimeSource.Monotonic.markNow()
 
     suspend fun sendPacket(
@@ -251,6 +253,7 @@ internal suspend fun runTerminalReportLoop(
                 }
 
                 TerminalReportOutcome.Gone -> {
+                    process.stdout.releaseOutputBackpressure()
                     onGone()
                     return SendPacketResult.Stop
                 }
@@ -291,9 +294,67 @@ internal suspend fun runTerminalReportLoop(
         return SendPacketResult.Stop
     }
 
-    fun reconcileConflict(expectedOffset: ULong) {
-        remoteOffset = expectedOffset
-        localReadCursor = expectedOffset
+    suspend fun acceptAck(packetEnd: ULong, acceptedOffset: ULong): Boolean {
+        if (acceptedOffset < packetEnd) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: backend acceptedOffset=$acceptedOffset " +
+                    "is behind packetEnd=$packetEnd (totalByteCount=${process.stdout.totalByteCount.value})."
+            }
+            return false
+        }
+        val acknowledged = try {
+            process.stdout.acknowledgeOutput(acceptedOffset)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: could not acknowledge output up to " +
+                    "acceptedOffset=$acceptedOffset (packetEnd=$packetEnd, totalByteCount=${process.stdout.totalByteCount.value}): " +
+                    failure.safeClientAgentCause()
+            }
+            return false
+        }
+        if (!acknowledged) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: backend acceptedOffset=$acceptedOffset " +
+                    "exceeds local totalByteCount=${process.stdout.totalByteCount.value} (packetEnd=$packetEnd)."
+            }
+            return false
+        }
+        confirmedOffset = acceptedOffset
+        return true
+    }
+
+    suspend fun reconcileConflict(sentOffset: ULong, expectedOffset: ULong): Boolean {
+        if (expectedOffset >= sentOffset) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: invalid 409 Conflict " +
+                    "expectedOffset=$expectedOffset is not behind sentOffset=$sentOffset " +
+                    "(totalByteCount=${process.stdout.totalByteCount.value})."
+            }
+            return false
+        }
+        val rewound = try {
+            process.stdout.tryRewindAcknowledgedOutput(expectedOffset)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: could not rewind output buffer to " +
+                    "expectedOffset=$expectedOffset (sentOffset=$sentOffset): ${failure.safeClientAgentCause()}"
+            }
+            return false
+        }
+        if (!rewound) {
+            ReporterLogger.warn {
+                "Stopping HTTP reporting for terminal ${terminalId.value}: unrecoverable 409 Conflict gap; " +
+                    "expectedOffset=$expectedOffset is outside contiguous retained tail (sentOffset=$sentOffset, " +
+                    "totalByteCount=${process.stdout.totalByteCount.value})."
+            }
+            return false
+        }
+        confirmedOffset = expectedOffset
+        return true
     }
 
     suspend fun readCompletedExitCode(): Int = try {
@@ -312,46 +373,56 @@ internal suspend fun runTerminalReportLoop(
             // Only a snapshot taken after exit is guaranteed to include the last bytes.
             val exited = process.exitCode.isCompleted
             val slice = try {
-                process.stdout.read(offset = localReadCursor, limit = chunkBytes)
+                process.stdout.read(offset = confirmedOffset, limit = chunkBytes)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 ReporterLogger.warn {
-                    "Could not read stdout at offset $localReadCursor for terminal ${terminalId.value}: " +
-                        failure.safeClientAgentCause()
+                    "Stopping HTTP reporting for terminal ${terminalId.value}: could not read stdout at offset " +
+                        "$confirmedOffset: ${failure.safeClientAgentCause()}"
                 }
+                return DrainStatus.Stop
+            }
+            if (slice.offset != confirmedOffset || slice.omittedByteCount > 0uL) {
+                ReporterLogger.warn {
+                    "Stopping HTTP reporting for terminal ${terminalId.value}: non-contiguous stdout slice at " +
+                        "confirmedOffset=$confirmedOffset (slice.offset=${slice.offset}, " +
+                        "omittedByteCount=${slice.omittedByteCount}, totalByteCount=${slice.totalByteCount})."
+                }
+                return DrainStatus.Stop
+            }
+            if (slice.nextOffset <= confirmedOffset) {
                 return DrainStatus.Drained
             }
-            if (slice.nextOffset <= localReadCursor) {
-                return DrainStatus.Drained
-            }
-            val bytes = if (slice.omittedByteCount > 0uL) {
-                slice.renderedBytes()
-            } else if (slice.tail.isEmpty()) {
-                slice.head
-            } else {
-                slice.head + slice.tail
-            }
-            if (bytes.isEmpty()) {
-                localReadCursor = slice.nextOffset
-                if (slice.nextOffset >= slice.totalByteCount) return DrainStatus.Drained
-                continue
+            val bytes = if (slice.tail.isEmpty()) slice.head else slice.head + slice.tail
+            val expectedBytes = slice.nextOffset - confirmedOffset
+            if (bytes.size.toULong() != expectedBytes) {
+                ReporterLogger.warn {
+                    "Stopping HTTP reporting for terminal ${terminalId.value}: raw slice byte length mismatch " +
+                        "(bytes=${bytes.size}, expected=$expectedBytes, confirmedOffset=$confirmedOffset, " +
+                        "nextOffset=${slice.nextOffset})."
+                }
+                return DrainStatus.Stop
             }
             val attachExitCode = if (exited && slice.nextOffset >= slice.totalByteCount) {
                 readCompletedExitCode()
             } else {
                 null
             }
-            when (val result = sendPacket(offset = remoteOffset, bytes = bytes, exitCode = attachExitCode)) {
+            val sentOffset = confirmedOffset
+            when (val result = sendPacket(offset = sentOffset, bytes = bytes, exitCode = attachExitCode)) {
                 is SendPacketResult.Accepted -> {
-                    localReadCursor = slice.nextOffset
-                    remoteOffset = result.acceptedOffset
+                    if (!acceptAck(packetEnd = slice.nextOffset, acceptedOffset = result.acceptedOffset)) {
+                        return DrainStatus.Stop
+                    }
                     if (attachExitCode != null) return DrainStatus.CompletedWithExit
-                    if (slice.nextOffset >= slice.totalByteCount) return DrainStatus.Drained
+                    if (confirmedOffset >= slice.totalByteCount) return DrainStatus.Drained
                 }
 
                 is SendPacketResult.Conflict -> {
-                    reconcileConflict(result.expectedOffset)
+                    if (!reconcileConflict(sentOffset = sentOffset, expectedOffset = result.expectedOffset)) {
+                        return DrainStatus.Stop
+                    }
                     continue
                 }
 
@@ -362,73 +433,92 @@ internal suspend fun runTerminalReportLoop(
         return DrainStatus.Stop
     }
 
-    while (!isKilled()) {
-        val exitedBeforeDrain = process.exitCode.isCompleted
-        when (drainOutput()) {
-            DrainStatus.Stop,
-            DrainStatus.CompletedWithExit,
-            -> return
-            DrainStatus.Drained -> Unit
-        }
+    try {
+        while (!isKilled()) {
+            val exitedBeforeDrain = process.exitCode.isCompleted
+            when (drainOutput()) {
+                DrainStatus.Stop,
+                DrainStatus.CompletedWithExit,
+                -> return
+                DrainStatus.Drained -> Unit
+            }
 
-        if (exitedBeforeDrain) {
-            val finalExitCode = readCompletedExitCode()
-            when (val res = sendPacket(offset = remoteOffset, bytes = ByteArray(0), exitCode = finalExitCode)) {
-                is SendPacketResult.Accepted -> return
-                is SendPacketResult.Conflict -> {
-                    reconcileConflict(res.expectedOffset)
-                    continue
+            if (exitedBeforeDrain) {
+                val finalExitCode = readCompletedExitCode()
+                val sentOffset = confirmedOffset
+                when (val res = sendPacket(offset = sentOffset, bytes = ByteArray(0), exitCode = finalExitCode)) {
+                    is SendPacketResult.Accepted -> {
+                        acceptAck(packetEnd = sentOffset, acceptedOffset = res.acceptedOffset)
+                        return
+                    }
+                    is SendPacketResult.Conflict -> {
+                        if (!reconcileConflict(sentOffset = sentOffset, expectedOffset = res.expectedOffset)) {
+                            return
+                        }
+                        continue
+                    }
+                    SendPacketResult.RetryLoop -> continue
+                    SendPacketResult.Stop -> return
                 }
-                SendPacketResult.RetryLoop -> continue
-                SendPacketResult.Stop -> return
             }
-        }
 
-        if (process.exitCode.isCompleted) continue
-        val elapsedMillis = lastSentMark.elapsedNow().inWholeMilliseconds
-        val remainingHeartbeatMillis = (heartbeatMillis - elapsedMillis).coerceAtLeast(0L)
-        if (remainingHeartbeatMillis == 0L) {
-            when (
-                val res = sendPacket(
-                    offset = remoteOffset,
-                    bytes = ByteArray(0),
-                    exitCode = null,
-                    abortOnProcessExit = true,
-                )
-            ) {
-                is SendPacketResult.Accepted -> remoteOffset = maxOf(remoteOffset, res.acceptedOffset)
-                is SendPacketResult.Conflict -> reconcileConflict(res.expectedOffset)
-                SendPacketResult.RetryLoop -> continue
-                SendPacketResult.Stop -> return
+            if (process.exitCode.isCompleted) continue
+            val elapsedMillis = lastSentMark.elapsedNow().inWholeMilliseconds
+            val remainingHeartbeatMillis = (heartbeatMillis - elapsedMillis).coerceAtLeast(0L)
+            if (remainingHeartbeatMillis == 0L) {
+                val sentOffset = confirmedOffset
+                when (
+                    val res = sendPacket(
+                        offset = sentOffset,
+                        bytes = ByteArray(0),
+                        exitCode = null,
+                        abortOnProcessExit = true,
+                    )
+                ) {
+                    is SendPacketResult.Accepted -> {
+                        if (!acceptAck(packetEnd = sentOffset, acceptedOffset = res.acceptedOffset)) {
+                            return
+                        }
+                    }
+                    is SendPacketResult.Conflict -> {
+                        if (!reconcileConflict(sentOffset = sentOffset, expectedOffset = res.expectedOffset)) {
+                            return
+                        }
+                    }
+                    SendPacketResult.RetryLoop -> continue
+                    SendPacketResult.Stop -> return
+                }
+                continue
             }
-            continue
-        }
 
-        val cursorSnapshot = localReadCursor
-        withTimeoutOrNull(remainingHeartbeatMillis.milliseconds) {
-            coroutineScope {
-                val exitWaiter = async {
+            val cursorSnapshot = confirmedOffset
+            withTimeoutOrNull(remainingHeartbeatMillis.milliseconds) {
+                coroutineScope {
+                    val exitWaiter = async {
+                        try {
+                            process.exitCode.await()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (_: Exception) {
+                            Unit
+                        }
+                    }
+                    val outputWaiter = async {
+                        process.stdout.totalByteCount.first { it > cursorSnapshot }
+                    }
                     try {
-                        process.exitCode.await()
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        Unit
+                        select<Unit> {
+                            exitWaiter.onAwait { }
+                            outputWaiter.onAwait { }
+                        }
+                    } finally {
+                        exitWaiter.cancel()
+                        outputWaiter.cancel()
                     }
-                }
-                val outputWaiter = async {
-                    process.stdout.totalByteCount.first { it > cursorSnapshot }
-                }
-                try {
-                    select<Unit> {
-                        exitWaiter.onAwait { }
-                        outputWaiter.onAwait { }
-                    }
-                } finally {
-                    exitWaiter.cancel()
-                    outputWaiter.cancel()
                 }
             }
         }
+    } finally {
+        process.stdout.releaseOutputBackpressure()
     }
 }

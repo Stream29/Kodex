@@ -40,6 +40,7 @@ public interface AgentCliCredentialStore {
     public suspend fun invocation(agentId: AgentId, invocationId: String): List<ActiveAgentCliCredential>
     public suspend fun revokeId(id: String): List<String>
     public suspend fun revokeIndex(index: String, generation: Long?): List<String>
+    public suspend fun revokeAgentTerminalsUpTo(agentId: AgentId, maxSequence: Long): List<String>
     public suspend fun activeCount(): Int
 }
 
@@ -112,6 +113,9 @@ public class AgentCliCredentialRegistry(
 
     public suspend fun revokeByTerminal(terminalId: EnvironmentTerminalRef): Set<String> =
         revoke("term:${terminalId.value}")
+
+    public suspend fun revokeAgentTerminalsUpTo(agentId: AgentId, maxSequence: Long): Set<String> =
+        notifyRevoked(store.revokeAgentTerminalsUpTo(agentId, maxSequence))
 
     /** Generation supersession must leave terminal-bound credentials alone. */
     public suspend fun revokeByEnvironment(

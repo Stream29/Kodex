@@ -20,10 +20,14 @@ public data class RemoteContextDocument(
     public val content: String,
 )
 
-/** A bounded scan can omit files independently of the working directory's availability. */
+/** A bounded scan can omit or truncate context independently of the working directory's availability. */
 public sealed interface RemoteContextScan {
     /** Registered environment name and configured path, if displayable. */
     public val qualifiedCwd: QualifiedCwd?
+    /**
+     * `true` when scan limits, the 32 KiB project instruction budget (on the daemon or backend fallback),
+     * or isolated optional source/skill errors caused context to be omitted or truncated.
+     */
     public val truncated: Boolean get() = false
 
     public data class Available(

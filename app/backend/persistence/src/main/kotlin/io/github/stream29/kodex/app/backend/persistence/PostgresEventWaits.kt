@@ -10,9 +10,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** External observers share one LISTEN connection; neither a listener row nor a job is required. */
 public class PostgresEventWaits(
@@ -20,26 +18,20 @@ public class PostgresEventWaits(
     private val hub: PostgresListenHub,
     private val terminalPending: suspend (EnvironmentTerminalRef) -> Boolean,
 ) {
-    public suspend fun await(targets: List<DynamicEventId>, timeout: Duration?): EventOutcome = coroutineScope {
+    public suspend fun await(targets: List<DynamicEventId>, timeout: Duration?): EventOutcome {
         require(targets.isNotEmpty())
         val started = TimeSource.Monotonic.markNow()
-        val wake = Channel<Unit>(Channel.CONFLATED)
-        // Subscribe before inspecting durable state. The hub pulses again on reconnect.
-        val signals = launch(start = CoroutineStart.UNDISPATCHED) {
-            hub.dynamicEventWakeups.collect { wake.trySend(Unit) }
-        }
-        try {
-            hub.status.first { it != PostgresListenStatus.Stopped && it != PostgresListenStatus.Connecting }
+        // Register all canonical event IDs synchronously before inspecting durable state.
+        // The hub pulses all waiters when LISTEN connects or reconnects.
+        return hub.withDynamicEventWakeups(targets.map { it.encode() }) { wake ->
             var result = inspect(targets)
             while (result == null) {
                 val remaining = timeout?.minus(started.elapsedNow()) ?: Duration.INFINITE
-                if (remaining <= Duration.ZERO) return@coroutineScope EventOutcome.TimedOut("await.timeout", Clock.System.now())
+                if (remaining <= Duration.ZERO) return@withDynamicEventWakeups EventOutcome.TimedOut("await.timeout", Clock.System.now())
                 withTimeoutOrNull(minOf(remaining, 1.seconds)) { wake.receive() }
                 result = inspect(targets)
             }
             result
-        } finally {
-            signals.cancel()
         }
     }
 
@@ -65,27 +57,32 @@ public class PostgresEventWaits(
                     is DynamicEventId.Completed ->
                         if (database.agentLocks.currentEpoch(this, target.agent) == null) "AGENT_NOT_FOUND" else null
                     is DynamicEventId.Stopped -> {
-                        val clock = jdbc.prepareStatement("SELECT turn_clock FROM agents WHERE agent_id = ?").use {
+                        val turnInfo = jdbc.prepareStatement("SELECT turn_clock, turn_open FROM agents WHERE agent_id = ?").use {
                             it.setInt(1, target.agent.value)
-                            it.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
-                        }
-                        when {
-                            clock == null -> "AGENT_NOT_FOUND"
-                            target.turn.value < clock || row == null && target.turn.value == clock -> {
-                                // beginTurn may have inserted the pending row between the two reads.
-                                val latest = ledger.read(id)
-                                latest?.occurrence()?.let { return@suspendTransaction it }
-                                if (latest != null && clock == target.turn.value) continue
-                                val stopped = DynamicEventRecordPayload(
-                                    authScope = DynamicEventAuthScope(agentId = target.agent),
-                                    body = DynamicEventBody.AgentStopped(target.agent, target.turn),
-                                )
-                                return@suspendTransaction EventOutcome.Occurred(
-                                    id, payloadJson = DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), stopped),
-                                )
+                            it.executeQuery().use { rows ->
+                                if (rows.next()) rows.getLong(1) to rows.getBoolean(2) else null
                             }
-                            target.turn.value - 1 > clock -> "UNISSUED_GENERATION"
-                            else -> null
+                        }
+                        if (turnInfo == null) {
+                            "AGENT_NOT_FOUND"
+                        } else {
+                            val (clock, open) = turnInfo
+                            val lastStopped = if (open) clock - 1L else clock
+                            when {
+                                target.turn.value <= lastStopped -> {
+                                    ledger.read(id)?.occurrence()?.let { return@suspendTransaction it }
+                                    val stopped = DynamicEventRecordPayload(
+                                        authScope = DynamicEventAuthScope(agentId = target.agent),
+                                        body = DynamicEventBody.AgentStopped(target.agent, target.turn),
+                                    )
+                                    return@suspendTransaction EventOutcome.Occurred(
+                                        id,
+                                        payloadJson = DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), stopped),
+                                    )
+                                }
+                                target.turn.value - 1L > clock -> "UNISSUED_GENERATION"
+                                else -> null
+                            }
                         }
                     }
                 }

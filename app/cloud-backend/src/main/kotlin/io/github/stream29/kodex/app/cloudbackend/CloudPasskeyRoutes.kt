@@ -6,6 +6,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.AuthenticatedPrincipal
+import io.github.stream29.kodex.auth.EffectiveRequestOrigin
 import io.github.stream29.kodex.auth.PasskeyRejected
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.auth.PasskeyVerifyRequest
@@ -37,6 +39,22 @@ private suspend inline fun <T : Any> ApplicationCall.passkeyVerification(
     null
 }
 
+private data class PasskeyRequestContext(
+    val origin: EffectiveRequestOrigin,
+    val rp: PasskeyRelyingParty,
+)
+
+private data class PasskeyOperatorContext(
+    val origin: EffectiveRequestOrigin,
+    val rp: PasskeyRelyingParty,
+    val principal: AuthenticatedPrincipal,
+)
+
+private fun AuthenticatedPrincipal.registrationOwner(): String =
+    sessionId?.let { "session:${sha256Hex(it)}" }
+        ?: tokenId?.let { "token:$it" }
+        ?: error("Verified frontend operator is missing sessionId and tokenId.")
+
 internal fun Route.installCloudPasskeyRoutes(
     protocolVersion: String,
     config: CloudBackendServerConfig,
@@ -50,15 +68,29 @@ internal fun Route.installCloudPasskeyRoutes(
 ) {
     val optionsLimiter = RedisIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-options", 60, 5.minutes)
 
-    suspend fun ApplicationCall.relyingParty(requireOperator: Boolean): PasskeyRelyingParty? {
-        val origin = resolveEffectiveOrigin(this, config, proxies)
-        if (!allowAuthFacadeRequest(
-                database, tokenStore, registry, origin, requireOrigin = true, requireOperator = requireOperator,
-            )
-        ) return null
+    suspend fun ApplicationCall.resolveRelyingParty(origin: EffectiveRequestOrigin): PasskeyRelyingParty? {
         val rp = PasskeyRelyingParty.from(origin)
         if (rp == null) respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Passkeys require a secure browser origin with a domain name."))
         return rp
+    }
+
+    suspend fun ApplicationCall.publicPasskeyContext(): PasskeyRequestContext? {
+        val origin = resolveEffectiveOrigin(this, config, proxies)
+        if (!allowAuthFacadeRequest(
+                database, tokenStore, registry, origin, requireOrigin = true, requireOperator = false,
+            )
+        ) return null
+        val rp = resolveRelyingParty(origin) ?: return null
+        return PasskeyRequestContext(origin, rp)
+    }
+
+    suspend fun ApplicationCall.operatorPasskeyContext(): PasskeyOperatorContext? {
+        val origin = resolveEffectiveOrigin(this, config, proxies)
+        val principal = authorizeAuthFacadeOperator(
+            database, tokenStore, registry, origin, requireOrigin = true,
+        ) ?: return null
+        val rp = resolveRelyingParty(origin) ?: return null
+        return PasskeyOperatorContext(origin, rp, principal)
     }
 
     suspend fun ApplicationCall.optionsAllowed(): Boolean {
@@ -67,17 +99,10 @@ internal fun Route.installCloudPasskeyRoutes(
         return false
     }
 
-    suspend fun ApplicationCall.registrationOwner(): String? {
-        val identity = resolveOptionalSessionPrincipal(database, tokenStore, registry)
-        val owner = identity?.sessionId?.let { "session:${sha256Hex(it)}" } ?: identity?.tokenId?.let { "token:$it" }
-        if (owner == null) respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Authentication required."))
-        return owner
-    }
-
     post("/auth/passkey/login/options") {
-        val rp = call.relyingParty(requireOperator = false) ?: return@post
+        val context = call.publicPasskeyContext() ?: return@post
         if (!call.optionsAllowed()) return@post
-        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey login") { auth.loginOptions(rp) } }
+        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey login") { auth.loginOptions(context.rp) } }
         if (options == null) {
             call.respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many active passkey requests."))
         } else {
@@ -85,25 +110,29 @@ internal fun Route.installCloudPasskeyRoutes(
         }
     }
     post("/auth/passkey/login/verify") {
-        val rp = call.relyingParty(requireOperator = false) ?: return@post
+        val context = call.publicPasskeyContext() ?: return@post
         val input = call.receive<PasskeyVerifyRequest>()
         val sessionId = call.passkeyVerification(HttpStatusCode.Unauthorized) {
-            withContext(database.ioDispatcher) { credentialOperation("Authenticating browser passkey") { auth.login(rp, input, config.sessionTtlSeconds) } }
+            withContext(database.ioDispatcher) {
+                credentialOperation("Authenticating browser passkey") { auth.login(context.rp, input, config.sessionTtlSeconds) }
+            }
         } ?: return@post
         call.finishAdminBrowserLogin(
-            protocolVersion, sessionId, backendId, config.sessionTtlSeconds, resolveEffectiveOrigin(call, config, proxies),
+            protocolVersion, sessionId, backendId, config.sessionTtlSeconds, context.origin,
         )
     }
     post("/auth/passkey/register/options") {
-        val rp = call.relyingParty(requireOperator = true) ?: return@post
+        val context = call.operatorPasskeyContext() ?: return@post
         if (!call.optionsAllowed()) return@post
-        val owner = call.registrationOwner() ?: return@post
+        val owner = context.principal.registrationOwner()
         val label = call.receive<PasskeyLabelRequest>().label.trim()
         if (label.length !in 1..128 || label.any(Char::isISOControl)) {
             call.respondNoStore(HttpStatusCode.BadRequest, CloudErrorResponse("Use a passkey label of 1–128 characters."))
             return@post
         }
-        val options = withContext(database.ioDispatcher) { credentialOperation("Preparing passkey registration") { auth.registerOptions(rp, owner, label) } }
+        val options = withContext(database.ioDispatcher) {
+            credentialOperation("Preparing passkey registration") { auth.registerOptions(context.rp, owner, label) }
+        }
         if (options == null) {
             call.respondNoStore(HttpStatusCode.Conflict, CloudErrorResponse("Passkey registration is not available."))
         } else {
@@ -111,11 +140,11 @@ internal fun Route.installCloudPasskeyRoutes(
         }
     }
     post("/auth/passkey/register/verify") {
-        val rp = call.relyingParty(requireOperator = true) ?: return@post
-        val owner = call.registrationOwner() ?: return@post
+        val context = call.operatorPasskeyContext() ?: return@post
+        val owner = context.principal.registrationOwner()
         val input = call.receive<PasskeyVerifyRequest>()
         val result = call.passkeyVerification(HttpStatusCode.BadRequest) {
-            withContext(database.ioDispatcher) { credentialOperation("Registering browser passkey") { auth.register(rp, owner, input) } }
+            withContext(database.ioDispatcher) { credentialOperation("Registering browser passkey") { auth.register(context.rp, owner, input) } }
         } ?: return@post
         call.respondNoStore(HttpStatusCode.Created, result)
     }

@@ -30,7 +30,7 @@ const snapshotHtmlKey = (release) => `${SNAPSHOT_PREFIX}${release}/index.html`;
 let pointerChain = Promise.resolve();
 let pointerEpoch = 0;
 const activeStagingReleases = new Map(); // release -> refCount
-const inFlightStages = new Map(); // `${release}:${"u"|"f"}` -> Promise
+const inFlightStages = new Map(); // JSON.stringify([release, protocol, "u"|"f"]) -> StageEntry
 const inFlightFetches = new Map(); // canonicalUrl -> Promise<boolean>
 const activeAssetWriteUrls = new Map(); // canonicalUrl -> refCount (protects in-flight downloads & write-backs from GC)
 const clientReleaseMap = new Map(); // clientId -> release
@@ -774,16 +774,59 @@ async function storeVerifiedFontBuffer(objCache, canonicalUrl, asset, rawBuffer,
     }
 }
 
+function enqueueFontBuffers(entry, fontBuffers) {
+    if (!entry || !entry.acceptingFonts || !fontBuffers || typeof fontBuffers !== "object") return;
+    for (const url of Object.keys(fontBuffers)) {
+        const buf = fontBuffers[url];
+        if (!(buf instanceof ArrayBuffer)) continue;
+        let list = entry.pendingFontBuffers.get(url);
+        if (!list) {
+            list = [];
+            entry.pendingFontBuffers.set(url, list);
+        }
+        list.push(buf);
+    }
+}
+
+function drainFontCandidates(entry, canonicalUrl) {
+    if (!entry || !entry.pendingFontBuffers.has(canonicalUrl)) return [];
+    const list = entry.pendingFontBuffers.get(canonicalUrl);
+    entry.pendingFontBuffers.delete(canonicalUrl);
+    return list;
+}
+
+function closeStageEntry(stageKey, entry) {
+    if (!entry) return;
+    entry.acceptingFonts = false;
+    entry.pendingFontBuffers.clear();
+    if (stageKey && inFlightStages.get(stageKey) === entry) {
+        inFlightStages.delete(stageKey);
+    }
+}
+
+async function allStartupAssetsPresent(objCache, startupAssets) {
+    const existingKeys = new Set((await objCache.keys()).map((req) => req.url));
+    for (const asset of startupAssets) {
+        const u = canonicalAssetUrl(asset);
+        if (!u || !existingKeys.has(u)) return false;
+    }
+    return true;
+}
+
 async function fillSingleStartupAsset(objCache, canonicalUrl, asset, {
     firstVisitUncontrolled = false,
-    fontBuffers = null,
+    stageEntry = null,
     cacheMode = "default",
     pinnedReleases = [],
 }) {
-    if (await objCache.match(canonicalUrl)) return true;
+    if (await objCache.match(canonicalUrl)) {
+        drainFontCandidates(stageEntry, canonicalUrl);
+        return true;
+    }
 
-    if (fontBuffers && Object.prototype.hasOwnProperty.call(fontBuffers, canonicalUrl)) {
-        const stored = await storeVerifiedFontBuffer(objCache, canonicalUrl, asset, fontBuffers[canonicalUrl], pinnedReleases);
+    const candidates = drainFontCandidates(stageEntry, canonicalUrl);
+    for (const candidate of candidates) {
+        const stored = await storeVerifiedFontBuffer(objCache, canonicalUrl, asset, candidate, pinnedReleases);
         if (stored) return true;
     }
 
@@ -886,7 +929,7 @@ async function tryCommitReleasePointer(metaCache, objCache, release) {
     });
 }
 
-async function performStageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, fontBuffers }) {
+async function performStageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, stageKey, stageEntry }) {
     let fresh;
     try {
         fresh = await fetchFreshManifest();
@@ -961,7 +1004,7 @@ async function performStageAndMaybeCommitRelease({ expectedRelease, expectedProt
             if (!u) return false;
             return await fillSingleStartupAsset(objCache, u, asset, {
                 firstVisitUncontrolled,
-                fontBuffers,
+                stageEntry,
                 cacheMode: "default",
                 pinnedReleases: [release],
             });
@@ -972,14 +1015,68 @@ async function performStageAndMaybeCommitRelease({ expectedRelease, expectedProt
         if (allFilled) {
             committed = await tryCommitReleasePointer(metaCache, objCache, release);
         }
+
+        if (!committed && stageEntry && stageEntry.pendingFontBuffers.size > 0) {
+            const startupFontByUrl = new Map();
+            for (const asset of fresh.startupAssets) {
+                if (asset.mime === "font/ttf" && asset.role.startsWith("startup-font-")) {
+                    const u = canonicalAssetUrl(asset);
+                    if (u) startupFontByUrl.set(u, asset);
+                }
+            }
+            while (!committed && stageEntry.pendingFontBuffers.size > 0) {
+                const pendingBatch = stageEntry.pendingFontBuffers;
+                stageEntry.pendingFontBuffers = new Map();
+                let wroteAny = false;
+                for (const [url, candidates] of pendingBatch.entries()) {
+                    const asset = startupFontByUrl.get(url);
+                    if (!asset) continue;
+                    if (await objCache.match(url)) continue;
+                    for (const candidate of candidates) {
+                        const stored = await storeVerifiedFontBuffer(objCache, url, asset, candidate, [release]);
+                        if (stored) {
+                            wroteAny = true;
+                            break;
+                        }
+                    }
+                }
+                if (wroteAny || await allStartupAssetsPresent(objCache, fresh.startupAssets)) {
+                    committed = await tryCommitReleasePointer(metaCache, objCache, release);
+                }
+            }
+        }
+
+        // Synchronously stop accepting late candidates before yielding the final stage result.
+        closeStageEntry(stageKey, stageEntry);
         return { ok: true, release, committed, staged: !committed };
     } finally {
         releaseStagingRelease(release);
     }
 }
 
+async function awaitStageFinish(entry, deferGc) {
+    const result = await entry.stagePromise;
+    if (!deferGc && result?.ok && result?.release) {
+        entry.gcPromise ??= runMarkAndSweepGc([result.release]).catch(() => {});
+        await entry.gcPromise;
+    }
+    return result;
+}
+
 async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, firstVisitUncontrolled, fontBuffers, deferGc = false }) {
     if (!hasWebCrypto()) return { ok: false, reason: "no-webcrypto" };
+    const stageKey = expectedRelease && expectedProtocol
+        ? JSON.stringify([expectedRelease, expectedProtocol, firstVisitUncontrolled ? "u" : "f"])
+        : null;
+
+    if (stageKey) {
+        const existing = inFlightStages.get(stageKey);
+        if (existing && existing.acceptingFonts) {
+            enqueueFontBuffers(existing, fontBuffers);
+            return await awaitStageFinish(existing, deferGc);
+        }
+    }
+
     if (expectedRelease && expectedProtocol) {
         const opened = await openShellCachesIfExist();
         if (opened) {
@@ -993,37 +1090,34 @@ async function stageAndMaybeCommitRelease({ expectedRelease, expectedProtocol, f
         }
     }
 
-    const stageKey = expectedRelease ? `${expectedRelease}:${firstVisitUncontrolled ? "u" : "f"}` : null;
-    const hasFontBuffers = Boolean(fontBuffers && Object.keys(fontBuffers).length > 0);
-    if (stageKey && inFlightStages.has(stageKey)) {
-        const joined = await inFlightStages.get(stageKey);
-        if (!hasFontBuffers || joined?.committed) {
-            if (!deferGc && joined?.ok && joined?.release) {
-                await runMarkAndSweepGc([joined.release]).catch(() => {});
-            }
-            return joined;
+    if (stageKey) {
+        const existing = inFlightStages.get(stageKey);
+        if (existing && existing.acceptingFonts) {
+            enqueueFontBuffers(existing, fontBuffers);
+            return await awaitStageFinish(existing, deferGc);
         }
     }
 
-    const stagePromise = performStageAndMaybeCommitRelease({
+    const entry = {
+        pendingFontBuffers: new Map(),
+        acceptingFonts: true,
+        stagePromise: null,
+        gcPromise: null,
+    };
+    enqueueFontBuffers(entry, fontBuffers);
+    if (stageKey) {
+        inFlightStages.set(stageKey, entry);
+    }
+    entry.stagePromise = performStageAndMaybeCommitRelease({
         expectedRelease,
         expectedProtocol,
         firstVisitUncontrolled,
-        fontBuffers,
+        stageKey,
+        stageEntry: entry,
+    }).finally(() => {
+        closeStageEntry(stageKey, entry);
     });
-    if (stageKey) {
-        inFlightStages.set(stageKey, stagePromise);
-        void stagePromise.finally(() => {
-            if (inFlightStages.get(stageKey) === stagePromise) {
-                inFlightStages.delete(stageKey);
-            }
-        });
-    }
-    const result = await stagePromise;
-    if (!deferGc && result?.ok && result?.release) {
-        await runMarkAndSweepGc([result.release]).catch(() => {});
-    }
-    return result;
+    return await awaitStageFinish(entry, deferGc);
 }
 
 async function handleRevalidateRelease(currentDocRelease = null) {

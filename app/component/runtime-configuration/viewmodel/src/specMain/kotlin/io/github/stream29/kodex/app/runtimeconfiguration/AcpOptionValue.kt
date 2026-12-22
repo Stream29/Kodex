@@ -9,9 +9,11 @@ public fun resolveAcpOptionValue(
     defaults: Map<String, String>,
     sessionLastKnown: List<AcpConfigOption>,
     live: List<AcpConfigOption>,
+    frozenDefaultModel: String? = null,
 ): String = overrides[option.id]
     ?: live.firstOrNull { it.id == option.id }?.currentValue
     ?: sessionLastKnown.firstOrNull { it.id == option.id }?.currentValue
+    ?: frozenDefaultModel?.takeIf { option.id == "model" }
     ?: defaults[option.id]
     ?: option.currentValue
 

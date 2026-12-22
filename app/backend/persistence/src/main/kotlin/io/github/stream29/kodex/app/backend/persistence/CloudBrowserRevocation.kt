@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.auth.AuthRevocationScope
 import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -32,13 +35,21 @@ public suspend fun authRevocationPublisher(redis: SharedRedisClient, namespace: 
     }
 }
 
-public suspend fun listenForAuthRevocations(bus: RedisPubSubBus, namespace: String, reverify: suspend () -> Unit) {
+public suspend fun listenForAuthRevocations(
+    bus: RedisPubSubBus,
+    namespace: String,
+    onRevocation: (AuthRevocationScope) -> Unit,
+) {
     while (currentCoroutineContext().isActive) {
         try {
-            bus.withSubscription(authRevocationChannel(namespace), capacity = 1) { events ->
-                reverify()
-                // Messages and reconnects both invalidate the entire local snapshot.
-                for (event in events) reverify()
+            val subscriptionClosed = CompletableDeferred<Unit>()
+            bus.withSubscription(
+                channelName = authRevocationChannel(namespace),
+                onEvent = { event -> onRevocation(authRevocationScope(event)) },
+                onClose = { subscriptionClosed.complete(Unit) },
+            ) {
+                onRevocation(AuthRevocationScope.All)
+                subscriptionClosed.await()
             }
             return
         } catch (failure: Exception) {
@@ -50,3 +61,10 @@ public suspend fun listenForAuthRevocations(bus: RedisPubSubBus, namespace: Stri
         }
     }
 }
+
+private fun authRevocationScope(event: RedisPubSubEvent): AuthRevocationScope =
+    if (event is RedisPubSubEvent.Message && event.payload == "cli") {
+        AuthRevocationScope.AgentCli
+    } else {
+        AuthRevocationScope.All
+    }

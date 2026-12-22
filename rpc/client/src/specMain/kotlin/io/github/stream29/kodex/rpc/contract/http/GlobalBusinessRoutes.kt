@@ -118,9 +118,13 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, UNAVAILABLE))
         .post(BusinessRequests.ProbeAcpClientConfig.serializer(), AcpClientConfig.serializer(), W)
 
+    public val getMcpOAuthRedirectUri: BusinessHttpRoute<Unit, Unit, McpOAuthRedirectUri> =
+        g("G122", GlobalBusiness::getMcpOAuthRedirectUri, "/oauth/mcp/redirect-uri", Global,
+        errors = arrayOf(UNAVAILABLE))
+        .get(McpOAuthRedirectUri.serializer(), Q)
     public val startOAuthAttempt: BusinessHttpRoute<Unit, BusinessRequests.StartOAuth, OAuthAttemptStarted> =
         g("G25", GlobalBusiness::startOAuthAttempt, "/oauth/attempts", BusinessScope.OAuthTarget,
-        errors = arrayOf(OAUTH_BUSY, INVALID_OAUTH_TARGET, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        errors = arrayOf(OAUTH_BUSY, INVALID_OAUTH_TARGET, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, UNAVAILABLE))
         .post(BusinessRequests.StartOAuth.serializer(), OAuthAttemptStarted.serializer(), W, wait = 45.seconds)
     public val reportFrontendError: BusinessHttpRoute<Unit, BusinessRequests.FrontendError, Unit> =
         g("G26", GlobalBusiness::reportFrontendError, "/frontend-errors", Global)
@@ -280,7 +284,7 @@ public object GlobalBusinessRoutes {
         getProviderAccountUsage, refreshProviderAccountUsage, consumeProviderUsageReset,
         listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
         getAcpClientAccountUsage, refreshAcpClientAccountUsage,
-        startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
+        getMcpOAuthRedirectUri, startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServersFlow, reconnectMcpServer, logoutMcpServer,
         getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
         spawnSession, deleteSchedule,

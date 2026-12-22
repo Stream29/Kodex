@@ -51,6 +51,15 @@ class BusinessRoutesGoldenTest {
             assertEquals(BusinessCancellation.ReadWaitOnly, route.budget.cancellation, route.id)
         }
         assertFalse(routes.any { "workspace" in it.pathTemplate.split('/') })
+
+        val redirectRoute = GlobalBusinessRoutes.getMcpOAuthRedirectUri
+        assertEquals("G122", redirectRoute.id)
+        assertEquals(BusinessHttpMethod.GET, redirectRoute.method)
+        assertEquals("/api/oauth/mcp/redirect-uri", redirectRoute.pathTemplate)
+        assertEquals(BusinessRecovery.RetrySameQuery, redirectRoute.recovery)
+        assertEquals(BusinessCancellation.ReadWaitOnly, redirectRoute.budget.cancellation)
+        assertTrue(BusinessErrorCode.UNAVAILABLE in redirectRoute.domainErrors)
+        assertTrue(BusinessErrorCode.UNAVAILABLE in GlobalBusinessRoutes.startOAuthAttempt.domainErrors)
     }
 
     @Test

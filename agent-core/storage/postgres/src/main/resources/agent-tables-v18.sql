@@ -56,6 +56,8 @@ CREATE TABLE pending_events (
 );
 
 CREATE INDEX idx_pending_events_gc ON pending_events (deadline) WHERE payload IS NOT NULL;
+CREATE INDEX idx_pending_events_empty_gc
+    ON pending_events (event_id) WHERE payload IS NULL AND listeners = '{}'::integer[];
 
 -- 4. pg_wakeup_outbox（极简中继：去 event_id FK 与 dedup_evidence_valid_until_ms）
 CREATE TABLE pg_wakeup_outbox (

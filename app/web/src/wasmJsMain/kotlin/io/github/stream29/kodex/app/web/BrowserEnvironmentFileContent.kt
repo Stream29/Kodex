@@ -12,6 +12,7 @@ import io.github.stream29.kodex.app.application.contract.EnvironmentFileUnavaila
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileWriteResult
 import io.github.stream29.kodex.app.application.contract.FileReadCondition
 import io.github.stream29.kodex.backend.http.*
+import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
 import kotlinx.coroutines.currentCoroutineContext
@@ -190,8 +191,9 @@ internal class BrowserEnvironmentFileContent(
         val controller = newController()
         var invokedFetch = false
         try {
+            val resolvedUrl = resolveBrowserBackendUrl(url)
             val request = fileRequest(
-                url, controller, BinaryType, body, BusinessProtocolHeader, protocol, Uuid.random().toString(),
+                resolvedUrl, controller, BinaryType, body, BusinessProtocolHeader, protocol, Uuid.random().toString(),
                 BusinessCommandNonceHeader, body?.let { "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" },
             )
             invokedFetch = true
@@ -284,13 +286,13 @@ private external fun abort(controller: JsAny)
 private external fun newBytes(size: Int): JsAny
 @JsFun("(bytes, index, value) => { bytes[index] = value; }")
 private external fun putByte(bytes: JsAny, index: Int, value: Int)
-@JsFun("""(target, controller, type, bytes, versionKey, version, id, nonceKey, nonce) => {
+@JsFun("""(url, controller, type, bytes, versionKey, version, id, nonceKey, nonce) => {
     const headers = { [versionKey]: version, 'X-Request-ID': id, Accept: type + ', application/json' };
     if (bytes !== null) {
         headers[nonceKey] = nonce;
         headers['Content-Type'] = type;
     }
-    return new Request(new URL(target, location.origin), {
+    return new Request(url, {
         method: bytes === null ? 'GET' : 'PUT', headers, signal: controller.signal,
         body: bytes === null ? null : new Blob([bytes], {type}),
         mode: 'same-origin', credentials: 'same-origin', cache: 'no-store', redirect: 'error'

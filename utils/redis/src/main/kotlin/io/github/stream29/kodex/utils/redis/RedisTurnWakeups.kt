@@ -5,7 +5,6 @@ import io.lettuce.core.Consumer
 import io.lettuce.core.RedisCommandExecutionException
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.StreamMessage
-import io.lettuce.core.XAddArgs
 import io.lettuce.core.XAutoClaimArgs
 import io.lettuce.core.XGroupCreateArgs
 import io.lettuce.core.XReadArgs
@@ -37,7 +36,7 @@ private val wakeupLogger = KotlinLogging.logger {}
  *
  * Uses:
  * - A dedicated blocking Lettuce connection for `XREADGROUP`.
- * - The shared non-blocking connection for `XGROUP CREATE`, `XADD`, `XACK`, and `XAUTOCLAIM`.
+ * - The shared non-blocking connection for `XGROUP CREATE`, `XACK`, and `XAUTOCLAIM`.
  * - `XAUTOCLAIM` periodic recovery for unacknowledged entries after transient failures or crashes.
  * - Real worker readiness flag [isReady] for `/readyz`.
  */
@@ -49,7 +48,6 @@ public class RedisTurnWakeups(
     private val blockTimeoutMs: Long = DEFAULT_BLOCK_TIMEOUT_MS,
     private val minIdleTimeForClaimMs: Long = DEFAULT_MIN_IDLE_CLAIM_MS,
     private val autoclaimIntervalMs: Long = DEFAULT_AUTOCLAIM_INTERVAL_MS,
-    private val maxStreamLength: Long = DEFAULT_MAX_STREAM_LENGTH,
     private val staleConsumerIdleMs: Long = DEFAULT_STALE_CONSUMER_IDLE_MS,
     private val staleConsumerSweepIntervalMs: Long = DEFAULT_STALE_CONSUMER_SWEEP_INTERVAL_MS,
 ) : AutoCloseable {
@@ -96,22 +94,11 @@ public class RedisTurnWakeups(
         }
     }
 
-    /** Appends a wakeup entry for [agentIdValue] to [streamKey] with approximate trimming. */
-    public suspend fun publish(agentIdValue: String): String {
-        checkNotClosed()
-        val conn = sharedClient.connectStrings()
-        return conn.async().xadd(
-            streamKey,
-            XAddArgs.Builder.maxlen(maxStreamLength).approximateTrimming(true),
-            mapOf(FIELD_AGENT_ID to agentIdValue),
-        ).awaitRedisCancellable()
-    }
-
     /**
      * Runs the blocking `XREADGROUP` consumer loop plus periodic `XAUTOCLAIM` recovery until cancelled.
      *
      * [onWakeup] must return `true` if the entry should be `XACK`ed (durable handoff, business Stop,
-     * already running, or terminal rejection) and `false` (or throw a non-cancellation exception) if it
+     * or already running) and `false` (or throw a non-cancellation exception) if it
      * should remain pending for `XAUTOCLAIM` recovery.
      */
     public suspend fun runConsumer(

@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AdminPasswordHash
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.AuthenticatedPrincipal
 import io.github.stream29.kodex.auth.EffectiveRequestOrigin
 import io.github.stream29.kodex.auth.originsMatch
 import io.github.stream29.kodex.auth.validAdminUsername
@@ -44,6 +45,41 @@ internal class CliPasswordLoginRequest(
     @SerialName("environment_id") val environmentId: String? = null,
 )
 
+private suspend fun ApplicationCall.allowAuthFacadeOrigin(
+    origin: EffectiveRequestOrigin,
+    requireOrigin: Boolean,
+): Boolean {
+    val supplied = request.headers.getAll(HttpHeaders.Origin)
+    if ((requireOrigin && supplied == null) ||
+        (supplied != null && supplied.singleOrNull()?.let { originsMatch(it, origin.origin) } != true)
+    ) {
+        respondNoStore(HttpStatusCode.Forbidden, CloudErrorResponse("Cross-origin request rejected."))
+        return false
+    }
+    return true
+}
+
+/** Verifies a frontend operator principal once, then enforces same-origin rules. */
+internal suspend fun ApplicationCall.authorizeAuthFacadeOperator(
+    database: PostgresDatabase,
+    tokenStore: PostgresAuthTokenStore,
+    agentCliRegistry: AgentCliCredentialRegistry,
+    origin: EffectiveRequestOrigin,
+    requireOrigin: Boolean = false,
+): AuthenticatedPrincipal? {
+    val principal = resolveOptionalSessionPrincipal(database, tokenStore, agentCliRegistry)
+    if (principal == null) {
+        respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Authentication required."))
+        return null
+    }
+    if (principal.role != TokenRole.FrontendClient) {
+        respondNoStore(HttpStatusCode.Forbidden, CloudErrorResponse("Only the frontend operator may use this endpoint."))
+        return null
+    }
+    if (!allowAuthFacadeOrigin(origin, requireOrigin)) return null
+    return principal
+}
+
 /** An explicit bearer never falls back to cookie/public access, including on public login endpoints. */
 internal suspend fun ApplicationCall.allowAuthFacadeRequest(
     database: PostgresDatabase,
@@ -54,24 +90,11 @@ internal suspend fun ApplicationCall.allowAuthFacadeRequest(
     requireOperator: Boolean = false,
 ): Boolean {
     if (requireOperator || request.headers[HttpHeaders.Authorization] != null) {
-        val principal = resolveOptionalSessionPrincipal(database, tokenStore, agentCliRegistry)
-        if (principal == null) {
-            respondNoStore(HttpStatusCode.Unauthorized, CloudErrorResponse("Authentication required."))
-            return false
-        }
-        if (principal.role != TokenRole.FrontendClient) {
-            respondNoStore(HttpStatusCode.Forbidden, CloudErrorResponse("Only the frontend operator may use this endpoint."))
-            return false
-        }
+        return authorizeAuthFacadeOperator(
+            database, tokenStore, agentCliRegistry, origin, requireOrigin = requireOrigin,
+        ) != null
     }
-    val supplied = request.headers.getAll(HttpHeaders.Origin)
-    if ((requireOrigin && supplied == null) ||
-        (supplied != null && supplied.singleOrNull()?.let { originsMatch(it, origin.origin) } != true)
-    ) {
-        respondNoStore(HttpStatusCode.Forbidden, CloudErrorResponse("Cross-origin request rejected."))
-        return false
-    }
-    return true
+    return allowAuthFacadeOrigin(origin, requireOrigin)
 }
 
 internal suspend fun ApplicationCall.finishAdminBrowserLogin(
@@ -179,6 +202,8 @@ private suspend fun ApplicationCall.respondPasswordRejection(outcome: AuthServic
             response.header(HttpHeaders.RetryAfter, "300")
             respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many attempts. Try again later."))
         }
+        AuthService.Outcome.Busy ->
+            respondNoStore(HttpStatusCode.ServiceUnavailable, CloudErrorResponse("Authentication service is busy. Try again shortly."))
         AuthService.Outcome.AlreadyConfigured ->
             respondNoStore(HttpStatusCode.Conflict, CloudErrorResponse("Browser setup is not available."))
         AuthService.Outcome.Allowed -> error("Unexpected successful password authentication outcome.")

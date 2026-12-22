@@ -6,6 +6,7 @@ import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
+import io.github.stream29.kodex.utils.images.detectWebpDimensions
 
 internal const val EnvironmentPreviewMaxBytes = 4L * 1024 * 1024
 private const val EnvironmentImageMaxSide = 4096
@@ -133,30 +134,12 @@ private fun ByteArray.detectEnvironmentFontMime(): String? = when {
 
 private fun ByteArray.environmentImageDimensions(mime: String): Pair<Int, Int>? = try {
     when (mime) {
-        "image/webp" -> webpDimensions()
+        "image/webp" -> detectWebpDimensions()?.let { it.width to it.height }
         "image/bmp" -> bmpDimensions()
         else -> detectImageInfo()?.dimensions?.let { it.width to it.height }
     }
 } catch (_: InvalidImageException) {
     null
-}
-
-private fun ByteArray.webpDimensions(): Pair<Int, Int>? {
-    if (size < 20) return null
-    val riffEnd = littleEndian(4, 4).toLong() + 8
-    val chunkSize = littleEndian(16, 4)
-    if (riffEnd > size || chunkSize < 0 || 20L + chunkSize + (chunkSize and 1) > riffEnd) return null
-    return when {
-        hasAscii(12, "VP8X") && chunkSize == 10 -> littleEndian(24, 3) + 1 to littleEndian(27, 3) + 1
-        hasAscii(12, "VP8L") && chunkSize >= 5 && u8(20) == 0x2f -> {
-            val bits = littleEndian(21, 4)
-            (bits and 0x3fff) + 1 to ((bits ushr 14) and 0x3fff) + 1
-        }
-        hasAscii(12, "VP8 ") && chunkSize >= 10 && (u8(20) and 1) == 0 &&
-            u8(23) == 0x9d && u8(24) == 1 && u8(25) == 0x2a ->
-            positiveDimensions(littleEndian(26, 2) and 0x3fff, littleEndian(28, 2) and 0x3fff)
-        else -> null
-    }
 }
 
 private fun ByteArray.bmpDimensions(): Pair<Int, Int>? {

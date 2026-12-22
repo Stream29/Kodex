@@ -38,6 +38,7 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresDeviceAuthStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentShellStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresMcpAuthorizingObserver
 import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresPasskeyStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresProviderStore
@@ -45,9 +46,11 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsS
 import io.github.stream29.kodex.app.backend.persistence.RedisAgentCliCredentialStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
 import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
+import io.github.stream29.kodex.app.backend.persistence.formatBoundBackendBaseUrl
 import io.github.stream29.kodex.app.backend.persistence.handleCloudTurnWakeup
 import io.github.stream29.kodex.app.backend.persistence.listenForAuthRevocations
 import io.github.stream29.kodex.app.backend.persistence.openCloudStorage
+import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri
 import io.github.stream29.kodex.app.backend.persistence.sealAndInspectPostgresAgentSnapshot
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
@@ -56,9 +59,7 @@ import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
 import io.github.stream29.kodex.auth.monitorAuthRevocations
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.cli.server.core.CliMediaGateway
 import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
@@ -75,13 +76,13 @@ import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.OnShellsDiscovered
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.cloud.remoteMcpService
 import io.github.stream29.kodex.mcp.contract.McpLogin
@@ -94,10 +95,7 @@ import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.provider.OpenAiTitleResult
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
-import io.github.stream29.kodex.provider.generateImageForCli
 import io.github.stream29.kodex.rpc.models.BackendSettings
-import io.github.stream29.kodex.rpc.models.Notification
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.terminal.TerminalService
@@ -134,10 +132,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -169,9 +165,10 @@ internal class CloudBackendAssembly(
     private var remoteService: RemoteMcpService? = null
     private var manager: McpManagerImpl? = null
     private var storage: CloudStorage? = null
+    private var cliAssetService: CloudCliAssetService? = null
 
     suspend fun close(failure: Throwable?) {
-        closeBackendResources(failure, { storage?.closeAndDrain() }, { manager?.close() }, { remoteService?.close() },
+        closeBackendResources(failure, { cliAssetService?.close() }, { storage?.closeAndDrain() }, { manager?.close() }, { remoteService?.close() },
             { providerManager?.close() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() })
     }
 
@@ -179,42 +176,39 @@ internal class CloudBackendAssembly(
         val onRevoked = authRevocationPublisher(sharedRedis, config.commandAdmissionNamespace)
         val tokenStore = PostgresAuthTokenStore(database, onRevoked = onRevoked)
         val environmentStore = PostgresEnvironmentStore(database, onRevoked = onRevoked)
-        val unified = PostgresUnifiedSettingsStore.open(database, sharedRedis, config.commandAdmissionNamespace, BackendSettings(
-            toolRouting = ToolRoutingSettings(), contextSources = AgentContextSourceSettings(),
-            newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(), mcpServers = emptyMap(),
-        ))
+        val mcpAuthorizing = PostgresMcpAuthorizingObserver.open(database, sharedRedis, config.commandAdmissionNamespace)
+        val unified = PostgresUnifiedSettingsStore.open(
+            database, sharedRedis, config.commandAdmissionNamespace, BackendSettings(
+                toolRouting = ToolRoutingSettings(), contextSources = AgentContextSourceSettings(),
+                newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(), mcpServers = emptyMap(),
+            ),
+            onMcpLiveChanged = mcpAuthorizing::notifyChanged,
+        )
         val login = OpenAiLoginClient().also { loginClient = it }
         val api = createClient().also { client = it }
         val providers = ProviderManager(
-            owner, PostgresProviderStore(database), unified, login, api,
+            owner, PostgresProviderStore(database, sharedRedis, config.commandAdmissionNamespace), unified, login, api,
         ).also { providerManager = it; it.start() }
         owner.launch { unified.observeRevisions() }
+        owner.launch { mcpAuthorizing.observe() }
         val oauth = ProviderOAuth(providers, login)
         val mcpOAuth = owner.DefaultMcpOAuthClient()
         val configurations = BackendMcpConfigurationStore(unified)
         val remote = owner.remoteMcpService(unified.settings, configurations, mcpOAuth, environmentBridge.stdio, unified.mcpRefresh)
             .also { remoteService = it }
-        val mcp = owner.McpManagerImpl(store = configurations, service = remote, loginPreparer = mcpOAuth).also { manager = it }
+        val mcp = owner.McpManagerImpl(
+            store = configurations,
+            service = remote,
+            loginPreparer = mcpOAuth,
+            authorizingServers = mcpAuthorizing.activeServers,
+        ).also { manager = it }
         val mcpLogin = McpLogin(mcp, mcpOAuth)
         val edits = CloudSettingsEdits(unified, mcp, environmentStore::isMcpStdioEnvironmentAvailable)
-        owner.launch(start = CoroutineStart.UNDISPATCHED) {
-            var previous = unified.settings.value.mcpServers
-            unified.settings.collect { next ->
-                for ((name, configBefore) in previous) {
-                    val old = configBefore as? McpServerConfiguration.StreamableHttp ?: continue
-                    if (old.oauth == null) continue
-                    val current = next.mcpServers[name] as? McpServerConfiguration.StreamableHttp
-                    if (current?.oauth == null || current.url != old.url) oauth.attempts?.cancelTarget(OAuthTarget.Mcp(name))
-                }
-                previous = next.mcpServers
-            }
-        }
         val shellStore = PostgresEnvironmentShellStore(database, Clock.System)
-        val acpConfigStore = PostgresAcpClientConfigStore(database.jdbcDataSource)
+        val acpConfigStore = PostgresAcpClientConfigStore(database)
         lateinit var sessionStore: PostgresKodexSessionRepository
         val persistenceScope = CoroutineScope(
-            owner.coroutineContext.minusKey(Job) + SupervisorJob() +
-                (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
+            owner.coroutineContext.minusKey(Job) + SupervisorJob(),
         )
         val acpEnvironments = HubAcpEnvironmentBridgeProvider(
             environmentBridge::currentMount,
@@ -272,6 +266,7 @@ internal class CloudBackendAssembly(
                         }
                     },
                 ),
+                database,
                 environmentBridge,
                 acpBridges,
             ),
@@ -292,7 +287,6 @@ internal class CloudBackendAssembly(
         val caller = CallerContextPort {
             currentCoroutineContext()[AuthenticatedAgentCaller]?.let { AuthenticatedCaller(it.agentId, it.invocationId) }
         }
-        val notifications = MutableSharedFlow<Notification>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
         val environments = suspend { admission.read { environmentBridge.getEnvironments() } }
         val titles = OpenAiSessionTitleGenerator(api, providers.execution::resolveSessionTitleTarget)
         val sessions = SessionOperations(
@@ -325,8 +319,8 @@ internal class CloudBackendAssembly(
             repository, turnStore, controls, streamingReader, invocations, caller, acpBridges, persistence::ensureAdmission,
             environments = environments, headBus = heads, sessionTitles = sessions,
         )
-        val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission) {
-            notifications.tryEmit(it)
+        val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission) { receipt ->
+            turnStreaming.onAskUserCreated(receipt.agentId, receipt.epoch, receipt.entry.askId)
         }
         persistence.startScheduleRunner()
         return coroutineScope {
@@ -337,10 +331,11 @@ internal class CloudBackendAssembly(
                 val trustedProxies = validateTransportConfig(config)
                 val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
                 val cliAssetService = CloudCliAssetService(
+                    parentScope = owner,
                     cliAssetsDir = config.cliAssetsDir?.let(::File),
                     releaseBaseUrl = config.cliReleaseBaseUrl,
                     version = CloudBackendBuildInfo.version,
-                )
+                ).also { this@CloudBackendAssembly.cliAssetService = it }
                 val webAssets = withContext(Dispatchers.IO) { CloudWebAssetIndex.load(config) }
                 val configureConnector = cloudBackendConnector(config)
                 val namespace = config.commandAdmissionNamespace
@@ -350,7 +345,10 @@ internal class CloudBackendAssembly(
                     if (adminStore.read() == null) randomUrlSafeToken(24) else null
                 }
 
-                val resolvedBackendUrl = AtomicReference(config.publicBaseUrl?.trimEnd('/').orEmpty())
+                val initialBackendUrl = config.publicBaseUrl?.trim()?.takeIf(String::isNotEmpty)
+                    ?.let { parseNormalizedBackendEndpoint(it).httpBaseUrl }
+                    .orEmpty()
+                val resolvedBackendUrl = AtomicReference(initialBackendUrl)
                 val effectiveRegistry = AgentCliCredentialRegistry(RedisAgentCliCredentialStore(sharedRedis, namespace), java.util.UUID.randomUUID().toString())
                 val environmentAuth = CloudEnvironmentAuth(sharedRedis, tokenStore, namespace)
                 val activeHub = EnvironmentConnectionHub(
@@ -378,7 +376,6 @@ internal class CloudBackendAssembly(
                     bus = bus,
                     namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
                     environments = activeHub.channel.inventory.environmentsFlow,
-                    clock = activeHub.clock,
                 )
                 val auth = AuthService(
                     adminStore, tokenStore, PostgresPasskeyStore(database), PostgresDeviceAuthStore(database),
@@ -415,8 +412,14 @@ internal class CloudBackendAssembly(
                     CloudAgentCliHostLiveness(database, activeHub::activeGeneration, turnStore, acpBridges, environmentTerminalStore),
                 )
                 val oauthAttemptStore = PostgresOAuthAttemptStore(
-                    database, oauth, mcpLogin, config.publicBaseUrl ?: "http://localhost:${config.port}",
-                    sharedRedis, config.commandAdmissionNamespace, persistence::ensureAdmission,
+                    database = database,
+                    oauth = oauth,
+                    mcpLogin = mcpLogin,
+                    backendBaseUrl = resolvedBackendUrl::get,
+                    redis = sharedRedis,
+                    namespace = config.commandAdmissionNamespace,
+                    checkAdmission = persistence::ensureAdmission,
+                    onMcpLiveChanged = mcpAuthorizing::notifyChanged,
                 )
                 val cliBackend = CloudCliBackend(
                     admission, sessions, persistence.scheduleService, providers, unified, edits, acpClientConfigService,
@@ -424,6 +427,7 @@ internal class CloudBackendAssembly(
                     turnStore, terminalOperations, environmentConnectStore, oauth,
                     resolvedBackendUrl::get, activeHub.clock,
                     environmentBridge,
+                    refreshMcpAuthorizing = { mcpAuthorizing.refresh() },
                 )
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
                 val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
@@ -435,18 +439,7 @@ internal class CloudBackendAssembly(
                     registerCliTerminalFollowCommand(environmentTerminalStore)
                     registerCliAskWaitCommands(asks)
                     registerCliOAuthCommands(cliBackend)
-                    registerCliImageCommand(cliMedia) { agentId, arguments ->
-                        if (agentId == null) admission.run {
-                            val (target, model) = providers.execution.resolveImageClient() ?: throw globalRejection(
-                                BusinessErrorCode.UNAVAILABLE, "No Image Generation provider is configured in Settings > Providers > Tool routing.",
-                            )
-                            api.generateImageForCli(arguments, imageModel = model, target = target)
-                        } else sessions.withPersistedAgent(agentId) {
-                            val (target, model) = providers.execution.resolveImageClient()
-                                ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
-                            api.generateImageForCli(arguments, imageModel = model, target = target)
-                        }
-                    }
+                    registerCliImageCommand(cliMedia, cliBackend)
                     registerCliAgentSqlCommand({ sql -> admission.read { persistence.agentSql.query(sql) } }, { admission.read { persistence.agentSql.schema() } })
                 })
 
@@ -459,6 +452,12 @@ internal class CloudBackendAssembly(
                         businessSubscriptions.revokeDevice(tokenId)
                     }
                 }
+
+                val frontendErrorHookDispatcher = CloudFrontendErrorHookDispatcher(
+                    parentScope = this,
+                    hooksProvider = { unified.current.backend.frontendErrorHooks },
+                    executeHook = activeHub::executeFrontendErrorHook,
+                )
 
                 val engine = embeddedServer(
                     factory = Jetty,
@@ -512,12 +511,14 @@ internal class CloudBackendAssembly(
                                 admission, sessions, persistence.scheduleService, providers, unified, edits,
                                 acpClientConfigService, acpUsage, shellCatalog,
                                 mcp, mcpLogin, oauth, environmentConnectStore, environmentBridge,
-                                controls.observeTurnErrors(), { environmentBridge.reportFrontendError(unified, it) },
+                                controls.observeTurnErrors(), { frontendErrorHookDispatcher.enqueue(it) },
                                 persistence.unifiedSessionCatalogNonce, persistence.catalog,
                             )
                             business.registerEnvironmentFileContent { activeHub }
                             business.registerAgentDomains(agent, sessions, asks)
-                            business.registerOAuthDomains(oauth)
+                            business.registerOAuthDomains(oauth) {
+                                resolveMcpOAuthRedirectUri(resolvedBackendUrl.get())
+                            }
                             business.registerEnvironmentTerminalDomains(terminalOperations)
                             installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion, cliDrain)
                         }
@@ -556,16 +557,16 @@ internal class CloudBackendAssembly(
                     hooksProvider = { unified.current.backend.hooks },
                     agents = repository,
                     executeHook = activeHub::executeBackendHook,
-                    notifications = notifications,
                 )
                 // SSE errors lack the revert clock. Dispatch only the originating turn event to avoid replica duplicates.
                 turnStreaming.setHookSink { notificationHookDispatcher.submit(it) }
                 serveCloudBackend(start = {
                     // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
                     notificationHookDispatcher.start()
+                    frontendErrorHookDispatcher.start()
                     backgroundScope.launch(CoroutineName("cloud-auth-prune")) { tokenStore.runExpiryCleanup() }
                     val outboxAdmissionWindowMs = minOf(30_000L, (turnStore.deduplicationTtlMs / 2L).coerceAtLeast(1L))
-                    // The worker uses its TurnStore-backed WakeupControlSink.
+                    // The worker delivers claimed rows directly to TurnStore.
                     outboxWorker = WakeupOutboxWorker(
                         database = database,
                         scope = backgroundScope,
@@ -579,23 +580,24 @@ internal class CloudBackendAssembly(
                         },
                     )
                     engine.startSuspend(wait = false)
-                    if (bootstrapCode != null) {
-                        serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
-                    }
                     val boundPort = engine.engine.resolvedConnectors().single().port
                     if (resolvedBackendUrl.get().isEmpty()) {
                         val scheme = if (config.tls != null) "https" else "http"
-                        resolvedBackendUrl.set("$scheme://${config.host}:$boundPort")
+                        resolvedBackendUrl.set(formatBoundBackendBaseUrl(scheme, config.host, boundPort))
+                    }
+                    if (bootstrapCode != null) {
+                        serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
                     }
                     backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
                         activeHub.channel.inventory.observeEnvironmentDirectory()
                     }
                     backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
                         monitorAuthRevocations(
-                            { recheck -> listenForAuthRevocations(bus, namespace, recheck) },
-                            config.authReverifyIntervalMs, activeHub.channel::reverifyActiveConnections,
-                        ) {
-                            businessSubscriptions.reverifyActive()
+                            { onRevocation -> listenForAuthRevocations(bus, namespace, onRevocation) },
+                            config.authReverifyIntervalMs,
+                            activeHub.channel::reverifyActiveConnections,
+                        ) { scope ->
+                            businessSubscriptions.reverifyActive(scope)
                             serverLogger.debug { "business SSE capacity ${businessSubscriptions.snapshot()}" }
                         }
                     }
@@ -621,6 +623,7 @@ internal class CloudBackendAssembly(
                     try {
                         try {
                             closeBackendResources(null,
+                                { cliAssetService.close() },
                                 { turnWorkerScope?.cancelAndJoin() }, { turnExecutionScope?.cancelAndJoin() },
                                 { outboxWorker?.closeAndJoin() }, { terminalBridgeJob?.cancelJobAndJoin() },
                                 { unclosedTurnScannerJob?.cancelJobAndJoin() }, { backgroundScope.cancelAndJoin() },
@@ -632,6 +635,8 @@ internal class CloudBackendAssembly(
                                 .onFailure { serverLogger.warn(it) { "Failed to revoke this replica's ephemeral CLI credentials." } }
                             runCatching { turnStreaming.setHookSink(null) }
                             runCatching { notificationHookDispatcher.closeAndJoin() }
+                            runCatching { frontendErrorHookDispatcher.closeAndJoin() }
+                                .onFailure { serverLogger.warn(it) { "Failed to close frontend error hook dispatcher." } }
                             environmentBridge.attachDatabase(previousBridgeDatabase)
                             activeHub.attachTerminalStore(null)
                             try {

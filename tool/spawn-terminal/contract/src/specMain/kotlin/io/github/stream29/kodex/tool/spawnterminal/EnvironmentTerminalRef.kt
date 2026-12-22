@@ -9,6 +9,12 @@ private const val V8_HI_PREFIX: Long = 0x4b445854_00008000L
 private const val V8_LO_VARIANT_BITS: Long = Long.MIN_VALUE
 private const val V8_LO_VALUE_MASK: Long = 0x3fff_ffff_ffff_ffffL
 
+/** Canonical parsed `(agentId, sequence)` identity from an `AGENT:LOCAL` terminal reference. */
+public data class AgentTerminalAddress(
+    public val agentId: Int,
+    public val sequence: Long,
+)
+
 /**
  * A Home-global terminal address: `AGENT:LOCAL` or `cli:LOCAL`.
  * V11's canonical base64url references form a separate, opaque namespace. Read them verbatim;
@@ -19,6 +25,21 @@ private const val V8_LO_VALUE_MASK: Long = 0x3fff_ffff_ffff_ffffL
 public value class EnvironmentTerminalRef(public val value: String) {
     init {
         require(isValid(value)) { "Invalid environment terminal reference" }
+    }
+
+    /**
+     * Parses a canonical `AGENT:LOCAL` address, returning `null` for `cli:LOCAL` and opaque
+     * 22-character legacy references (UUIDv4 / UUIDv8).
+     */
+    public fun parseAgentAddressOrNull(): AgentTerminalAddress? {
+        val separator = value.indexOf(':')
+        if (separator <= 0) return null
+        val owner = value.substring(0, separator)
+        if (owner == "cli") return null
+        val agentId = owner.toIntOrNull()?.takeIf { it >= 0 && it.toString() == owner } ?: return null
+        val local = value.substring(separator + 1)
+        val sequence = local.toLongOrNull()?.takeIf { it > 0L && it.toString() == local } ?: return null
+        return AgentTerminalAddress(agentId, sequence)
     }
 
     /**

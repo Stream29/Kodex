@@ -45,7 +45,7 @@ internal suspend fun CoroutineScope.startPipeProcess(
             environment = command.environment,
         ),
     )
-    return PipeProcessSession(process, this)
+    return PipeProcessSession(process, this, requireOutputAck = command.requireOutputAck)
 }
 
 @OptIn(ExperimentalAtomicApi::class)
@@ -140,11 +140,12 @@ private fun Throwable.asStdinCancellation(): CancellationException =
 internal class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
+    requireOutputAck: Boolean = false,
 ) : ProcessSession {
     private val sessionJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
+        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val terminationRequested: CompletableDeferred<Unit> = CompletableDeferred()
@@ -204,6 +205,7 @@ internal class PipeProcessSession(
     }
 
     override fun close() {
+        stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !terminationRequested.complete(Unit)) return
         val cancellation = processCancellation()
         stdinWriter.abort(cancellation)

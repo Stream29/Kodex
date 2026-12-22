@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
@@ -44,8 +45,11 @@ public val AgentState.canRequestLlm: Boolean
     get() = this == AgentState.UserMessage || this == AgentState.AssistantCommentary ||
         this == AgentState.ToolCompleted || this == AgentState.Resuming
 
+public val AgentState.AwaitPending.hasImmediateOutcome: Boolean
+    get() = events.any { it.hasImmediateOutcome }
+
 public val AgentState.canPark: Boolean
-    get() = this is AgentState.Completed || this is AgentState.AwaitPending
+    get() = this is AgentState.Completed || (this is AgentState.AwaitPending && !hasImmediateOutcome)
 
 public val AgentState.canCompact: Boolean
     get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending

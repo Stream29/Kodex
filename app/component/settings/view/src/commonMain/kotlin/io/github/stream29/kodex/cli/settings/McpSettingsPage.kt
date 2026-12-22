@@ -72,7 +72,10 @@ public actual fun McpSettingsPage(
                         onDelete = { viewModel.requestDelete(server.serverName) },
                         onSetEnabled = { viewModel.setEnabled(server.serverName, !server.enabled) },
                         onLogin = { viewModel.login(server.serverName) },
-                        onCancelLogin = manual?.cancel ?: { viewModel.cancelLogin(server.serverName) },
+                        onCancelLogin = {
+                            manual?.takeIf { it.isActive() }?.cancel?.invoke()
+                                ?: viewModel.cancelLogin(server.serverName)
+                        },
                         onLogout = { viewModel.logout(server.serverName) },
                         onReconnect = { viewModel.reconnect(server.serverName) },
                     )

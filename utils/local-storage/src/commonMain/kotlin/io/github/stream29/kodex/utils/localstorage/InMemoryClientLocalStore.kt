@@ -13,6 +13,15 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
         return getNamespace(scope, namespace)[key]
     }
 
+    override suspend fun getWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreReadResult = ClientLocalStoreReadResult(
+        value = get(scope, namespace, key),
+        durability = ClientLocalStoreDurability.InMemory,
+    )
+
     override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> {
         validateNamespace(scope, namespace)
         return snapshot()[Namespace(scope, namespace)].orEmpty().toMap()
@@ -52,12 +61,9 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
         scope: LocalStorageScope,
         namespace: String,
         key: String,
-    ): ClientLocalStoreDurability {
-        get(scope, namespace, key)
-        return ClientLocalStoreDurability.InMemory
-    }
+    ): ClientLocalStoreDurability = getWithDurability(scope, namespace, key).durability
 
-    override fun close() {
+    override suspend fun closeAsync() {
         state.value = null
     }
 

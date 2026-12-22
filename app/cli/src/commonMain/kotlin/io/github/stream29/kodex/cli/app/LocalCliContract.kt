@@ -19,6 +19,7 @@ import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRegister
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRun
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.Launcher
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.Tui
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 
 internal enum class LocalCliCommandId(vararg words: String) {
     Launcher("launcher"),
@@ -164,12 +165,12 @@ private val clientBackendUrlOption = LocalCliOption(
 private val daemonBackendUrlOption = LocalCliOption(
     "--backend-url",
     "URL",
-    "Cloud Backend base URL (defaults to KODEX_AGENT_BACKEND_URL or ~/.kodex/auth.yml). For local HTTP development, set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
+    "Cloud Backend base URL (defaults to KODEX_AGENT_BACKEND_URL). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
 )
 private val enrollBackendUrlOption = LocalCliOption(
     "--backend-url",
     "URL",
-    "Cloud Backend base URL (required). For local HTTP development, set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
+    "Cloud Backend base URL (required). For local HTTP/WS loopback development, pass --allow-insecure-local or set KODEX_ALLOW_INSECURE_LOOPBACK=1.",
 )
 private val tokenOption = LocalCliOption(
     "--token",
@@ -194,7 +195,11 @@ private val foregroundOption = LocalCliOption(
 )
 private val allowInsecureLocalOption = LocalCliOption(
     "--allow-insecure-local",
-    description = "Allow ws:// or http:// on loopback hosts.",
+    description = "Allow ws:// or http:// on loopback hosts (equivalent to KODEX_ALLOW_INSECURE_LOOPBACK=1).",
+)
+private val daemonAutoUpdateHandoffOption = LocalCliOption(
+    DaemonAutoUpdateHandoffFlag,
+    description = "Restart through the launcher after an automatic update drain (used by unsupervised enroll installs).",
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),
@@ -246,7 +251,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     LocalCliLeaf(
         DaemonRun,
         "Run the Client Agent outbound WebSocket daemon against a Kodex Cloud Backend.",
-        options = daemonOptions,
+        options = daemonOptions + daemonAutoUpdateHandoffOption,
     ) { validateDaemonOptions() },
     LocalCliLeaf(
         DaemonEnroll,

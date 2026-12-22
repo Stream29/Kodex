@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
+import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.serialization.json.JsonElement
 
 /** A lightweight title that can be rendered relative to the current session directory. */
@@ -47,3 +49,15 @@ public expect fun customToolSummary(
     input: String,
     failed: Boolean = false,
 ): String
+
+/**
+ * Derives the canonical history target summary for this patch.
+ *
+ * Original hunk paths (`hunk.path`, never substituted with `movePath`) are
+ * deduplicated in appearance order. When exactly one distinct path exists, the
+ * filename after the last `/` and `\` is extracted, falling back to the raw
+ * non-blank path and finally `"file"`, yielding
+ * [PatchHistoryItemTarget.SingleFile]. Otherwise yields
+ * [PatchHistoryItemTarget.FileCount] with the distinct path count.
+ */
+public expect fun Patch.toPatchHistoryTarget(): PatchHistoryItemTarget

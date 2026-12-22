@@ -18,13 +18,11 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
-import io.github.stream29.kodex.utils.applypatch.AddFileHunk
 import io.github.stream29.kodex.utils.applypatch.ApplyPatchException
 import io.github.stream29.kodex.utils.applypatch.Patch
-import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
-import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import io.github.stream29.kodex.utils.applypatch.parsePatch
+import io.github.stream29.kodex.utils.applypatch.toAffectedPaths
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -94,11 +92,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         if (patch != null) return StablePatch(
             callId, diff = patch,
             result = if (failed) StablePatchToolExecutionResult.Failure(failureMessage())
-            else StablePatchToolExecutionResult.Success(PatchApplyResult(PatchAffectedPaths(
-                added = patch.hunks.filterIsInstance<AddFileHunk>().map { it.path },
-                modified = patch.hunks.filterIsInstance<UpdateFileHunk>().map { it.path },
-                deleted = emptyList(),
-            ))),
+            else StablePatchToolExecutionResult.Success(PatchApplyResult(patch.toAffectedPaths())),
         )
         if (kind == "search" || name == "search_web") searchAction()?.let {
             return StableWebSearchCall(ResponseItem.WebSearchCall(ResponseItemId(callId), status, it))

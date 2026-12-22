@@ -571,7 +571,12 @@ public sealed interface EnvironmentOperationResult {
         /** Only user-scoped files are returned when the cwd is missing or not a directory. */
         public val files: List<DiscoveredContextFile>,
         public val workingDirectoryStatus: ContextWorkingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
-        /** Scan limits omitted files or directories. Returned files are always complete. */
+        /**
+         * `true` when scan limits or isolated optional source/skill errors omitted files or directories,
+         * or when a project instruction file (`scope == "project"` `agents_md` / `agents_override_md`)
+         * crossing the 32 KiB project budget was truncated to a complete UTF-8 code-point prefix.
+         * User instructions and skill files are always returned complete.
+         */
         public val truncated: Boolean = false,
     ) : EnvironmentOperationResult
 

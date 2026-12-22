@@ -8,25 +8,25 @@ import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalUuidApi::class)
+public actual fun KodexAgentSettings.withFreshHistoryIdentity(): KodexAgentSettings {
+    val windowId = Uuid.generateV7().toString()
+    return copy(
+        threadId = Uuid.generateV7().toString(),
+        turnId = Uuid.generateV7().toString(),
+        windowNumber = 0,
+        firstWindowId = windowId,
+        previousWindowId = null,
+        windowId = windowId,
+    )
+}
+
 public actual suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings): RevertClock {
     val head = currentHead()
     require(head.headIndex == 0L) { "AgentStorage is already initialized." }
-    val threadId = Uuid.generateV7().toString()
-    val windowId = Uuid.generateV7().toString()
-    val turnId = Uuid.generateV7().toString()
     val initialTimestamp = Clock.System.now()
     commitInitial(
         head.revertClock,
-        listOf(
-            initialSettings.copy(
-                threadId = threadId,
-                turnId = turnId,
-                windowNumber = 0,
-                firstWindowId = windowId,
-                previousWindowId = null,
-                windowId = windowId,
-            ),
-        ),
+        listOf(initialSettings.withFreshHistoryIdentity()),
         initialTimestamp,
     )
     return head.revertClock

@@ -16,14 +16,19 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-private const val McpOAuthCallbackSuffix: String = "/oauth/mcp/callback"
+/** Authoritative backend MCP OAuth callback URI resolution for CLI OAuth commands. */
+public sealed interface CliMcpOAuthRedirectUri {
+    public data class Ready(public val uri: String) : CliMcpOAuthRedirectUri
+    public data object NotReady : CliMcpOAuthRedirectUri
+    public data class Invalid(public val reason: String) : CliMcpOAuthRedirectUri
+}
 
 /**
  * Decoupled server-side port backing streaming OAuth CLI commands (`provider login`,
  * `mcp add --oauth`, and `mcp login`).
  */
 public interface CliOAuthBackend {
-    public val publicBackendUrl: String? get() = null
+    public fun resolveMcpOAuthRedirectUri(): CliMcpOAuthRedirectUri = CliMcpOAuthRedirectUri.NotReady
 
     public suspend fun getSettings(): BackendSettings
     public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
@@ -131,8 +136,43 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             if (secret.isBlank()) cliUsage("An MCP OAuth client secret must not be blank.")
             McpSecretDraft.Replace(secret)
         }
-        val redirectUri = args.option("--redirect-uri")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: defaultMcpOAuthRedirectUri(backend.publicBackendUrl)
+        val explicitRedirectUri = args.option("--redirect-uri")?.let { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) cliUsage("An MCP OAuth redirect URI must not be blank.")
+            trimmed
+        }
+        val redirectUri = if (explicitRedirectUri != null) {
+            if (!disabled) {
+                when (val resolved = backend.resolveMcpOAuthRedirectUri()) {
+                    CliMcpOAuthRedirectUri.NotReady ->
+                        return@add CliResult.Text(
+                            "MCP OAuth callback URL is not ready yet; wait for the backend to finish starting or pass --disabled to save without signing in.\n",
+                            exitCode = 1,
+                        )
+                    is CliMcpOAuthRedirectUri.Invalid ->
+                        return@add CliResult.Text(
+                            "${resolved.reason} Pass --disabled to save without signing in.\n",
+                            exitCode = 1,
+                        )
+                    is CliMcpOAuthRedirectUri.Ready -> if (explicitRedirectUri != resolved.uri) {
+                        return@add CliResult.Text(
+                            "Explicit --redirect-uri '$explicitRedirectUri' does not match the backend MCP OAuth callback URL '${resolved.uri}'. " +
+                                "Omit --redirect-uri, pass '${resolved.uri}', or pass --disabled to save without signing in.\n",
+                            exitCode = 1,
+                        )
+                    }
+                }
+            }
+            explicitRedirectUri
+        } else {
+            when (val resolved = backend.resolveMcpOAuthRedirectUri()) {
+                is CliMcpOAuthRedirectUri.Ready -> resolved.uri
+                CliMcpOAuthRedirectUri.NotReady ->
+                    return@add CliResult.Text("MCP OAuth callback URL is not ready yet.\n", exitCode = 1)
+                is CliMcpOAuthRedirectUri.Invalid ->
+                    return@add CliResult.Text("${resolved.reason}\n", exitCode = 1)
+            }
+        }
 
         val draft = McpServerDraft.StreamableHttp(
             serverName = rawName,
@@ -205,15 +245,22 @@ private fun streamOAuthAttempt(
     flow {
         fun failure(message: String) = CliStreamFrame.TerminalResult("", "$message\n", 1)
 
+        val savedMcpAddHint = if (existingRef == null && resumeTarget is CliOAuthResumeTarget.McpAdd) {
+            " MCP server '${resumeTarget.serverName}' has already been saved; check 'kodex mcp status ${resumeTarget.serverName}' " +
+                "and run 'kodex mcp login ${resumeTarget.serverName}' instead of repeating 'kodex mcp add'."
+        } else {
+            ""
+        }
+
         val started = if (existingRef != null) null else try {
             backend.startOAuthAttempt(target)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {
-            emit(failure(formatOAuthStartRejection(rejected.code, target)))
+            emit(failure(formatOAuthStartRejection(rejected.code, target, rejected.message) + savedMcpAddHint))
             return@flow
         } catch (_: Exception) {
-            emit(failure("Unable to prepare $subjectLabel."))
+            emit(failure("Unable to prepare $subjectLabel.$savedMcpAddHint"))
             return@flow
         }
         val ref = existingRef ?: checkNotNull(started).ref
@@ -272,24 +319,32 @@ private fun formatOAuthChallenge(challenge: OAuthChallenge): String = when (chal
         "Open ${challenge.url} in your browser to complete sign-in."
 }
 
-private fun formatOAuthStartRejection(code: BusinessErrorCode, target: OAuthTarget): String = when (code) {
-    BusinessErrorCode.OAUTH_BUSY -> when (target) {
-        is OAuthTarget.Mcp ->
-            "An OAuth authorization attempt is already active for MCP server '${target.serverName}'."
-        is OAuthTarget.OpenAi ->
-            "Another sign-in for this target is already in progress."
+private fun formatOAuthStartRejection(
+    code: BusinessErrorCode,
+    target: OAuthTarget,
+    detail: String? = null,
+): String {
+    val cleanDetail = detail?.trim()?.takeIf(String::isNotEmpty)
+    return when (code) {
+        BusinessErrorCode.OAUTH_BUSY -> when (target) {
+            is OAuthTarget.Mcp ->
+                "An OAuth authorization attempt is already active for MCP server '${target.serverName}'."
+            is OAuthTarget.OpenAi ->
+                "Another sign-in for this target is already in progress."
+        }
+        BusinessErrorCode.MCP_SERVER_NOT_FOUND -> when (target) {
+            is OAuthTarget.Mcp -> "MCP server '${target.serverName}' is not configured."
+            is OAuthTarget.OpenAi -> "OAuth target was not found."
+        }
+        BusinessErrorCode.INVALID_OAUTH_TARGET -> cleanDetail ?: when (target) {
+            is OAuthTarget.Mcp ->
+                "MCP server '${target.serverName}' cannot start OAuth login (ensure it is a Streamable HTTP server configured with --oauth and a matching callback URI)."
+            is OAuthTarget.OpenAi ->
+                "OAuth is not configured for this provider target."
+        }
+        BusinessErrorCode.UNAVAILABLE -> cleanDetail ?: "OAuth sign-in is temporarily unavailable."
+        else -> cleanDetail ?: "Unable to start OAuth sign-in (${code.name})."
     }
-    BusinessErrorCode.MCP_SERVER_NOT_FOUND -> when (target) {
-        is OAuthTarget.Mcp -> "MCP server '${target.serverName}' is not configured."
-        is OAuthTarget.OpenAi -> "OAuth target was not found."
-    }
-    BusinessErrorCode.INVALID_OAUTH_TARGET -> when (target) {
-        is OAuthTarget.Mcp ->
-            "MCP server '${target.serverName}' does not support OAuth login (ensure it is a Streamable HTTP server configured with --oauth)."
-        is OAuthTarget.OpenAi ->
-            "OAuth is not configured for this provider target."
-    }
-    else -> "Unable to start OAuth sign-in (${code.name})."
 }
 
 private fun parseOAuthMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> = buildMap {
@@ -302,8 +357,3 @@ private fun parseOAuthMcpHeaders(entries: List<String>): Map<String, McpSecretDr
         put(name, McpSecretDraft.Replace(entry.substring(eq + 1)))
     }
 }
-
-private fun defaultMcpOAuthRedirectUri(publicBackendUrl: String?): String =
-    publicBackendUrl?.trimEnd('/')?.takeIf { it.isNotEmpty() }
-        ?.let { "$it$McpOAuthCallbackSuffix" }
-        ?: DefaultMcpOAuthRedirectUri

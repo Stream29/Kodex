@@ -8,15 +8,22 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAuthClearResult
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
 import kotlinx.io.files.Path
+import kotlin.native.OsFamily
+import kotlin.native.Platform
 import kotlin.system.exitProcess
 
+@OptIn(kotlin.experimental.ExperimentalNativeApi::class)
 public actual fun main(args: Array<String>) {
     initializeCliLogging()
+    var daemonAutoUpdateHandoff = false
     val result = runBlocking(CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())) {
         val home = KodexHome
         runCliSafely(reportFailure = { logCliFailure(it, home) }, output = { printCliMessage(it, true) }) {
@@ -32,8 +39,49 @@ public actual fun main(args: Array<String>) {
                     withInterrupt = ::withCliInterrupt,
                 ),
             ) { command ->
-                runLocalCommand(command, home)
+                val exit = runLocalCommand(command, home)
+                if (command.id == LocalCliCommandId.DaemonRun &&
+                    command.arguments.flag(DaemonAutoUpdateHandoffFlag) &&
+                    exit == DaemonAutoUpdateRestartExitCode
+                ) {
+                    daemonAutoUpdateHandoff = true
+                }
+                exit
             }
+        }
+    }
+    if (daemonAutoUpdateHandoff && result == DaemonAutoUpdateRestartExitCode) {
+        if (Platform.osFamily == OsFamily.WINDOWS) {
+            exitProcess(DaemonAutoUpdateRestartExitCode)
+        }
+        if (environmentVariable("KODEX_NO_AUTO_UPDATE") == "1") {
+            return
+        }
+        val launcher = environmentVariable("KODEX_LAUNCHER_BIN")?.trim()?.takeIf {
+            it.isNotEmpty() && Path(it).isAbsolute
+        }
+        if (launcher == null) {
+            writeCliText(
+                "Unable to restart Kodex daemon after auto-update: KODEX_LAUNCHER_BIN is missing or not an absolute path.\n",
+                true,
+            )
+            exitProcess(1)
+        }
+        try {
+            val status = handoffProcess(
+                launcher,
+                args.asList(),
+                mapOf(
+                    "KODEX_LAUNCHER_FORCE_UPDATE" to null,
+                    "KODEX_LAUNCHER_RETRIED" to null,
+                    "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
+                ),
+            )
+            if (status != 0) exitProcess(status)
+            return
+        } catch (failure: Exception) {
+            writeCliText("Unable to restart Kodex daemon after auto-update: ${failure.cliDiagnostic()}\n", true)
+            exitProcess(1)
         }
     }
     if (result != 0) exitProcess(result)
@@ -60,25 +108,63 @@ private suspend fun runLocalCommand(
 
 private suspend fun runLocalTui(home: Path): Int {
     val login = CliCloudLogin()
+    val preflightProtocol: suspend (String) -> Unit = { url ->
+        retryTuiStartup { preflightCloudBackendProtocol(url) }
+    }
     val preflight: suspend (String, String) -> Unit = { url, token ->
         retryTuiStartup { preflightCloudBackendSession(url, token) }
     }
+    var pendingHandoff = resolveTuiSignInHandoff()
     var relogin: Pair<String, Path>? = null
     var loggingInitialized = false
     while (true) {
+        val handoff = pendingHandoff
+        pendingHandoff = null
         val previous = relogin
-        var signingInAgain = previous != null
+        var signingInAgain = previous != null || handoff?.mode == TuiSignInMode.AfterSignOut
         suspend fun launchTui(): Pair<String, Path>? = withStartupInterrupt { releaseInterrupt ->
-            val config = if (previous == null) {
-                resolveTuiCloudBackendConfig(home, preflight = preflight, login = login)
-            } else {
-                val renewed = signInAfterTuiSignOut(previous.first, previous.second, preflight, login)
-                    ?: return@withStartupInterrupt null
-                signingInAgain = false
-                if (renewed.credentialSource == CloudCredentialSource.Unsaved) {
-                    printCliMessage("The existing local configuration was preserved. This TUI uses the new login without saving it.", true)
+            val config = when {
+                handoff != null -> {
+                    val path = resolveClientConfigPath(defaultHome = { home })
+                    val signedIn = try {
+                        signInTui(
+                            url = handoff.backendUrl,
+                            path = path,
+                            preflightProtocol = preflightProtocol,
+                            preflight = preflight,
+                            login = login,
+                            mode = handoff.mode,
+                        )
+                    } catch (cancelled: CliLoginCancelled) {
+                        if (handoff.mode == TuiSignInMode.AfterSignOut) return@withStartupInterrupt null
+                        throw cancelled
+                    }
+                    signingInAgain = false
+                    if (handoff.mode.onlyIfAbsent && signedIn.credentialSource == CloudCredentialSource.Unsaved) {
+                        printCliMessage(
+                            "The existing local configuration was preserved. This TUI uses the new login without saving it.",
+                            true,
+                        )
+                    }
+                    signedIn
                 }
-                renewed
+                previous == null -> {
+                    resolveTuiCloudBackendConfig(
+                        home,
+                        preflightProtocol = preflightProtocol,
+                        preflight = preflight,
+                        login = login,
+                    )
+                }
+                else -> {
+                    val renewed = signInAfterTuiSignOut(previous.first, previous.second, preflightProtocol, preflight, login)
+                        ?: return@withStartupInterrupt null
+                    signingInAgain = false
+                    if (renewed.credentialSource == CloudCredentialSource.Unsaved) {
+                        printCliMessage("The existing local configuration was preserved. This TUI uses the new login without saving it.", true)
+                    }
+                    renewed
+                }
             }
             if (!loggingInitialized && SystemCoroutineFileSystem.exists(home)) {
                 initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
@@ -135,11 +221,19 @@ private suspend fun runLocalTui(home: Path): Int {
 private suspend fun signInAfterTuiSignOut(
     url: String,
     path: Path,
+    preflightProtocol: suspend (String) -> Unit,
     preflight: suspend (String, String) -> Unit,
     login: CliCloudLogin,
 ): CloudBackendConfig? = try {
     val backendUrl = login.promptForBackendUrl(defaultUrl = url)
-    signInTui(backendUrl, path, preflight = preflight, login = login, onlyIfAbsent = true)
+    signInTui(
+        url = backendUrl,
+        path = path,
+        preflightProtocol = preflightProtocol,
+        preflight = preflight,
+        login = login,
+        mode = TuiSignInMode.AfterSignOut,
+    )
 } catch (_: CliLoginCancelled) {
     null
 }

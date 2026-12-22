@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstate.impl
 
-import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
@@ -12,12 +11,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
-import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
-import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
-import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputBody
@@ -29,7 +22,6 @@ import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
-import kotlinx.coroutines.CancellationException
 
 /**
  * Projects the semantic state track into Responses history. Continuation, pending
@@ -212,19 +204,3 @@ internal fun List<AgentCommit>.containsEncryptedReasoning(): Boolean = any { com
         else -> false
     }
 }
-
-internal enum class LocalCompactionFallbackStage {
-    None,
-    PrunedWithHandoff,
-    PureHandoff,
-}
-
-internal fun Throwable.isNonSwallowableCompactionControlFailure(): Boolean =
-    this is CancellationException ||
-        isProviderWriteOwnershipLost() ||
-        this is MainTrackFrontierMismatchException ||
-        this is RevertClockMismatchException ||
-        this is TurnInvalidException ||
-        this is TurnCancellingException ||
-        this is TurnStoreException ||
-        this is TurnErrorAlreadyCommittedException

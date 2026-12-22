@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KLogger
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.getStateAt
@@ -18,12 +19,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
 import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.utils.logging.tool
 import kotlinx.coroutines.CancellationException
@@ -52,7 +53,7 @@ internal class KodexToolRuntime(
     private val clock: Clock,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Long,
-    private val bindPendingSpawnTerminal: suspend (PendingSpawnTerminal, String, String, Instant) -> BoundPendingSpawnTerminal,
+    private val bindPendingSpawnTerminal: suspend (PendingSpawnTerminal, String) -> BoundPendingSpawnTerminal,
     private val replacePendingWithTerminalAwait: suspend (PendingSpawnTerminal, Instant, Long) -> TerminalAwaitTransition,
     private val hasActionableControl: suspend () -> Boolean = { false },
 ) {
@@ -103,17 +104,17 @@ internal class KodexToolRuntime(
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {
         val args = pending.arguments
-        val frontier = host.currentFrontier()
-        val environmentId = if (frontier.mainTrackIndex > 0L) {
-            host.storage.getSettingsAtOrNull(frontier.mainTrackIndex)?.cwd?.environmentId.orEmpty()
-        } else {
-            ""
-        }
         val dispatchTicket = pending.dispatchTicket ?: Uuid.random().toString()
         val now = clock.now()
+        // Only compute the storage-aligned prepare deadline on the first unbound dispatch before binding.
+        val prepareDeadline = if (pending.terminalId == null) {
+            val prepareBase = spawnTerminalClient.currentClockNow() ?: now
+            prepareBase + 60.seconds
+        } else {
+            null
+        }
         // Durably bind the terminal address and preparing ticket before dispatch.
-        val prepareDeadline = now + 60.seconds
-        val bound = bindPendingSpawnTerminal(pending, dispatchTicket, environmentId, prepareDeadline)
+        val bound = bindPendingSpawnTerminal(pending, dispatchTicket)
         val boundPending = bound.updatedPending
 
         suspend fun complete(result: StableSpawnTerminalResult) {
@@ -128,21 +129,16 @@ internal class KodexToolRuntime(
         }
 
         if (pending.terminalId != null || bound.commitIndex == null) {
-            when (val recovered = spawnTerminalClient.recoverBoundTerminal(args, bound.terminalId, bound.dispatchTicket)) {
-                is BoundTerminalRecoveryResult.Exited -> complete(StableSpawnTerminalResult.Output(recovered.output))
-                is BoundTerminalRecoveryResult.UnknownOutcome -> complete(StableSpawnTerminalResult.Failure(recovered.message))
-                BoundTerminalRecoveryResult.Running -> if (args.timeout > 0) {
-                    replacePendingWithTerminalAwait(boundPending, clock.now(), args.timeout)
-                } else {
-                    val snapshot = spawnTerminalClient.snapshotTerminal(
-                        bound.terminalId, args.maxOutputTokens, now, timedOut = false,
-                    )
-                    complete(
-                        snapshot?.let { StableSpawnTerminalResult.Output(it) }
-                            ?: StableSpawnTerminalResult.Failure("Unknown outcome: no snapshot for terminal ${bound.terminalId.value}."),
-                    )
-                }
-            }
+            recoverBoundPendingSpawnTerminal(
+                pending = boundPending,
+                terminalId = bound.terminalId,
+                dispatchTicket = bound.dispatchTicket,
+                spawnTerminalClient = spawnTerminalClient,
+                clock = clock,
+                startedAt = now,
+                complete = ::complete,
+                replacePendingWithTerminalAwait = replacePendingWithTerminalAwait,
+            )
             return
         }
         val start = try {
@@ -240,5 +236,43 @@ private suspend fun <Result> KLogger.runToolCall(
     } catch (failure: Throwable) {
         error(failure) { "Tool call failed." }
         throw failure
+    }
+}
+
+internal suspend fun recoverBoundPendingSpawnTerminal(
+    pending: PendingSpawnTerminal,
+    terminalId: EnvironmentTerminalRef,
+    dispatchTicket: String,
+    spawnTerminalClient: SpawnTerminalClient,
+    clock: Clock,
+    startedAt: Instant = clock.now(),
+    complete: suspend (StableSpawnTerminalResult) -> Unit,
+    replacePendingWithTerminalAwait: suspend (PendingSpawnTerminal, Instant, Long) -> TerminalAwaitTransition,
+) {
+    val args = pending.arguments
+    when (val recovered = spawnTerminalClient.recoverBoundTerminal(args, terminalId, dispatchTicket)) {
+        is BoundTerminalRecoveryResult.Exited -> complete(StableSpawnTerminalResult.Output(recovered.output))
+        is BoundTerminalRecoveryResult.UnknownOutcome -> complete(StableSpawnTerminalResult.Failure(recovered.message))
+        is BoundTerminalRecoveryResult.Unavailable -> throw RecoverableTurnInterruptionException(recovered.message)
+        BoundTerminalRecoveryResult.Running -> if (args.timeout > 0) {
+            replacePendingWithTerminalAwait(pending, clock.now(), args.timeout)
+        } else {
+            val snapshot = try {
+                spawnTerminalClient.snapshotTerminal(
+                    terminalId, args.maxOutputTokens, startedAt, timedOut = false,
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw RecoverableTurnInterruptionException(
+                    "Failed to snapshot bound terminal ${terminalId.value}; retaining pending binding.",
+                    failure,
+                )
+            }
+            complete(
+                snapshot?.let { StableSpawnTerminalResult.Output(it) }
+                    ?: StableSpawnTerminalResult.Failure("Unknown outcome: no snapshot for terminal ${terminalId.value}."),
+            )
+        }
     }
 }

@@ -101,7 +101,15 @@ public sealed interface ExecutionConfigurationIntent {
                 for ((key, value) in overrides) {
                     if (value == null) updated.remove(key) else updated[key] = value
                 }
-                return current.copy(providerConfig = current.providerConfig.copy(configOverrides = updated))
+                val frozenDefaultModel = if ("model" in overrides) {
+                    null
+                } else {
+                    current.frozenDefaultModel.takeUnless { "model" in updated }
+                }
+                return current.copy(
+                    providerConfig = current.providerConfig.copy(configOverrides = updated),
+                    frozenDefaultModel = frozenDefaultModel,
+                )
             }
         }
     }

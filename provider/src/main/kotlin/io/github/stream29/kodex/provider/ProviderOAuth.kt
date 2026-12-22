@@ -15,7 +15,6 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 
@@ -27,7 +26,6 @@ public interface OAuthAttemptStore {
     public fun observe(ref: AttemptRef): Flow<OAuthAttemptState>
     public suspend fun cancel(ref: AttemptRef, pendingOnly: Boolean = false)
     public suspend fun isBusy(target: OAuthTarget): Boolean
-    public suspend fun cancelTarget(target: OAuthTarget)
 }
 
 public class ProviderOAuth(
@@ -87,13 +85,6 @@ public class ProviderOAuth(
                 "Login committed; provider maintenance will retry the local cache update."
             }
         }
-    }
-
-    public suspend fun removeAuthentication(credentialId: String) {
-        if (credentialId.isNotBlank()) {
-            attempts?.cancelTarget(OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(credentialId)))
-        }
-        providers.delete(credentialId)
     }
 
 }

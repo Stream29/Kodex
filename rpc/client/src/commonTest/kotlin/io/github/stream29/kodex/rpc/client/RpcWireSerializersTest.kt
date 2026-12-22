@@ -12,10 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
@@ -51,10 +48,7 @@ import kotlin.test.assertFalse
 val rpcWireSerializersTest by testSuite {
     val originalJson = Json { encodeDefaults = true }
     test("runtime lookup retains every interface and enum transport root") {
-        checkLookup<SettingsAuthenticationState>(SettingsAuthenticationState.serializer())
         checkLookup<SettingsAccountUsageState>(SettingsAccountUsageState.serializer())
-        checkLookup<CloudOpenAiCredentialStatus>(CloudOpenAiCredentialStatus.serializer())
-        checkLookup<CloudOpenAiCredentialSummary>(CloudOpenAiCredentialSummary.serializer())
         checkLookup<Notification>(Notification.serializer())
         checkLookup<OAuthTarget>(OAuthTarget.serializer())
         checkLookup<OpenAiOAuthTarget>(OpenAiOAuthTarget.serializer())
@@ -83,13 +77,17 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<SessionArchiveReceipt>(SessionArchiveReceipt.serializer())
     }
 
-    test("runtime interface lookup preserves the original authentication wire bytes") {
+    test("runtime interface lookup preserves the original account usage wire bytes") {
         val json = Json { serializersModule = RpcWireSerializers; encodeDefaults = true }
-        val value = SettingsAuthenticationState.Authenticated()
-        val runtime = RpcWireSerializers.serializer(typeOf<SettingsAuthenticationState>())
-        val encoded = json.encodeToString(runtime, value)
-        assertEquals(originalJson.encodeToString(SettingsAuthenticationState.serializer(), value), encoded)
-        assertEquals(value, json.decodeFromString(runtime, encoded))
+        val runtime = RpcWireSerializers.serializer(typeOf<SettingsAccountUsageState>())
+        for (value in listOf(
+            SettingsAccountUsageState.Unavailable,
+            SettingsAccountUsageState.Failed("quota exceeded"),
+        )) {
+            val encoded = json.encodeToString(runtime, value)
+            assertEquals(originalJson.encodeToString(SettingsAccountUsageState.serializer(), value), encoded)
+            assertEquals(value, json.decodeFromString(runtime, encoded))
+        }
     }
 
     test("runtime nested collection lookup preserves original content values") {

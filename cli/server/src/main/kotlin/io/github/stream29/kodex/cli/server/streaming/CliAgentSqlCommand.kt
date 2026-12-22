@@ -1,20 +1,24 @@
 package io.github.stream29.kodex.cli.server.streaming
 
-import io.github.stream29.kodex.cli.server.core.CliMediaFailure
-import io.github.stream29.kodex.cli.server.core.CliUsageException
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlDiagnostic
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlError
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlInputBytes
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlQueryResult
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultJson
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaOutcome
+import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.core.CliHandlers
 import io.github.stream29.kodex.cli.server.core.CliResult
 import io.github.stream29.kodex.cli.server.core.cliUsage
-import io.github.stream29.kodex.rpc.models.*
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 
 public fun CliHandlers.registerCliAgentSqlCommand(
     query: suspend (String) -> AgentSqlQueryResult,
-    schema: suspend () -> AgentSqlSchemaResult,
+    schema: suspend () -> AgentSqlSchemaOutcome,
 ): Unit {
     command(CliCommandId.AgentSql) { args ->
         args.operands(0)
@@ -31,7 +35,11 @@ public fun CliHandlers.registerCliAgentSqlCommand(
 
         try {
             if (useSchema) {
-                CliResult.Text(AgentSqlResultJson.encodeToString(AgentSqlSchemaResult.serializer(), schema()) + "\n")
+                when (val outcome = schema()) {
+                    is AgentSqlSchemaOutcome.Success ->
+                        CliResult.Text(AgentSqlResultJson.encodeToString(AgentSqlSchemaResult.serializer(), outcome.schema) + "\n")
+                    is AgentSqlSchemaOutcome.Failure -> outcome.result.toCliResult()
+                }
             } else {
                 query(sql!!).toCliResult()
             }
@@ -46,10 +54,6 @@ public fun CliHandlers.registerCliAgentSqlCommand(
                     HttpStatusCode.fromValue(rejected.code.status),
                 )
             }
-        } catch (file: CliMediaFailure) {
-            throw file
-        } catch (usage: CliUsageException) {
-            throw usage
         } catch (_: Exception) {
             sqlFailure(AgentSqlError.UNAVAILABLE, "Agent SQL is unavailable.", HttpStatusCode.ServiceUnavailable)
         }

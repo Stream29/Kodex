@@ -21,7 +21,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
-import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -48,7 +47,7 @@ public class AskOperations(
     private val callerContext: CallerContextPort = CallerContextPort { null },
     private val clock: Clock = Clock.System,
     checkAdmission: () -> Unit = {},
-    private val onNotification: (Notification) -> Unit = {},
+    private val onRootAskCreated: (BackendAskReceipt) -> Unit = {},
 ) : AskUserApplicationService {
     private val access = AgentAccess(sessions, checkAdmission)
 
@@ -77,7 +76,7 @@ public class AskOperations(
         headBus.notifyLocalWrite(agentId, storage, head)
         if (record.parentAgentId == null && entry.isPending) {
             try {
-                onNotification(Notification.AskUserCreated(record.rootAgentId, entry, agentId))
+                onRootAskCreated(BackendAskReceipt(agentId, entry, head.revertClock))
             } catch (failure: Exception) {
                 AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
             }

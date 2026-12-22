@@ -20,7 +20,5 @@ dependencies {
     implementation(project(":openai-account-usage-backend"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))
-    implementation(project(":utils-images"))
-    implementation(libs.ktor.http)
-    implementation(libs.ktor.utils)
+    implementation(project(":utils-image-inspection"))
 }

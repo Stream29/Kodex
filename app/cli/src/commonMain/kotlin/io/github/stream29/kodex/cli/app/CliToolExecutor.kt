@@ -75,7 +75,8 @@ internal class CliRemote(
                 }
             }
         } catch (upgrade: CliUpgradeRequired) {
-            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl) ?: throw upgrade
+            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl)
+            throw upgrade
         }
     }
 }

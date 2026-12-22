@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.launcher
 
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
+import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
@@ -105,6 +107,10 @@ internal class LauncherOptions(
     val interactive: Boolean get() = arguments.firstOrNull() == "tui"
     val force: Boolean get() = subcommand is LauncherSubcommand.Update || env("KODEX_LAUNCHER_FORCE_UPDATE") == "1"
     val autoUpdate: Boolean get() = env("KODEX_NO_AUTO_UPDATE") != "1"
+    val daemonAutoUpdateHandoff: Boolean
+        get() = commandKey() == ("daemon" to "run") &&
+            !hasHelpFlag(DaemonRunValueOptions) &&
+            localFlag(DaemonAutoUpdateHandoffFlag, DaemonRunValueOptions)
 
     fun cacheRoot(windows: Boolean): Path =
         env("KODEX_CACHE_DIR").nonBlank()?.let(::Path)
@@ -112,20 +118,106 @@ internal class LauncherOptions(
             ?: Path(home(), ".kodex", "cache")
 
     fun backendUrl(): String? {
+        val envLoopback = env(AllowInsecureLoopbackEnvironmentVariable) == "1"
         val refreshTarget = if (env("KODEX_LAUNCHER_FORCE_UPDATE") == "1" && env("KODEX_LAUNCHER_RETRIED") == "1") {
             env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()
         } else null
-        val raw = refreshTarget
-            ?: bootstrapBackendUrlOption()
+        if (refreshTarget != null) {
+            return normalizeLauncherBackend(refreshTarget, envLoopback)
+        }
+        return when (commandKey()) {
+            "daemon" to "enroll" -> daemonEnrollBackendUrl(envLoopback)
+            "daemon" to "register" -> daemonRegisterBackendUrl(envLoopback)
+            "daemon" to "run" -> daemonRunBackendUrl(envLoopback)
+            else -> defaultBackendUrl(envLoopback)
+        }
+    }
+
+    private fun daemonEnrollBackendUrl(envLoopback: Boolean): String? {
+        if (hasHelpFlag(DaemonEnrollValueOptions)) return null
+        val raw = localOption("--backend-url", DaemonEnrollValueOptions) ?: return null
+        val allowLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonEnrollValueOptions)
+        return normalizeLauncherBackend(raw, allowLoopback)
+    }
+
+    private fun daemonRegisterBackendUrl(envLoopback: Boolean): String? {
+        if (hasHelpFlag(DaemonRegisterValueOptions)) return null
+        val raw = localOption("--backend-url", DaemonRegisterValueOptions)
+            ?: env("KODEX_AGENT_BACKEND_URL").nonBlank()
+            ?: return null
+        val explicitLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonRegisterValueOptions)
+        if (explicitLoopback) return normalizeLauncherBackend(raw, allowInsecureLoopback = true)
+
+        val normalizedTarget = try {
+            parseNormalizedBackendEndpoint(raw, stripAgentConnectSuffix = true)
+        } catch (_: IllegalArgumentException) {
+            return normalizeLauncherBackend(raw, allowInsecureLoopback = false)
+        }
+        if (normalizedTarget.isSecure) return normalizedTarget.httpBaseUrl
+
+        val candidateEnvId = localOption("--env-id", DaemonRegisterValueOptions)
+            ?: env("KODEX_AGENT_ENV_ID").nonBlank()
+        val savedConsent = if (candidateEnvId != null) {
+            val configPath = resolveAuthConfigPath(localOption("--config", DaemonRegisterValueOptions))
+            readText(configPath)?.let { yaml ->
+                val metadata = decodeLauncherAuthMetadata(yaml)
+                if (metadata.hasDaemonSection && metadata.daemonEnvironmentId == candidateEnvId && metadata.backendUrl != null) {
+                    val normalizedSavedUrl = normalizeAuthMetadataBackendUrl(metadata.backendUrl)
+                    normalizedSavedUrl == normalizedTarget.httpBaseUrl &&
+                        metadata.hasLoopbackConsentFor(normalizedTarget.httpBaseUrl)
+                } else {
+                    false
+                }
+            } == true
+        } else {
+            false
+        }
+        return normalizeLauncherBackend(raw, allowInsecureLoopback = savedConsent)
+    }
+
+    private fun daemonRunBackendUrl(envLoopback: Boolean): String? {
+        if (hasHelpFlag(DaemonRunValueOptions)) return null
+        val explicitLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonRunValueOptions)
+        val explicitConfig = localOption("--config", DaemonRunValueOptions)
+        val configPath = resolveAuthConfigPath(explicitConfig)
+        val yaml = readText(configPath)
+        if (yaml == null) {
+            if (explicitConfig != null) {
+                error("Daemon config file does not exist: $configPath")
+            }
+            val fallback = env("KODEX_AGENT_BACKEND_URL").nonBlank() ?: return null
+            return normalizeLauncherBackend(fallback, explicitLoopback)
+        }
+        val metadata = decodeLauncherAuthMetadata(yaml)
+        check(metadata.hasDaemonSection) {
+            "Daemon configuration is missing in $configPath. Use the environment's /connect.sh command or `kodex daemon enroll`."
+        }
+        val savedUrl = checkNotNull(metadata.backendUrl) {
+            "Missing 'backend_url' for daemon configuration in $configPath."
+        }
+        val normalizedSavedUrl = normalizeAuthMetadataBackendUrl(savedUrl)
+        val explicitEnvId = localOption("--env-id", DaemonRunValueOptions)
+        if (explicitEnvId != null && explicitEnvId != metadata.daemonEnvironmentId) {
+            val fallback = env("KODEX_AGENT_BACKEND_URL").nonBlank() ?: return null
+            return normalizeLauncherBackend(fallback, explicitLoopback)
+        }
+        val allowLoopback = explicitLoopback || metadata.hasLoopbackConsentFor(normalizedSavedUrl)
+        return normalizeLauncherBackend(savedUrl, allowLoopback)
+    }
+
+    private fun defaultBackendUrl(envLoopback: Boolean): String? {
+        val raw = bootstrapBackendUrlOption()
             ?: env("KODEX_BACKEND_URL").nonBlank()
             ?: run {
-                val config = localConfigOption() ?: env("KODEX_AUTH_CONFIG").nonBlank()
-                val path = config?.let(::Path) ?: Path(home(), ".kodex", "auth.yml")
-                readText(path)?.let(::decodeBackendUrl)
+                val configPath = resolveAuthConfigPath(localConfigOption())
+                readText(configPath)?.let(::decodeBackendUrl)
             }
-        return raw?.let {
-            normalizeLauncherBackend(it, env(AllowInsecureLoopbackEnvironmentVariable) == "1")
-        }
+        return raw?.let { normalizeLauncherBackend(it, envLoopback) }
+    }
+
+    private fun resolveAuthConfigPath(explicitConfig: String?): Path {
+        val config = explicitConfig ?: env("KODEX_AUTH_CONFIG").nonBlank()
+        return config?.let(::Path) ?: Path(home(), ".kodex", "auth.yml")
     }
 
     private fun commandKey(): Pair<String, String>? =
@@ -152,18 +244,37 @@ internal class LauncherOptions(
             when {
                 arg == "--" -> break
                 arg == flag -> {
+                    require(result == null) { "$flag cannot be repeated." }
                     val next = arguments.getOrNull(index++)
                     require(next != null && !next.startsWith("--")) { "Missing value for $flag." }
                     result = next.nonBlank() ?: error("Missing value for $flag.")
                 }
-                arg.startsWith("$flag=") ->
+                arg.startsWith("$flag=") -> {
+                    require(result == null) { "$flag cannot be repeated." }
                     result = arg.substringAfter('=').nonBlank() ?: error("Missing value for $flag.")
+                }
                 // Do not interpret values of other local CLI options as launcher flags.
                 arg in valueOptions -> index++
             }
         }
         return result
     }
+
+    private fun localFlag(flag: String, valueOptions: Set<String>): Boolean {
+        var index = 2
+        while (index < arguments.size) {
+            val arg = arguments[index++]
+            when {
+                arg == "--" -> break
+                arg == flag -> return true
+                arg in valueOptions -> index++
+            }
+        }
+        return false
+    }
+
+    private fun hasHelpFlag(valueOptions: Set<String>): Boolean =
+        localFlag("-h", valueOptions) || localFlag("--help", valueOptions)
 
     private companion object {
         val ConfigLoginValueOptions: Set<String> =
@@ -192,11 +303,13 @@ internal class LauncherOptions(
 
         val BootstrapBackendUrlCommands: Set<Pair<String, String>> = setOf(
             "config" to "login",
-            "daemon" to "enroll",
-            "daemon" to "register",
         )
 
-        val LocalConfigCommands: Set<Pair<String, String>> = LocalValueOptions.keys
+        val LocalConfigCommands: Set<Pair<String, String>> = setOf(
+            "config" to "login",
+            "config" to "status",
+            "config" to "logout",
+        )
     }
 }
 
@@ -205,40 +318,294 @@ private fun sanitizeOptionToken(token: String): String =
 
 private fun String?.nonBlank(): String? = this?.trim()?.takeIf(String::isNotEmpty)
 
-private fun normalizeLauncherBackend(raw: String, allowInsecureLoopback: Boolean): String {
-    val url = try {
-        require(raw.startsWith("https://", true) || raw.startsWith("http://", true))
-        validateBackendEndpoint(raw, allowInsecureLoopback).httpBaseUrl
-    } catch (_: IllegalArgumentException) {
-        error("Invalid backend URL for executable downloads. Use HTTPS, or set $AllowInsecureLoopbackEnvironmentVariable=1 for loopback development.")
+private fun normalizeLauncherBackend(raw: String, allowInsecureLoopback: Boolean): String = try {
+    validateBackendEndpoint(raw, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
+} catch (_: IllegalArgumentException) {
+    error(
+        "Invalid backend URL for executable downloads. Use HTTPS or WSS, " +
+            "or allow loopback development with $AllowInsecureLoopbackEnvironmentVariable=1 " +
+            "(or --allow-insecure-local for daemon commands).",
+    )
+}
+
+private fun normalizeAuthMetadataBackendUrl(raw: String): String = try {
+    parseNormalizedBackendEndpoint(raw, stripAgentConnectSuffix = true).httpBaseUrl
+} catch (_: IllegalArgumentException) {
+    error("Invalid backend_url in auth.yml.")
+}
+
+internal data class LauncherAuthMetadata(
+    val backendUrl: String? = null,
+    val hasDaemonSection: Boolean = false,
+    val daemonEnvironmentId: String? = null,
+    val daemonInsecureLoopbackUrl: String? = null,
+    val daemonAllowInsecureLoopback: Boolean? = null,
+) {
+    fun hasLoopbackConsentFor(canonicalHttpBaseUrl: String): Boolean =
+        daemonInsecureLoopbackUrl?.let { it == canonicalHttpBaseUrl } ?: (daemonAllowInsecureLoopback == true)
+}
+
+/** Reads only the non-secret metadata fields the launcher needs, never credentials. */
+internal fun decodeLauncherAuthMetadata(yaml: String): LauncherAuthMetadata {
+    var backendUrl: String? = null
+    var seenBackendUrl = false
+    var seenDaemonKey = false
+    var hasDaemonSection = false
+    var daemonEnvironmentId: String? = null
+    var seenEnvId = false
+    var daemonInsecureLoopbackUrl: String? = null
+    var seenInsecureLoopbackUrl = false
+    var daemonAllowInsecureLoopback: Boolean? = null
+    var seenAllowInsecureLoopback = false
+
+    var seenContent = false
+    var seenDocumentStart = false
+    var seenDocumentEnd = false
+    var inDaemon = false
+    var daemonChildIndent: Int? = null
+    var skipTopLevelNested = false
+    var lastTopLevelTrackedKey: String? = null
+    var skipDaemonNested = false
+    var lastDaemonTrackedKey: String? = null
+
+    for (rawLine in yaml.removePrefix("\uFEFF").lineSequence()) {
+        if (rawLine.isBlank()) continue
+        var indent = 0
+        while (indent < rawLine.length) {
+            val ch = rawLine[indent]
+            when (ch) {
+                ' ' -> indent++
+                '\t' -> error("Tab indentation is not supported in auth.yml.")
+                else -> break
+            }
+        }
+        val content = rawLine.substring(indent)
+        if (content.isEmpty() || content.startsWith('#')) continue
+
+        if (indent == 0 && (content == "---" || content.startsWith("--- ") || content.startsWith("---\t"))) {
+            check(!seenContent && !seenDocumentStart) { "Multiple YAML documents are not supported in auth.yml." }
+            check(content == "---") { "Unsupported YAML document header in auth.yml." }
+            seenDocumentStart = true
+            continue
+        }
+        if (indent == 0 && (content == "..." || content.startsWith("... ") || content.startsWith("...\t"))) {
+            seenDocumentEnd = true
+            continue
+        }
+        check(!seenDocumentEnd) { "Unexpected content after YAML document end in auth.yml." }
+        seenContent = true
+
+        if (inDaemon) {
+            if (indent == 0) {
+                inDaemon = false
+                daemonChildIndent = null
+                skipDaemonNested = false
+                lastDaemonTrackedKey = null
+            } else {
+                val expectedIndent = daemonChildIndent ?: indent.also {
+                    daemonChildIndent = it
+                    hasDaemonSection = true
+                }
+                when {
+                    indent < expectedIndent -> error("Inconsistent indentation under daemon in auth.yml.")
+                    indent > expectedIndent -> {
+                        if (skipDaemonNested) continue
+                        val tracked = lastDaemonTrackedKey
+                        if (tracked != null) {
+                            error("Unsupported multiline or nested value for daemon.$tracked in auth.yml.")
+                        }
+                        error("Unexpected indentation under daemon in auth.yml.")
+                    }
+                    else -> {
+                        skipDaemonNested = false
+                        lastDaemonTrackedKey = null
+                        val (key, rawValue) = parseYamlMappingLine(content)
+                        when (key) {
+                            "environment_id" -> {
+                                check(!seenEnvId) { "auth.yml has multiple daemon.environment_id fields." }
+                                seenEnvId = true
+                                daemonEnvironmentId = parseYamlStringScalar(rawValue, "daemon.environment_id")
+                                lastDaemonTrackedKey = if (rawValue.isEmpty()) "environment_id" else null
+                            }
+                            "insecure_loopback_url" -> {
+                                check(!seenInsecureLoopbackUrl) { "auth.yml has multiple daemon.insecure_loopback_url fields." }
+                                seenInsecureLoopbackUrl = true
+                                daemonInsecureLoopbackUrl = parseYamlStringScalar(rawValue, "daemon.insecure_loopback_url")
+                                lastDaemonTrackedKey = if (rawValue.isEmpty()) "insecure_loopback_url" else null
+                            }
+                            "allow_insecure_loopback" -> {
+                                check(!seenAllowInsecureLoopback) { "auth.yml has multiple daemon.allow_insecure_loopback fields." }
+                                seenAllowInsecureLoopback = true
+                                daemonAllowInsecureLoopback = parseYamlBooleanScalar(rawValue, "daemon.allow_insecure_loopback")
+                            }
+                            else -> {
+                                validateIgnoredScalarSyntax(rawValue)
+                                skipDaemonNested = rawValue.isEmpty()
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+
+        if (indent > 0) {
+            if (skipTopLevelNested) continue
+            val tracked = lastTopLevelTrackedKey
+            if (tracked != null) {
+                error("Unsupported multiline or nested value for $tracked in auth.yml.")
+            }
+            error("Unexpected indentation in auth.yml.")
+        }
+
+        skipTopLevelNested = false
+        lastTopLevelTrackedKey = null
+        val (key, rawValue) = parseYamlMappingLine(content)
+        when (key) {
+            "backend_url" -> {
+                check(!seenBackendUrl) { "auth.yml has multiple top-level backend_url fields." }
+                seenBackendUrl = true
+                backendUrl = parseYamlStringScalar(rawValue, "backend_url")?.nonBlank()
+                lastTopLevelTrackedKey = if (rawValue.isEmpty()) "backend_url" else null
+            }
+            "daemon" -> {
+                check(!seenDaemonKey) { "auth.yml has multiple top-level daemon sections." }
+                seenDaemonKey = true
+                if (rawValue.isEmpty()) {
+                    inDaemon = true
+                    daemonChildIndent = null
+                    skipDaemonNested = false
+                    lastDaemonTrackedKey = null
+                } else {
+                    validateYamlNullScalar(rawValue, "daemon")
+                }
+            }
+            else -> {
+                validateIgnoredScalarSyntax(rawValue)
+                skipTopLevelNested = rawValue.isEmpty()
+            }
+        }
     }
-    return url
+
+    return LauncherAuthMetadata(
+        backendUrl = backendUrl,
+        hasDaemonSection = hasDaemonSection,
+        daemonEnvironmentId = daemonEnvironmentId,
+        daemonInsecureLoopbackUrl = daemonInsecureLoopbackUrl,
+        daemonAllowInsecureLoopback = daemonAllowInsecureLoopback,
+    )
 }
 
 /** Reads only the scalar the launcher owns as input, never the credentials or nested daemon settings. */
-internal fun decodeBackendUrl(yaml: String): String? {
-    val lines = yaml.removePrefix("\uFEFF").lineSequence().mapNotNull { line ->
-        Regex("""^(?:backend_url|"backend_url"|'backend_url')[ \t]*:[ \t]*(.*)$""").matchEntire(line)
-            ?.groupValues?.get(1)?.trim()
-    }.toList()
-    check(lines.size <= 1) { "auth.yml has multiple top-level backend_url fields." }
-    val scalar = lines.singleOrNull() ?: return null
-    return when (scalar.firstOrNull()) {
+internal fun decodeBackendUrl(yaml: String): String? = decodeLauncherAuthMetadata(yaml).backendUrl
+
+private val DoubleQuotedKeyLine = Regex("""^("(?:[^"\\]|\\.)*")[ \t]*:[ \t]*(.*)$""")
+private val SingleQuotedKeyLine = Regex("""^'((?:[^']|'')*)'[ \t]*:[ \t]*(.*)$""")
+private val DoubleQuotedScalarPattern = Regex("""^("(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?$""")
+private val SingleQuotedScalarPattern = Regex("""^'((?:[^']|'')*)'(?:[ \t]+#.*)?$""")
+private val TrailingCommentPattern = Regex("""[ \t]+#.*$""")
+private val ForbiddenPlainValuePrefixes = setOf('{', '[', '&', '*', '|', '>', '!', '%', '@', '`', '?', ',')
+private val ForbiddenPlainKeyChars = setOf('{', '}', '[', ']', '&', '*', '#', '!', '|', '>', '%', '@', '`', ',', '?')
+
+private fun parseYamlMappingLine(content: String): Pair<String, String> {
+    val first = content.firstOrNull() ?: error("Invalid YAML mapping line in auth.yml.")
+    if (first == '-' && (content.length == 1 || content[1] == ' ' || content[1] == '\t')) {
+        error("YAML sequences are not supported in auth.yml.")
+    }
+    if (first in ForbiddenPlainValuePrefixes) {
+        error("Unsupported YAML syntax in auth.yml.")
+    }
+    val (key, rawValueText) = when (first) {
         '"' -> {
-            val value = Regex("""^("(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?$""").matchEntire(scalar)
-                ?.groupValues?.get(1) ?: error("Invalid quoted backend_url in auth.yml.")
-            try {
-                Json.decodeFromString<String>(value)
+            val match = DoubleQuotedKeyLine.matchEntire(content) ?: error("Invalid quoted YAML key in auth.yml.")
+            val decoded = try {
+                Json.decodeFromString<String>(match.groupValues[1])
             } catch (_: IllegalArgumentException) {
-                error("Invalid quoted backend_url in auth.yml.")
+                error("Invalid quoted YAML key in auth.yml.")
+            }
+            decoded to match.groupValues[2]
+        }
+        '\'' -> {
+            val match = SingleQuotedKeyLine.matchEntire(content) ?: error("Invalid quoted YAML key in auth.yml.")
+            match.groupValues[1].replace("''", "'") to match.groupValues[2]
+        }
+        else -> {
+            var colonIdx = -1
+            for (i in content.indices) {
+                if (content[i] == ':' && (i + 1 == content.length || content[i + 1] == ' ' || content[i + 1] == '\t')) {
+                    colonIdx = i
+                    break
+                }
+            }
+            check(colonIdx > 0) { "Invalid YAML mapping line in auth.yml." }
+            val plainKey = content.substring(0, colonIdx).trimEnd()
+            check(plainKey.isNotEmpty() && plainKey != "<<" && plainKey.none { it in ForbiddenPlainKeyChars }) {
+                "Unsupported YAML key in auth.yml."
+            }
+            plainKey to content.substring(colonIdx + 1)
+        }
+    }
+    val trimmedValue = rawValueText.trim()
+    val effectiveValue = if (trimmedValue.startsWith('#')) "" else trimmedValue
+    return key to effectiveValue
+}
+
+private fun validateIgnoredScalarSyntax(rawValue: String) {
+    if (rawValue.isEmpty()) return
+    when (rawValue[0]) {
+        '"' -> check(DoubleQuotedScalarPattern.matches(rawValue)) { "Invalid quoted value in auth.yml." }
+        '\'' -> check(SingleQuotedScalarPattern.matches(rawValue)) { "Invalid quoted value in auth.yml." }
+        in ForbiddenPlainValuePrefixes -> error("Unsupported YAML value syntax in auth.yml.")
+    }
+}
+
+private fun validateYamlNullScalar(rawValue: String, fieldName: String) {
+    if (rawValue[0] == '"' || rawValue[0] == '\'' || rawValue[0] in ForbiddenPlainValuePrefixes) {
+        error("Invalid $fieldName section in auth.yml.")
+    }
+    val unquoted = TrailingCommentPattern.replace(rawValue, "").trimEnd()
+    check(unquoted == "~" || unquoted.equals("null", ignoreCase = true)) {
+        "Invalid $fieldName section in auth.yml."
+    }
+}
+
+private fun parseYamlStringScalar(rawValue: String, fieldName: String): String? {
+    if (rawValue.isEmpty()) return null
+    return when (rawValue[0]) {
+        '"' -> {
+            val match = DoubleQuotedScalarPattern.matchEntire(rawValue)
+                ?: error("Invalid quoted $fieldName in auth.yml.")
+            try {
+                Json.decodeFromString<String>(match.groupValues[1])
+            } catch (_: IllegalArgumentException) {
+                error("Invalid quoted $fieldName in auth.yml.")
             }
         }
         '\'' -> {
-            val value = Regex("""^'((?:[^']|'')*)'(?:[ \t]+#.*)?$""").matchEntire(scalar)
-                ?.groupValues?.get(1) ?: error("Invalid quoted backend_url in auth.yml.")
-            value.replace("''", "'")
+            val match = SingleQuotedScalarPattern.matchEntire(rawValue)
+                ?: error("Invalid quoted $fieldName in auth.yml.")
+            match.groupValues[1].replace("''", "'")
         }
-        '#', null -> null
-        else -> scalar.replace(Regex("""[ \t]+#.*$"""), "").takeUnless { it == "~" || it.equals("null", true) }
-    }?.nonBlank()
+        in ForbiddenPlainValuePrefixes -> error("Unsupported YAML syntax for $fieldName in auth.yml.")
+        else -> {
+            val unquoted = TrailingCommentPattern.replace(rawValue, "").trimEnd()
+            check(!unquoted.contains(": ") && !unquoted.contains(":\t") && !unquoted.endsWith(':')) {
+                "Invalid YAML value for $fieldName in auth.yml."
+            }
+            unquoted.takeUnless { it == "~" || it.equals("null", ignoreCase = true) }
+        }
+    }
+}
+
+private fun parseYamlBooleanScalar(rawValue: String, fieldName: String): Boolean {
+    check(rawValue.isNotEmpty()) { "Invalid boolean $fieldName in auth.yml." }
+    if (rawValue[0] == '"' || rawValue[0] == '\'' || rawValue[0] in ForbiddenPlainValuePrefixes) {
+        error("Invalid boolean $fieldName in auth.yml.")
+    }
+    val unquoted = TrailingCommentPattern.replace(rawValue, "").trimEnd()
+    return when {
+        unquoted.equals("true", ignoreCase = true) -> true
+        unquoted.equals("false", ignoreCase = true) -> false
+        else -> error("Invalid boolean $fieldName in auth.yml.")
+    }
 }

@@ -93,14 +93,15 @@ private suspend fun EventDatabase.awaitPrompt(
                 registered.clear()
                 for (id in ids) {
                     val existing = agent in ledger.read(id)?.listeners.orEmpty()
-                    val fact = ledger.listen(id, agent)
-                    if (fact == null) {
+                    val occurred = ledger.listen(id, agent)
+                    if (occurred == null) {
                         if (!existing) registered.add(id)
                         continue
                     }
+                    val fact = checkNotNull(occurred.payload)
                     for (previous in registered) ledger.unlisten(previous, agent)
                     return@suspendTransactionRetryingDrift EventOutcome.Occurred(
-                        id, ledger.read(id)?.deadline?.minus(DefaultOccurredEventRetention),
+                        id, occurred.deadline?.minus(DefaultOccurredEventRetention),
                         DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), fact), fact.ownerAgentId,
                     )
                 }

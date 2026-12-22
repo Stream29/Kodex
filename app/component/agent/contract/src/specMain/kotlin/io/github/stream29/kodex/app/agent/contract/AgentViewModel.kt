@@ -13,6 +13,7 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
@@ -248,7 +249,7 @@ public interface AgentViewModel :
      *
      * @throws CancellationException when this owner/binding is closed.
      * @throws IllegalStateException when running/history state forbids editing or request ids are exhausted.
-     * @throws CacheNonceMismatch when [expectedGeneration] is stale.
+     * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock.
      * @throws IllegalArgumentException when [untilExclusive] fails to preserve initialization or exceeds latest + 1.
      */
     public fun requestHistoryRevert(untilExclusive: Long, expectedGeneration: Long): Long
@@ -258,6 +259,9 @@ public interface AgentViewModel :
      * independent Session. Returns the new Session ID without navigating.
      * [expectedGeneration] is the backend cache nonce captured with the boundary.
      * A stale binding or nonce is rejected, never refreshed and retried.
+     *
+     * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock before admission.
+     * @throws CacheNonceMismatch when remote G56 rejects a stale [expectedGeneration] (`CACHE_NONCE_MISMATCH`).
      */
     public suspend fun forkHistory(untilExclusive: Long, expectedGeneration: Long): AgentId
 
@@ -265,8 +269,9 @@ public interface AgentViewModel :
      * Requests removal of commit groups at or after the exclusive 1-based `commitIndex` boundary
      * [untilExclusive] (dropping every 0-based `partIndex` row in those groups), without asking
      * for confirmation.
-     * Commit groups are 1-based (`commitIndex >= 1L`, with initialization at `commitIndex = 1L`),
-     * `0L` is the empty-history watermark (`untilExclusive - 1` must lie in `0L..headIndex`),
+     * Commit groups are 1-based (`commitIndex >= 1L`, with initialization at `commitIndex = 1L`);
+     * `0L` remains the empty-history watermark, while `revertHistory` must preserve initialization
+     * at `commitIndex = 1L` (`untilExclusive > 1L`, with `untilExclusive - 1` in `1L..headIndex`),
      * and [untilExclusive] need not name an existing history row.
      * Rejects a stale [expectedGeneration], an unavailable Agent, or an out-of-range boundary.
      *
@@ -277,7 +282,7 @@ public interface AgentViewModel :
      * Cancelling the caller stops its wait, not the Agent-owned reconciliation or backend revert.
      *
      * @throws CancellationException when this owner/binding is closed or the caller stops waiting.
-     * @throws CacheNonceMismatch when [expectedGeneration] no longer matches the stored history.
+     * @throws RevertClockMismatchException when [expectedGeneration] does not match the locally observed [head] revert clock before admission.
      * @throws Exception when backend boundary/generation/admission validation or the revert fails.
      */
     public suspend fun revertHistory(untilExclusive: Long, expectedGeneration: Long, resume: Boolean): Unit

@@ -161,7 +161,7 @@ public actual fun HistoryIndexMenuContent(
         if (effectiveCanEdit && target.index < Long.MAX_VALUE) {
             add(action(HistoryIndexCommand.Revert, "Revert to here"))
             add(action(HistoryIndexCommand.Fork, "Fork from here"))
-            entry.editableUserText?.takeIf { target.index > 0 }?.let {
+            entry.editableUserText?.takeIf { target.index > 1 }?.let {
                 add(action(HistoryIndexCommand.RevertAndEdit, "Revert and edit", it))
             }
         }

@@ -8,3 +8,6 @@ import kotlin.time.Instant
 public sealed interface PendingAwaitRecord : PendingToolCall {
     public val timeoutAt: Instant?
 }
+
+public val PendingAwaitRecord.hasImmediateOutcome: Boolean
+    get() = this is PendingAwait && immediateOutcome != null

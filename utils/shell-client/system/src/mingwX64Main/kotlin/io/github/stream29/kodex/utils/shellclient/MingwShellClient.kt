@@ -126,7 +126,16 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
         }
         thread = null
         closeHandle(native.thread)
-        return WindowsPtySession(native.process, jobHandle, native.console, exitWatch, stdin, stdout, owner)
+        return WindowsPtySession(
+            native.process,
+            jobHandle,
+            native.console,
+            exitWatch,
+            stdin,
+            stdout,
+            owner,
+            requireOutputAck = requireOutputAck,
+        )
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
             val cleanup = PtyCleanup(primary)
@@ -171,11 +180,12 @@ private class WindowsPtySession(
     private val input: NativeProcessStream,
     private val output: NativeProcessStream,
     owner: CoroutineScope,
+    requireOutputAck: Boolean = false,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
     override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
     override val stdout: StdoutBuffer
-        field = MutableStdoutBuffer(scope)
+        field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
     override val exitCode: Deferred<Int>
         field = CompletableDeferred()
     private val explicitClose = AtomicBoolean(false)
@@ -283,6 +293,7 @@ private class WindowsPtySession(
     }
 
     override fun close() {
+        stdout.releaseOutputBackpressure()
         if (exitCode.isCompleted || !explicitClose.compareAndSet(false, true)) return
         abortPipes()
         stdinWriter.abort(CancellationException("Process session is closed."))

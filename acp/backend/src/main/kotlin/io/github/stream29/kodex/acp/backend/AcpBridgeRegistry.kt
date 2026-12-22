@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
@@ -16,10 +17,13 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -42,6 +46,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
+
+private val AcpRegistryLogger = KotlinLogging.logger {}
 
 /** Process ownership is shared by cloud workers; protocol state stays on the worker that opened it. */
 public interface AcpBridgeDirectory {
@@ -77,9 +83,22 @@ public class DefaultAcpBridgeRegistry(
         // A prompt can settle the durable cursor/settings after the last ACP update.
         val settledOperations = MutableStateFlow(0L)
         var pins = 0
+        var acquireCount = 0L
         var retireOnRelease = false
         var idleLease: Job? = null
     }
+
+    private data class CatalogLookupKey(
+        val nonce: Long,
+        val clientConfigId: String,
+    )
+
+    private data class EntrySnapshot(
+        val key: AcpBridgeKey,
+        val entry: Entry,
+        val acquireCount: Long,
+        val attachmentIdentity: Any?,
+    )
 
     private data class ObservedBinding(
         val runner: AgentRunnerSettings.Acp,
@@ -90,10 +109,21 @@ public class DefaultAcpBridgeRegistry(
 
     private val lock = Any()
     private val entries = MutableStateFlow<Map<AcpBridgeKey, Entry>>(emptyMap())
+    private val inFlightCatalogLookups = mutableMapOf<CatalogLookupKey, Deferred<Result<AcpClientConfig?>>>()
     private val disconnectedThrough = mutableMapOf<String, Long>()
     private var closed = false
     private val closedSignal = CompletableDeferred<Unit>()
     private val deletionSubscription = configService.onClientDeleted(::retireClient)
+    private val catalogReconcileJob: Job = scope.launch(
+        CoroutineName("acp-bridge-catalog-reconcile"),
+        start = CoroutineStart.UNDISPATCHED,
+    ) {
+        configService.streamCatalogNonce()
+            .drop(1)
+            .collect { nonce ->
+                reconcileCatalogAtNonce(nonce)
+            }
+    }
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
 
     internal suspend fun <T> withBridgeChecked(
@@ -108,20 +138,148 @@ public class DefaultAcpBridgeRegistry(
         }
     }
 
-    internal suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig {
+    internal suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig =
+        resolveClient(key, lookupNonce = null)
+
+    private suspend fun resolveClient(key: AcpBridgeKey, lookupNonce: Long?): AcpClientConfig {
         val id = key.clientConfigId
-        val client = configService.getClientConfig(id) ?: run {
-            // The deletion may have happened on another worker.
-            retireClient(id)
+        val snapshots = snapshotActiveEntries(clientConfigId = id)
+        val client = if (lookupNonce != null) {
+            loadClientConfigForNonce(lookupNonce, id)
+        } else {
+            configService.getClientConfig(id)
+        }
+        if (client == null) {
+            retireSnapshotIfUnchanged(snapshots) { true }
             throw AcpClientUnavailableException(id)
         }
         if (client.environmentId != key.cwd.environmentId) {
+            retireSnapshotIfUnchanged(snapshots) { snapKey ->
+                client.environmentId != snapKey.cwd.environmentId
+            }
             throw AcpClientUnavailableException(
                 id,
                 "ACP client '$id' is not bound to environment '${key.cwd.environmentId}'.",
             )
         }
         return client
+    }
+
+    private suspend fun loadClientConfigForNonce(nonce: Long, clientConfigId: String): AcpClientConfig? {
+        val lookupKey = CatalogLookupKey(nonce, clientConfigId)
+        val pending = synchronized(lock) {
+            if (closed || !scope.isActive) return@synchronized null
+            inFlightCatalogLookups[lookupKey]?.let { it to false }
+                ?: scope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        Result.success(configService.getClientConfig(clientConfigId))
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        Result.failure(failure)
+                    }
+                }.also { inFlightCatalogLookups[lookupKey] = it } to true
+        } ?: return configService.getClientConfig(clientConfigId)
+        val (deferred, created) = pending
+        if (created) {
+            deferred.invokeOnCompletion {
+                synchronized(lock) {
+                    if (inFlightCatalogLookups[lookupKey] === deferred) {
+                        inFlightCatalogLookups.remove(lookupKey)
+                    }
+                }
+            }
+            deferred.start()
+        }
+        val result = try {
+            deferred.await()
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw IllegalStateException("The ACP bridge registry is closed.", cancelled)
+        }
+        return result.getOrThrow()
+    }
+
+    private fun snapshotActiveEntries(clientConfigId: String? = null): List<EntrySnapshot> = synchronized(lock) {
+        entries.value.mapNotNull { (key, entry) ->
+            if (entry.retireOnRelease) return@mapNotNull null
+            if (clientConfigId != null && key.clientConfigId != clientConfigId) return@mapNotNull null
+            EntrySnapshot(
+                key = key,
+                entry = entry,
+                acquireCount = entry.acquireCount,
+                attachmentIdentity = entry.handle.currentAttachmentIdentity(),
+            )
+        }
+    }
+
+    private fun retireSnapshotIfUnchanged(
+        snapshots: List<EntrySnapshot>,
+        isInvalid: (AcpBridgeKey) -> Boolean,
+    ): Boolean {
+        if (snapshots.isEmpty()) return false
+        val toClose = mutableListOf<Entry>()
+        var needsRecheck = false
+        synchronized(lock) {
+            for (snap in snapshots) {
+                if (!isInvalid(snap.key)) continue
+                val current = entries.value[snap.key]
+                if (current !== snap.entry) continue
+                if (current.retireOnRelease) continue
+                val sameAcquire = current.acquireCount == snap.acquireCount
+                val sameAttachment = current.handle.currentAttachmentIdentity() === snap.attachmentIdentity
+                if (!sameAcquire || !sameAttachment) {
+                    needsRecheck = true
+                    continue
+                }
+                current.retireOnRelease = true
+                if (current.pins == 0) {
+                    entries.value = entries.value - snap.key
+                    current.idleLease?.cancel()
+                    current.idleLease = null
+                    toClose += current
+                }
+            }
+        }
+        toClose.forEach { it.handle.close() }
+        return needsRecheck
+    }
+
+    private suspend fun reconcileCatalogAtNonce(nonce: Long) {
+        val snapshots = snapshotActiveEntries()
+        if (snapshots.isEmpty()) return
+        for ((clientId, group) in snapshots.groupBy { it.key.clientConfigId }) {
+            val client = try {
+                loadClientConfigForNonce(nonce, clientId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                AcpRegistryLogger.warn(failure) {
+                    "Skipping ACP bridge catalog reconciliation for client '$clientId' after transient lookup failure."
+                }
+                continue
+            }
+            val needsRecheck = retireSnapshotIfUnchanged(group) { key ->
+                client == null || client.environmentId != key.cwd.environmentId
+            }
+            if (needsRecheck) {
+                val recheckSnapshots = snapshotActiveEntries(clientConfigId = clientId)
+                if (recheckSnapshots.isEmpty()) continue
+                val refreshed = try {
+                    configService.getClientConfig(clientId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    AcpRegistryLogger.warn(failure) {
+                        "Skipping ACP bridge recheck for client '$clientId' after transient lookup failure."
+                    }
+                    continue
+                }
+                retireSnapshotIfUnchanged(recheckSnapshots) { key ->
+                    refreshed == null || refreshed.environmentId != key.cwd.environmentId
+                }
+            }
+        }
     }
 
     internal suspend fun awaitEnvironmentAvailable(
@@ -161,10 +319,10 @@ public class DefaultAcpBridgeRegistry(
         baselineVersion: Long,
     ): AcpEnvironmentWaitResult = coroutineScope {
         val outcome = CompletableDeferred<AcpEnvironmentWaitResult>()
-        val catalogCheckSignals = Channel<Unit>(Channel.CONFLATED)
+        val catalogCheckSignals = Channel<Long?>(Channel.CONFLATED)
         val deletionHook = configService.onClientDeleted { deletedId ->
             if (deletedId == key.clientConfigId) {
-                catalogCheckSignals.trySend(Unit)
+                catalogCheckSignals.trySend(null)
             }
         }
 
@@ -209,7 +367,7 @@ public class DefaultAcpBridgeRegistry(
             try {
                 configService.streamCatalogNonce()
                     .drop(1)
-                    .collect { catalogCheckSignals.trySend(Unit) }
+                    .collect { nonce -> catalogCheckSignals.trySend(nonce) }
             } catch (failure: Throwable) {
                 failOutcome(failure)
                 if (failure is CancellationException) throw failure
@@ -218,8 +376,19 @@ public class DefaultAcpBridgeRegistry(
 
         val clientVerifier = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                for (signal in catalogCheckSignals) {
-                    resolveClient(key)
+                for (nonce in catalogCheckSignals) {
+                    try {
+                        resolveClient(key, lookupNonce = nonce)
+                    } catch (unavailable: AcpClientUnavailableException) {
+                        failOutcome(unavailable)
+                        return@launch
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        AcpRegistryLogger.warn(failure) {
+                            "Ignoring transient catalog lookup failure while awaiting environment '$envId' for ACP client '${key.clientConfigId}'."
+                        }
+                    }
                 }
             } catch (failure: Throwable) {
                 failOutcome(failure)
@@ -303,11 +472,30 @@ public class DefaultAcpBridgeRegistry(
             if (entry == null) flowOf(null)
             else combine(entry.handle.sessionConfig, entry.settledOperations) { _, _ -> entry }
         }
-        val launchKeys = configService.streamCatalogNonce().map {
-            configService.getClientConfig(key.clientConfigId)
-                ?.takeIf { it.environmentId == key.cwd.environmentId }
-                ?.launchKey()
-        }.distinctUntilChanged()
+        val launchKeys = flow {
+            var hasInitial = false
+            var lastKnown: AcpLaunchKey? = null
+            configService.streamCatalogNonce().collect { nonce ->
+                val resolved = try {
+                    loadClientConfigForNonce(nonce, key.clientConfigId)
+                        ?.takeIf { it.environmentId == key.cwd.environmentId }
+                        ?.launchKey()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    if (!hasInitial) throw failure
+                    AcpRegistryLogger.warn(failure) {
+                        "Retaining last known ACP launch key for client '${key.clientConfigId}' after transient catalog lookup failure."
+                    }
+                    return@collect
+                }
+                if (!hasInitial || resolved != lastKnown) {
+                    hasInitial = true
+                    lastKnown = resolved
+                    emit(resolved)
+                }
+            }
+        }
         combine(entryUpdates, launchKeys) { entry, launchKey -> entry to launchKey }.collect { (entry, launchKey) ->
             val binding = storage.readBindingForObservation(key)
             val snapshot = launchKey?.let { entry?.handle?.currentSessionConfig(key.clientConfigId, key.cwd, it) }
@@ -332,6 +520,7 @@ public class DefaultAcpBridgeRegistry(
         key: AcpBridgeKey,
         externalSessionId: String,
         overrides: Map<String, String>,
+        frozenDefaultModel: String? = null,
     ): List<AcpConfigOption>? {
         val entry = synchronized(lock) {
             entries.value[key]?.also { pin(it) }
@@ -346,7 +535,7 @@ public class DefaultAcpBridgeRegistry(
                     handle.closeIfLaunchKeyMismatched(client)
                     return@withLock null
                 }
-                handle.reconcileConfigOverrides(client, key.cwd, externalSessionId, overrides) {
+                handle.reconcileConfigOverrides(client, key.cwd, externalSessionId, overrides, frozenDefaultModel) {
                     requireCurrent(key, entry)
                 }
             }
@@ -421,11 +610,15 @@ public class DefaultAcpBridgeRegistry(
 
     private fun shutdown() {
         deletionSubscription.close()
-        val removed = synchronized(lock) {
+        catalogReconcileJob.cancel()
+        val (removed, lookups) = synchronized(lock) {
             closed = true
             disconnectedThrough.clear()
-            detachEntries { _, _ -> true }
+            val pending = inFlightCatalogLookups.values.toList()
+            inFlightCatalogLookups.clear()
+            detachEntries { _, _ -> true } to pending
         }
+        lookups.forEach { it.cancel() }
         closedSignal.complete(Unit)
         removed.forEach { it.handle.close() }
     }
@@ -506,6 +699,7 @@ public class DefaultAcpBridgeRegistry(
 
     private fun pin(entry: Entry) {
         entry.pins++
+        entry.acquireCount++
         entry.idleLease?.cancel()
         entry.idleLease = null
     }

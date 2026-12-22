@@ -52,27 +52,16 @@ import java.util.UUID
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
 
-internal interface MultiplexedRedisTurnStore {
-    val activePubSubConnectionCount: Int
-    val activeSubscribedChannelCount: Int
-    val activeLocalSubscriberCount: Int
-}
-
 internal class RedisTurnStoreImpl(
     private val sharedClient: SharedRedisClient,
-    private val ownsClient: Boolean,
     private val keys: RedisTurnKeys,
     private val leaseTtlMs: Long,
     private val claimTtlMs: Long,
     private val dedupTtlMs: Long,
     private val nowMs: (() -> Long)?,
-) : RedisTurnStoreHandle, MultiplexedRedisTurnStore {
+) : RedisTurnStoreHandle {
     private val closed = CompletableDeferred<Unit>()
     private val pubSubBus = sharedClient.bus
-
-    override val activePubSubConnectionCount: Int get() = pubSubBus.activeConnectionCount
-    override val activeSubscribedChannelCount: Int get() = pubSubBus.activeChannelCount
-    override val activeLocalSubscriberCount: Int get() = pubSubBus.activeSubscriberCount
 
     override val deduplicationTtlMs: Long
         get() = dedupTtlMs
@@ -258,18 +247,6 @@ internal class RedisTurnStoreImpl(
                 deduplicationScope = deduplicationScope,
             ),
         )
-
-    override suspend fun hasAdmissionRecord(
-        agentId: AgentId,
-        deduplicationScope: ControlDeduplicationScope,
-        commandId: String,
-    ): Boolean = runTurnScript<Long>(
-        agentId,
-        LUA_HAS_ADMISSION_RECORD,
-        ScriptOutputType.INTEGER,
-        commandId = commandId,
-        deduplicationScope = deduplicationScope,
-    ) == 1L
 
     override suspend fun ackControl(
         agentId: AgentId,
@@ -572,7 +549,6 @@ internal class RedisTurnStoreImpl(
                 keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
                 keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
                 keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
-                keys.legacyAdmissionKey(agentId, commandId),
                 keys.activeTurnsChannel,
             ),
             arrayOf(
@@ -598,6 +574,6 @@ internal class RedisTurnStoreImpl(
     }
 
     override fun close() {
-        if (closed.complete(Unit) && ownsClient) sharedClient.close()
+        closed.complete(Unit)
     }
 }

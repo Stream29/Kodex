@@ -16,8 +16,6 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentstate.contract.pruneWindowWithHandoff
-import io.github.stream29.kodex.agentstate.contract.pureHandoffCheckpoint
 import io.github.stream29.kodex.agentstate.contract.repairWindowForLocalFallback
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstate.contract.canCompact
@@ -33,7 +31,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getEffectivePendingCommitAt
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiHttpStreamException
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
@@ -80,7 +77,6 @@ public class ResponsesLlmProvider(
     private val toolSpecs: List<ToolSpec> = emptyList(),
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    private val prefixSource: AgentContextPrefixSource? = null,
     private val clock: Clock = Clock.System,
     private val retryDelay: suspend (Long) -> Unit = { delay(it) },
     private val defaultProtocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
@@ -197,15 +193,13 @@ public class ResponsesLlmProvider(
         val turnSession = (host.turnSession { openTurnSession() } as? ResponsesTurnSession)
             ?.takeIf { it.isOwnedBy(client) }
         var frontier = host.captureFrontier()
-        var settings = storage.responsesSettings(frontier)
+        var settingsEntry = storage.responsesSettingsEntry(frontier)
+        var settings = settingsEntry.commit as KodexAgentSettings
         var runner = settings.responsesRunner()
         var retries = 0
         var assessedRecovery = false
-        var preCompactionAttempted = false
-        var preCompactionPrimaryFailed = false
-        var forcedPrimaryAttempted = false
+        val compactionFallback = LocalCompactionFallback()
         var invalidEncryptedHealed = false
-        var fallbackStage = LocalCompactionFallbackStage.None
         var recoveredMissingWsContinuation = false
         var everAttempted = false
         val providerId = runner.providerConfig.providerId
@@ -250,9 +244,41 @@ public class ResponsesLlmProvider(
                     assessedRecovery = true
                 }
                 val headIndex = storage.contentHeadAt(frontier)
-                val checkpoint = storage.getLastCommitsIn(1L..headIndex, setOf(CommitType.CompactionPoint), 1, frontier.revertClock).lastOrNull()
+                val checkpoint = if (headIndex > 0L) {
+                    storage.getLastCommitsIn(
+                        1L..headIndex,
+                        setOf(CommitType.CompactionPoint),
+                        1,
+                        frontier.revertClock,
+                    ).lastOrNull()
+                } else {
+                    null
+                }
                 val usageStart = checkpoint?.commitIndex ?: 1L
-                val knownUsage = storage.usageAt(frontier, runner.providerConfig, usageStart)
+                val latestGroup = if (usageStart <= frontier.mainTrackIndex) {
+                    storage.getLastCommitsIn(
+                        usageStart..frontier.mainTrackIndex,
+                        setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint),
+                        1,
+                        frontier.revertClock,
+                    )
+                } else {
+                    emptyList()
+                }
+                var cachedBindingIndex = -1L
+                var cachedBindingResult = false
+                suspend fun bindingMatchesAt(commitIndex: Long): Boolean {
+                    if (commitIndex in settingsEntry.commitIndex..frontier.mainTrackIndex) return true
+                    if (commitIndex == cachedBindingIndex) return cachedBindingResult
+                    return storage.hasBindingAt(frontier, commitIndex, runner.providerConfig).also {
+                        cachedBindingIndex = commitIndex
+                        cachedBindingResult = it
+                    }
+                }
+                val latestEntry = latestGroup.lastOrNull()
+                val knownUsage = (latestEntry?.commit as? LlmRequestMeta)?.takeIf {
+                    bindingMatchesAt(latestEntry.commitIndex)
+                }?.totalTokens
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
                 val canAutoCompact = target.compactionMode != ResponsesCompactionMode.Disabled
                 val renderedPrefix = projectPrefix(prefix, settings)
@@ -264,67 +290,39 @@ public class ResponsesLlmProvider(
                 suspend fun refreshAfterCompaction() {
                     turnSession?.reset()
                     frontier = host.captureFrontier()
-                    settings = storage.responsesSettings(frontier)
+                    settingsEntry = storage.responsesSettingsEntry(frontier)
+                    settings = settingsEntry.commit as KodexAgentSettings
                     runner = settings.responsesRunner()
+                }
+                val canReplayPruned: (CompactionPoint.Pruned) -> Boolean = { candidate ->
+                    if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) true
+                    else try {
+                        projectDeepSeekHistory(listOf(candidate).withoutHandoffs(), runner.providerConfig.model)
+                        true
+                    } catch (_: ReplayProjectionFailure) {
+                        false
+                    }
+                }
+                val onRetainedItemsFailure: (Exception) -> Unit = { failure ->
+                    ResponsesCompactionLogger.warn(failure) {
+                        "Failed to build retained items for pure Handoff fallback (agent=${storage.agentId}, provider=$providerId); continuing without retained items."
+                    }
                 }
                 suspend fun commitLocalFallbackCompaction(
                     targetHead: Long? = null,
                     includeResume: Boolean = true,
                     retryOnProgressDrift: Boolean = true,
-                ): Boolean {
-                    if (fallbackStage == LocalCompactionFallbackStage.PureHandoff) return false
-                    host.requireActiveTurn()
-                    val fallbackHead = targetHead ?: storage.contentHeadAt(frontier)
-                    val through = storage.getLastCommitsIn(
-                        fallbackHead..fallbackHead, limit = 1, expectedRevertClock = frontier.revertClock,
-                    ).lastOrNull()?.position ?: return false
-                    val window = storage.modelWindowAt(fallbackHead, frontier.revertClock).map { it.commit }
-                    val pruned = if (fallbackStage == LocalCompactionFallbackStage.None) {
-                        pruneWindowWithHandoff(window, through)?.takeIf { candidate ->
-                            if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) true
-                            else try {
-                                projectDeepSeekHistory(listOf(candidate).withoutHandoffs(), runner.providerConfig.model)
-                                true
-                            } catch (_: ReplayProjectionFailure) {
-                                false
-                            }
-                        }
-                    } else {
-                        null
-                    }
-                    val checkpoint: CompactionPoint = if (pruned != null) {
-                        fallbackStage = LocalCompactionFallbackStage.PrunedWithHandoff
-                        pruned
-                    } else {
-                        fallbackStage = LocalCompactionFallbackStage.PureHandoff
-                        val retained = try {
-                            storage.buildCompactionRetainedItems(fallbackHead, frontier.revertClock)
-                                .essentialHandoffRetainedItems()
-                        } catch (failure: Exception) {
-                            if (failure.isNonSwallowableCompactionControlFailure()) throw failure
-                            ResponsesCompactionLogger.warn(failure) {
-                                "Failed to build retained items for pure Handoff fallback (agent=${storage.agentId}, provider=$providerId); continuing without retained items."
-                            }
-                            emptyList()
-                        }
-                        pureHandoffCheckpoint(through, retained)
-                    }
-                    val nextSettings = settings.nextContextWindow()
-                    val batch = listOfNotNull(
-                        checkpoint,
-                        nextSettings,
-                        Resume().takeIf { includeResume },
-                    )
-                    if (checkpoint is CompactionPoint.Handoff && retryOnProgressDrift) {
-                        storage.commitRetainedView(batch, fallbackHead, frontier.revertClock) { commits, head ->
-                            host.commit(frontier, commits, replayThrough = head)
-                        }
-                    } else {
-                        host.commit(frontier, batch, replayThrough = fallbackHead)
-                    }
-                    refreshAfterCompaction()
-                    return true
-                }
+                ): Boolean = compactionFallback.commitLocalFallback(
+                    host = host,
+                    frontier = frontier,
+                    settings = settings,
+                    targetHead = targetHead,
+                    canReplayPruned = canReplayPruned,
+                    trailingCommits = listOfNotNull(Resume().takeIf { includeResume }),
+                    retryOnProgressDrift = retryOnProgressDrift,
+                    onRetainedItemsFailure = onRetainedItemsFailure,
+                    afterCommit = { refreshAfterCompaction() },
+                )
                 suspend fun recoverFromInvalidEncryptedContent(
                     sentNativeCompaction: Boolean,
                     sentEncryptedReasoning: Boolean,
@@ -353,43 +351,51 @@ public class ResponsesLlmProvider(
                     refreshAfterCompaction()
                     return true
                 }
-                suspend fun recoverFromContextLengthExceeded(): Boolean {
-                    preCompactionAttempted = true
-                    if (canAutoCompact && !preCompactionPrimaryFailed && !forcedPrimaryAttempted &&
-                        fallbackStage == LocalCompactionFallbackStage.None
-                    ) {
-                        forcedPrimaryAttempted = true
-                        try {
-                            compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
-                            refreshAfterCompaction()
-                            return true
-                        } catch (compactionFailure: Exception) {
-                            if (compactionFailure.isNonSwallowableCompactionControlFailure()) throw compactionFailure
-                            ResponsesCompactionLogger.warn(compactionFailure) {
-                                "Primary compaction failed after ContextLengthExceeded (agent=${storage.agentId}, provider=$providerId); falling back to local window compaction."
-                            }
+                suspend fun recoverFromContextLengthExceeded(): Boolean = compactionFallback.recoverForced(
+                    host = host,
+                    frontier = frontier,
+                    settings = settings,
+                    canAutoCompact = canAutoCompact,
+                    primaryCompact = {
+                        compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                    },
+                    onPrimaryFailure = { compactionFailure ->
+                        ResponsesCompactionLogger.warn(compactionFailure) {
+                            "Primary compaction failed after ContextLengthExceeded (agent=${storage.agentId}, provider=$providerId); falling back to local window compaction."
                         }
-                    }
-                    return commitLocalFallbackCompaction()
-                }
+                    },
+                    canReplayPruned = canReplayPruned,
+                    trailingCommits = listOf(Resume()),
+                    onRetainedItemsFailure = onRetainedItemsFailure,
+                    afterCommit = { refreshAfterCompaction() },
+                )
                 val effectiveUsage = if (limit != null && canAutoCompact) {
-                    storage.estimatedContextTokensAt(frontier, headIndex, runner.providerConfig, protocol, usageStart)
-                        ?: fullRequest().cost(protocol)
+                    storage.estimatedContextTokensAt(
+                        frontier = frontier,
+                        headIndex = headIndex,
+                        protocol = protocol,
+                        checkpoint = checkpoint,
+                        latestGroup = latestGroup,
+                        bindingMatchesAt = ::bindingMatchesAt,
+                    ) ?: fullRequest().cost(protocol)
                 } else knownUsage
                 val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
-                if (canAutoCompact && overBudget && !preCompactionAttempted) {
-                    preCompactionAttempted = true
-                    try {
-                        compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
-                        forcedPrimaryAttempted = true
-                        refreshAfterCompaction()
+                if (canAutoCompact && overBudget) {
+                    if (compactionFallback.tryPreCompaction(
+                            host = host,
+                            frontier = frontier,
+                            primaryCompact = {
+                                compact(host, prefix, CompactionTrigger.Auto, CompactionReason.ContextLimit, CompactionPhase.MidTurn)
+                            },
+                            onPrimaryFailure = { failure ->
+                                ResponsesCompactionLogger.warn(failure) {
+                                    "Best-effort pre-compaction failed (agent=${storage.agentId}, provider=$providerId); continuing with uncompacted context."
+                                }
+                            },
+                            afterCommit = { refreshAfterCompaction() },
+                        )
+                    ) {
                         continue
-                    } catch (failure: Exception) {
-                        if (failure.isNonSwallowableCompactionControlFailure()) throw failure
-                        preCompactionPrimaryFailed = true
-                        ResponsesCompactionLogger.warn(failure) {
-                            "Best-effort pre-compaction failed (agent=${storage.agentId}, provider=$providerId); continuing with uncompacted context."
-                        }
                     }
                 }
                 val result = try {
@@ -463,7 +469,8 @@ public class ResponsesLlmProvider(
                         host.commit(frontier, listOfNotNull(
                             StableRetry(++retries, failure.message),
                         ), replayThrough = headIndex)
-                        settings = storage.responsesSettings(frontier)
+                        settingsEntry = storage.responsesSettingsEntry(frontier)
+                        settings = settingsEntry.commit as KodexAgentSettings
                         runner = settings.responsesRunner()
                         preemptable { retryDelay(responsesRetryDelayMillis(retries, failure.retryAfter, clock)) }
                         continue
@@ -1025,15 +1032,8 @@ public class ResponsesLlmProvider(
         )
     }
 
-    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long {
-        val frontier = host.captureFrontier()
-        val callId = requireNotNull(completed.callId) { "Completed local tools must carry a call id." }
-        val pending = host.storage.pendingAt(frontier).filterIsInstance<PendingToolCall>().singleOrNull { it.callId == callId }
-        require(pending != null && pending.matches(completed)) {
-            "Completed tool ${completed::class.simpleName} does not match pending call $callId."
-        }
-        return host.settlePending(pending, completed)
-    }
+    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
+        host.completeLocalToolCall(completed)
 
     private fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
         ModelHistoryProjection().project(commits)
@@ -1072,12 +1072,6 @@ internal fun responsesRetryDelayMillis(
 private suspend fun ProviderHost.captureFrontier(): MainTrackFrontier {
     requireActiveTurn()
     return currentFrontier()
-}
-
-private suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier): Long {
-    val head = currentHead()
-    if (head.revertClock != frontier.revertClock) throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
-    return head.headIndex
 }
 
 private class ResponsesAttemptFailure(
@@ -1206,13 +1200,21 @@ internal fun KodexAgentStorage.fallbackThreadId(settings: KodexAgentSettings): S
 private fun KodexAgentSettings.responsesRunner(): AgentRunnerSettings.Responses =
     requireNotNull(runner as? AgentRunnerSettings.Responses) { "Responses operations require a Responses runner." }
 
-private suspend fun KodexAgentStorage.responsesSettings(frontier: MainTrackFrontier): KodexAgentSettings =
-    checkNotNull(getLastCommitsIn(
-        1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), 1, frontier.revertClock,
-    ).lastOrNull()?.commit as? KodexAgentSettings) { "Responses operations require initialized settings." }
+private suspend fun KodexAgentStorage.responsesSettingsEntry(frontier: MainTrackFrontier): IndexedAgentCommit {
+    val entry = checkNotNull(
+        getLastCommitsIn(
+            1L..frontier.mainTrackIndex,
+            setOf(CommitType.SnapshotLlmSettings),
+            1,
+            frontier.revertClock,
+        ).lastOrNull(),
+    ) { "Responses operations require initialized settings." }
+    check(entry.commit is KodexAgentSettings) { "Responses operations require initialized settings." }
+    return entry
+}
 
-private suspend fun KodexAgentStorage.pendingAt(frontier: MainTrackFrontier): List<PendingRecord> =
-    (getEffectivePendingCommitAt(frontier.mainTrackIndex, frontier.revertClock)?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+private suspend fun KodexAgentStorage.responsesSettings(frontier: MainTrackFrontier): KodexAgentSettings =
+    responsesSettingsEntry(frontier).commit as KodexAgentSettings
 
 private suspend fun KodexAgentStorage.hasBindingAt(
     frontier: MainTrackFrontier, index: Long, config: AgentProviderConfig.Responses,
@@ -1221,15 +1223,7 @@ private suspend fun KodexAgentStorage.hasBindingAt(
     return binding is AgentProviderConfig.Responses && binding.providerId == config.providerId && binding.model == config.model
 }
 
-private suspend fun KodexAgentStorage.usageAt(
-    frontier: MainTrackFrontier, config: AgentProviderConfig.Responses, from: Long,
-): Long? {
-    if (from > frontier.mainTrackIndex) return null
-    val entry = getLastCommitsIn(
-        from..frontier.mainTrackIndex, setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint), 1, frontier.revertClock,
-    ).lastOrNull() ?: return null
-    return if (hasBindingAt(frontier, entry.commitIndex, config)) (entry.commit as? LlmRequestMeta)?.totalTokens else null
-}
+private const val BASELINE_META_PAGE_SIZE = 16
 
 /**
  * Estimates active context tokens for auto-compaction by starting from the last
@@ -1243,46 +1237,62 @@ private suspend fun KodexAgentStorage.usageAt(
 private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     frontier: MainTrackFrontier,
     headIndex: Long,
-    config: AgentProviderConfig.Responses,
     protocol: OpenAiResponsesProtocol,
-    usageStart: Long,
+    checkpoint: IndexedAgentCommit?,
+    latestGroup: List<IndexedAgentCommit>,
+    bindingMatchesAt: suspend (Long) -> Boolean,
 ): Long? {
-    if (headIndex == 0L) return null
-    val checkpoint = getLastCommitsIn(
-        1L..headIndex, setOf(CommitType.CompactionPoint), 1, frontier.revertClock,
-    ).lastOrNull()
-    val compactionIndex = checkpoint?.commitIndex ?: 0L
-    val searchStart = maxOf(usageStart, compactionIndex)
-    val metas = if (searchStart <= frontier.mainTrackIndex) {
-        getCommitsIn(
-            searchStart..frontier.mainTrackIndex, setOf(CommitType.LogProviderRequest), frontier.revertClock,
-        ).filter { checkpoint == null || it.position > checkpoint.position }
-    } else {
-        emptyList()
-    }
-    var baselineIndex = compactionIndex
-    var baselineTokens: Long? = null
-    for (i in metas.lastIndex downTo 0) {
-        val entry = metas[i]
-        val meta = entry.commit as LlmRequestMeta
-        val isAuthoritative = when (meta) {
-            is LlmRequestMeta.Response -> if (meta.usage != null) {
-                true
-            } else {
-                val previousTotal = metas.getOrNull(i - 1)?.let { (it.commit as LlmRequestMeta).totalTokens } ?: 0L
-                meta.totalTokens > 0L && meta.totalTokens != previousTotal
+    if (headIndex == 0L || latestGroup.isEmpty()) return null
+    val usageStart = checkpoint?.commitIndex ?: 1L
+    var pending: IndexedAgentCommit? = null
+
+    fun consumeReversed(entries: List<IndexedAgentCommit>): IndexedAgentCommit? {
+        for (i in entries.lastIndex downTo 0) {
+            val entry = entries[i]
+            val meta = entry.commit as LlmRequestMeta
+            val total = meta.totalTokens
+            if (pending != null) {
+                val pendingTotal = (pending!!.commit as LlmRequestMeta).totalTokens
+                val previousTotal = total ?: 0L
+                if (pendingTotal != previousTotal) return pending
+                pending = null
             }
-            is LlmRequestMeta.Usage -> true
+            if (total == null) continue
+            when (meta) {
+                is LlmRequestMeta.Usage -> return entry
+                is LlmRequestMeta.Response -> when {
+                    meta.usage != null -> return entry
+                    total > 0L -> pending = entry
+                }
+            }
         }
-        if (isAuthoritative) {
-            if (!hasBindingAt(frontier, entry.commitIndex, config)) return null
-            baselineIndex = entry.commitIndex
-            baselineTokens = meta.totalTokens
-            break
+        return null
+    }
+
+    val latestMetas = latestGroup.filter {
+        it.commit is LlmRequestMeta && (checkpoint == null || it.position > checkpoint.position)
+    }
+    var baselineEntry = consumeReversed(latestMetas)
+    if (baselineEntry == null) {
+        var nextUpper = latestGroup.first().commitIndex - 1L
+        while (nextUpper >= usageStart) {
+            val rawPage = getLastCommitsIn(
+                usageStart..nextUpper,
+                setOf(CommitType.LogProviderRequest),
+                BASELINE_META_PAGE_SIZE,
+                frontier.revertClock,
+            )
+            if (rawPage.isEmpty()) break
+            val pageMetas = rawPage.filter { checkpoint == null || it.position > checkpoint.position }
+            baselineEntry = consumeReversed(pageMetas)
+            if (baselineEntry != null) break
+            nextUpper = rawPage.first().commitIndex - 1L
         }
     }
-    val base = baselineTokens ?: return null
-    val deltaStart = baselineIndex + 1
+    val resolved = baselineEntry ?: pending ?: return null
+    if (!bindingMatchesAt(resolved.commitIndex)) return null
+    val base = (resolved.commit as LlmRequestMeta).totalTokens ?: return null
+    val deltaStart = resolved.commitIndex + 1L
     val deltaTokens = if (deltaStart <= headIndex) {
         val deltaCommits = getCommitsIn(
             deltaStart..headIndex, (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes), frontier.revertClock,
@@ -1427,13 +1437,4 @@ internal fun responseCommits(
         commits += Completed.Success
     }
     return commits to pending
-}
-
-private fun PendingToolCall.matches(completed: AgentCommit.CompletedTool): Boolean = when (this) {
-    is PendingSpawnTerminal -> completed is StableSpawnTerminal
-    is PendingPatch -> completed is StablePatch
-    is PendingReadMedia -> completed is StableReadMedia
-    is PendingAwait -> completed is StableAwait
-    is PendingSpawnTerminalAwait -> completed is StableSpawnTerminal
-    is PendingInvalidToolCall -> completed is StableInvalidToolCall
 }

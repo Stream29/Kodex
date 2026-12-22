@@ -39,6 +39,9 @@ private class DefaultMcpSettingsViewModel(
     override val effects: Flow<McpSettingsEffect> = effectChannel.receiveAsFlow()
     private var editor: McpEditHandle? = null
     private var deletion: McpServerHandle? = null
+    private var defaultRedirectJob: Job? = null
+    private var redirectAutoFillToken: McpDialogToken? = null
+    private var oauthRedirectTouched: Boolean = false
     private val logins = mutableMapOf<String, LoginWork>()
 
     init {
@@ -161,12 +164,41 @@ private class DefaultMcpSettingsViewModel(
         if (!active) { handle.release(); return }
         clearDialog()
         editor = handle
+        val dialogToken = McpDialogToken()
         mutable.update {
             it.copy(
                 dialog = McpSettingsDialog.Editing(
-                    McpDialogToken(), handle.originalName, handle.initialDraft.editorFields(),
+                    dialogToken, handle.originalName, handle.initialDraft.editorFields(),
                 ),
             )
+        }
+        val eligible = handle.initialDraft == null ||
+            (handle.initialDraft as? McpServerDraft.StreamableHttp)?.configuration?.oauth == null
+        if (eligible) {
+            redirectAutoFillToken = dialogToken
+            oauthRedirectTouched = false
+            defaultRedirectJob = scope.launch {
+                val resolvedUri = try {
+                    dependencies.defaultOAuthRedirectUri()?.trim()?.takeIf(String::isNotEmpty)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    null
+                } ?: return@launch
+                if (!active || redirectAutoFillToken !== dialogToken || oauthRedirectTouched) return@launch
+                mutable.update { state ->
+                    val current = state.dialog as? McpSettingsDialog.Editing ?: return@update state
+                    if (current.token !== dialogToken || current.saving || current.draft.oauthRedirect.isNotEmpty()) {
+                        return@update state
+                    }
+                    state.copy(
+                        dialog = current.copy(
+                            draft = current.draft.copy(oauthRedirect = resolvedUri),
+                            defaultOAuthRedirectUri = resolvedUri,
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -186,7 +218,11 @@ private class DefaultMcpSettingsViewModel(
     override fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
         if (active && current.token === token && !current.saving) {
-            mutable.update { it.copy(dialog = current.copy(draft = update(current.draft), error = null)) }
+            val next = update(current.draft)
+            if (redirectAutoFillToken === token && next.oauthRedirect != current.draft.oauthRedirect) {
+                oauthRedirectTouched = true
+            }
+            mutable.update { it.copy(dialog = current.copy(draft = next, error = null)) }
         }
     }
 
@@ -507,6 +543,10 @@ private class DefaultMcpSettingsViewModel(
     override fun hidePage() { if (active) clearDialog() }
 
     private fun clearDialog() {
+        defaultRedirectJob?.cancel()
+        defaultRedirectJob = null
+        redirectAutoFillToken = null
+        oauthRedirectTouched = false
         mutable.update { it.copy(dialog = McpSettingsDialog.Hidden) }
         editor?.release()
         editor = null

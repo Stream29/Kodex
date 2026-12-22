@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentsession.closeBackendResources
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -39,6 +40,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
@@ -48,6 +50,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -235,9 +238,20 @@ public class CloudStorage internal constructor(
     @Volatile
     private var stopping: Boolean = false
     private var scheduleRunnerJob: Job? = null
+    private val acpCatalogInvalidationJob: Job = persistenceScope.launch(
+        CoroutineName("cloud-acp-catalog-invalidation"),
+        start = CoroutineStart.UNDISPATCHED,
+    ) {
+        catalog.changesNonce
+            .drop(1)
+            .collect {
+                acpClientConfigService.notifyCatalogChanged()
+                delay(25)
+            }
+    }
 
     public val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
-    public val agentSql: PostgresBackendAgentSqlService = PostgresBackendAgentSqlService(
+    public val agentSql: PostgresAgentSql = PostgresAgentSql(
         database = database,
         dispatcher = dispatcher,
     )
@@ -297,7 +311,7 @@ public class CloudStorage internal constructor(
         drainMutex.withLock {
             val result = drainResult ?: runCatching {
                 closeBackendResources(null,
-                    { shutdownSessions() }, { listenHub.closeAndJoin() }, { schedules.closeAndJoin() },
+                    { shutdownSessions() }, { acpCatalogInvalidationJob.cancelJobAndJoin() }, { listenHub.closeAndJoin() }, { schedules.closeAndJoin() },
                     { catalog.closeAndJoin() }, { sessions.closeAndJoin() }, { acpAccountUsageStore.close() },
                     { persistenceScope.cancelAndJoin() },
                 )

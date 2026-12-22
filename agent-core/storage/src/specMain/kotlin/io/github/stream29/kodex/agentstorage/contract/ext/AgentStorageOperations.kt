@@ -12,6 +12,9 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import kotlin.time.Instant
 
+/** Assigns fresh thread, turn, and initial window identities for an initialized or forked history. */
+public expect fun KodexAgentSettings.withFreshHistoryIdentity(): KodexAgentSettings
+
 public expect suspend fun MutableKodexAgentStorage.initialize(initialSettings: KodexAgentSettings): RevertClock
 
 public expect suspend fun KodexAgentStorage.activeMessageWindowAt(

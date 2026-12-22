@@ -2,8 +2,8 @@ package io.github.stream29.kodex.agentruntime.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -74,7 +74,7 @@ public interface TurnNotificationCallbacks {
         agentId: AgentId,
         leaseId: TurnLeaseId,
         revertClock: RevertClock,
-        entry: AskUserEntry,
+        askId: AskId,
     ) {}
 
     public fun onTurnFailed(

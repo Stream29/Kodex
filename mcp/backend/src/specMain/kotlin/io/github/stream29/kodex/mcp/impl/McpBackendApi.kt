@@ -62,6 +62,7 @@ public expect fun CoroutineScope.McpManagerImpl(
     store: McpConfigurationStore,
     service: McpService,
     loginPreparer: McpOAuthLoginPreparer,
+    authorizingServers: StateFlow<Set<String>>? = null,
 ): McpManagerImpl
 
 /**

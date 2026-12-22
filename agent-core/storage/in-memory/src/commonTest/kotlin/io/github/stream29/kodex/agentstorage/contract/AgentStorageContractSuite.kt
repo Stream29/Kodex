@@ -22,6 +22,11 @@ internal interface StorageContractFixture {
     suspend fun close() {}
 }
 
+private fun contractSettings(): KodexAgentSettings =
+    KodexAgentSettings(
+        cwd = AgentCwd("test-env", "."),
+        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("initial-model"))),
+    )
 private fun contractPending(callId: String): PendingReadMedia =
     PendingReadMedia(callId = callId, arguments = ReadMediaToolArguments(path = "/work/$callId.png"))
 private fun contractAnswer(text: String): RequestUserInputResponse =
@@ -82,6 +87,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         val fixture = fixtureFactory().invoke()
         try {
             val db = fixture.primary
+            db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
             val (_, f) = db.beginTurn()
             val a = db.createAskUser(questions)

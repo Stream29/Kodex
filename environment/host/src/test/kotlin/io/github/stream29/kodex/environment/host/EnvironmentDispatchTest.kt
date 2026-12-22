@@ -68,6 +68,7 @@ private fun minimalChannel(): EnvironmentChannel = EnvironmentChannel(
     auth = object : EnvironmentAuthPort {
         override val backendInstanceId: BackendInstanceId = BackendInstanceId("backend-model-test")
         override fun isTokenActive(tokenId: String): Boolean = true
+        override fun findRevokedConnections(connections: Collection<ActiveConnectionAuthCheck>): Set<ActiveConnectionAuthCheck> = emptySet()
         override suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration) = Unit
         override suspend fun consumeEnrollment(token: String): StoredEnvironmentEnrollment? = null
         override suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String) = error("unused")

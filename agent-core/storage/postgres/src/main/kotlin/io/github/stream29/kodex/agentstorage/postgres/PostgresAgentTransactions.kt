@@ -1,27 +1,19 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.eventbus.contract.*
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
+import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
-import io.github.stream29.kodex.eventbus.postgres.*
-import kotlin.time.Instant
 
 public object PostgresAgentTransactions : AgentTxLockPort {
-    override fun lookupRootAgentId(tx: JdbcTransaction, agent: AgentId): AgentId? = tx.lookupRootAgentId(agent)
-    override fun lookupRootAgentIds(tx: JdbcTransaction, agents: Collection<AgentId>): Map<AgentId, AgentId> =
-        tx.lookupRootAgentIds(agents)
-    override fun acquireSessionTreeLocks(tx: JdbcTransaction, locks: Map<AgentId, TreeLockMode>): Unit =
-        tx.acquireSessionTreeLocks(locks)
-    override fun lockAgentsAscending(tx: JdbcTransaction, locks: Map<AgentId, RowLockMode>): Map<AgentId, LockedAgentMetadata> =
-        tx.lockAgentsAscending(locks)
     override fun lockSingleAgentInTree(tx: JdbcTransaction, agent: AgentId): LockedAgentMetadata? = tx.lockSingleAgentInTree(agent)
     override fun latestAsks(tx: JdbcTransaction, agent: AgentId): List<AskUserEntry> = latestAskUserEntries(agent.value)
-    override fun completion(tx: JdbcTransaction, agent: LockedAgentMetadata): Pair<Instant, DynamicEventRecordPayload>? =
-        (tx.connection.connection as Connection).readEffectiveCompletion(agent.agentId)?.let { it.createdAt to it.waitPayload(agent) }
     override fun isPendingSubagentAsk(tx: JdbcTransaction, parent: AgentId, event: StableSubagentAskEvent): Boolean =
         (tx.connection.connection as Connection).isPendingSubagentAsk(parent, event)
 
@@ -51,18 +43,4 @@ public object PostgresAgentTransactions : AgentTxLockPort {
                 if (rs.next()) RevertClock(rs.getLong(1)) else null
             }
         }
-
-    override fun requireHostTurn(tx: JdbcTransaction, agentId: AgentId, epoch: RevertClock, turnClock: TurnClock) {
-        (tx.connection.connection as Connection).prepareStatement(
-            "SELECT 1 FROM agents WHERE agent_id = ? AND revert_clock = ? AND turn_clock = ?",
-        ).use {
-            it.setInt(1, agentId.value)
-            it.setLong(2, epoch.value)
-            it.setLong(3, turnClock.value)
-            if (!it.executeQuery().use { rs -> rs.next() }) {
-                throw DynamicEventException(DynamicEventErrorCode.StaleGeneration, "ACP host turn or history no longer matches.")
-            }
-        }
-    }
-
 }

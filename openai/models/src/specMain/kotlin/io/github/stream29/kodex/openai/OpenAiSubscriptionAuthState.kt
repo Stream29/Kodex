@@ -25,23 +25,6 @@ public data class OpenAiSubscriptionTokens(
 )
 
 /**
- * @property accountId Nullable because Codex auth files may omit the account id;
- * `null` means no account header should be sent.
- * @property planType Nullable because Codex auth files may omit the plan type
- * or provide a value this client does not recognize; `null` means no known
- * plan type is available.
- * @property email Nullable because an ID token may omit both supported email
- * claims; `null` means the authenticated account has no displayable email.
- */
-public data class OpenAiSubscriptionAuthState(
-    public val accessToken: String,
-    public val accountId: String? = null,
-    public val planType: OpenAiSubscriptionPlan? = null,
-    public val email: String? = null,
-    public val credentialId: String? = null,
-)
-
-/**
  * Known subscription claims, corresponding to Codex protocol's `KnownPlan`.
  * [rawValue] is the backend/JWT spelling; enum serialization retains the
  * existing Kotlin names used by authentication-summary RPC values.

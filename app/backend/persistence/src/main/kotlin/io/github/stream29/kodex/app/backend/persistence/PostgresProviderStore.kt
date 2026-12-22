@@ -13,18 +13,41 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
+import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.provider.CredentialWritePayload
+import io.github.stream29.kodex.provider.OAuthRefreshClaim
+import io.github.stream29.kodex.provider.OAuthRefreshClaimResult
+import io.github.stream29.kodex.provider.OAuthRefreshCoordinationStatus
+import io.github.stream29.kodex.provider.OAuthRefreshFailureRecord
+import io.github.stream29.kodex.provider.OAuthRefreshInspection
+import io.github.stream29.kodex.provider.OAuthRefreshLeaseExpiredDiagnostic
+import io.github.stream29.kodex.provider.OAuthRefreshWriteResult
 import io.github.stream29.kodex.provider.ProviderMutationResult
 import io.github.stream29.kodex.provider.ProviderStore
 import io.github.stream29.kodex.provider.StoredProvider
+import io.github.stream29.kodex.provider.oauthCredentialFingerprint
+import io.github.stream29.kodex.provider.subscriptionRefreshAt
 import io.github.stream29.kodex.provider.validatePatch
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import java.sql.Connection
+import java.sql.Types
+import java.time.OffsetDateTime
+import java.time.ZoneOffset
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
+import kotlin.time.toKotlinInstant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.json.Json
@@ -35,7 +58,6 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.updateReturning
@@ -49,8 +71,40 @@ private val CapabilitySetSerializer = SetSerializer(ProviderCapability.serialize
 private val ExtraModelIdListSerializer = ListSerializer(OpenAiModelId.serializer())
 private val ModelOverrideRuleListSerializer = ListSerializer(ProviderModelOverrideRule.serializer())
 
+internal fun JdbcTransaction.lockChatGptOAuthProvider(id: String): Boolean =
+    (connection.connection as Connection).prepareStatement(
+        "SELECT protocol FROM cloud_providers WHERE id = ? FOR SHARE",
+    ).use { statement ->
+        statement.setString(1, id)
+        statement.executeQuery().use { rows ->
+            rows.next() && rows.getString(1) == ProviderProtocol.ChatGptOAuth.dbValue
+        }
+    }
+
+private const val RefreshStatusExchanging: String = "EXCHANGING"
+private const val RefreshStatusBackoff: String = "BACKOFF"
+private const val RefreshStatusTerminalInvalid: String = "TERMINAL_INVALID"
+private const val RefreshStatusOutcomeUnknown: String = "OUTCOME_UNKNOWN"
+private val ProviderRefreshLeaseDuration: Duration = 2.minutes
+private const val ProviderRefreshRetentionDays: Long = 36_500L
+
+@Serializable
+private data class ProviderRefreshContext(
+    val claimToken: String,
+    val credentialFingerprint: String,
+    val failureCount: Int = 0,
+)
+
+private data class ProviderRefreshRow(
+    val status: String,
+    val context: ProviderRefreshContext?,
+    val nextPollAt: Instant?,
+)
+
 public class PostgresProviderStore(
     private val database: PostgresDatabase,
+    private val redis: SharedRedisClient? = null,
+    private val namespace: String = "",
 ) : ProviderStore {
     private suspend fun <T> providerTransaction(operation: String, block: JdbcTransaction.() -> T): T =
         credentialOperation(operation) { database.suspendTransaction(block) }
@@ -97,6 +151,7 @@ public class PostgresProviderStore(
                 it[createdAt] = now
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
+            deleteProviderRefreshState(id)
             oauthCommit?.complete(this)
             ProviderMutationResult.Success(inserted)
         }
@@ -109,47 +164,239 @@ public class PostgresProviderStore(
     ): StoredProvider? {
         val oauthCommit = currentCoroutineContext()[OAuthCommit]?.takeIf { !it.mcp }
         return providerTransaction("Committing OAuth provider relogin") {
-            val updated = updateOAuth(id, null, now) { it.setOAuthCredentials(payload) }
-            if (updated != null) oauthCommit?.complete(this)
+            val updated = CloudProvidersTable.updateReturning(where = {
+                (CloudProvidersTable.id eq id) and
+                    (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
+            }) {
+                it.setOAuthCredentials(payload)
+                it[generation] = generation + 1L
+                it[updatedAt] = now
+            }.singleOrNull()?.toStoredProvider()
+            if (updated != null) {
+                deleteProviderRefreshState(id)
+                oauthCommit?.complete(this)
+            }
             updated
         }
     }
 
-    override suspend fun commitOAuthRefresh(
+    override suspend fun tryClaimOAuthRefresh(
         id: String,
-        expectedGeneration: Long,
-        payload: CredentialWritePayload,
         now: Instant,
-    ): StoredProvider? = providerTransaction("Committing OAuth provider refresh") {
-        updateOAuth(id, expectedGeneration, now) { it.setOAuthCredentials(payload) }
+    ): OAuthRefreshClaimResult = providerTransaction("Claiming OAuth provider refresh") {
+        // Lock order across all dual-table transactions: cloud_providers -> cloud_oauth_attempts.
+        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq id }
+            .forUpdate().singleOrNull()?.toStoredProvider()
+        val tokens = current?.tokens
+        val fingerprint = current?.oauthCredentialFingerprint()
+        if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth || tokens == null || fingerprint == null) {
+            deleteProviderRefreshState(id)
+            return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+        }
+
+        val txNow = pgClockTimestamp()
+        var existing = readProviderRefreshState(id, forUpdate = true)
+        if (existing != null && existing.context?.credentialFingerprint != fingerprint) {
+            deleteProviderRefreshState(id)
+            existing = null
+        }
+
+        val lastRefresh = current.lastRefreshAt ?: current.createdAt
+        val refreshAt = subscriptionRefreshAt(tokens, lastRefresh)
+        val isDue = current.health == ProviderHealth.RefreshFailed || refreshAt <= txNow
+        if (!isDue) {
+            return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = true)
+        }
+
+        var previousFailureCount = 0
+        if (existing != null) {
+            val ctx = checkNotNull(existing.context)
+            when (existing.status) {
+                RefreshStatusTerminalInvalid, RefreshStatusOutcomeUnknown -> {
+                    return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+                }
+                RefreshStatusBackoff -> {
+                    val nextPollAt = existing.nextPollAt
+                    if (nextPollAt != null && nextPollAt > txNow) {
+                        return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+                    }
+                    previousFailureCount = ctx.failureCount
+                }
+                RefreshStatusExchanging -> {
+                    val leaseUntil = existing.nextPollAt
+                    if (leaseUntil != null && leaseUntil > txNow) {
+                        return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
+                    }
+                    // Lease expired with identical credentials: upstream rotation outcome is unknown.
+                    upsertProviderRefreshState(
+                        providerId = id,
+                        status = RefreshStatusOutcomeUnknown,
+                        context = ctx,
+                        nextPollAt = null,
+                        txNow = txNow,
+                    )
+                    val didUpdateProvider = markProviderRefreshFailedIfChanged(
+                        current = current,
+                        error = OAuthRefreshLeaseExpiredDiagnostic,
+                        failedAt = txNow,
+                    ) != null
+                    return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = didUpdateProvider)
+                }
+                else -> {
+                    deleteProviderRefreshState(id)
+                }
+            }
+        }
+
+        val claimToken = Uuid.random().toString()
+        val context = ProviderRefreshContext(
+            claimToken = claimToken,
+            credentialFingerprint = fingerprint,
+            failureCount = previousFailureCount,
+        )
+        upsertProviderRefreshState(
+            providerId = id,
+            status = RefreshStatusExchanging,
+            context = context,
+            nextPollAt = txNow + ProviderRefreshLeaseDuration,
+            txNow = txNow,
+        )
+        OAuthRefreshClaimResult.Claimed(
+            record = current,
+            claim = OAuthRefreshClaim(
+                providerId = id,
+                expectedGeneration = current.generation,
+                claimToken = claimToken,
+                credentialFingerprint = fingerprint,
+                previousFailureCount = previousFailureCount,
+            ),
+        )
     }
 
-    override suspend fun markOAuthRefreshFailed(
-        id: String,
-        expectedGeneration: Long,
+    override suspend fun commitOAuthRefresh(
+        claim: OAuthRefreshClaim,
+        payload: CredentialWritePayload,
+        now: Instant,
+    ): OAuthRefreshWriteResult = providerTransaction("Committing OAuth provider refresh") {
+        // Lock order: cloud_providers -> cloud_oauth_attempts.
+        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq claim.providerId }
+            .forUpdate().singleOrNull()?.toStoredProvider()
+        if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth) {
+            deleteProviderRefreshState(claim.providerId)
+            return@providerTransaction OAuthRefreshWriteResult.NotFound
+        }
+        val currentFingerprint = current.oauthCredentialFingerprint()
+        val coord = readProviderRefreshState(claim.providerId, forUpdate = true)
+        if (currentFingerprint != claim.credentialFingerprint ||
+            coord == null ||
+            coord.status != RefreshStatusExchanging ||
+            coord.context?.claimToken != claim.claimToken ||
+            coord.context.credentialFingerprint != claim.credentialFingerprint
+        ) {
+            return@providerTransaction OAuthRefreshWriteResult.Superseded
+        }
+        val updated = CloudProvidersTable.updateReturning(where = {
+            (CloudProvidersTable.id eq current.id) and
+                (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
+                (CloudProvidersTable.generation eq current.generation)
+        }) {
+            it.setOAuthCredentials(payload)
+            it[generation] = current.generation + 1L
+            it[updatedAt] = now
+        }.singleOrNull()?.toStoredProvider()
+            ?: return@providerTransaction OAuthRefreshWriteResult.Superseded
+        deleteProviderRefreshState(claim.providerId)
+        OAuthRefreshWriteResult.Updated(updated)
+    }
+
+    override suspend fun recordOAuthRefreshFailure(
+        claim: OAuthRefreshClaim,
+        outcome: OAuthRefreshFailureRecord,
         error: String,
         failedAt: Instant,
-    ): StoredProvider? = providerTransaction("Recording OAuth provider refresh failure") {
-        updateOAuth(id, expectedGeneration, failedAt) {
-            it[CloudProvidersTable.health] = ProviderHealth.RefreshFailed.dbValue
-            it[CloudProvidersTable.lastError] = error
+    ): OAuthRefreshWriteResult = providerTransaction("Recording OAuth provider refresh failure") {
+        // Lock order: cloud_providers -> cloud_oauth_attempts.
+        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq claim.providerId }
+            .forUpdate().singleOrNull()?.toStoredProvider()
+        if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth) {
+            deleteProviderRefreshState(claim.providerId)
+            return@providerTransaction OAuthRefreshWriteResult.NotFound
+        }
+        val currentFingerprint = current.oauthCredentialFingerprint()
+        val coord = readProviderRefreshState(claim.providerId, forUpdate = true)
+        if (currentFingerprint != claim.credentialFingerprint ||
+            coord == null ||
+            coord.status != RefreshStatusExchanging ||
+            coord.context?.claimToken != claim.claimToken ||
+            coord.context.credentialFingerprint != claim.credentialFingerprint
+        ) {
+            return@providerTransaction OAuthRefreshWriteResult.Superseded
+        }
+
+        val txNow = pgClockTimestamp()
+        val (nextStatus, nextFailureCount, nextPollAt) = when (outcome) {
+            is OAuthRefreshFailureRecord.Retryable -> Triple(
+                RefreshStatusBackoff,
+                claim.previousFailureCount + 1,
+                txNow + outcome.backoff,
+            )
+            OAuthRefreshFailureRecord.TerminalCredentialInvalid -> Triple(
+                RefreshStatusTerminalInvalid,
+                claim.previousFailureCount + 1,
+                null,
+            )
+            OAuthRefreshFailureRecord.OutcomeUnknown -> Triple(
+                RefreshStatusOutcomeUnknown,
+                claim.previousFailureCount + 1,
+                null,
+            )
+        }
+        upsertProviderRefreshState(
+            providerId = claim.providerId,
+            status = nextStatus,
+            context = ProviderRefreshContext(
+                claimToken = claim.claimToken,
+                credentialFingerprint = claim.credentialFingerprint,
+                failureCount = nextFailureCount,
+            ),
+            nextPollAt = nextPollAt,
+            txNow = txNow,
+        )
+
+        val updated = markProviderRefreshFailedIfChanged(
+            current = current,
+            error = error,
+            failedAt = failedAt,
+        )
+        if (updated != null) {
+            OAuthRefreshWriteResult.Updated(updated)
+        } else {
+            OAuthRefreshWriteResult.Unchanged(current)
         }
     }
 
-    private fun updateOAuth(
+    override suspend fun inspectOAuthRefreshState(
         id: String,
-        expectedGeneration: Long?,
-        now: Instant,
-        write: (UpdateBuilder<*>) -> Unit,
-    ): StoredProvider? = CloudProvidersTable.updateReturning(where = {
-        val target = (CloudProvidersTable.id eq id) and
-            (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
-        if (expectedGeneration == null) target else target and (CloudProvidersTable.generation eq expectedGeneration)
-    }) {
-        write(it)
-        it[generation] = generation + 1L
-        it[updatedAt] = now
-    }.singleOrNull()?.toStoredProvider()
+        claimToken: String,
+    ): OAuthRefreshInspection = providerTransaction("Inspecting OAuth provider refresh state") {
+        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq id }
+            .singleOrNull()?.toStoredProvider()
+            ?: return@providerTransaction OAuthRefreshInspection.NotFound
+        val coord = readProviderRefreshState(id, forUpdate = false)
+        val status = when (coord?.status) {
+            RefreshStatusExchanging -> OAuthRefreshCoordinationStatus.Exchanging
+            RefreshStatusBackoff -> OAuthRefreshCoordinationStatus.Backoff
+            RefreshStatusTerminalInvalid -> OAuthRefreshCoordinationStatus.TerminalInvalid
+            RefreshStatusOutcomeUnknown -> OAuthRefreshCoordinationStatus.OutcomeUnknown
+            else -> null
+        }
+        OAuthRefreshInspection.Present(
+            record = current,
+            currentFingerprint = current.oauthCredentialFingerprint(),
+            coordinationStatus = status,
+            claimMatches = coord?.context?.claimToken == claimToken,
+        )
+    }
 
     override suspend fun upsertApiKey(
         request: UpsertApiKeyProviderRequest,
@@ -254,9 +501,136 @@ public class PostgresProviderStore(
         if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure
     }
 
-    override suspend fun delete(id: String): Boolean = providerTransaction("Deleting stored provider") {
-        CloudProvidersTable.deleteWhere { CloudProvidersTable.id eq id } > 0
+    override suspend fun delete(id: String): Boolean {
+        val (deleted, cancelledRefs) = providerTransaction("Deleting stored provider") {
+            val jdbc = connection.connection as Connection
+            val deletedProtocol = jdbc.prepareStatement(
+                "DELETE FROM cloud_providers WHERE id = ? RETURNING protocol",
+            ).use { statement ->
+                statement.setString(1, id)
+                statement.executeQuery().use { rows ->
+                    if (rows.next()) rows.getString(1) else null
+                }
+            }
+            deleteProviderRefreshState(id)
+            if (deletedProtocol == null) {
+                return@providerTransaction false to emptyList()
+            }
+            val cancelled = if (deletedProtocol == ProviderProtocol.ChatGptOAuth.dbValue) {
+                cancelLiveInteractiveAttempts(listOf(OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(id))))
+            } else {
+                emptyList()
+            }
+            true to cancelled
+        }
+        if (cancelledRefs.isNotEmpty()) {
+            publishOAuthAttemptChanged(redis, namespace, cancelledRefs)
+        }
+        return deleted
     }
+
+    private fun markProviderRefreshFailedIfChanged(
+        current: StoredProvider,
+        error: String,
+        failedAt: Instant,
+    ): StoredProvider? {
+        if (current.health == ProviderHealth.RefreshFailed && current.lastError == error) {
+            return null
+        }
+        return CloudProvidersTable.updateReturning(where = {
+            (CloudProvidersTable.id eq current.id) and
+                (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
+                (CloudProvidersTable.generation eq current.generation)
+        }) {
+            it[CloudProvidersTable.health] = ProviderHealth.RefreshFailed.dbValue
+            it[CloudProvidersTable.lastError] = error
+            it[generation] = current.generation + 1L
+            it[updatedAt] = failedAt
+        }.singleOrNull()?.toStoredProvider()
+    }
+
+    private fun JdbcTransaction.readProviderRefreshState(
+        providerId: String,
+        forUpdate: Boolean,
+    ): ProviderRefreshRow? {
+        val jdbc = connection.connection as Connection
+        val sql = if (forUpdate) {
+            "SELECT status, context_json, next_poll_at FROM cloud_oauth_attempts WHERE attempt_id = ? FOR UPDATE"
+        } else {
+            "SELECT status, context_json, next_poll_at FROM cloud_oauth_attempts WHERE attempt_id = ?"
+        }
+        return jdbc.prepareStatement(sql).use { stmt ->
+            stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.executeQuery().use { rs ->
+                if (!rs.next()) return null
+                val status = rs.getString(1)
+                val contextJson = rs.getString(2)
+                val context = runCatching {
+                    ProviderJson.decodeFromString(ProviderRefreshContext.serializer(), contextJson)
+                }.getOrNull()
+                val nextPollAt = rs.getObject(3, OffsetDateTime::class.java)
+                    ?.toInstant()
+                    ?.toKotlinInstant()
+                    ?.normalizeToPostgresMicros()
+                ProviderRefreshRow(status = status, context = context, nextPollAt = nextPollAt)
+            }
+        }
+    }
+
+    private fun JdbcTransaction.upsertProviderRefreshState(
+        providerId: String,
+        status: String,
+        context: ProviderRefreshContext,
+        nextPollAt: Instant?,
+        txNow: Instant,
+    ) {
+        val jdbc = connection.connection as Connection
+        val retentionUntil = txNow + ProviderRefreshRetentionDays.days
+        jdbc.prepareStatement(
+            """INSERT INTO cloud_oauth_attempts
+               (attempt_id, state, target_json, context_json, status, result_json, next_poll_at, expires_at, updated_at)
+               VALUES (?, NULL, '{}', ?, ?, NULL, ?, ?, ?)
+               ON CONFLICT (attempt_id) DO UPDATE SET
+                   state = NULL,
+                   target_json = '{}',
+                   context_json = EXCLUDED.context_json,
+                   status = EXCLUDED.status,
+                   result_json = NULL,
+                   next_poll_at = EXCLUDED.next_poll_at,
+                   expires_at = EXCLUDED.expires_at,
+                   updated_at = EXCLUDED.updated_at""",
+        ).use { stmt ->
+            stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.setString(2, ProviderJson.encodeToString(ProviderRefreshContext.serializer(), context))
+            stmt.setString(3, status)
+            if (nextPollAt != null) {
+                stmt.setObject(4, nextPollAt.toUtcOffsetDateTime(), Types.TIMESTAMP_WITH_TIMEZONE)
+            } else {
+                stmt.setNull(4, Types.TIMESTAMP_WITH_TIMEZONE)
+            }
+            stmt.setObject(5, retentionUntil.toUtcOffsetDateTime(), Types.TIMESTAMP_WITH_TIMEZONE)
+            stmt.setObject(6, txNow.toUtcOffsetDateTime(), Types.TIMESTAMP_WITH_TIMEZONE)
+            stmt.executeUpdate()
+        }
+    }
+
+    private fun JdbcTransaction.deleteProviderRefreshState(providerId: String) {
+        val jdbc = connection.connection as Connection
+        jdbc.prepareStatement("DELETE FROM cloud_oauth_attempts WHERE attempt_id = ?").use { stmt ->
+            stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.executeUpdate()
+        }
+    }
+}
+
+private fun providerRefreshAttemptId(providerId: String): String = "refresh:provider:$providerId"
+
+private fun Instant.toUtcOffsetDateTime(): OffsetDateTime {
+    val normalized = normalizeToPostgresMicros()
+    return OffsetDateTime.ofInstant(
+        java.time.Instant.ofEpochSecond(normalized.epochSeconds, normalized.nanosecondsOfSecond.toLong()),
+        ZoneOffset.UTC,
+    )
 }
 
 private fun UpdateBuilder<*>.setOAuthCredentials(payload: CredentialWritePayload) {

@@ -5,14 +5,11 @@ package io.github.stream29.kodex.provider
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialStatus
-import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
-import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
@@ -20,6 +17,7 @@ import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.models
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.backend.http.globalRejection
@@ -28,7 +26,6 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -39,6 +36,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.enrichModelCatalog
 import io.github.stream29.kodex.openai.modelcatalog.MultiProviderModelCatalogManager
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
 import io.github.stream29.kodex.openai.normalizeEffort
@@ -48,6 +46,7 @@ import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -57,12 +56,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -71,7 +67,9 @@ import kotlinx.coroutines.sync.withLock
 /** The settings owner applies the pure merge against the current durable revision. */
 public interface ToolRoutingConfigPort {
     public val settings: StateFlow<BackendSettings>
-    public suspend fun update(transform: (BackendSettings) -> BackendSettings): BackendSettings
+    public suspend fun update(
+        transform: (current: BackendSettings, persisted: Boolean) -> BackendSettings,
+    ): BackendSettings
 }
 
 internal val BackendSettings.preferredLlmProviderId: String?
@@ -105,12 +103,10 @@ public class ProviderManager(
     private val providerMutations = Mutex()
     internal val usageResetMutex = Mutex()
     internal val loadedRecords = linkedMapOf<String, StoredProvider>()
+    private val reconciledRemoteStoreByProvider = mutableMapOf<String, OpenAiModelCatalogStore>()
 
     private val mutableProviders = MutableStateFlow<List<ProviderSummary>>(emptyList())
     public val providersFlow: StateFlow<List<ProviderSummary>> = mutableProviders.asStateFlow()
-
-    private val mutableDefaultAuthState = MutableStateFlow<OpenAiAuthState>(OpenAiAuthState.Unavailable.NotSelected)
-    public val defaultAuthState: StateFlow<OpenAiAuthState> = mutableDefaultAuthState.asStateFlow()
 
     internal val mutableDefaultModels = MutableStateFlow<List<ModelInfo>>(emptyList())
     internal val mutableDefaultCatalogStatus = MutableStateFlow(
@@ -130,43 +126,43 @@ public class ProviderManager(
     private val mutableProviderCatalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
     internal val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = mutableProviderCatalogs.asStateFlow()
 
-    public val authentication: StateFlow<SettingsAuthenticationState> =
-        defaultAuthState.map { it.toSummary() }.stateIn(
-            childScope,
-            SharingStarted.Eagerly,
-            defaultAuthState.value.toSummary(),
-        )
-
-    public val openAiCredentials: StateFlow<List<CloudOpenAiCredentialSummary>> =
-        providersFlow.map { list ->
-            list.filter { it.protocol == ProviderProtocol.ChatGptOAuth }.map { it.toLegacyCredentialSummary() }
-        }.stateIn(
-            childScope,
-            SharingStarted.Eagerly,
-            providersFlow.value
-                .filter { it.protocol == ProviderProtocol.ChatGptOAuth }
-                .map { it.toLegacyCredentialSummary() },
-        )
-
-    public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary {
-        val current = getProviderRecord(id)
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$id' does not exist.")
-        return update(
-            UpdateProviderRequest(id = id, expectedGeneration = current.generation, label = label),
-        ).toLegacyCredentialSummary()
-    }
-
     public val execution: ProviderExecutionResolver = ProviderExecutionResolver(this)
     public val catalog: ProviderCatalogAndUsage = ProviderCatalogAndUsage(this)
     public fun list(): List<ProviderSummary> = providersFlow.value
 
     public suspend fun start() {
-        syncFromRepository()
-        reconcileSettingsReferences()
+        providerMutations.withLock {
+            loadAndSyncProviders()
+            reconcileSettingsReferences()
+        }
         childScope.launch {
             combine(catalogManager.snapshots, settingsStore.settings) { _, _ -> Unit }.collect {
                 // Re-read both sources under the same lock: a queued emission may predate a key rotation.
-                writes.withLock { publishCatalogsLocked() }
+                val needsRemoteReconcile = writes.withLock {
+                    publishCatalogsLocked()
+                    hasPendingRemoteCatalogReconcileLocked()
+                }
+                if (needsRemoteReconcile) {
+                    try {
+                        providerMutations.withLock {
+                            val stillNeedsReconcile = writes.withLock {
+                                publishCatalogsLocked()
+                                hasPendingRemoteCatalogReconcileLocked()
+                            }
+                            if (stillNeedsReconcile) {
+                                reconcileSettingsReferences()
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        ProviderStoreLogger.warn(
+                            credentialFailure("Reconciling settings after remote model catalog load", failure),
+                        ) {
+                            "Keeping catalog listener active; remote catalog reconcile will retry on the next update."
+                        }
+                    }
+                }
             }
         }
         childScope.launch {
@@ -185,7 +181,7 @@ public class ProviderManager(
         }
     }
 
-    private fun publishCatalogsLocked() {
+    internal fun publishCatalogsLocked() {
         val snapshots = catalogManager.snapshots.value
         val entries = loadedRecords.values.map { record ->
             val snapshot = snapshots[record.id]
@@ -210,6 +206,13 @@ public class ProviderManager(
             ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0)
     }
 
+    private fun hasPendingRemoteCatalogReconcileLocked(): Boolean =
+        mutableProviderCatalogs.value.any { entry ->
+            if (entry.catalogStatus.source != ModelCatalogSource.Remote) return@any false
+            val store = catalogManager.storeOrNull(entry.provider.id) ?: return@any false
+            reconciledRemoteStoreByProvider[entry.provider.id] !== store
+        }
+
     public suspend fun getProviderRecord(providerId: String): StoredProvider? = writes.withLock {
         loadedRecords[providerId]
     }
@@ -227,7 +230,8 @@ public class ProviderManager(
         settings: BackendSettings,
         acpEnvironment: suspend (String) -> String?,
     ): BackendSettings {
-        val entries = providerCatalogs.value.associateBy { it.provider.id }
+        val catalogs = providerCatalogs.value
+        val entries = catalogs.associateBy { it.provider.id }
         fun invalid(message: String): Nothing = throw globalRejection(BusinessErrorCode.INVALID_SETTINGS, message)
         fun checkRoute(old: String?, id: String?, capability: ProviderCapability) {
             if (old != id && id != null && entries[id]?.provider?.capabilities?.contains(capability) != true) {
@@ -245,10 +249,18 @@ public class ProviderManager(
                     invalid("The default session environment must match the environment of ACP client profile '${candidate.clientConfigId}'.")
                 }
             }
-            is AgentProviderSelection.Responses -> if (changed && candidate.providerId != null) {
-                selection = entries[candidate.providerId]?.chooseResponses(
-                    model = candidate.model, reasoningEffort = candidate.reasoningEffort, serviceTier = candidate.serviceTier,
-                ) ?: invalid("Invalid new session provider, model, reasoning effort or service tier.")
+            is AgentProviderSelection.Responses -> if (changed) {
+                val target = catalogs.responsesProviderFor(candidate.providerId)
+                if (target != null) {
+                    val chosen = target.chooseResponses(
+                        model = candidate.model,
+                        reasoningEffort = candidate.reasoningEffort,
+                        serviceTier = candidate.serviceTier,
+                    ) ?: invalid("Invalid new session provider, model, reasoning effort or service tier.")
+                    selection = if (candidate.providerId == null) chosen.copy(providerId = null) else chosen
+                } else if (candidate.providerId != null) {
+                    invalid("Invalid new session provider, model, reasoning effort or service tier.")
+                }
             }
             is AgentProviderConfig.Gemini -> if (changed) {
                 selection = entries[candidate.providerId]?.chooseGemini(candidate.model)
@@ -263,15 +275,6 @@ public class ProviderManager(
             title.copy(reasoningEffort = choice.reasoningEffort)
         } else title
         return settings.copy(newSession = settings.newSession.copy(providerConfig = selection), sessionTitle = normalizedTitle)
-    }
-
-    public fun defaultOAuthProviderIdOrNull(): String? {
-        val preferred = settingsStore.settings.value.preferredLlmProviderId
-        val entries = mutableProviders.value
-        val matchPreferred = preferred?.let { id ->
-            entries.firstOrNull { it.id == id && it.protocol == ProviderProtocol.ChatGptOAuth }
-        }
-        return matchPreferred?.id ?: entries.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }?.id
     }
 
     // --- OAuth Lifecycle ---
@@ -431,7 +434,6 @@ public class ProviderManager(
         writes.withLock {
             childScope.ensureActive()
             if (rows == loadedRecords.values.toList()) {
-                syncDefaultAuth()
                 return rows
             }
             loadedRecords.clear()
@@ -468,11 +470,12 @@ public class ProviderManager(
                     }
                 }
             }
-            syncDefaultAuth()
-            // Publish provider summaries only after usageStores and defaultAuthState are synchronized,
-            // so eager collectors (e.g. providers.flatMapLatest { getAccountUsageFlow(...) }) never
-            // observe a newly added OAuth provider before its usage store exists.
+            // Synchronize usageStores and model catalogs before publishing provider summaries so
+            // downstream readers never observe a newly added provider before its stores exist.
             catalogManager.syncProviders(catalogConfigs)
+            reconciledRemoteStoreByProvider.entries.removeAll { (id, store) ->
+                catalogManager.storeOrNull(id) !== store
+            }
             publishCatalogsLocked()
             mutableProviders.value = mutableProviderCatalogs.value.map { it.provider }
         }
@@ -480,26 +483,29 @@ public class ProviderManager(
         return rows
     }
 
-    private fun syncDefaultAuth() {
-        val preferredId = settingsStore.settings.value.preferredLlmProviderId
-        val preferredOAuth = preferredId?.let { loadedRecords[it] }?.takeIf { it.protocol == ProviderProtocol.ChatGptOAuth }
-            ?: loadedRecords.values.firstOrNull { it.protocol == ProviderProtocol.ChatGptOAuth }
-        mutableDefaultAuthState.value = preferredOAuth?.toOpenAiAuthState() ?: OpenAiAuthState.Unavailable.NotSelected
-    }
-
     /**
      * Enforces Section 2.1 reference closure atomically:
      * - `toolRouting.webSearchProviderId` / `imageProviderId` -> `null` when provider deleted or capability disabled
      * - Title provider ID -> `null` when deleted or LLM capability disabled
-     * - Responses new-session provider ID -> first remaining Responses LLM provider (or `null`)
+     * - Responses new-session provider ID -> preserves persisted Automatic (`null`), initializes only when unpersisted (`revision == 0`), and falls back on broken explicit bindings
      * - Deleted Gemini defaults -> another Gemini if available, otherwise normal Responses defaults
      */
     private suspend fun reconcileSettingsReferences(bindFirstTitle: Boolean = false) {
-        val entries = providerCatalogs.value
+        val (entries, readyRemoteStores) = writes.withLock {
+            val currentEntries = mutableProviderCatalogs.value
+            val remoteStores = buildMap<String, OpenAiModelCatalogStore> {
+                for (entry in currentEntries) {
+                    if (entry.catalogStatus.source != ModelCatalogSource.Remote) continue
+                    val store = catalogManager.storeOrNull(entry.provider.id) ?: continue
+                    put(entry.provider.id, store)
+                }
+            }
+            currentEntries to remoteStores
+        }
         val snapshot = entries.associate { it.provider.id to it.provider }
         val llms = entries.filter { ProviderCapability.Llm in it.provider.capabilities }
 
-        settingsStore.update { current ->
+        settingsStore.update { current, persisted ->
             val validWebSearch = current.toolRouting.webSearchProviderId?.takeIf { id ->
                 snapshot[id]?.let { ProviderCapability.WebSearch in it.capabilities } == true
             }
@@ -508,9 +514,11 @@ public class ProviderManager(
             }
             val currentProvider = current.newSession.providerConfig
             val validNewSession = when (currentProvider) {
-                is AgentProviderSelection.Responses -> llms.firstOrNull { it.provider.id == currentProvider.providerId }
-                    ?.chooseResponses(old = currentProvider) ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
-                    ?: currentProvider.copy(providerId = null)
+                is AgentProviderSelection.Responses -> reconcileResponsesSelection(
+                    entries = entries,
+                    current = currentProvider,
+                    persisted = persisted,
+                )
                 is AgentProviderConfig.Gemini -> llms.firstOrNull { it.provider.id == currentProvider.providerId }
                     ?.chooseGemini(currentProvider.model) ?: llms.firstNotNullOfOrNull { it.chooseGemini() }
                     ?: llms.firstNotNullOfOrNull { it.chooseResponses() }
@@ -532,7 +540,7 @@ public class ProviderManager(
                 else -> title.copy(providerId = null)
             }
 
-            val next = current.copy(
+            current.copy(
                 toolRouting = current.toolRouting.copy(
                     webSearchProviderId = validWebSearch,
                     imageProviderId = validImage,
@@ -540,8 +548,43 @@ public class ProviderManager(
                 newSession = current.newSession.copy(providerConfig = validNewSession),
                 sessionTitle = validSessionTitle,
             )
-            next
         }
+
+        if (readyRemoteStores.isNotEmpty()) {
+            writes.withLock {
+                for ((id, store) in readyRemoteStores) {
+                    if (catalogManager.storeOrNull(id) === store) {
+                        reconciledRemoteStoreByProvider[id] = store
+                    }
+                }
+            }
+        }
+    }
+
+    private fun reconcileResponsesSelection(
+        entries: List<ProviderCatalogEntry>,
+        current: AgentProviderSelection.Responses,
+        persisted: Boolean,
+    ): AgentProviderSelection.Responses {
+        if (current.providerId == null && !persisted) {
+            return entries.firstNotNullOfOrNull { it.chooseResponses() } ?: current
+        }
+        val target = entries.responsesProviderFor(current.providerId)
+        if (target == null) {
+            return if (current.providerId == null) current
+            else entries.firstNotNullOfOrNull { it.chooseResponses() } ?: current.copy(providerId = null)
+        }
+        val inherited = if (current.providerId == null) current.copy(providerId = target.provider.id) else current
+        val exact = target.chooseResponses(
+            old = inherited,
+            model = current.model,
+            reasoningEffort = current.reasoningEffort,
+            serviceTier = current.serviceTier,
+        )
+        if (exact != null) return if (current.providerId == null) exact.copy(providerId = null) else exact
+        if (target.catalogStatus.source != ModelCatalogSource.Remote) return current
+        val fallback = target.chooseResponses(old = inherited) ?: return current
+        return if (current.providerId == null) fallback.copy(providerId = null) else fallback
     }
 
     public suspend fun refreshAllDueOAuth() {
@@ -551,40 +594,234 @@ public class ProviderManager(
         for (record in rows) {
             if (record.protocol != ProviderProtocol.ChatGptOAuth) continue
             currentCoroutineContext().ensureActive()
-            val tokens = record.tokens ?: continue
-            val lastRefresh = record.lastRefreshAt ?: record.createdAt
-            val refreshAt = subscriptionRefreshAt(tokens, lastRefresh)
-            val isDue = record.health == ProviderHealth.RefreshFailed || refreshAt <= now
-            if (!isDue) continue
+            try {
+                val tokens = record.tokens ?: continue
+                val lastRefresh = record.lastRefreshAt ?: record.createdAt
+                val refreshAt = subscriptionRefreshAt(tokens, lastRefresh)
+                if (record.health == ProviderHealth.Active && refreshAt > now) continue
 
-            val activeAuth = record.toActiveSubscriptionAuth() ?: continue
-            when (val refreshedResponse = loginClient.refreshSubscriptionTokens(tokens.refreshToken)) {
-                is OpenAiResult.Success -> {
-                    val refreshedAt = clock.now()
-                    val rotated = activeAuth.refreshed(refreshedResponse.value, refreshedAt)
-                    val payload = CredentialWritePayload.fromTokens(rotated.tokens, refreshedAt)
-                    repository.commitOAuthRefresh(
-                        id = record.id,
-                        expectedGeneration = record.generation,
-                        payload = payload,
-                        now = refreshedAt,
-                    )
-                    mutated = true
+                when (val claimResult = repository.tryClaimOAuthRefresh(record.id, clock.now())) {
+                    is OAuthRefreshClaimResult.Skip -> {
+                        if (claimResult.providerUpdated) mutated = true
+                    }
+                    is OAuthRefreshClaimResult.Claimed -> {
+                        if (executeClaimedOAuthRefresh(claimResult.record, claimResult.claim)) {
+                            mutated = true
+                        }
+                    }
                 }
-                is OpenAiResult.Failure -> {
-                    val diagnostic = refreshedResponse.error.diagnostic("OAuth token refresh rejected")
-                    ProviderStoreLogger.warn { "OAuth refresh failed for provider '${record.id}': ${diagnostic.message}" }
-                    repository.markOAuthRefreshFailed(
-                        id = record.id,
-                        expectedGeneration = record.generation,
-                        error = requireNotNull(diagnostic.message),
-                        failedAt = clock.now(),
-                    )
-                    mutated = true
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                ProviderStoreLogger.warn(
+                    credentialFailure("OAuth refresh maintenance failed for provider '${record.id}'", failure),
+                ) {
+                    "Continuing OAuth maintenance for remaining providers."
                 }
             }
         }
         if (mutated) syncFromRepository()
+    }
+
+    private suspend fun executeClaimedOAuthRefresh(
+        claimedRecord: StoredProvider,
+        claim: OAuthRefreshClaim,
+    ): Boolean {
+        val claimedTokens = claimedRecord.tokens ?: return false
+        val activeAuth = claimedRecord.toActiveSubscriptionAuth() ?: return false
+        val refreshedResponse = try {
+            loginClient.refreshSubscriptionTokens(claimedTokens.refreshToken)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            val failedAt = clock.now()
+            val (outcome, diagnostic) = when (val kind = classifyOAuthRefreshException(failure)) {
+                is OAuthRefreshFailureKind.Retryable -> {
+                    val backoff = computeOAuthRefreshBackoff(
+                        failureCount = claim.previousFailureCount + 1,
+                        now = failedAt,
+                        retryAfterDelaySeconds = kind.retryAfterDelaySeconds,
+                        retryAfterUntil = kind.retryAfterUntil,
+                    )
+                    OAuthRefreshFailureRecord.Retryable(backoff) to oauthRefreshTransportRetryableDiagnostic(failure)
+                }
+                OAuthRefreshFailureKind.TerminalCredentialInvalid ->
+                    OAuthRefreshFailureRecord.TerminalCredentialInvalid to oauthRefreshOutcomeUnknownDiagnostic(failure)
+                OAuthRefreshFailureKind.OutcomeUnknown ->
+                    OAuthRefreshFailureRecord.OutcomeUnknown to oauthRefreshOutcomeUnknownDiagnostic(failure)
+            }
+            ProviderStoreLogger.warn(
+                credentialFailure("OAuth refresh failed for provider '${claimedRecord.id}'", failure),
+            ) {
+                "OAuth refresh failure (${outcome::class.simpleName}) for provider '${claimedRecord.id}': $diagnostic"
+            }
+            return recordOAuthRefreshFailureWithRecovery(claim, outcome, diagnostic, failedAt)
+        }
+
+        return when (refreshedResponse) {
+            is OpenAiResult.Success -> {
+                val refreshedAt = clock.now()
+                val rotatedAccessToken = refreshedResponse.value.accessToken?.takeIf(String::isNotBlank)
+                if (rotatedAccessToken == null) {
+                    ProviderStoreLogger.warn {
+                        "OAuth refresh returned 2xx without non-blank access_token for provider '${claimedRecord.id}'."
+                    }
+                    recordOAuthRefreshFailureWithRecovery(
+                        claim = claim,
+                        outcome = OAuthRefreshFailureRecord.OutcomeUnknown,
+                        error = OAuthRefreshMissingAccessTokenDiagnostic,
+                        failedAt = refreshedAt,
+                    )
+                } else {
+                    val rotated = activeAuth.refreshed(refreshedResponse.value, refreshedAt)
+                    val payload = CredentialWritePayload.fromTokens(rotated.tokens, refreshedAt)
+                    commitOAuthRefreshWithRecovery(claim, payload, refreshedAt)
+                }
+            }
+            is OpenAiResult.Failure -> {
+                val failedAt = clock.now()
+                val diagnostic = oauthRefreshHttpFailureDiagnostic(refreshedResponse.error)
+                val outcome = when (val kind = classifyOAuthRefreshHttpError(refreshedResponse.error)) {
+                    OAuthRefreshFailureKind.TerminalCredentialInvalid ->
+                        OAuthRefreshFailureRecord.TerminalCredentialInvalid
+                    is OAuthRefreshFailureKind.Retryable -> {
+                        val backoff = computeOAuthRefreshBackoff(
+                            failureCount = claim.previousFailureCount + 1,
+                            now = failedAt,
+                            retryAfterDelaySeconds = kind.retryAfterDelaySeconds,
+                            retryAfterUntil = kind.retryAfterUntil,
+                        )
+                        OAuthRefreshFailureRecord.Retryable(backoff)
+                    }
+                    OAuthRefreshFailureKind.OutcomeUnknown ->
+                        OAuthRefreshFailureRecord.OutcomeUnknown
+                }
+                ProviderStoreLogger.warn {
+                    "OAuth refresh rejected for provider '${claimedRecord.id}' (${outcome::class.simpleName}): $diagnostic"
+                }
+                recordOAuthRefreshFailureWithRecovery(claim, outcome, diagnostic, failedAt)
+            }
+        }
+    }
+
+    private suspend fun commitOAuthRefreshWithRecovery(
+        claim: OAuthRefreshClaim,
+        payload: CredentialWritePayload,
+        refreshedAt: Instant,
+    ): Boolean {
+        val writeResult = try {
+            repository.commitOAuthRefresh(claim, payload, refreshedAt)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ProviderStoreLogger.warn(
+                credentialFailure("Committing OAuth refresh for provider '${claim.providerId}' had unknown DB outcome", failure),
+            ) {
+                "Inspecting persisted provider refresh state without resending upstream token refresh."
+            }
+            return recoverUnknownCommitOutcome(claim, payload, refreshedAt)
+        }
+        return when (writeResult) {
+            is OAuthRefreshWriteResult.Updated -> true
+            is OAuthRefreshWriteResult.Unchanged -> false
+            OAuthRefreshWriteResult.Superseded, OAuthRefreshWriteResult.NotFound -> true
+        }
+    }
+
+    private suspend fun recoverUnknownCommitOutcome(
+        claim: OAuthRefreshClaim,
+        payload: CredentialWritePayload,
+        refreshedAt: Instant,
+    ): Boolean {
+        val inspection = try {
+            repository.inspectOAuthRefreshState(claim.providerId, claim.claimToken)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ProviderStoreLogger.warn(
+                credentialFailure("Inspecting OAuth refresh commit state for provider '${claim.providerId}' failed", failure),
+            ) {
+                "Deferring convergence to next maintenance cycle without resending upstream token refresh."
+            }
+            return false
+        }
+        val targetFingerprint = payload.oauthCredentialFingerprint(claim.providerId)
+        return when (inspection) {
+            OAuthRefreshInspection.NotFound -> true
+            is OAuthRefreshInspection.Present -> when {
+                inspection.currentFingerprint == targetFingerprint -> true
+                inspection.currentFingerprint == claim.credentialFingerprint &&
+                    inspection.coordinationStatus == OAuthRefreshCoordinationStatus.Exchanging &&
+                    inspection.claimMatches -> {
+                    when (repository.commitOAuthRefresh(claim, payload, refreshedAt)) {
+                        is OAuthRefreshWriteResult.Updated -> true
+                        is OAuthRefreshWriteResult.Unchanged -> false
+                        OAuthRefreshWriteResult.Superseded, OAuthRefreshWriteResult.NotFound -> true
+                    }
+                }
+                else -> true
+            }
+        }
+    }
+
+    private suspend fun recordOAuthRefreshFailureWithRecovery(
+        claim: OAuthRefreshClaim,
+        outcome: OAuthRefreshFailureRecord,
+        error: String,
+        failedAt: Instant,
+    ): Boolean {
+        val writeResult = try {
+            repository.recordOAuthRefreshFailure(claim, outcome, error, failedAt)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ProviderStoreLogger.warn(
+                credentialFailure("Recording OAuth refresh failure for provider '${claim.providerId}' had unknown DB outcome", failure),
+            ) {
+                "Inspecting persisted provider refresh state without resending upstream token refresh."
+            }
+            return recoverUnknownFailureWriteOutcome(claim, outcome, error, failedAt)
+        }
+        return when (writeResult) {
+            is OAuthRefreshWriteResult.Updated -> true
+            is OAuthRefreshWriteResult.Unchanged -> false
+            OAuthRefreshWriteResult.Superseded, OAuthRefreshWriteResult.NotFound -> true
+        }
+    }
+
+    private suspend fun recoverUnknownFailureWriteOutcome(
+        claim: OAuthRefreshClaim,
+        outcome: OAuthRefreshFailureRecord,
+        error: String,
+        failedAt: Instant,
+    ): Boolean {
+        val inspection = try {
+            repository.inspectOAuthRefreshState(claim.providerId, claim.claimToken)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            ProviderStoreLogger.warn(
+                credentialFailure("Inspecting OAuth refresh failure state for provider '${claim.providerId}' failed", failure),
+            ) {
+                "Deferring convergence to next maintenance cycle without resending upstream token refresh."
+            }
+            return false
+        }
+        return when (inspection) {
+            OAuthRefreshInspection.NotFound -> true
+            is OAuthRefreshInspection.Present -> when {
+                inspection.currentFingerprint != claim.credentialFingerprint -> true
+                inspection.coordinationStatus == OAuthRefreshCoordinationStatus.Exchanging &&
+                    inspection.claimMatches -> {
+                    when (repository.recordOAuthRefreshFailure(claim, outcome, error, failedAt)) {
+                        is OAuthRefreshWriteResult.Updated -> true
+                        is OAuthRefreshWriteResult.Unchanged -> false
+                        OAuthRefreshWriteResult.Superseded, OAuthRefreshWriteResult.NotFound -> true
+                    }
+                }
+                else -> inspection.record.generation != claim.expectedGeneration
+            }
+        }
     }
 
     override fun close() {
@@ -597,7 +834,7 @@ public class ProviderManager(
     private suspend fun createOAuthWithResolvedLabel(
         explicitLabel: String?,
         payload: CredentialWritePayload,
-        now: kotlin.time.Instant,
+        now: Instant,
     ): StoredProvider {
         val id = Uuid.random().toString()
         if (explicitLabel != null) {
@@ -646,30 +883,4 @@ public class ProviderManager(
         is ProviderMutationResult.Invalid ->
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, result.message)
     }
-}
-
-private fun ProviderSummary.toLegacyCredentialSummary(): CloudOpenAiCredentialSummary =
-    CloudOpenAiCredentialSummary(
-        id = id,
-        label = label,
-        authMode = "chatgpt",
-        accountId = accountId,
-        email = email,
-        planType = planType,
-        status = when (health) {
-            ProviderHealth.Active -> CloudOpenAiCredentialStatus.Active
-            else -> CloudOpenAiCredentialStatus.RefreshFailed
-        },
-        lastError = lastError,
-        lastRefreshAt = lastRefreshAt ?: updatedAt,
-        updatedAt = updatedAt,
-    )
-
-private fun OpenAiAuthState.toSummary(): SettingsAuthenticationState = when (this) {
-    is OpenAiAuthState.Authenticated -> SettingsAuthenticationState.Authenticated(
-        credentials.accountId?.takeIf(String::isNotBlank),
-        credentials.planType,
-        credentials.email?.takeIf(String::isNotBlank),
-    )
-    is OpenAiAuthState.Unavailable -> SettingsAuthenticationState.Unavailable(this)
 }

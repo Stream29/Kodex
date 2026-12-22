@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -16,11 +17,20 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.io.IOException
+import java.io.InputStream
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.time.Duration
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
+
+internal const val DEFAULT_SSE_IDLE_TIMEOUT_MILLIS: Long = 240_000L
+
+internal fun Duration.validPositiveNanosecondsOrNull(): Long? =
+    takeIf { isFinite() && isPositive() }?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
 
 internal enum class GeminiInteractionsStatus { COMPLETED, REQUIRES_ACTION }
 
@@ -29,6 +39,13 @@ internal data class GeminiInteractionsResponse(
     val status: GeminiInteractionsStatus,
     val steps: List<JsonObject>,
     val usage: GeminiInteractionsUsage?,
+    /**
+     * Client-observed monotonic positive duration in nanoseconds for this attempt
+     * (streaming: `interaction.created` to `interaction.completed`; non-streaming:
+     * HTTP send invocation to full response body read). `null` means no valid positive
+     * interval was observed.
+     */
+    val elapsedNanoseconds: Long? = null,
 )
 
 internal data class GeminiInteractionsUsage(val raw: JsonObject) {
@@ -57,7 +74,11 @@ internal class GeminiInteractionsException(
     cause: Throwable? = null,
 ) : IOException(message, cause)
 
-internal class GeminiInteractionsClient {
+internal class GeminiInteractionsClient(
+    private val requestTimeoutMillis: Long = REQUEST_TIMEOUT_MILLIS,
+    private val sseIdleTimeoutMillis: Long = DEFAULT_SSE_IDLE_TIMEOUT_MILLIS,
+    private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+) {
     suspend fun create(
         apiKey: String,
         model: String,
@@ -89,11 +110,41 @@ internal class GeminiInteractionsClient {
             .POST(HttpRequest.BodyPublishers.ofString(body.toString()))
             .build()
 
-        // Bound the whole response lifetime, including a server that stops sending SSE bytes.
-        return withTimeoutOrNull(REQUEST_TIMEOUT_MILLIS) {
+        // Bound the whole response lifetime, including slow-progressing streams.
+        return withTimeoutOrNull(requestTimeoutMillis) {
             withContext(Dispatchers.IO) {
-                val response = readTransport {
-                    http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+                val sentAt = timeSource.markNow()
+                var remainingIdle = sseIdleTimeoutMillis.milliseconds
+                val response = if (stream) {
+                    val abandoned = AtomicBoolean(false)
+                    var opened: HttpResponse<InputStream>? = null
+                    val result = try {
+                        withTimeoutOrNull(remainingIdle) {
+                            readTransport {
+                                val res = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+                                opened = res
+                                if (abandoned.get()) {
+                                    runCatching { res.body().close() }
+                                }
+                                res
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        abandoned.set(true)
+                        runCatching { opened?.body()?.close() }
+                        throw cancelled
+                    }
+                    if (result == null) {
+                        abandoned.set(true)
+                        runCatching { opened?.body()?.close() }
+                        geminiOutcomeUnknown("event stream made no progress for $sseIdleTimeoutMillis ms")
+                    }
+                    remainingIdle -= (timeSource.markNow() - sentAt)
+                    result
+                } else {
+                    readTransport {
+                        http.send(request, HttpResponse.BodyHandlers.ofInputStream())
+                    }
                 }
                 response.body().bufferedReader(Charsets.UTF_8).use { reader ->
                     val status = response.statusCode()
@@ -108,9 +159,19 @@ internal class GeminiInteractionsClient {
                         if (!mediaType.equals("text/event-stream", ignoreCase = true)) {
                             geminiOutcomeUnknown("expected an event stream")
                         }
-                        readGeminiInteractionsStream(reader, store, hasPrevious, onTextDelta)
+                        readGeminiInteractionsStream(
+                            reader = reader,
+                            store = store,
+                            hasPrevious = hasPrevious,
+                            onTextDelta = onTextDelta,
+                            idleTimeout = sseIdleTimeoutMillis.milliseconds,
+                            initialRemainingIdle = remainingIdle,
+                            timeSource = timeSource,
+                        )
                     } else {
-                        val result = readTransport { reader.readText() }.let(::geminiParseObject)
+                        val rawBody = readTransport { reader.readText() }
+                        val completedAt = timeSource.markNow()
+                        val result = geminiParseObject(rawBody)
                             ?: geminiOutcomeUnknown("response is not a JSON object")
                         (result["error"] as? JsonObject)?.let {
                             throw geminiRejected(it, httpStatus = null, hasPrevious = hasPrevious)
@@ -122,6 +183,7 @@ internal class GeminiInteractionsClient {
                             steps,
                             result["usage"] as? JsonObject,
                             store,
+                            elapsedNanoseconds = (completedAt - sentAt).validPositiveNanosecondsOrNull(),
                         )
                     }
                 }
@@ -133,7 +195,7 @@ internal class GeminiInteractionsClient {
         val ENDPOINT: URI = URI.create("https://generativelanguage.googleapis.com/v1beta/interactions")
         const val REQUEST_TIMEOUT_MILLIS = 600_000L
         val http: HttpClient = HttpClient.newBuilder()
-            .connectTimeout(Duration.ofSeconds(30))
+            .connectTimeout(java.time.Duration.ofSeconds(30))
             .followRedirects(HttpClient.Redirect.NEVER)
             .build()
     }
@@ -201,6 +263,7 @@ internal fun geminiInteractionResult(
     steps: List<JsonObject>,
     usage: JsonObject?,
     store: Boolean,
+    elapsedNanoseconds: Long? = null,
 ): GeminiInteractionsResponse {
     val terminal = when (status) {
         "completed" -> GeminiInteractionsStatus.COMPLETED
@@ -251,7 +314,13 @@ internal fun geminiInteractionResult(
             geminiOutcomeUnknown("completed interaction did not return a complete model output")
         }
     }
-    return GeminiInteractionsResponse(interactionId, terminal, outputs, usage?.let(::GeminiInteractionsUsage))
+    return GeminiInteractionsResponse(
+        id = interactionId,
+        status = terminal,
+        steps = outputs,
+        usage = usage?.let(::GeminiInteractionsUsage),
+        elapsedNanoseconds = elapsedNanoseconds,
+    )
 }
 
 internal fun geminiRejected(
@@ -303,6 +372,9 @@ internal fun geminiOutcomeUnknown(detail: String, cause: Throwable? = null): Not
 
 internal suspend fun <T> readTransport(read: () -> T): T = try {
     runInterruptible(block = read)
+} catch (cancelled: CancellationException) {
+    currentCoroutineContext().ensureActive()
+    throw cancelled
 } catch (failure: IOException) {
     currentCoroutineContext().ensureActive()
     geminiOutcomeUnknown("connection or response read failed", failure)

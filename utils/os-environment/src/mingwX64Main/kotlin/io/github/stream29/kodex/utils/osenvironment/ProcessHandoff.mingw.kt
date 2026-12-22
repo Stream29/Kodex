@@ -35,12 +35,14 @@ public actual fun handoffProcess(executable: String, arguments: List<String>, en
     }
     CloseHandle(child.hThread)
     try {
-        check(WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0) {
-            "Could not wait for Kodex (OS error ${GetLastError()})."
+        if (WaitForSingleObject(child.hProcess, INFINITE) != WAIT_OBJECT_0) {
+            val error = GetLastError()
+            throw ProcessHandoffStatusException(error.toInt(), "Could not wait for Kodex (OS error $error).")
         }
         val exitCode = alloc<DWORDVar>()
-        check(GetExitCodeProcess(child.hProcess, exitCode.ptr) != 0) {
-            "Could not read Kodex exit code (OS error ${GetLastError()})."
+        if (GetExitCodeProcess(child.hProcess, exitCode.ptr) == 0) {
+            val error = GetLastError()
+            throw ProcessHandoffStatusException(error.toInt(), "Could not read Kodex exit code (OS error $error).")
         }
         exitCode.value.toInt()
     } finally {

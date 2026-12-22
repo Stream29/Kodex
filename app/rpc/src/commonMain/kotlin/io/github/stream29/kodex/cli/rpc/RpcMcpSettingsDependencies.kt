@@ -75,6 +75,7 @@ internal class RpcMcpSettingsDependencies(
             override fun cancel() { attempt.cancel() }
         }
     }
+    override suspend fun defaultOAuthRedirectUri(): String = mcp.defaultOAuthRedirectUri()
     override suspend fun reconnect(serverName: String) { mcp.reconnect(serverName) }
     override suspend fun logout(serverName: String) { mcp.logout(serverName) }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("MCP settings operation failed", failure) }

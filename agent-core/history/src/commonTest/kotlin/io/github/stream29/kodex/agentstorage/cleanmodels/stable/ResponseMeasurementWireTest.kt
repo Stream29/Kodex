@@ -9,6 +9,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 
 @OptIn(ExperimentalSerializationApi::class)
 val responseMeasurementWireTest by testSuite {
@@ -27,6 +29,48 @@ val responseMeasurementWireTest by testSuite {
         assertEquals(JsonPrimitive(19), payload["latency_ms"])
         assertEquals(JsonPrimitive(30), payload["total_tokens"])
         assertEquals(response, Json.decodeFromString(serializer, payload.toString()))
+    }
+
+    test("nullable total_tokens round-trips cleanly, decodes legacy numbers, and rejects negative or empty Usage") {
+        val compactJson = Json { explicitNulls = false }
+        val responseSerializer = LlmRequestMeta.Response.serializer()
+        val usageSerializer = LlmRequestMeta.Usage.serializer()
+
+        val unknownTotalResponse = LlmRequestMeta.Response(
+            totalTokens = null,
+            elapsedNanoseconds = 450,
+            outputTokens = 12,
+            contextWindowTokens = 128_000L,
+        )
+        val responseJson = compactJson.encodeToJsonElement(responseSerializer, unknownTotalResponse).jsonObject
+        assertFalse("total_tokens" in responseJson)
+        assertEquals(unknownTotalResponse, compactJson.decodeFromString(responseSerializer, responseJson.toString()))
+        assertNull(compactJson.decodeFromString(responseSerializer, responseJson.toString()).totalTokens)
+
+        val legacyResponse = compactJson.decodeFromString(
+            responseSerializer,
+            """{"total_tokens":99,"elapsed_ns":100,"output_tokens":7}""",
+        )
+        assertEquals(99L, legacyResponse.totalTokens)
+
+        val windowOnlyUsage = LlmRequestMeta.Usage(totalTokens = null, contextWindowTokens = 128_000L)
+        val usageJson = compactJson.encodeToJsonElement(usageSerializer, windowOnlyUsage).jsonObject
+        assertFalse("total_tokens" in usageJson)
+        assertEquals(JsonPrimitive(128_000L), usageJson["context_window_tokens"])
+        assertEquals(windowOnlyUsage, compactJson.decodeFromString(usageSerializer, usageJson.toString()))
+
+        val legacyUsage = compactJson.decodeFromString(usageSerializer, """{"total_tokens":0}""")
+        assertEquals(0L, legacyUsage.totalTokens)
+
+        assertFailsWith<IllegalArgumentException> {
+            LlmRequestMeta.Response(totalTokens = -1, elapsedNanoseconds = 5, outputTokens = 1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LlmRequestMeta.Usage(totalTokens = -1)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            LlmRequestMeta.Usage(totalTokens = null, contextWindowTokens = null)
+        }
     }
 
     test("an unbackfilled response cannot silently decode into a measured sample") {

@@ -12,13 +12,14 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.validateConfiguration
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
+import java.security.MessageDigest
+import java.util.HexFormat
+import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -128,22 +129,6 @@ public data class StoredProvider(
         )
     }
 
-    internal fun toOpenAiAuthState(): OpenAiAuthState {
-        if (protocol != ProviderProtocol.ChatGptOAuth) return OpenAiAuthState.Unavailable.NotSelected
-        if (health != ProviderHealth.Active) return OpenAiAuthState.Unavailable.RefreshFailed
-        val currentTokens = tokens ?: return OpenAiAuthState.Unavailable.CredentialsNotFound
-        val claims = currentTokens.idToken.subscriptionJwtClaims()
-        return OpenAiAuthState.Authenticated(
-            OpenAiSubscriptionAuthState(
-                accessToken = currentTokens.accessToken,
-                accountId = accountId ?: currentTokens.accountId ?: claims.accountId,
-                planType = planType ?: claims.planType,
-                email = email ?: claims.email,
-                credentialId = id,
-            ),
-        )
-    }
-
     internal fun toActiveSubscriptionAuth(): ActiveSubscriptionAuth? {
         val currentTokens = tokens ?: return null
         return ActiveSubscriptionAuth(
@@ -152,6 +137,60 @@ public data class StoredProvider(
         )
     }
 }
+
+private fun Instant.normalizeMicrosHalfUp(): Instant {
+    val nanos = nanosecondsOfSecond
+    val remainder = nanos % 1_000
+    if (remainder == 0) return this
+    val rounded = nanos - remainder + if (remainder >= 500) 1_000 else 0
+    return if (rounded >= 1_000_000_000) {
+        Instant.fromEpochSeconds(epochSeconds + 1, 0)
+    } else {
+        Instant.fromEpochSeconds(epochSeconds, rounded)
+    }
+}
+
+/** Length-prefixed SHA-256 hex digest identifying one OAuth credential generation without exposing raw tokens. */
+public fun oauthCredentialFingerprint(
+    providerId: String,
+    accessToken: String,
+    refreshToken: String,
+    lastRefreshAt: Instant,
+): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    val normalized = lastRefreshAt.normalizeMicrosHalfUp()
+    val fields = listOf(
+        providerId,
+        accessToken,
+        refreshToken,
+        "${normalized.epochSeconds}.${normalized.nanosecondsOfSecond / 1_000}",
+    )
+    for (field in fields) {
+        val bytes = field.encodeToByteArray()
+        digest.update("${bytes.size}:".encodeToByteArray())
+        digest.update(bytes)
+    }
+    return HexFormat.of().formatHex(digest.digest())
+}
+
+public fun StoredProvider.oauthCredentialFingerprint(): String? {
+    if (protocol != ProviderProtocol.ChatGptOAuth) return null
+    val currentTokens = tokens ?: return null
+    return oauthCredentialFingerprint(
+        providerId = id,
+        accessToken = currentTokens.accessToken,
+        refreshToken = currentTokens.refreshToken,
+        lastRefreshAt = lastRefreshAt ?: createdAt,
+    )
+}
+
+public fun CredentialWritePayload.oauthCredentialFingerprint(providerId: String): String =
+    oauthCredentialFingerprint(
+        providerId = providerId,
+        accessToken = tokens.accessToken,
+        refreshToken = tokens.refreshToken,
+        lastRefreshAt = lastRefreshAt,
+    )
 
 internal fun maskApiKey(key: String): String {
     val trimmed = key.trim()
@@ -166,6 +205,64 @@ public sealed interface ProviderMutationResult {
     public data object LabelConflict : ProviderMutationResult
     public data object GenerationConflict : ProviderMutationResult
     public data class Invalid(public val message: String) : ProviderMutationResult
+}
+
+/** Short-lived lease claim guarding one single-shot upstream OAuth token refresh. */
+public data class OAuthRefreshClaim(
+    public val providerId: String,
+    public val expectedGeneration: Long,
+    public val claimToken: String,
+    public val credentialFingerprint: String,
+    public val previousFailureCount: Int,
+) {
+    override fun toString(): String =
+        "OAuthRefreshClaim(providerId=$providerId, expectedGeneration=$expectedGeneration, previousFailureCount=$previousFailureCount)"
+}
+
+public sealed interface OAuthRefreshClaimResult {
+    public data class Claimed(
+        public val record: StoredProvider,
+        public val claim: OAuthRefreshClaim,
+    ) : OAuthRefreshClaimResult
+
+    public data class Skip(
+        public val providerUpdated: Boolean,
+    ) : OAuthRefreshClaimResult
+}
+
+public sealed interface OAuthRefreshFailureRecord {
+    public data class Retryable(
+        public val backoff: Duration,
+    ) : OAuthRefreshFailureRecord
+
+    public data object TerminalCredentialInvalid : OAuthRefreshFailureRecord
+
+    public data object OutcomeUnknown : OAuthRefreshFailureRecord
+}
+
+public sealed interface OAuthRefreshWriteResult {
+    public data class Updated(public val record: StoredProvider) : OAuthRefreshWriteResult
+    public data class Unchanged(public val record: StoredProvider) : OAuthRefreshWriteResult
+    public data object Superseded : OAuthRefreshWriteResult
+    public data object NotFound : OAuthRefreshWriteResult
+}
+
+public enum class OAuthRefreshCoordinationStatus {
+    Exchanging,
+    Backoff,
+    TerminalInvalid,
+    OutcomeUnknown,
+}
+
+public sealed interface OAuthRefreshInspection {
+    public data object NotFound : OAuthRefreshInspection
+
+    public data class Present(
+        public val record: StoredProvider,
+        public val currentFingerprint: String?,
+        public val coordinationStatus: OAuthRefreshCoordinationStatus?,
+        public val claimMatches: Boolean,
+    ) : OAuthRefreshInspection
 }
 
 /**
@@ -190,19 +287,28 @@ public interface ProviderStore {
         now: Instant,
     ): StoredProvider?
 
-    public suspend fun commitOAuthRefresh(
+    public suspend fun tryClaimOAuthRefresh(
         id: String,
-        expectedGeneration: Long,
+        now: Instant,
+    ): OAuthRefreshClaimResult
+
+    public suspend fun commitOAuthRefresh(
+        claim: OAuthRefreshClaim,
         payload: CredentialWritePayload,
         now: Instant,
-    ): StoredProvider?
+    ): OAuthRefreshWriteResult
 
-    public suspend fun markOAuthRefreshFailed(
-        id: String,
-        expectedGeneration: Long,
+    public suspend fun recordOAuthRefreshFailure(
+        claim: OAuthRefreshClaim,
+        outcome: OAuthRefreshFailureRecord,
         error: String,
         failedAt: Instant,
-    ): StoredProvider?
+    ): OAuthRefreshWriteResult
+
+    public suspend fun inspectOAuthRefreshState(
+        id: String,
+        claimToken: String,
+    ): OAuthRefreshInspection
 
     public suspend fun upsertApiKey(
         request: UpsertApiKeyProviderRequest,

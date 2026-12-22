@@ -153,7 +153,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                 return if (occurred && eventId == "b") PendingEvent(eventId, payload = payload, deadline = Instant.DISTANT_FUTURE) else null
             }
             override fun unlisten(eventId: String, agentId: AgentId) { operations += "remove:$eventId" }
-            override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = error("Unexpected listen")
+            override fun listen(eventId: String, agentId: AgentId): PendingEvent? = error("Unexpected listen")
             override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
             override fun resetCompletion(agentId: AgentId): Unit = error("Unexpected reset")
             override fun gc(now: Instant): Int = error("Unexpected GC")
@@ -191,7 +191,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             override fun read(eventId: String): PendingEvent? =
                 if (eventId == completedId) PendingEvent(eventId, payload = currentPayload, deadline = Instant.DISTANT_FUTURE) else null
             override fun unlisten(eventId: String, agentId: AgentId) = error("Unexpected unlisten")
-            override fun listen(eventId: String, agentId: AgentId): DynamicEventRecordPayload? = error("Unexpected listen")
+            override fun listen(eventId: String, agentId: AgentId): PendingEvent? = error("Unexpected listen")
             override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
             override fun resetCompletion(agentId: AgentId) = error("Unexpected reset")
             override fun gc(now: Instant): Int = error("Unexpected GC")

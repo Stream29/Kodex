@@ -62,14 +62,15 @@ internal class OpenAiModelCatalogStoreImpl(
     private data class CatalogState(
         val models: List<ModelInfo> = BuiltInModelCatalog,
         val source: ModelCatalogSource = ModelCatalogSource.BuiltIn,
+        val rawRemoteModels: List<ModelInfo>? = null,
         val lastSucceededAt: Instant? = null,
         val refreshing: Boolean = false,
         val lastAttempt: ModelCatalogAttemptDiagnostic? = null,
         val nextAutoRefreshAt: Instant? = null,
     ) {
-        fun toStatus(): ModelCatalogStatus = ModelCatalogStatus(
+        fun toStatus(modelCount: Int = models.size): ModelCatalogStatus = ModelCatalogStatus(
             source = source,
-            modelCount = models.size,
+            modelCount = modelCount,
             lastSucceededAt = lastSucceededAt,
             refreshing = refreshing,
             lastAttempt = lastAttempt,
@@ -92,7 +93,7 @@ internal class OpenAiModelCatalogStoreImpl(
 
     private val mutex = Mutex()
     private var currentProviderConfig = providerConfigFlow.value
-    private var rawRemoteModels: List<ModelInfo>? = null
+    @Volatile
     private var state = CatalogState(
         models = projectProviderModels(ModelCatalogSource.BuiltIn, null, currentProviderConfig),
     )
@@ -188,6 +189,16 @@ internal class OpenAiModelCatalogStoreImpl(
     override fun resolve(model: OpenAiModelId): ModelInfo =
         resolveModelInfo(modelsFlow.value, model)
 
+    internal fun snapshotFor(config: ProviderCatalogConfig): ProviderCatalogSnapshot {
+        val current = state
+        val projected = projectProviderModels(current.source, current.rawRemoteModels, config)
+        return ProviderCatalogSnapshot(
+            providerId = config.providerId,
+            models = projected,
+            status = current.toStatus(modelCount = projected.size),
+        )
+    }
+
     private fun applyProviderConfigLocked(nextConfig: ProviderCatalogConfig) {
         if (closed) return
         if (generation != 0L && nextConfig == currentProviderConfig) return
@@ -202,7 +213,6 @@ internal class OpenAiModelCatalogStoreImpl(
         currentProviderConfig = nextConfig
 
         if (accountChanged) {
-            rawRemoteModels = null
             generation++
             cancelInFlightAndTimerLocked()
             consecutiveTransientFailures = 0
@@ -218,6 +228,7 @@ internal class OpenAiModelCatalogStoreImpl(
                         config = nextConfig,
                     ),
                     source = ModelCatalogSource.BuiltIn,
+                    rawRemoteModels = null,
                     lastSucceededAt = null,
                     refreshing = false,
                     lastAttempt = null,
@@ -233,7 +244,7 @@ internal class OpenAiModelCatalogStoreImpl(
                 state.copy(
                     models = projectProviderModels(
                         source = state.source,
-                        rawRemote = rawRemoteModels,
+                        rawRemote = state.rawRemoteModels,
                         config = nextConfig,
                     ),
                 ),
@@ -333,6 +344,23 @@ internal class OpenAiModelCatalogStoreImpl(
             }
 
             activeFetch = null
+            val latestConfig = providerConfigFlow.value
+            val baseState = if (
+                latestConfig != currentProviderConfig &&
+                latestConfig.sameConnection(currentProviderConfig) &&
+                latestConfig.target == currentProviderConfig.target
+            ) {
+                currentProviderConfig = latestConfig
+                state.copy(
+                    models = projectProviderModels(
+                        source = state.source,
+                        rawRemote = state.rawRemoteModels,
+                        config = latestConfig,
+                    ),
+                )
+            } else {
+                state
+            }
             val providerId = currentProviderConfig.providerId
             val finishedMark = timeSource.markNow()
             val finishedWall = wallClock()
@@ -361,7 +389,6 @@ internal class OpenAiModelCatalogStoreImpl(
             when (result) {
                 is OpenAiModelCatalogFetchResult.Success -> {
                     val normalized = result.response.models.normalizeReasoningPresets()
-                    rawRemoteModels = normalized
                     val published = projectProviderModels(ModelCatalogSource.Remote, normalized, currentProviderConfig)
                     consecutiveTransientFailures = 0
                     retryAfterDeadline = null
@@ -372,6 +399,7 @@ internal class OpenAiModelCatalogStoreImpl(
                         CatalogState(
                             models = published,
                             source = ModelCatalogSource.Remote,
+                            rawRemoteModels = normalized,
                             lastSucceededAt = finishedWall,
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
@@ -422,7 +450,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     }
                     val nextWall = finishedWall + nextDelay
                     updateStateLocked(
-                        state.copy(
+                        baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
                                 attemptedAt = finishedWall,
@@ -458,7 +486,7 @@ internal class OpenAiModelCatalogStoreImpl(
                         ModelCatalogFailureReason.ConnectionFailed
                     }
                     updateStateLocked(
-                        state.copy(
+                        baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
                                 attemptedAt = finishedWall,
@@ -485,7 +513,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     val nextDelay = autoRefreshInterval
                     val nextWall = finishedWall + nextDelay
                     updateStateLocked(
-                        state.copy(
+                        baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
                                 attemptedAt = finishedWall,

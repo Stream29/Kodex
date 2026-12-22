@@ -6,6 +6,7 @@ import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 val shellModelContractTest by testSuite {
     test("raw process command preserves portable defaults and validates executable, argv, and environment") {
@@ -15,6 +16,8 @@ val shellModelContractTest by testSuite {
         assertEquals(Path("."), command.workingDirectory)
         assertEquals(emptyMap(), command.environment)
         assertFalse(command.tty)
+        assertFalse(command.requireOutputAck)
+        assertTrue(command.copy(requireOutputAck = true).requireOutputAck)
 
         for (executable in listOf("", "   ", "/sentinel/sh\u0000")) {
             assertFailsWith<IllegalArgumentException> {

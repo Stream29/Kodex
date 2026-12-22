@@ -440,6 +440,7 @@ internal fun CloudBrowserApplication(
                     val localStore = openLocalStore()
                     var barrierOwnsStore = false
                     var activeBarrier: BrowserLocalPersistenceBarrier? = null
+                    var outerPrimaryFailure: Throwable? = null
                     try {
                         val (preloadedSidebarSeed, preloadedWorkspaceSeed) = withTimeoutOrNull(150L) {
                             coroutineScope {
@@ -494,56 +495,59 @@ internal fun CloudBrowserApplication(
                                 controller = persistenceController,
                                 backendScope = sessionBackendScope,
                             )
-                            barrierOwnsStore = true
-                            activeBarrier = barrier
-                            // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
-                            barrier.start()
                             val session = ActiveWorkspaceSession(
                                 workspace = app,
                                 barrier = barrier,
                                 exitSignal = exitSignal,
                             )
-                            retryDelay = 1_000L
-                            val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
-                                createFlushReceiptPromise { resolveJson ->
-                                    val deferred = barrier.launchFlushForRecovery(forceVerify)
-                                    if (deferred == null) {
-                                        resolveJson(
-                                            encodeFlushReceiptJson(
-                                                BrowserPersistenceFlushResult(
-                                                    confirmed = false,
-                                                    reason = "persistence-unregistered",
-                                                ),
-                                            ).toJsString(),
-                                        )
-                                    } else {
-                                        deferred.invokeOnCompletion { error ->
-                                            val result = if (error != null || deferred.isCancelled) {
-                                                BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
-                                            } else {
-                                                try {
-                                                    deferred.getCompleted()
-                                                } catch (_: Throwable) {
-                                                    BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
+                            barrierOwnsStore = true
+                            activeBarrier = barrier
+                            var barrierStarted = false
+                            var primaryFailure: Throwable? = null
+                            try {
+                                // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
+                                barrier.start()
+                                barrierStarted = true
+                                retryDelay = 1_000L
+                                val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
+                                    createFlushReceiptPromise { resolveJson ->
+                                        val deferred = barrier.launchFlushForRecovery(forceVerify)
+                                        if (deferred == null) {
+                                            resolveJson(
+                                                encodeFlushReceiptJson(
+                                                    BrowserPersistenceFlushResult(
+                                                        confirmed = false,
+                                                        reason = "persistence-unregistered",
+                                                    ),
+                                                ).toJsString(),
+                                            )
+                                        } else {
+                                            deferred.invokeOnCompletion { error ->
+                                                val result = if (error != null || deferred.isCancelled) {
+                                                    BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
+                                                } else {
+                                                    try {
+                                                        deferred.getCompleted()
+                                                    } catch (_: Throwable) {
+                                                        BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
+                                                    }
                                                 }
+                                                resolveJson(encodeFlushReceiptJson(result).toJsString())
                                             }
-                                            resolveJson(encodeFlushReceiptJson(result).toJsString())
                                         }
                                     }
                                 }
-                            }
-                            host.onWorkspaceActive(
-                                active = true,
-                                onBfCacheExpire = { diagnostic ->
-                                    if (!session.signOutConfirmed) {
-                                        exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
-                                    }
-                                },
-                                onFlushPersistence = flushBridge,
-                            )
-                            currentSession = session
-                            activeWorkspace = session
-                            try {
+                                host.onWorkspaceActive(
+                                    active = true,
+                                    onBfCacheExpire = { diagnostic ->
+                                        if (!session.signOutConfirmed) {
+                                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                                        }
+                                    },
+                                    onFlushPersistence = flushBridge,
+                                )
+                                currentSession = session
+                                activeWorkspace = session
                                 exitReason = coroutineScope {
                                     val expiryWatcher = launch {
                                         val diagnostic = app.authenticationExpired.first { it != null }
@@ -557,29 +561,72 @@ internal fun CloudBrowserApplication(
                                         expiryWatcher.cancel()
                                     }
                                 }
+                            } catch (failure: Throwable) {
+                                primaryFailure = failure
+                                throw failure
                             } finally {
-                                try {
-                                    if (exitReason == null && !session.signOutConfirmed) {
+                                var cleanupFailure: Throwable? = null
+                                fun recordCleanupFailure(failure: Throwable) {
+                                    val existing = primaryFailure ?: cleanupFailure
+                                    if (existing != null) {
+                                        if (existing !== failure) {
+                                            existing.addSuppressed(failure)
+                                        }
+                                    } else {
+                                        cleanupFailure = failure
+                                    }
+                                }
+                                if (barrierStarted && exitReason == null && !session.signOutConfirmed) {
+                                    try {
                                         withContext(NonCancellable) {
                                             withTimeoutOrNull(1_500L) {
                                                 barrier.flushWithReceipt(forceVerify = false)
                                             }
                                         }
+                                    } catch (failure: Throwable) {
+                                        recordCleanupFailure(failure)
                                     }
-                                } finally {
-                                    currentSession = null
+                                }
+                                try {
+                                    if (currentSession === session) currentSession = null
                                     host.onWorkspaceActive(false, null, null)
-                                    barrier.beginAsyncClose()
-                                    activeWorkspace = null
-                                    pendingSignOutConfirmation = null
+                                } catch (failure: Throwable) {
+                                    recordCleanupFailure(failure)
+                                } finally {
+                                    if (currentSession === session) currentSession = null
+                                    if (activeWorkspace === session) activeWorkspace = null
+                                    if (pendingSignOutConfirmation === session) pendingSignOutConfirmation = null
                                     tokenLabel = null
+                                }
+                                try {
                                     barrier.closeAndAwait()
+                                } catch (failure: Throwable) {
+                                    recordCleanupFailure(failure)
+                                }
+                                if (primaryFailure == null) {
+                                    cleanupFailure?.let { throw it }
                                 }
                             }
                         }
+                    } catch (failure: Throwable) {
+                        outerPrimaryFailure = failure
+                        throw failure
                     } finally {
                         if (!barrierOwnsStore) {
-                            localStore.close()
+                            withContext(NonCancellable) {
+                                try {
+                                    localStore.closeAsync()
+                                } catch (closeFailure: Throwable) {
+                                    val existing = outerPrimaryFailure
+                                    if (existing != null) {
+                                        if (existing !== closeFailure) {
+                                            existing.addSuppressed(closeFailure)
+                                        }
+                                    } else {
+                                        throw closeFailure
+                                    }
+                                }
+                            }
                         }
                     }
                     null
@@ -616,7 +663,8 @@ internal fun CloudBrowserApplication(
                         signingOut = false
                         signOutFailure = null
                         phase = CloudAuthPhase.BrowserSignIn
-                        host.waitForSignIn(null)
+                        host.waitForSignIn(workspaceFailure)
+                        workspaceFailure = null
                         if (host.isRendererUnrecoverable()) break
                         phase = CloudAuthPhase.CheckingSession
                         status = host.fetchSession()
@@ -632,6 +680,7 @@ internal fun CloudBrowserApplication(
                             protectBrowserDiagnostic(reason.diagnostic),
                             workspaceFailure,
                         ).joinToString("\n")
+                        workspaceFailure = null
                         phase = CloudAuthPhase.BrowserSignIn
                         host.waitForSignIn(message)
                         message = null
@@ -770,10 +819,6 @@ internal fun CloudBrowserApplication(
                 authenticatedSession != null -> {
                     val authenticatedApp = authenticatedSession.workspace
                     val localStore = authenticatedSession.barrier.store
-                    DisposableEffect(authenticatedSession) {
-                        authenticatedSession.barrier.start()
-                        onDispose { authenticatedSession.barrier.closeSync() }
-                    }
                     CompositionLocalProvider(LocalClientLocalStore provides localStore) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(

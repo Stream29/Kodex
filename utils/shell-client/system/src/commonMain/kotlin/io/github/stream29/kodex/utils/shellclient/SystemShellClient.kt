@@ -32,11 +32,19 @@ internal class SystemShellClient(
         environment: Map<String, String>,
         tty: Boolean,
         login: Boolean,
+        requireOutputAck: Boolean,
     ): ProcessSession {
         platform.requireOpen()
         if (command.isBlank()) throw ProcessException("Process command must not be blank.")
         require('\u0000' !in command) { "Shell command must not contain NUL." }
-        val raw = RawProcessCommand(shell.executable.hostExecutable(), shell.args, workingDirectory, environment, tty)
+        val raw = RawProcessCommand(
+            shell.executable.hostExecutable(),
+            shell.args,
+            workingDirectory,
+            environment,
+            tty,
+            requireOutputAck,
+        )
         val plan = ShellKindAdapter(shell.kind).directExecPlan(command, login, shellHostPlatform == ShellHostPlatform.Windows)
         return when (plan) {
             is DirectExecPlan.Arguments -> start(raw.copy(argv = raw.argv + plan.argv))

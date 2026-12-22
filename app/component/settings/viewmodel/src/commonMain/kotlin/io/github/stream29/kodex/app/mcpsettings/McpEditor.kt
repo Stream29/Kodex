@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.mcpsettings
 
-import io.github.stream29.kodex.mcp.contract.DefaultMcpOAuthRedirectUri
 import io.github.stream29.kodex.mcp.contract.McpOAuthDraft
 import io.github.stream29.kodex.mcp.contract.McpSecretDraft
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
@@ -69,7 +68,7 @@ internal fun McpServerDraft?.editorFields(): McpEditorDraft {
         oauthEnabled = oauth != null,
         oauthClientId = oauth?.clientId.orEmpty(),
         oauthClientSecret = oauth?.clientSecret?.editorText().orEmpty(),
-        oauthRedirect = oauth?.redirectUri ?: DefaultMcpOAuthRedirectUri,
+        oauthRedirect = oauth?.redirectUri.orEmpty(),
         oauthAuthorizationEndpoint = oauth?.authorizationEndpoint.orEmpty(),
         oauthTokenEndpoint = oauth?.tokenEndpoint.orEmpty(),
         oauthResource = oauth?.resource.orEmpty(),

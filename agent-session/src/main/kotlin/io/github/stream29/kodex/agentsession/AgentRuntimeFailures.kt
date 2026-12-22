@@ -33,10 +33,15 @@ internal suspend inline fun <T> mapRevertMismatch(
     throw AgentOperationRejected(code, checkNotNull(failure.message)).apply { initCause(failure) }
 }
 
-/** A rejection from the actual runtime admission boundary, not from an HTTP preflight. */
+/**
+ * Retained public compatibility exception types; the backend runtime no longer throws them and reports
+ * corresponding rejections via [AgentOperationRejected] or `InvalidHistoryBoundaryException`.
+ */
 public class AgentTurnBusy(message: String) : IllegalStateException(message)
 public class AgentHistoryBoundaryInvalid(message: String) : IllegalArgumentException(message)
 public class AgentWorkingDirectoryInvalid(message: String) : IllegalArgumentException(message)
+
+/** Active rejection from the runtime admission boundary, not from an HTTP preflight. */
 public class AgentProviderUnavailable(message: String) : IllegalStateException(message)
 
 /** Release every acquired resource without replacing the operation's primary failure. */

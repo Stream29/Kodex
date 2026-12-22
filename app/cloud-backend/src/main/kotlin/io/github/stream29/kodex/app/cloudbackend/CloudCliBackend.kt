@@ -36,19 +36,25 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri as resolveBackendMcpOAuthRedirectUri
 import io.github.stream29.kodex.cli.server.core.CliAgentConfigChange
 import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
 import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.core.CliOperationRejected
 import io.github.stream29.kodex.cli.server.core.canBeUnqualifiedCwd
+import io.github.stream29.kodex.cli.server.streaming.CliImageBackend
+import io.github.stream29.kodex.cli.server.streaming.CliMcpOAuthRedirectUri
 import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -65,8 +71,11 @@ import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.provider.ImagePayloadInputRejected
+import io.github.stream29.kodex.provider.ImagePayloadProviderFailed
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.provider.generateImageForCli
 import io.github.stream29.kodex.provider.searchForCli
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
@@ -78,6 +87,8 @@ import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -116,8 +127,16 @@ internal class CloudCliBackend(
     private val backendUrl: () -> String,
     override val clock: Clock,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
-) : CliCoreBackend, CliOAuthBackend {
+    private val refreshMcpAuthorizing: suspend () -> Unit = {},
+) : CliCoreBackend, CliOAuthBackend, CliImageBackend {
     override val publicBackendUrl: String? get() = backendUrl().takeIf(String::isNotEmpty)
+
+    override fun resolveMcpOAuthRedirectUri(): CliMcpOAuthRedirectUri =
+        when (val resolved = resolveBackendMcpOAuthRedirectUri(backendUrl())) {
+            is McpOAuthRedirectUriResolution.Ready -> CliMcpOAuthRedirectUri.Ready(resolved.uri)
+            McpOAuthRedirectUriResolution.NotReady -> CliMcpOAuthRedirectUri.NotReady
+            is McpOAuthRedirectUriResolution.Invalid -> CliMcpOAuthRedirectUri.Invalid(resolved.reason)
+        }
 
     override suspend fun getEnvironments() = admission.read { environmentBridge.getEnvironments() }
     override suspend fun getEnvironmentsForCwdDisplay() =
@@ -291,7 +310,8 @@ internal class CloudCliBackend(
                 for ((name, value) in change.acpOverrides) {
                     if (value == null) overrides.remove(name) else overrides[name] = value
                 }
-                AgentProviderConfig.Acp(id, overrides) to if (change.acpClientId == null) {
+                val sameClient = oldAcp != null && oldAcp.clientConfigId == id
+                AgentProviderConfig.Acp(id, overrides) to if (sameClient) {
                     RunnerPatch.AcpOptions(change.acpOverrides)
                 } else {
                     ExecutionRunnerTarget.Acp(id, overrides)
@@ -423,7 +443,10 @@ internal class CloudCliBackend(
     override suspend fun deleteAcpClientConfig(id: String) =
         globalOutcome { admission.run { acp.deleteClientConfig(id) } }
 
-    override suspend fun getMcpServers() = admission.read { mcp.servers.value }
+    override suspend fun getMcpServers() = admission.read {
+        refreshMcpAuthorizing()
+        mcp.servers.value
+    }
     override fun observeMcpServers() = admission.read { mcp.servers }
     override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
         globalOutcome { admission.run { edits.setMcpServerEnabled(serverName, enabled) } }
@@ -494,6 +517,38 @@ internal class CloudCliBackend(
                 rejectBusiness(BusinessErrorCode.PROVIDER_UNAVAILABLE, failure.message, failure)
             }
         }
+
+    override suspend fun generateImage(
+        agentId: AgentId?,
+        arguments: ImageGenToolArguments,
+    ): GeneratedImagePayload = globalOutcome {
+        try {
+            if (agentId == null) admission.run {
+                val (target, model) = providers.execution.resolveImageClient() ?: throw globalRejection(
+                    BusinessErrorCode.UNAVAILABLE,
+                    "No Image Generation provider is configured in Settings > Providers > Tool routing.",
+                )
+                client.generateImageForCli(arguments, imageModel = model, target = target)
+            } else sessions.withPersistedAgent(agentId) {
+                val (target, model) = providers.execution.resolveImageClient()
+                    ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
+                client.generateImageForCli(arguments, imageModel = model, target = target)
+            }
+        } catch (failure: AgentProviderUnavailable) {
+            rejectBusiness(BusinessErrorCode.PROVIDER_UNAVAILABLE, failure.message)
+        } catch (failure: ImagePayloadInputRejected) {
+            rejectBusiness(
+                BusinessErrorCode.INVALID_REQUEST,
+                failure.message?.takeIf(String::isNotBlank) ?: "Image request was rejected.",
+            )
+        } catch (failure: ImagePayloadProviderFailed) {
+            throw BusinessRejected(
+                BusinessErrorCode.PROVIDER_FAILED,
+                BusinessEffect.Unknown,
+                message = failure.message?.takeIf(String::isNotBlank) ?: "Image generation failed.",
+            )
+        }
+    }
 
     override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.startAttempt(target) }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {

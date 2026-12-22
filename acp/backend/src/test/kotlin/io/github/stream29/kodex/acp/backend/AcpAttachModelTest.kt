@@ -197,7 +197,6 @@ class AcpAttachModelTest {
         val openCount = AtomicInteger(0)
         private val desc = AcpEnvironmentDescriptor(defaultEnvId, "mac", online = true, generation = 1L)
         override fun listAcpEnvironments() = listOf(desc)
-        override fun resolveEnvironmentByName(name: String) = desc.takeIf { it.displayName == name || it.environmentId == name }
         override fun resolveEnvironmentById(environmentId: String) = desc.takeIf { it.environmentId == environmentId }
         override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
             1L to open(openCount.incrementAndGet())
@@ -615,6 +614,216 @@ class AcpAttachModelTest {
             assertFalse(thrown is CancellationException)
             assertEquals(30_000L, testScheduler.currentTime - start)
             assertFalse(transport.isOpen)
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Frozen default model & RuntimeDefault tolerance matrix
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun frozenDefaultModelAndRuntimeDefaultToleranceMatrix() = runTest {
+        // Unique resolveExpectedAcpModel precedence: PersistedOverride > FrozenDefault > RuntimeDefault (only when allowed).
+        assertEquals(
+            "override-m" to AcpConfigOptionSource.PersistedOverride,
+            resolveExpectedAcpModel(mapOf("model" to "override-m"), "frozen-m", mapOf("model" to "runtime-m"), allowRuntimeDefault = true),
+        )
+        assertEquals(
+            "frozen-m" to AcpConfigOptionSource.FrozenDefault,
+            resolveExpectedAcpModel(emptyMap(), "frozen-m", mapOf("model" to "runtime-m"), allowRuntimeDefault = true),
+        )
+        assertEquals(
+            "frozen-m" to AcpConfigOptionSource.FrozenDefault,
+            resolveExpectedAcpModel(emptyMap(), "frozen-m", mapOf("model" to "runtime-m"), allowRuntimeDefault = false),
+        )
+        assertEquals(
+            "runtime-m" to AcpConfigOptionSource.RuntimeDefault,
+            resolveExpectedAcpModel(emptyMap(), null, mapOf("model" to "runtime-m"), allowRuntimeDefault = true),
+        )
+        assertEquals(
+            null to null,
+            resolveExpectedAcpModel(emptyMap(), null, mapOf("model" to "runtime-m"), allowRuntimeDefault = false),
+        )
+
+        // Dynamic config options helper: model B does NOT support thought_level=xhigh, whereas model A does.
+        fun modelScopedOptions(activeModel: String, thoughtLevel: String): JsonArray = buildJsonArray {
+            add(buildJsonObject {
+                put("id", "model"); put("name", "Model"); put("currentValue", activeModel)
+                put("options", buildJsonArray {
+                    for (m in listOf("model-A", "model-B", "model-C")) {
+                        add(buildJsonObject { put("value", m); put("name", m) })
+                    }
+                })
+            })
+            add(buildJsonObject {
+                put("id", "thought_level"); put("name", "Thought Level"); put("currentValue", thoughtLevel)
+                put("options", buildJsonArray {
+                    val levels = if (activeModel == "model-B") listOf("low", "medium") else listOf("low", "medium", "xhigh")
+                    for (level in levels) {
+                        add(buildJsonObject { put("value", level); put("name", level) })
+                    }
+                })
+            })
+            add(buildJsonObject {
+                put("id", "mode"); put("name", "Mode"); put("currentValue", "accept-edits")
+                put("options", buildJsonArray {
+                    add(buildJsonObject { put("value", "accept-edits"); put("name", "accept-edits") })
+                })
+            })
+        }
+
+        // Case 1: Explicit model=B with client.defaults thought_level=xhigh skips unsupported RuntimeDefault after activating B;
+        // explicit PersistedOverride thought_level=xhigh still hard-fails.
+        run {
+            val client = clientConfig("tol-agy", command = "agy").copy(
+                defaults = mapOf("model" to "model-A", "thought_level" to "xhigh"),
+            )
+            val setCalls = mutableListOf<Pair<String, String>>()
+            val env = StubEnvProvider {
+                var activeModel = "model-A"
+                var activeThought = "medium"
+                StubTransport("tol-agy") { req, t ->
+                    when (req.stringField("method")) {
+                        "initialize" -> t.replyOk(req, dualCapabilitiesInit())
+                        "session/new" -> t.replyOk(req, buildJsonObject {
+                            put("sessionId", "s-tol")
+                            put("configOptions", modelScopedOptions(activeModel, activeThought))
+                        })
+                        "session/set_config_option" -> {
+                            val params = req.getValue("params").jsonObject
+                            val cfgId = params.stringField("configId")!!
+                            val value = params.stringField("value")!!
+                            setCalls += cfgId to value
+                            if (cfgId == "model") activeModel = value else if (cfgId == "thought_level") activeThought = value
+                            t.replyOk(req, buildJsonObject {
+                                put("configOptions", modelScopedOptions(activeModel, activeThought))
+                            })
+                        }
+                    }
+                }
+            }
+            newHandle(client, env).use { handle ->
+                val created = assertIs<AcpAttachResult.Created>(
+                    handle.ensureAttached(client, defaultCwd.path, null, mapOf("model" to "model-B"), frozenDefaultModel = null),
+                )
+                assertEquals("s-tol", created.externalSessionId)
+                assertEquals("model-B", created.configOptions.first { it.id == "model" }.currentValue)
+                assertEquals(listOf("model" to "model-B"), setCalls)
+            }
+            newHandle(client, env).use { handle ->
+                val ex = assertFailsWith<AcpAttachFailure> {
+                    handle.ensureAttached(
+                        client, defaultCwd.path, null,
+                        mapOf("model" to "model-B", "thought_level" to "xhigh"),
+                        frozenDefaultModel = null,
+                    )
+                }
+                assertFalse(ex.retryable)
+                assertEquals("config_option:thought_level", ex.stage)
+            }
+        }
+
+        // Case 2: Frozen default model A stays required even after profile defaults change to C;
+        // when A is unavailable, both agy and non-agy fail with non-retryable AcpAttachFailure without switching to C.
+        for (command in listOf("agy", "custom-acp")) {
+            val client = clientConfig("frozen-unavail-$command", command = command).copy(
+                defaults = mapOf("model" to "model-C"),
+            )
+            val env = StubEnvProvider {
+                StubTransport("frozen-unavail-$command") { req, t ->
+                    when (req.stringField("method")) {
+                        "initialize" -> t.replyOk(req, dualCapabilitiesInit())
+                        "session/new" -> t.replyOk(req, buildJsonObject {
+                            put("sessionId", "s-f")
+                            put("configOptions", buildJsonArray {
+                                add(buildJsonObject {
+                                    put("id", "model"); put("name", "Model"); put("currentValue", "model-C")
+                                    put("options", buildJsonArray {
+                                        add(buildJsonObject { put("value", "model-C"); put("name", "model-C") })
+                                    })
+                                })
+                            })
+                        })
+                    }
+                }
+            }
+            newHandle(client, env).use { handle ->
+                val ex = assertFailsWith<AcpAttachFailure> {
+                    handle.ensureAttached(client, defaultCwd.path, null, emptyMap(), frozenDefaultModel = "model-A")
+                }
+                assertFalse(ex.retryable)
+                assertEquals("config_option:model", ex.stage)
+                assertFalse(AcpBridgeHandle.isDisconnectError(ex))
+                assertTrue(ex.message.orEmpty().contains("frozen default model", ignoreCase = true))
+            }
+        }
+
+        // Case 3: Resume and reuse do NOT reapply non-model client.defaults; legacy premerged overrides stay strict;
+        // compactNative enforces FrozenDefault model consistency.
+        run {
+            val client = clientConfig("resume-no-defaults", command = "agy").copy(
+                defaults = mapOf("model" to "model-C", "thought_level" to "xhigh"),
+            )
+            val setCalls = mutableListOf<Pair<String, String>>()
+            val env = StubEnvProvider {
+                StubTransport("resume-no-defaults") { req, t ->
+                    when (req.stringField("method")) {
+                        "initialize" -> t.replyOk(req, dualCapabilitiesInit())
+                        "session/resume" -> {
+                            t.pushUpdate("s-r", buildJsonObject {
+                                put("sessionUpdate", "available_commands_update")
+                                put("availableCommands", buildJsonArray {
+                                    add(buildJsonObject { put("name", "compact") })
+                                })
+                            })
+                            t.replyOk(req, buildJsonObject {
+                                put("configOptions", modelScopedOptions(activeModel = "model-A", thoughtLevel = "medium"))
+                            })
+                        }
+                        "session/set_config_option" -> {
+                            val params = req.getValue("params").jsonObject
+                            setCalls += params.stringField("configId")!! to params.stringField("value")!!
+                            t.replyOk(req, buildJsonObject {
+                                put("configOptions", modelScopedOptions(activeModel = "model-A", thoughtLevel = "medium"))
+                            })
+                        }
+                    }
+                }
+            }
+            newHandle(client, env).use { handle ->
+                // Resume with frozenDefaultModel=model-A already active on bridge: 0 RPC writes, xhigh not applied.
+                assertIs<AcpAttachResult.Resumed>(
+                    handle.ensureAttached(client, defaultCwd.path, "s-r", emptyMap(), frozenDefaultModel = "model-A"),
+                )
+                // Reuse likewise does not reapply client.defaults thought_level=xhigh.
+                assertIs<AcpAttachResult.Reused>(
+                    handle.ensureAttached(client, defaultCwd.path, "s-r", emptyMap(), frozenDefaultModel = "model-A"),
+                )
+                assertEquals(emptyList(), setCalls)
+
+                // compactNative enforces the same frozen default model source when active model mismatches.
+                val compactFailure = assertFailsWith<AcpAttachFailure> {
+                    handle.compactNative(
+                        externalSessionId = "s-r",
+                        expectedModelTarget = "model-B",
+                        expectedModelSource = AcpConfigOptionSource.FrozenDefault,
+                    )
+                }
+                assertFalse(compactFailure.retryable)
+                assertEquals("config_option:model", compactFailure.stage)
+                assertTrue(compactFailure.message.orEmpty().contains("frozen default model", ignoreCase = true))
+
+                // Legacy premerged override with frozenDefaultModel=null still fails strictly when unsupported.
+                val legacyFailure = assertFailsWith<AcpAttachFailure> {
+                    handle.ensureAttached(
+                        client, defaultCwd.path, "s-r",
+                        mapOf("thought_level" to "nonexistent"),
+                        frozenDefaultModel = null,
+                    )
+                }
+                assertFalse(legacyFailure.retryable)
+                assertEquals("config_option:thought_level", legacyFailure.stage)
+            }
         }
     }
 }
