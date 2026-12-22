@@ -14,10 +14,12 @@ import io.ktor.http.*
 import io.ktor.http.content.*
 import io.ktor.util.*
 import io.ktor.utils.io.*
-import io.ktor.utils.io.core.*
+import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.CPointer
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.io.Buffer
 import libcurl.curl_slist
 import libcurl.curl_slist_free_all
 import kotlin.coroutines.coroutineContext
@@ -27,19 +29,34 @@ internal suspend fun HttpRequestData.toKodexCurlRequest(
     config: KodexCurlEngineConfig,
     callContext: Job,
 ): KodexCurlRequestData {
-    val content = body.toKodexCurlByteChannel()
+    val protocol = url.protocol.name
+    val urlString = url.toString()
+    val methodValue = method.value
+    val contentLength = body.contentLength ?: headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L
+    val timeoutCapability = getCapabilityOrNull(HttpTimeoutCapability)
+    val connectTimeout = timeoutCapability?.connectTimeoutMillis
+    val socketTimeout = timeoutCapability?.socketTimeoutMillis
+    val isUpgrade = isUpgradeRequest()
+    val headers = headersToKodexCurl()
+    val (content, contentJob) = try {
+        body.toKodexCurlContent(callContext)
+    } catch (cause: Throwable) {
+        curl_slist_free_all(headers)
+        throw cause
+    }
     return KodexCurlRequestData(
-        protocol = url.protocol.name,
-        url = url.toString(),
-        method = method.value,
-        headers = headersToKodexCurl(),
+        protocol = protocol,
+        url = urlString,
+        method = methodValue,
+        headers = headers,
         proxy = config.proxy,
         content = content,
-        contentLength = body.contentLength ?: headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L,
-        connectTimeout = getCapabilityOrNull(HttpTimeoutCapability)?.connectTimeoutMillis,
-        socketTimeout = getCapabilityOrNull(HttpTimeoutCapability)?.socketTimeoutMillis,
+        contentJob = contentJob,
+        contentLength = contentLength,
+        connectTimeout = connectTimeout,
+        socketTimeout = socketTimeout,
         callContext = callContext,
-        isUpgradeRequest = isUpgradeRequest(),
+        isUpgradeRequest = isUpgrade,
         forceProxyTunneling = config.forceProxyTunneling,
         sslVerify = config.sslVerify,
         caInfo = config.caInfo,
@@ -56,6 +73,7 @@ internal class KodexCurlRequestData(
     headers: CPointer<curl_slist>,
     val proxy: ProxyConfig?,
     val content: ByteReadChannel,
+    private val contentJob: Job?,
     val contentLength: Long,
     val connectTimeout: Long?,
     val socketTimeout: Long?,
@@ -68,27 +86,62 @@ internal class KodexCurlRequestData(
     val attributes: Attributes,
 ) {
     private var requestHeaders: CPointer<curl_slist>? = headers
+    private val contentDisposed = atomic(false)
 
     fun takeHeaders(): CPointer<curl_slist> = checkNotNull(requestHeaders).also {
         requestHeaders = null
     }
 
-    fun dispose() {
-        requestHeaders?.let(::curl_slist_free_all)
+    fun cancelContent(cause: Throwable? = null) {
+        if (content === ByteReadChannel.Empty) return
+        if (!contentDisposed.compareAndSet(false, true)) return
+        val cancellation = cause as? CancellationException
+            ?: CancellationException("Kodex Curl request content cancelled", cause)
+        var firstFailure: Throwable? = null
+        try {
+            content.cancel(cause ?: cancellation)
+        } catch (failure: Throwable) {
+            firstFailure = failure
+        }
+        try {
+            contentJob?.cancel(cancellation)
+        } catch (failure: Throwable) {
+            val first = firstFailure
+            if (first == null) firstFailure = failure
+            else if (first !== failure && first.suppressedExceptions.none { it === failure }) {
+                first.addSuppressed(failure)
+            }
+        }
+        firstFailure?.let { throw it }
+    }
+
+    suspend fun cancelWriterAndJoin(cause: Throwable) {
+        val job = contentJob ?: return
+        val cancellation = cause as? CancellationException
+            ?: CancellationException("Kodex Curl request content cancelled", cause)
+        job.cancel(cancellation)
+        job.join()
+    }
+
+    fun dispose(cause: Throwable? = null) {
+        val headers = requestHeaders
         requestHeaders = null
+        if (headers != null) curl_slist_free_all(headers)
+        cancelContent(cause)
     }
 
     override fun toString(): String =
         "KodexCurlRequestData(url='$url', method='$method', content: $contentLength bytes)"
 }
 
-@Suppress("DEPRECATION")
 internal class KodexCurlResponseBuilder(
     val request: KodexCurlRequestData,
-    val bodyStartedReceiving: CompletableDeferred<Unit>,
     val responseBody: KodexCurlResponseBodyData,
+    val onHeaderBlockEnd: (KodexCurlResponseBuilder) -> Unit,
 ) {
-    val headersBytes: BytePacketBuilder = BytePacketBuilder()
+    val headersBytes: Buffer = Buffer()
+    var finalResponse: KodexCurlSuccess? = null
+    var headerFailure: Throwable? = null
 }
 
 internal sealed class KodexCurlResponseData
@@ -108,19 +161,18 @@ internal class KodexCurlFail(
     override fun toString(): String = "KodexCurlFail($cause)"
 }
 
-@OptIn(DelicateCoroutinesApi::class)
-internal suspend fun OutgoingContent.toKodexCurlByteChannel(): ByteReadChannel = when (this@toKodexCurlByteChannel) {
+private suspend fun OutgoingContent.toKodexCurlContent(callContext: Job): Pair<ByteReadChannel, Job?> = when (this) {
     is OutgoingContent.ByteArrayContent -> {
         val bytes = bytes()
-        ByteReadChannel(bytes, 0, bytes.size)
+        ByteReadChannel(bytes, 0, bytes.size) to null
     }
 
-    is OutgoingContent.WriteChannelContent -> GlobalScope.writer(coroutineContext) {
+    is OutgoingContent.WriteChannelContent -> CoroutineScope(coroutineContext + callContext).writer {
         writeTo(channel)
-    }.channel
+    }.let { it.channel to it.job }
 
-    is OutgoingContent.ReadChannelContent -> readFrom()
-    is OutgoingContent.NoContent -> ByteReadChannel.Empty
-    is OutgoingContent.ContentWrapper -> delegate().toKodexCurlByteChannel()
-    is OutgoingContent.ProtocolUpgrade -> throw UnsupportedContentTypeException(this@toKodexCurlByteChannel)
+    is OutgoingContent.ReadChannelContent -> readFrom() to null
+    is OutgoingContent.NoContent -> ByteReadChannel.Empty to null
+    is OutgoingContent.ContentWrapper -> delegate().toKodexCurlContent(callContext)
+    is OutgoingContent.ProtocolUpgrade -> throw UnsupportedContentTypeException(this)
 }

@@ -4,8 +4,8 @@ import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 
 /**
- * Creates a platform-optimal [HttpClient] (JDK 25 HTTP/2 `Java` engine backed by a
- * virtual-thread executor on JVM; configured default native engine on Native targets).
+ * Creates an [HttpClient] using the `OkHttp` engine on the JVM and the configured
+ * native engine on Native targets.
  */
 public expect fun createPlatformHttpClient(
     block: HttpClientConfig<*>.() -> Unit = {},

@@ -20,7 +20,8 @@ internal enum class WinHttpCallbackStatus(val value: UInt) {
     WriteComplete(WINHTTP_CALLBACK_STATUS_WRITE_COMPLETE.convert<UInt>()),
     RequestError(WINHTTP_CALLBACK_STATUS_REQUEST_ERROR.convert<UInt>()),
     SendRequestComplete(WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE.convert<UInt>()),
-    CloseComplete(WINHTTP_CALLBACK_STATUS_CLOSE_COMPLETE.convert<UInt>())
+    ShutdownComplete(WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE.convert<UInt>()),
+    HandleClosing(WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING.convert<UInt>()),
 }
 
 // CloseHandle can return before the final callback. A callback takes a
@@ -28,20 +29,20 @@ internal enum class WinHttpCallbackStatus(val value: UInt) {
 @OptIn(InternalAPI::class, ExperimentalForeignApi::class)
 internal object WinHttpCallbacks {
     private val lock = SynchronizedObject()
-    private val connections = mutableMapOf<ULong, WinHttpConnect>()
+    private val states = mutableMapOf<ULong, WinHttpHandleState>()
     private var sequence = 0uL
 
-    fun register(connection: WinHttpConnect): ULong = synchronized(lock) {
+    fun register(state: WinHttpHandleState): ULong = synchronized(lock) {
         val id = ++sequence
-        connections[id] = connection
+        states[id] = state
         id
     }
 
-    fun unregister(id: ULong) {
-        synchronized(lock) { connections.remove(id) }
+    fun unregister(id: ULong): Boolean = synchronized(lock) {
+        states.remove(id) != null
     }
 
-    fun find(id: ULong): WinHttpConnect? = synchronized(lock) { connections[id] }
+    fun find(id: ULong): WinHttpHandleState? = synchronized(lock) { states[id] }
 }
 
 @OptIn(ExperimentalForeignApi::class)
@@ -53,6 +54,6 @@ internal fun winHttpCallback(
     statusInfo: LPVOID?,
     statusInfoLength: DWORD
 ) {
-    val connect = WinHttpCallbacks.find(dwContext) ?: return
-    connect.dispatch(dwStatus, statusInfo, statusInfoLength)
+    val state = WinHttpCallbacks.find(dwContext) ?: return
+    state.dispatch(dwStatus, statusInfo, statusInfoLength)
 }

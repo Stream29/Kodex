@@ -54,7 +54,7 @@ internal class WinHttpClientEngine(
             request.upgradeToWebSocket()
         }
 
-        request.sendRequest(headers)
+        request.sendRequest(headers, requestProducer.totalLength)
         requestProducer.writeBody()
 
         val rawResponse = request.getResponse()

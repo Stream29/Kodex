@@ -5,30 +5,22 @@
 package io.github.stream29.kodex.utils.ktorclientext.kodexwinhttp
 
 import io.ktor.utils.io.*
-import io.ktor.utils.io.pool.*
-import kotlinx.cinterop.*
 import kotlinx.coroutines.*
 import kotlin.coroutines.*
 
-@OptIn(DelicateCoroutinesApi::class, ExperimentalForeignApi::class)
+@OptIn(DelicateCoroutinesApi::class)
 internal fun WinHttpRequest.readBody(callContext: CoroutineContext): ByteReadChannel {
     return GlobalScope.writer(callContext) {
-        val readBuffer = ByteArrayPool.borrow()
-        try {
-            while (callContext.isActive) {
-                val availableBytes = queryDataAvailable()
-                if (availableBytes <= 0) {
-                    break
-                }
-                val bytesToRead = minOf(availableBytes, readBuffer.size)
-                val readBytes = readBuffer.usePinned { dst ->
-                    readData(dst, bytesToRead)
-                }
-                channel.writeFully(readBuffer, 0, readBytes)
-                channel.flush()
+        val readBuffer = ByteArray(4096)
+        while (callContext.isActive) {
+            val availableBytes = queryDataAvailable()
+            if (availableBytes <= 0) {
+                break
             }
-        } finally {
-            ByteArrayPool.recycle(readBuffer)
+            val bytesToRead = minOf(availableBytes, readBuffer.size)
+            val readBytes = readData(readBuffer, bytesToRead)
+            channel.writeFully(readBuffer, 0, readBytes)
+            channel.flush()
         }
     }.channel
 }

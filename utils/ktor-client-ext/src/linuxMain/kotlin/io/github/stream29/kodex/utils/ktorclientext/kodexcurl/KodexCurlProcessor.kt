@@ -19,8 +19,6 @@ import kotlin.coroutines.cancellation.CancellationException
 @OptIn(ExperimentalForeignApi::class, InternalCoroutinesApi::class)
 internal class KodexCurlProcessor(
     coroutineContext: CoroutineContext,
-    // Internal test gate at the real native release boundary, never a second owner.
-    private val beforeRelease: suspend () -> Unit = {},
 ) {
     @OptIn(DelicateCoroutinesApi::class, ExperimentalCoroutinesApi::class)
     private val curlDispatcher = newSingleThreadContext("kodex-curl-dispatcher")
@@ -30,12 +28,14 @@ internal class KodexCurlProcessor(
     private val curlScope = CoroutineScope(coroutineContext)
     private val taskQueue: Channel<KodexCurlTask> = Channel(
         Channel.UNLIMITED,
-        onUndeliveredElement = { it.cancel(CancellationException("Kodex Curl task was not delivered")) },
+        onUndeliveredElement = {
+            it.cancel(CancellationException("Kodex Curl task was not delivered"), attachCleanup = true)
+        },
     )
     private val initialized = CompletableDeferred<Unit>()
     private val cancellationCause = atomic<Throwable?>(null)
     private var activeTask: KodexCurlTask? = null
-    internal val cleanupCompleted = CompletableDeferred<Unit>()
+    private val cleanupCompleted = CompletableDeferred<Unit>()
     private val eventLoop: Job
 
     init {
@@ -77,12 +77,15 @@ internal class KodexCurlProcessor(
     suspend fun executeRequest(request: KodexCurlRequestData): KodexCurlSuccess {
         val result = CompletableDeferred<KodexCurlSuccess>()
         try {
-            taskQueue.send(KodexCurlTask.SendRequest(request, result))
+            currentCoroutineContext().ensureActive()
+            taskQueue.trySend(KodexCurlTask.SendRequest(request, result)).getOrThrow()
         } catch (cause: Throwable) {
             try {
-                request.dispose()
+                request.dispose(cause)
             } catch (cleanup: Throwable) {
-                if (cleanup !== cause) cause.addSuppressed(cleanup)
+                if (cleanup !== cause && cause.suppressedExceptions.none { it === cleanup }) {
+                    cause.addSuppressed(cleanup)
+                }
             }
             throw cause
         }
@@ -147,11 +150,6 @@ internal class KodexCurlProcessor(
                     withContext(curlDispatcher) {
                         closed.value = true
                         taskQueue.close()
-                        try {
-                            beforeRelease()
-                        } catch (cause: Throwable) {
-                            cleanupFailure = cause
-                        }
                         val closeCause = primary ?: cancellationCause.value
                             ?: CancellationException("Kodex Curl client engine closed")
                         attempt { activeTask?.cancel(closeCause) }
@@ -245,11 +243,18 @@ private sealed interface KodexCurlTask {
         val websocket: KodexCurlWebSocketResponseBody,
     ) : KodexCurlTask
 
-    fun cancel(cause: Throwable) {
+    fun cancel(cause: Throwable, attachCleanup: Boolean = false) {
         when (this) {
             is SendRequest -> {
                 try {
-                    requestData.dispose()
+                    try {
+                        requestData.dispose(cause)
+                    } catch (cleanup: Throwable) {
+                        if (!attachCleanup) throw cleanup
+                        if (cleanup !== cause && cause.suppressedExceptions.none { it === cleanup }) {
+                            cause.addSuppressed(cleanup)
+                        }
+                    }
                 } finally {
                     completionHandler.completeExceptionally(cause)
                 }

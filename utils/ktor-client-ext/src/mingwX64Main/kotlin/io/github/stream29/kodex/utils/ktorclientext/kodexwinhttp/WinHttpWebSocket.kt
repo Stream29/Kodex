@@ -6,16 +6,19 @@ package io.github.stream29.kodex.utils.ktorclientext.kodexwinhttp
 
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.core.*
-import io.ktor.utils.io.pool.*
 import io.ktor.websocket.*
-import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.*
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.coroutines.channels.SendChannel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import platform.windows.NULL
+import platform.windows.DWORD
+import platform.windows.ERROR_IO_PENDING
+import platform.windows.NO_ERROR
 import platform.winhttp.*
 import kotlin.coroutines.CoroutineContext
 
@@ -32,13 +35,11 @@ private object WinHttpWebSocketBuffer {
 
 @OptIn(ExperimentalForeignApi::class, InternalAPI::class)
 internal class WinHttpWebSocket(
-    private val hWebSocket: COpaquePointer,
-    private val connect: WinHttpConnect,
+    private val wsState: WinHttpHandleState,
     callContext: CoroutineContext,
     channelsConfig: WebSocketChannelsConfig
 ) : WebSocketSession, Closeable {
 
-    private val closed = atomic(false)
     private val socketJob = Job(callContext[Job])
 
     override val coroutineContext: CoroutineContext = callContext + socketJob
@@ -57,7 +58,6 @@ internal class WinHttpWebSocket(
         get() = _incoming
 
     override val outgoing: SendChannel<Frame>
-        get() = _outgoing
 
     override val extensions: List<WebSocketExtension<*>>
         get() = emptyList()
@@ -67,41 +67,51 @@ internal class WinHttpWebSocket(
             close(it)
         }
 
-        connect.on(WinHttpCallbackStatus.CloseComplete) { _, _ ->
-            onDisconnect()
-        }
-
         // Start receiving frames
         launch {
-            ByteArrayPool.useInstance { readBuffer ->
-                while (!closed.value) {
-                    val status = readBuffer.usePinned { dst ->
-                        receiveNextFrame(dst)
-                    }
-                    onFrame(status, readBuffer)
-                    if (status.bufferType == WinHttpWebSocketBuffer.Close) break
-                }
+            val readBuffer = ByteArray(4096)
+            while (currentCoroutineContext().isActive) {
+                val status = receiveNextFrame(readBuffer)
+                onFrame(status, readBuffer)
+                if (status.bufferType == WinHttpWebSocketBuffer.Close) break
             }
         }
 
         // Start sending frames
-        launch {
+        val writer = async {
             for (frame in _outgoing) {
                 sendFrame(frame)
-                if (frame.frameType == FrameType.CLOSE) break
+                if (frame is Frame.Close) return@async frame
+            }
+            null
+        }
+        outgoing = object : SendChannel<Frame> by _outgoing {
+            override suspend fun send(element: Frame) {
+                _outgoing.send(element)
+                // Ktor sends Close directly to raw.outgoing before cancelling the raw session.
+                // Await only the FIFO writer, never the session job that owns it.
+                if (element is Frame.Close) {
+                    check(writer.await() === element) { "WebSocket writer exited before sending this Close" }
+                }
             }
         }
     }
 
-    private suspend fun receiveNextFrame(buffer: Pinned<ByteArray>): WinHttpWebSocketStatus {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.ReadComplete, ERROR_FAILED_TO_RECEIVE_FRAME,
-            result = { info, _ ->
-                val status = checkNotNull(info).reinterpret<WINHTTP_WEB_SOCKET_STATUS>().pointed
+    private suspend fun receiveNextFrame(buffer: ByteArray): WinHttpWebSocketStatus {
+        return wsState.awaitOperation(
+            status = WinHttpCallbackStatus.ReadComplete,
+            errorMessage = ERROR_FAILED_TO_RECEIVE_FRAME,
+            buffer = buffer,
+            length = buffer.size,
+            result = { info, length ->
+                check(info != null && length >= sizeOf<WINHTTP_WEB_SOCKET_STATUS>().convert<DWORD>()) {
+                    "Invalid WinHTTP WebSocket status payload length: $length"
+                }
+                val status = info.reinterpret<WINHTTP_WEB_SOCKET_STATUS>().pointed
                 WinHttpWebSocketStatus(status.eBufferType, status.dwBytesTransferred.toInt())
             }
-        ) {
-            val data = if (buffer.get().isEmpty()) null else buffer.addressOf(0)
-            val error = WinHttpWebSocketReceive(hWebSocket, data, buffer.get().size.convert(), null, null)
+        ) { hWebSocket, pinned ->
+            val error = WinHttpWebSocketReceive(hWebSocket, pinned?.addressOf(0), buffer.size.convert(), null, null)
             if (error != 0u) throw getWinHttpException(ERROR_FAILED_TO_RECEIVE_FRAME, error)
         }
     }
@@ -144,22 +154,23 @@ internal class WinHttpWebSocket(
                 } else {
                     WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE
                 }
-                frame.data.usePinned { src ->
-                    sendFrame(type, src)
-                }
+                sendFrame(type, frame.data)
             }
 
-            FrameType.BINARY,
-            FrameType.PING,
-            FrameType.PONG -> {
+            FrameType.BINARY -> {
                 val type = if (frame.fin) {
                     WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE
                 } else {
                     WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE
                 }
-                frame.data.usePinned { src ->
-                    sendFrame(type, src)
-                }
+                sendFrame(type, frame.data)
+            }
+
+            FrameType.PING,
+            FrameType.PONG -> {
+                throw UnsupportedOperationException(
+                    "WinHTTP WebSocket does not support sending ${frame.frameType} frames."
+                )
             }
 
             FrameType.CLOSE -> {
@@ -167,69 +178,70 @@ internal class WinHttpWebSocket(
                 val code = if (frame.data.isEmpty()) WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.toInt() else data.readShort().toInt()
                 val reason = data.readText()
                 sendClose(code, reason)
-                socketJob.complete()
+                if (socketJob.complete()) closeOutgoing(null)
             }
         }
     }
 
     private suspend fun sendFrame(
         type: WINHTTP_WEB_SOCKET_BUFFER_TYPE,
-        buffer: Pinned<ByteArray>
+        buffer: ByteArray
     ) {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.WriteComplete, "Unable to send WebSocket frame",
-            result = { _, _ -> }) {
-            val data = if (buffer.get().isEmpty()) null else buffer.addressOf(0)
-            val error = WinHttpWebSocketSend(hWebSocket, type, data, buffer.get().size.convert())
+        wsState.awaitOperation(
+            status = WinHttpCallbackStatus.WriteComplete,
+            errorMessage = "Unable to send WebSocket frame",
+            buffer = buffer,
+            length = buffer.size,
+            result = { _, _ -> }
+        ) { hWebSocket, pinned ->
+            val error = WinHttpWebSocketSend(hWebSocket, type, pinned?.addressOf(0), buffer.size.convert())
             if (error != 0u) throw getWinHttpException("Unable to send data to WebSocket", error)
         }
     }
 
-    private fun sendClose(code: Int, reason: String) {
+    private suspend fun sendClose(code: Int, reason: String) {
         val reasonBytes = reason.ifEmpty { null }?.toByteArray()
-        val buffer = reasonBytes?.pin()
-        try {
+        wsState.awaitOperation(
+            status = WinHttpCallbackStatus.ShutdownComplete,
+            errorMessage = "Unable to close WebSocket",
+            buffer = reasonBytes,
+            length = reasonBytes?.size ?: 0,
+            result = { _, _ -> }
+        ) { hWebSocket, pinned ->
             val error = WinHttpWebSocketShutdown(
                 hWebSocket,
                 code.convert(),
-                buffer?.addressOf(0),
+                pinned?.addressOf(0),
                 reasonBytes?.size?.convert() ?: 0u
             )
-            if (error != 0u) throw getWinHttpException("Unable to close WebSocket", error)
-        } finally {
-            buffer?.unpin()
+            if (error != NO_ERROR.toUInt() && error != ERROR_IO_PENDING.toUInt()) {
+                throw getWinHttpException("Unable to close WebSocket", error)
+            }
         }
     }
 
-    private fun onDisconnect() {
-        if (closed.value) return
+    private fun queryCloseReason(): CloseReason? = wsState.withHandleOrNull { hWebSocket ->
+        memScoped {
+            val status = alloc<UShortVar>()
+            val reason = allocArray<ByteVar>(MAX_CLOSE_REASON_LENGTH)
+            val reasonLengthConsumed = alloc<UIntVar>()
 
-        try {
-            queryCloseReason()?.let { _incoming.trySend(Frame.Close(it)) }
-        } finally {
-            socketJob.complete()
+            if (WinHttpWebSocketQueryCloseStatus(
+                    hWebSocket,
+                    status.ptr,
+                    reason,
+                    MAX_CLOSE_REASON_LENGTH.convert(),
+                    reasonLengthConsumed.ptr
+                ) != 0u
+            ) {
+                return@memScoped null
+            }
+
+            CloseReason(
+                code = status.value.convert<Short>(),
+                message = reason.readBytes(reasonLengthConsumed.value.toInt()).decodeToString()
+            )
         }
-    }
-
-    private fun queryCloseReason(): CloseReason? = memScoped {
-        val status = alloc<UShortVar>()
-        val reason = allocArray<ByteVar>(MAX_CLOSE_REASON_LENGTH)
-        val reasonLengthConsumed = alloc<UIntVar>()
-
-        if (WinHttpWebSocketQueryCloseStatus(
-                hWebSocket,
-                status.ptr,
-                reason,
-                MAX_CLOSE_REASON_LENGTH.convert(),
-                reasonLengthConsumed.ptr
-            ) != 0u
-        ) {
-            return@memScoped null
-        }
-
-        CloseReason(
-            code = status.value.convert<Short>(),
-            message = reason.readBytes(reasonLengthConsumed.value.toInt()).decodeToString()
-        )
     }
 
     override suspend fun flush() = Unit
@@ -239,28 +251,21 @@ internal class WinHttpWebSocket(
         ReplaceWith("cancel()", "kotlinx.coroutines.cancel"),
         level = DeprecationLevel.ERROR
     )
-    override fun terminate() {
+    override fun terminate() = close()
+
+    override fun close() {
         socketJob.cancel()
     }
 
-    override fun close() {
-        socketJob.complete()
+    private fun closeOutgoing(cause: Throwable?) {
+        _outgoing.close(cause)
+        _outgoing.cancel()
     }
 
-    private fun close(@Suppress("UNUSED_PARAMETER") cause: Throwable? = null) {
-        if (!closed.compareAndSet(expect = false, update = true)) return
-
-        _incoming.close()
-        _outgoing.cancel()
-
-        WinHttpWebSocketClose(
-            hWebSocket,
-            WINHTTP_WEB_SOCKET_SUCCESS_CLOSE_STATUS.convert(),
-            NULL,
-            0.convert()
-        )
-        WinHttpCloseHandle(hWebSocket)
-        connect.close()
+    private fun close(cause: Throwable?) {
+        _incoming.close(cause)
+        closeOutgoing(cause)
+        wsState.closeHandle()
     }
 
     companion object {

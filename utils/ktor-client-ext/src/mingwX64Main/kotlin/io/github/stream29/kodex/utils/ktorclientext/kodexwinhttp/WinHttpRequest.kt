@@ -10,12 +10,11 @@ import io.ktor.client.plugins.*
 import io.ktor.client.plugins.websocket.WEBSOCKETS_KEY
 import io.ktor.client.request.*
 import io.ktor.http.*
-import io.ktor.http.content.*
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.core.*
-import io.ktor.websocket.ChannelConfig
-import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.*
+import kotlinx.coroutines.ensureActive
+import platform.windows.DWORD
 import platform.windows.DWORDVar
 import platform.windows.ERROR_INSUFFICIENT_BUFFER
 import platform.windows.GetLastError
@@ -27,21 +26,15 @@ import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalForeignApi::class)
 internal class WinHttpRequest(
-    hSession: COpaquePointer,
+    private val connect: WinHttpConnect,
     data: HttpRequestData,
     config: WinHttpClientEngineConfig
 ) : Closeable {
-    private val connect: WinHttpConnect
-
-    private val hRequest: COpaquePointer
-    private val closed = atomic(false)
-    private val requestClosed = atomic(false)
+    private val requestState: WinHttpHandleState
 
     private val attributes = data.attributes
 
     init {
-        val hConnect = WinHttpConnect(hSession, data.url.host, data.url.port.convert(), 0.convert())
-            ?: throw getWinHttpException("Unable to create connection")
         // Try using explicitly specified HTTP protocol version
         val protocolVersion = config.protocolVersion
         val httpVersion = when (protocolVersion) {
@@ -50,29 +43,41 @@ internal class WinHttpRequest(
             else -> null
         }
 
-        connect = WinHttpConnect(hConnect)
-        hRequest = try {
+        val hRequest = try {
             connect.openRequest(data.method, data.url, httpVersion)
                 ?: throw getWinHttpException("Unable to open request")
         } catch (failure: Throwable) {
-            connect.close()
+            connect.releaseChild()
             throw failure
         }
+        val state = WinHttpHandleState(connect, isWebSocket = false)
         try {
-            configureTimeouts(data)
-            configureFeatures()
-            enableHttpProtocols(protocolVersion)
-            if (!config.sslVerify) disableTlsVerification()
-            configureStatusCallback(enable = true)
+            configureTimeouts(hRequest, data)
+            configureFeatures(hRequest)
+            enableHttpProtocols(hRequest, protocolVersion)
+            if (!config.sslVerify) disableTlsVerification(hRequest)
+            setContextValue(hRequest, state.contextId)
+            installStatusCallback(hRequest)
         } catch (failure: Throwable) {
-            close()
+            state.disposeUnattached()
+            if (WinHttpCloseHandle(hRequest) == 0) {
+                val error = GetLastError()
+                winHttpLogger.warn(
+                    "Failed to close unattached WinHTTP request handle: error $error (${getErrorMessage(error)})"
+                )
+            }
+            connect.releaseChild()
             throw failure
         }
+        state.attachHandle(hRequest)
+        requestState = state
     }
 
     fun upgradeToWebSocket() {
-        if (WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET.convert(), null, 0.convert()) == 0) {
-            throw getWinHttpException("Unable to request WebSocket upgrade")
+        requestState.withHandle { hRequest ->
+            if (WinHttpSetOption(hRequest, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET.convert(), null, 0.convert()) == 0) {
+                throw getWinHttpException("Unable to request WebSocket upgrade")
+            }
         }
     }
 
@@ -81,10 +86,14 @@ internal class WinHttpRequest(
      * where to receive notifications about operations used callback function with context.
      *
      * @param headers is request headers.
+     * @param totalLength is the total request body length in bytes, or `WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH` (`0u`).
      */
-    suspend fun sendRequest(headers: Map<String, String>) {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.SendRequestComplete, ERROR_FAILED_TO_SEND_REQUEST,
-            result = { _, _ -> }) {
+    suspend fun sendRequest(headers: Map<String, String>, totalLength: UInt) {
+        requestState.awaitOperation(
+            status = WinHttpCallbackStatus.SendRequestComplete,
+            errorMessage = ERROR_FAILED_TO_SEND_REQUEST,
+            result = { _, _ -> },
+        ) { hRequest, _ ->
             val headersString = headers.map {
                 "${it.key}: ${it.value}"
             }.joinToString("\r\n")
@@ -96,11 +105,16 @@ internal class WinHttpRequest(
                     headersString.length.convert(),
                     WINHTTP_NO_REQUEST_DATA,
                     0.convert(),
-                    WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH.convert(),
-                    connect.contextId.convert()
+                    totalLength,
+                    requestState.contextId.convert()
                 ) == 0
             ) {
-                throw getWinHttpException(ERROR_FAILED_TO_SEND_REQUEST)
+                val errorCode = GetLastError()
+                throw requestState.createException(
+                    ERROR_FAILED_TO_SEND_REQUEST,
+                    errorCode,
+                    WinHttpCallbackStatus.SendRequestComplete,
+                )
             }
         }
     }
@@ -111,10 +125,15 @@ internal class WinHttpRequest(
      * @param buffer is source buffer.
      * @param length is a number of bytes to write.
      */
-    suspend fun writeData(buffer: Pinned<ByteArray>, length: Int = buffer.get().size) {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.WriteComplete, ERROR_FAILED_TO_WRITE_REQUEST,
-            result = { _, _ -> }) {
-            if (WinHttpWriteData(hRequest, buffer.addressOf(0), length.convert(), null) == 0) {
+    suspend fun writeData(buffer: ByteArray, length: Int = buffer.size) {
+        requestState.awaitOperation(
+            status = WinHttpCallbackStatus.WriteComplete,
+            errorMessage = ERROR_FAILED_TO_WRITE_REQUEST,
+            buffer = buffer,
+            length = length,
+            result = { _, _ -> },
+        ) { hRequest, pinned ->
+            if (WinHttpWriteData(hRequest, pinned?.addressOf(0), length.convert(), null) == 0) {
                 throw getWinHttpException(ERROR_FAILED_TO_WRITE_REQUEST)
             }
         }
@@ -124,48 +143,70 @@ internal class WinHttpRequest(
      * Request server to send a response.
      */
     suspend fun getResponse(): WinHttpResponseData {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.HeadersAvailable, ERROR_FAILED_TO_RECEIVE_RESPONSE,
-            result = { _, _ -> getResponseData() }) {
+        requestState.awaitOperation(
+            status = WinHttpCallbackStatus.HeadersAvailable,
+            errorMessage = ERROR_FAILED_TO_RECEIVE_RESPONSE,
+            result = { _, _ -> },
+        ) { hRequest, _ ->
             if (WinHttpReceiveResponse(hRequest, null) == 0) {
                 throw getWinHttpException(ERROR_FAILED_TO_RECEIVE_RESPONSE)
             }
         }
+        return getResponseData()
     }
 
     /**
      * Construct a body after receiving response headers.
      */
-    private fun getResponseData() = memScoped {
-        val dwStatusCode = alloc<UIntVar>()
-        val dwSize = alloc<UIntVar> {
-            value = UINT_SIZE
-        }
+    private fun getResponseData(): WinHttpResponseData = requestState.withHandle { hRequest ->
+        memScoped {
+            val dwStatusCode = alloc<UIntVar>()
+            val dwSize = alloc<UIntVar> {
+                value = UINT_SIZE
+            }
 
-        // Get status code
-        val statusCodeFlags = WINHTTP_QUERY_STATUS_CODE or WINHTTP_QUERY_FLAG_NUMBER
-        if (WinHttpQueryHeaders(hRequest, statusCodeFlags.convert(), null, dwStatusCode.ptr, dwSize.ptr, null) == 0) {
-            throw getWinHttpException("Failed to query status code")
-        }
+            // Get status code
+            val statusCodeFlags = WINHTTP_QUERY_STATUS_CODE or WINHTTP_QUERY_FLAG_NUMBER
+            if (WinHttpQueryHeaders(
+                    hRequest,
+                    statusCodeFlags.convert(),
+                    null,
+                    dwStatusCode.ptr,
+                    dwSize.ptr,
+                    null
+                ) == 0
+            ) {
+                throw getWinHttpException("Failed to query status code")
+            }
 
-        val httpVersion = if (isHttp2Response()) {
-            "HTTP/2.0"
-        } else {
-            getHeader(WINHTTP_QUERY_VERSION)
-        }
+            val httpVersion = if (isHttp2Response(hRequest)) {
+                "HTTP/2.0"
+            } else {
+                getHeader(hRequest, WINHTTP_QUERY_VERSION)
+            }
 
-        WinHttpResponseData(
-            statusCode = dwStatusCode.value.convert(),
-            httpProtocol = httpVersion,
-            headers = getHeader(WINHTTP_QUERY_RAW_HEADERS_CRLF)
-        )
+            WinHttpResponseData(
+                statusCode = dwStatusCode.value.convert(),
+                httpProtocol = httpVersion,
+                headers = getHeader(hRequest, WINHTTP_QUERY_RAW_HEADERS_CRLF)
+            )
+        }
     }
 
     /**
      * Requests a number of available bytes of response body.
      */
     suspend fun queryDataAvailable(): Int {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.DataAvailable, ERROR_FAILED_TO_QUERY_DATA,
-            result = { info, _ -> checkNotNull(info).reinterpret<DWORDVar>().pointed.value.toInt() }) {
+        return requestState.awaitOperation(
+            status = WinHttpCallbackStatus.DataAvailable,
+            errorMessage = ERROR_FAILED_TO_QUERY_DATA,
+            result = { info, length ->
+                check(info != null && length >= sizeOf<DWORDVar>().convert<DWORD>()) {
+                    "Invalid WinHTTP data available payload length: $length"
+                }
+                info.reinterpret<DWORDVar>().pointed.value.toInt()
+            },
+        ) { hRequest, _ ->
             if (WinHttpQueryDataAvailable(hRequest, null) == 0) {
                 throw getWinHttpException(ERROR_FAILED_TO_QUERY_DATA)
             }
@@ -178,10 +219,15 @@ internal class WinHttpRequest(
      * @param buffer is target buffer.
      * @param length is number of bytes to read.
      */
-    suspend fun readData(buffer: Pinned<ByteArray>, length: Int): Int {
-        return closeableCoroutine(connect, WinHttpCallbackStatus.ReadComplete, ERROR_FAILED_TO_READ_RESPONSE,
-            result = { _, lengthRead -> lengthRead.toInt() }) {
-            if (WinHttpReadData(hRequest, buffer.addressOf(0), length.convert(), null) == 0) {
+    suspend fun readData(buffer: ByteArray, length: Int): Int {
+        return requestState.awaitOperation(
+            status = WinHttpCallbackStatus.ReadComplete,
+            errorMessage = ERROR_FAILED_TO_READ_RESPONSE,
+            buffer = buffer,
+            length = length,
+            result = { _, lengthRead -> lengthRead.toInt() },
+        ) { hRequest, pinned ->
+            if (WinHttpReadData(hRequest, pinned?.addressOf(0), length.convert(), null) == 0) {
                 throw getWinHttpException(ERROR_FAILED_TO_READ_RESPONSE)
             }
         }
@@ -194,21 +240,31 @@ internal class WinHttpRequest(
      */
     @OptIn(InternalAPI::class)
     fun createWebSocket(callContext: CoroutineContext): WinHttpWebSocket {
+        callContext.ensureActive()
         val wsConfig = attributes[WEBSOCKETS_KEY]
-        val hWebsocket = WinHttpWebSocketCompleteUpgrade(hRequest, connect.contextId.convert())
-            ?: throw getWinHttpException("Unable to upgrade websocket")
-        return try {
-            closeRequest()
-            WinHttpWebSocket(hWebsocket, connect, callContext, wsConfig.channelsConfig)
+        val wsState = WinHttpHandleState(connect, isWebSocket = true)
+        try {
+            requestState.withHandle { hRequest ->
+                val hWebSocket = WinHttpWebSocketCompleteUpgrade(hRequest, wsState.contextId.convert())
+                    ?: throw getWinHttpException("Unable to upgrade websocket")
+                connect.acquireChild()
+                wsState.attachHandle(hWebSocket)
+            }
         } catch (failure: Throwable) {
-            WinHttpCloseHandle(hWebsocket)
-            connect.close()
+            wsState.disposeUnattached()
+            throw failure
+        }
+        requestState.closeHandle()
+        return try {
+            WinHttpWebSocket(wsState, callContext, wsConfig.channelsConfig)
+        } catch (failure: Throwable) {
+            wsState.closeHandle()
             throw failure
         }
     }
 
     @OptIn(InternalAPI::class)
-    private fun configureTimeouts(data: HttpRequestData) {
+    private fun configureTimeouts(hRequest: COpaquePointer, data: HttpRequestData) {
         val timeout = data.getCapabilityOrNull(HttpTimeoutCapability) ?: return
         hRequest.setTimeouts(
             connectTimeout = timeout.connectTimeoutMillis?.let(::convertLongTimeoutToIntWithInfiniteAsZero)
@@ -221,7 +277,7 @@ internal class WinHttpRequest(
     /**
      * Disables built-in features which are handled by Ktor client.
      */
-    private fun configureFeatures() = memScoped {
+    private fun configureFeatures(hRequest: COpaquePointer) = memScoped {
         val options = alloc<DWORDVar> {
             value = (WINHTTP_DISABLE_COOKIES or WINHTTP_DISABLE_REDIRECTS).convert()
         }
@@ -237,23 +293,40 @@ internal class WinHttpRequest(
         }
     }
 
-    /**
-     * Receive status callbacks about all operations.
-     */
-    private fun configureStatusCallback(enable: Boolean) = memScoped {
-        val notifications = WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS.convert<UInt>()
-        val callback = if (enable) {
-            staticCFunction(::winHttpCallback)
-        } else {
-            null
+    private fun setContextValue(hRequest: COpaquePointer, contextId: ULong) = memScoped {
+        val value = alloc<ULongVar> {
+            this.value = contextId
         }
+        if (WinHttpSetOption(
+                hRequest,
+                WINHTTP_OPTION_CONTEXT_VALUE.convert(),
+                value.ptr,
+                sizeOf<ULongVar>().convert()
+            ) == 0
+        ) {
+            throw getWinHttpException("Unable to set request context")
+        }
+    }
 
-        val oldStatusCallback = WinHttpSetStatusCallback(hRequest, callback, notifications, 0.convert())
+    /**
+     * Receive status callbacks about completions, TLS failures, handle lifecycle, and WS shutdown.
+     */
+    private fun installStatusCallback(hRequest: COpaquePointer) {
+        val notifications = (
+            WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS or
+                WINHTTP_CALLBACK_FLAG_SECURE_FAILURE or
+                WINHTTP_CALLBACK_FLAG_HANDLES or
+                WINHTTP_CALLBACK_STATUS_SHUTDOWN_COMPLETE
+            ).convert<UInt>()
+
+        val oldStatusCallback = WinHttpSetStatusCallback(
+            hRequest,
+            staticCFunction(::winHttpCallback),
+            notifications,
+            0.convert()
+        )
         if (oldStatusCallback?.rawValue?.toLong() == WINHTTP_INVALID_STATUS_CALLBACK) {
-            val errorCode = GetLastError()
-            if (errorCode != ERROR_INVALID_HANDLE) {
-                throw getWinHttpException("Unable to set request callback", errorCode)
-            }
+            throw getWinHttpException("Unable to set request callback", GetLastError())
         }
     }
 
@@ -262,7 +335,7 @@ internal class WinHttpRequest(
      *
      * @param protocolVersion is required protocol version.
      */
-    private fun enableHttpProtocols(protocolVersion: HttpProtocolVersion) = memScoped {
+    private fun enableHttpProtocols(hRequest: COpaquePointer, protocolVersion: HttpProtocolVersion) = memScoped {
         if (protocolVersion != HttpProtocolVersion.HTTP_2_0) return@memScoped
         val flags = alloc<UIntVar> {
             value = WINHTTP_PROTOCOL_FLAG_HTTP2.convert()
@@ -273,7 +346,7 @@ internal class WinHttpRequest(
     /**
      * Disables TLS verification for testing purposes.
      */
-    private fun disableTlsVerification() = memScoped {
+    private fun disableTlsVerification(hRequest: COpaquePointer) = memScoped {
         val flags = alloc<UIntVar> {
             value = (
                 SECURITY_FLAG_IGNORE_UNKNOWN_CA or
@@ -287,14 +360,6 @@ internal class WinHttpRequest(
         }
     }
 
-    internal fun isChunked(data: HttpRequestData): Boolean {
-        if (data.body is OutgoingContent.NoContent) return false
-        val contentLength = data.body.contentLength ?: data.body.headers[HttpHeaders.ContentLength]?.toLong()
-        return contentLength == null ||
-            data.headers[HttpHeaders.TransferEncoding] == "chunked" ||
-            data.body.headers[HttpHeaders.TransferEncoding] == "chunked"
-    }
-
     /**
      * Gets a string length in bytes.
      */
@@ -305,14 +370,14 @@ internal class WinHttpRequest(
      *
      * @param headerId is header identifier.
      */
-    private fun getHeader(headerId: Int): String = memScoped {
+    private fun getHeader(hRequest: COpaquePointer, headerId: Int): String = memScoped {
         val dwSize = alloc<UIntVar>()
 
         // Get header length
         if (WinHttpQueryHeaders(hRequest, headerId.convert(), null, null, dwSize.ptr, null) == 0) {
             val errorCode = GetLastError()
             if (errorCode != ERROR_INSUFFICIENT_BUFFER.convert<UInt>()) {
-                throw getWinHttpException("Unable to query response headers length")
+                throw getWinHttpException("Unable to query response headers length", errorCode)
             }
         }
 
@@ -328,7 +393,7 @@ internal class WinHttpRequest(
     /**
      * Gets an HTTP protocol version from server response.
      */
-    private fun isHttp2Response(): Boolean = memScoped {
+    private fun isHttp2Response(hRequest: COpaquePointer): Boolean = memScoped {
         val flags = alloc<UIntVar>()
         val dwSize = alloc<UIntVar> {
             value = UINT_SIZE
@@ -337,24 +402,8 @@ internal class WinHttpRequest(
             (flags.value.convert<Int>() and WINHTTP_PROTOCOL_FLAG_HTTP2) != 0
     }
 
-    private fun closeRequest() {
-        if (!requestClosed.compareAndSet(expect = false, update = true)) return
-
-        try {
-            configureStatusCallback(enable = false)
-        } finally {
-            WinHttpCloseHandle(hRequest)
-        }
-    }
-
     override fun close() {
-        if (!closed.compareAndSet(expect = false, update = true)) return
-
-        try {
-            closeRequest()
-        } finally {
-            connect.close()
-        }
+        requestState.closeHandle()
     }
 
     companion object {
@@ -362,7 +411,6 @@ internal class WinHttpRequest(
         private const val WINHTTP_OPTION_HTTP_PROTOCOL_USED = 134u
         private const val WINHTTP_PROTOCOL_FLAG_HTTP2 = 0x1
         private const val WINHTTP_INVALID_STATUS_CALLBACK: Long = -1
-        private const val ERROR_INVALID_HANDLE = 0x6u
         private val WINHTTP_NO_REQUEST_DATA = null
 
         private val UINT_SIZE: UInt = sizeOf<UIntVar>().convert()

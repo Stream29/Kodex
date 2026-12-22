@@ -21,15 +21,10 @@ import kotlinx.coroutines.DisposableHandle
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import libcurl.*
-import platform.posix.POLLERR
-import platform.posix.POLLHUP
-import platform.posix.POLLOUT
 import platform.posix.getenv
-import platform.posix.poll
-import platform.posix.pollfd
 import platform.posix.size_tVar
-import platform.posix.usleep
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 // Local to Curl release. Identity traversal is bounded even for a supplied
@@ -82,10 +77,7 @@ private class RequestHolder(
 ) {
     var cancellationHandler: DisposableHandle? = null
 
-    fun dispose(
-        afterRelease: ((String) -> Unit)? = null,
-        onFailure: (Throwable) -> Unit,
-    ) {
+    fun dispose(onFailure: (Throwable) -> Unit) {
         fun attempt(block: () -> Unit) {
             try {
                 block()
@@ -93,11 +85,11 @@ private class RequestHolder(
                 onFailure(failure)
             }
         }
-        attempt { cancellationHandler?.dispose(); afterRelease?.invoke("cancellationHandler") }
-        attempt { curl_slist_free_all(requestHeaders); afterRelease?.invoke("requestHeaders") }
-        attempt { responseDataRef.dispose(); afterRelease?.invoke("responseDataRef") }
-        attempt { requestWrapper.dispose(); afterRelease?.invoke("requestWrapper") }
-        attempt { responseWrapper.dispose(); afterRelease?.invoke("responseWrapper") }
+        attempt { cancellationHandler?.dispose() }
+        attempt { curl_slist_free_all(requestHeaders) }
+        attempt { responseDataRef.dispose() }
+        attempt { requestWrapper.dispose() }
+        attempt { responseWrapper.dispose() }
     }
 }
 
@@ -107,22 +99,10 @@ internal class KodexCurlRequestHandle(
     val token: Any,
 )
 
-// Per-handler test seam. Native operations still execute, and injected release
-// faults occur afterwards so the fixture never intentionally leaks a pointer.
-internal class KodexCurlNativeTestHooks {
-    var afterOperation: ((String) -> Unit)? = null
-    var publishHeaders: Boolean = true
-    var beforeNativeWakeup: (() -> Unit)? = null
-    var nativeWakeup: (() -> Unit)? = null
-    var onScheduled: ((KodexCurlRequestHandle, (KodexCurlRequestHandle) -> Unit) -> Unit)? = null
-}
-
 @OptIn(InternalAPI::class, ExperimentalForeignApi::class)
-internal class KodexCurlMultiApiHandler(
-    private val testHooks: KodexCurlNativeTestHooks? = null,
-) : Closeable {
+internal class KodexCurlMultiApiHandler : Closeable {
     private val activeHandles: MutableMap<EasyHandle, RequestHolder> = mutableMapOf()
-    private val cancelledHandles: MutableSet<Pair<EasyHandle, Throwable>> = mutableSetOf()
+    private val pendingWebSocketSends: MutableMap<EasyHandle, PendingWebSocketFrame> = linkedMapOf()
     private val closed = atomic(false)
     private val nativeLifecycleLock = SynchronizedObject()
 
@@ -143,7 +123,7 @@ internal class KodexCurlMultiApiHandler(
     }
 
     private val easyHandlesToUnpauseLock = SynchronizedObject()
-    private val easyHandlesToUnpause: MutableList<KodexCurlRequestHandle> = mutableListOf()
+    private val easyHandlesToUnpause: MutableList<UnpauseRequest> = mutableListOf()
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -161,7 +141,7 @@ internal class KodexCurlMultiApiHandler(
             }
         }
         attempt {
-            if (activeHandles.isNotEmpty() || cancelledHandles.isNotEmpty()) handleCompleted()
+            if (activeHandles.isNotEmpty()) memScoped { drainCompletedTransfers(alloc(), recorded) }
         }
         for ((handle, holder) in activeHandles.toList()) {
             attempt {
@@ -173,12 +153,9 @@ internal class KodexCurlMultiApiHandler(
         }
 
         activeHandles.clear()
-        cancelledHandles.clear()
-        attempt { testHooks?.afterOperation?.invoke("beforeMultiCleanup") }
         attempt {
             synchronized(nativeLifecycleLock) {
                 curl_multi_cleanup(multiHandle).verify()
-                testHooks?.afterOperation?.invoke("multiCleanup")
             }
         }
         firstFailure?.let { throw it }
@@ -189,53 +166,42 @@ internal class KodexCurlMultiApiHandler(
         deferred: CompletableDeferred<KodexCurlSuccess>,
         onCancellation: (KodexCurlRequestHandle, Throwable) -> Unit,
     ) {
-        val easyHandle = curl_easy_init()
-        if (easyHandle == null) {
-            request.dispose()
-            error("Could not initialize a Curl easy handle")
-        }
-        val bodyStartedReceiving = CompletableDeferred<Unit>()
-        val requestHandle = KodexCurlRequestHandle(easyHandle, Any())
-        val responseBody = try {
-            if (request.isUpgradeRequest) {
-                val webSocketConfig = request.attributes[WEBSOCKETS_KEY]
-                KodexCurlWebSocketResponseBody(
-                    easyHandle = easyHandle,
-                    incomingFramesConfig = webSocketConfig.channelsConfig.incoming,
-                    maxFrameSize = webSocketConfig.maxFrameSize,
-                )
-            } else {
-                KodexCurlHttpResponseBody(request.callContext) {
-                    unpauseEasyHandle(requestHandle)
-                }
-            }
-        } catch (primary: Throwable) {
-            curl_easy_cleanup(easyHandle)
-            try {
-                request.dispose()
-            } catch (cleanup: Throwable) {
-                attachCurlCleanup(primary, cleanup, mutableListOf())
-            }
-            throw primary
-        }
-        val responseData = KodexCurlResponseBuilder(request, bodyStartedReceiving, responseBody)
+        var easyHandle: EasyHandle? = null
+        var responseBody: KodexCurlResponseBodyData? = null
         var responseDataRef: StableRef<KodexCurlResponseBuilder>? = null
         var requestWrapperRef: StableRef<KodexCurlRequestBodyData>? = null
         var responseWrapperRef: StableRef<KodexCurlResponseBodyData>? = null
         var requestHeaders: CPointer<curl_slist>? = null
         var requestHolder: RequestHolder? = null
-        var addedToMulti = false
+        var addFailed = false
 
         try {
+            val handle = curl_easy_init() ?: error("Could not initialize a Curl easy handle")
+            easyHandle = handle
+            val requestHandle = KodexCurlRequestHandle(handle, Any())
+            val body = if (request.isUpgradeRequest) {
+                val webSocketConfig = request.attributes[WEBSOCKETS_KEY]
+                KodexCurlWebSocketResponseBody(
+                    easyHandle = handle,
+                    incomingFramesConfig = webSocketConfig.channelsConfig.incoming,
+                    maxFrameSize = webSocketConfig.maxFrameSize,
+                )
+            } else {
+                KodexCurlHttpResponseBody(request.callContext) {
+                    unpauseEasyHandle(requestHandle, UnpauseDirection.Recv)
+                }
+            }
+            responseBody = body
+            val responseData = KodexCurlResponseBuilder(request, body) { handleHeaderBlockEnd(handle, it) }
             responseDataRef = StableRef.create(responseData)
             val responseDataPointer = checkNotNull(responseDataRef).asCPointer()
-            responseWrapperRef = StableRef.create(responseBody)
+            responseWrapperRef = StableRef.create(body)
             val responseWrapperPointer = checkNotNull(responseWrapperRef).asCPointer()
             val requestBody = KodexCurlRequestBodyData(
                 body = request.content,
                 callContext = request.callContext,
-                onUnpause = { unpauseEasyHandle(requestHandle) },
-                onNetworkActivity = responseBody::onNetworkActivity,
+                onUnpause = { unpauseEasyHandle(requestHandle, UnpauseDirection.Send) },
+                onNetworkActivity = body::onNetworkActivity,
             )
             requestWrapperRef = StableRef.create(requestBody)
             val requestWrapperPointer = checkNotNull(requestWrapperRef).asCPointer()
@@ -255,19 +221,8 @@ internal class KodexCurlMultiApiHandler(
             responseWrapperRef = null
             requestHeaders = null
 
-            bodyStartedReceiving.invokeOnCompletion {
-                if (testHooks?.publishHeaders == false) return@invokeOnCompletion
-                val activeHolder = activeHandles[easyHandle] ?: return@invokeOnCompletion
-                val result = collectSuccessResponse(easyHandle, responseData) ?: return@invokeOnCompletion
-                activeHolder.responseCompletable.complete(result)
-            }
-            activeHandles[easyHandle] = holder
-            holder.cancellationHandler = request.callContext.invokeOnCompletion { cause ->
-                if (cause != null) onCancellation(requestHandle, cause)
-            }
-
-            setupMethod(easyHandle, request.method, request.contentLength)
-            easyHandle.apply {
+            setupMethod(handle, request.method, request.contentLength)
+            handle.apply {
                 option(CURLOPT_READDATA, requestWrapperPointer)
                 option(CURLOPT_READFUNCTION, staticCFunction(::onKodexCurlBodyChunkRequested))
                 option(CURLOPT_URL, request.url)
@@ -288,9 +243,13 @@ internal class KodexCurlMultiApiHandler(
                         if (timeout == HttpTimeoutConfig.INFINITE_TIMEOUT_MS) Long.MAX_VALUE else timeout,
                     )
                 }
+                option(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L)
+                if (!request.isUpgradeRequest) {
+                    option(CURLOPT_PREREQDATA, responseWrapperPointer)
+                    option(CURLOPT_PREREQFUNCTION, staticCFunction(::onKodexCurlPrereq))
+                }
                 request.proxy?.let { proxy ->
                     option(CURLOPT_PROXY, fixProxyUrl(proxy.toString(), proxy.type))
-                    option(CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L)
                     if (request.forceProxyTunneling) option(CURLOPT_HTTPPROXYTUNNEL, 1L)
                 }
                 if (!request.sslVerify) {
@@ -300,11 +259,18 @@ internal class KodexCurlMultiApiHandler(
                 request.caPath?.let { option(CURLOPT_CAPATH, it) }
                 request.caInfo?.let { option(CURLOPT_CAINFO, it) }
             }
-            curl_multi_add_handle(multiHandle, easyHandle).verify()
-            addedToMulti = true
-            testHooks?.onScheduled?.invoke(requestHandle, ::unpauseEasyHandle)
+
+            activeHandles[handle] = holder
+            holder.cancellationHandler = request.callContext.invokeOnCompletion { cause ->
+                if (cause != null) onCancellation(requestHandle, cause)
+            }
+
+            val addStatus = curl_multi_add_handle(multiHandle, handle)
+            if (addStatus != CURLM_OK) {
+                addFailed = true
+                addStatus.verify()
+            }
         } catch (cause: Throwable) {
-            activeHandles.remove(easyHandle)
             val recorded = mutableListOf<Pair<Throwable, Throwable>>()
             fun release(block: () -> Unit) {
                 try {
@@ -313,8 +279,10 @@ internal class KodexCurlMultiApiHandler(
                     attachCurlCleanup(cause, cleanup, recorded)
                 }
             }
-            release { closeResponse(responseData, cause) }
-            release { if (addedToMulti) cleanupEasyHandle(easyHandle) else curl_easy_cleanup(easyHandle) }
+            easyHandle?.let { handle ->
+                activeHandles.remove(handle)
+                release { curl_easy_cleanup(handle) }
+            }
             val holder = requestHolder
             if (holder != null) {
                 release {
@@ -322,12 +290,14 @@ internal class KodexCurlMultiApiHandler(
                 }
             } else {
                 release { requestHeaders?.let(::curl_slist_free_all) }
-                release { request.dispose() }
                 release { responseDataRef?.dispose() }
                 release { requestWrapperRef?.dispose() }
                 release { responseWrapperRef?.dispose() }
             }
-            throw cause
+            release { responseBody?.close(cause) }
+            release { request.dispose(cause) }
+            release { deferred.completeExceptionally(cause) }
+            if (addFailed) throw cause
         }
     }
 
@@ -335,7 +305,7 @@ internal class KodexCurlMultiApiHandler(
         if (closed.value) return
         val holder = activeHandles[request.easyHandle] ?: return
         if (holder.token !== request.token) return
-        cancelledHandles += request.easyHandle to cause
+        removeEasyHandle(request.easyHandle, cause)
     }
 
     fun cancelWebSocket(websocket: KodexCurlWebSocketResponseBody, cause: Throwable) {
@@ -347,49 +317,87 @@ internal class KodexCurlMultiApiHandler(
 
     fun perform(transfersRunning: IntVarOf<Int>) {
         if (activeHandles.isEmpty()) return
-        if (cancelledHandles.isNotEmpty()) handleCompleted()
-        if (activeHandles.isEmpty()) return
 
-        synchronized(easyHandlesToUnpauseLock) {
-            var handle = easyHandlesToUnpause.removeFirstOrNull()
-            while (handle != null) {
-                val holder = activeHandles[handle.easyHandle]
-                if (holder?.token === handle.token) {
-                    curl_easy_pause(handle.easyHandle, CURLPAUSE_CONT)
-                    testHooks?.afterOperation?.invoke("easyUnpause")
-                } else {
-                    testHooks?.afterOperation?.invoke("staleUnpauseDiscarded")
-                }
-                handle = easyHandlesToUnpause.removeFirstOrNull()
+        val pendingUnpauses = synchronized(easyHandlesToUnpauseLock) {
+            if (easyHandlesToUnpause.isEmpty()) {
+                null
+            } else {
+                easyHandlesToUnpause.toList().also { easyHandlesToUnpause.clear() }
             }
         }
-        curl_multi_perform(multiHandle, transfersRunning.ptr).verify()
-        handleSocketTimeouts()
-        if (activeHandles.isEmpty()) return
-        if (transfersRunning.value != 0) {
-            curl_multi_poll(multiHandle, null, 0.toUInt(), pollTimeout, null).verify()
+        if (pendingUnpauses != null) {
+            for (request in pendingUnpauses) {
+                val handle = request.handle
+                val holder = activeHandles[handle.easyHandle] ?: continue
+                if (holder.token !== handle.token) continue
+                val requestBody = holder.requestWrapper.get()
+                val httpBody = holder.responseWrapper.get() as? KodexCurlHttpResponseBody
+                when (request.direction) {
+                    UnpauseDirection.Recv -> {
+                        if (httpBody == null) continue
+                        if (httpBody.bodyChannel.isClosedForWrite) {
+                            removeEasyHandle(
+                                handle.easyHandle,
+                                httpBody.bodyChannel.closedCause
+                                    ?: CancellationException("Response body channel was cancelled"),
+                            )
+                            continue
+                        }
+                        if (!httpBody.onRecvResumed()) continue
+                        val mask = if (requestBody.sendPaused) CURLPAUSE_SEND else CURLPAUSE_CONT
+                        val pauseStatus = curl_easy_pause(handle.easyHandle, mask)
+                        if (pauseStatus != CURLE_OK) {
+                            val cause = if (httpBody.bodyChannel.isClosedForWrite) {
+                                httpBody.bodyChannel.closedCause
+                                    ?: CancellationException("Response body channel was cancelled")
+                            } else {
+                                IOException("Curl unpause failed: ${pauseStatus.errorMessage}")
+                            }
+                            removeEasyHandle(handle.easyHandle, cause)
+                        }
+                    }
+
+                    UnpauseDirection.Send -> {
+                        if (!requestBody.sendPaused) continue
+                        requestBody.sendPaused = false
+                        val mask = if (httpBody?.paused == true) CURLPAUSE_RECV else CURLPAUSE_CONT
+                        val pauseStatus = curl_easy_pause(handle.easyHandle, mask)
+                        if (pauseStatus != CURLE_OK) {
+                            removeEasyHandle(
+                                handle.easyHandle,
+                                requestBody.body.closedCause
+                                    ?: IOException("Curl unpause failed: ${pauseStatus.errorMessage}"),
+                            )
+                        }
+                    }
+                }
+            }
+            if (activeHandles.isEmpty()) return
         }
+        curl_multi_perform(multiHandle, transfersRunning.ptr).verify()
+        drainCompletedTransfers(transfersRunning)
+        if (activeHandles.isEmpty()) return
         handleSocketTimeouts()
         if (activeHandles.isEmpty()) return
-        if (transfersRunning.value < activeHandles.size) handleCompleted()
+        flushPendingWebSocketFrames()
+        if (activeHandles.isEmpty()) return
+        curl_multi_poll(multiHandle, null, 0.toUInt(), effectivePollTimeoutMs(), null).verify()
+        handleSocketTimeouts()
     }
+
+    private fun effectivePollTimeoutMs(): Int =
+        if (pendingWebSocketSends.isEmpty()) {
+            pollTimeout
+        } else {
+            minOf(pollTimeout, WebSocketSendRetryIntervalMs).coerceAtLeast(0)
+        }
 
     fun hasHandlers(): Boolean = activeHandles.isNotEmpty()
 
     fun wakeup() {
         synchronized(nativeLifecycleLock) {
-            if (!closed.value) {
-                // Gate the actual check/use boundary, not an earlier queue
-                // check: a second atomic check cannot exclude native release.
-                testHooks?.beforeNativeWakeup?.invoke()
-                nativeWakeup()
-            }
+            if (!closed.value) curl_multi_wakeup(multiHandle)
         }
-    }
-
-    private fun nativeWakeup() {
-        val intercepted = testHooks?.nativeWakeup
-        if (intercepted == null) curl_multi_wakeup(multiHandle) else intercepted()
     }
 
     fun sendWebSocketFrame(
@@ -398,37 +406,56 @@ internal class KodexCurlMultiApiHandler(
         data: ByteArray,
         completionHandler: CompletableDeferred<Unit>,
     ) {
-        try {
-            // A queued frame can outlive its native handle, or the pointer can be reused.
-            if (activeHandles[websocket.easyHandle]?.responseWrapper?.get() !== websocket) {
-                throw IOException("WebSocket connection is no longer active")
+        val easyHandle = websocket.easyHandle
+        // A queued frame can outlive its native handle, or the pointer can be reused.
+        if (activeHandles[easyHandle]?.responseWrapper?.get() !== websocket) {
+            completionHandler.completeExceptionally(IOException("WebSocket connection is no longer active"))
+            return
+        }
+        if (easyHandle in pendingWebSocketSends) {
+            completionHandler.completeExceptionally(
+                IllegalStateException("WebSocket already has an in-flight frame send"),
+            )
+            return
+        }
+        pendingWebSocketSends[easyHandle] = PendingWebSocketFrame(flags, data, completionHandler)
+    }
+
+    private fun flushPendingWebSocketFrames() {
+        if (pendingWebSocketSends.isEmpty()) return
+        val snapshot = pendingWebSocketSends.entries.map { it.key to it.value }
+        for ((easyHandle, frame) in snapshot) {
+            if (pendingWebSocketSends[easyHandle] !== frame) continue
+            val completed = try {
+                trySendWebSocketFrameStep(easyHandle, frame)
+            } catch (cause: Throwable) {
+                removeEasyHandle(easyHandle, cause)
+                continue
             }
-            trySendWebSocketFrame(websocket.easyHandle, flags, data)
-            completionHandler.complete(Unit)
-        } catch (cause: Throwable) {
-            completionHandler.completeExceptionally(cause)
+            if (completed) {
+                pendingWebSocketSends.remove(easyHandle)
+                frame.completionHandler.complete(Unit)
+            }
         }
     }
 
-    private fun trySendWebSocketFrame(
+    private fun trySendWebSocketFrameStep(
         easyHandle: EasyHandle,
-        flags: Int,
-        data: ByteArray,
-    ) = memScoped {
-        var offset = 0
-        var startedFragment = false
+        frame: PendingWebSocketFrame,
+    ): Boolean = memScoped {
         val sent = alloc<size_tVar>()
-        val deadline = TimeSource.Monotonic.markNow() + WebSocketSendTimeout
+        val data = frame.data
         data.usePinned { pinned ->
-            while (true) {
-                val remaining = data.size - offset
-                val bufferStart = if (remaining > 0) pinned.addressOf(offset) else null
+            while (!frame.deadline.hasPassedNow()) {
+                val remaining = data.size - frame.offset
+                val bufferStart = if (remaining > 0) pinned.addressOf(frame.offset) else null
                 val sendFlags = when {
-                    data.isEmpty() -> flags
-                    startedFragment -> CURLWS_OFFSET
-                    else -> flags or CURLWS_OFFSET
+                    data.isEmpty() -> frame.flags
+                    frame.offset > 0 -> CURLWS_OFFSET
+                    else -> frame.flags or CURLWS_OFFSET
                 }
-                val fragSize = if (startedFragment || data.isEmpty()) 0L else data.size.toLong()
+                val fragSize = if (frame.offset > 0 || data.isEmpty()) 0L else data.size.toLong()
+                sent.value = 0.convert()
                 val status = curl_ws_send(
                     curl = easyHandle,
                     buffer_arg = bufferStart,
@@ -440,52 +467,29 @@ internal class KodexCurlMultiApiHandler(
                 when (status) {
                     CURLE_OK -> {
                         val written = sent.value.toInt()
-                        if (written > 0) startedFragment = true
-                        offset += written
-                        if (data.isEmpty() || offset >= data.size) break
+                        frame.offset += written
+                        if (data.isEmpty() || frame.offset >= data.size) return@usePinned true
+                        if (written == 0) return@usePinned false
                     }
 
-                    CURLE_AGAIN -> {
-                        if (deadline.hasPassedNow()) {
-                            throw SocketTimeoutException("Timed out waiting for WebSocket socket to become writable")
-                        }
-                        waitForWebSocketWritable(easyHandle)
-                    }
+                    CURLE_AGAIN -> return@usePinned false
 
                     else -> status.verify()
                 }
             }
+            throw SocketTimeoutException("Timed out waiting for WebSocket socket to become writable")
         }
     }
 
-    private fun waitForWebSocketWritable(easyHandle: EasyHandle) = memScoped {
-        val sockfd = alloc<curl_socket_tVar>()
-        val infoStatus = curl_easy_getinfo(easyHandle, CURLINFO_ACTIVESOCKET, sockfd.ptr)
-        val fd = sockfd.value
-        if (infoStatus == CURLE_OK && fd >= 0) {
-            val pfd = alloc<pollfd>()
-            pfd.fd = fd
-            pfd.events = POLLOUT.toShort()
-            pfd.revents = 0
-            poll(pfd.ptr, 1.convert(), 50)
-            if ((pfd.revents.toInt() and (POLLERR or POLLHUP)) != 0) {
-                throw IOException("WebSocket socket closed while waiting to send")
-            }
-        } else {
-            usleep(5_000u)
-        }
-    }
-
-    private fun handleCompleted() {
-        for ((easyHandle, cause) in cancelledHandles) {
-            removeEasyHandle(easyHandle, cause)
-        }
-        cancelledHandles.clear()
-
-        memScoped {
-            do {
-                val messagesLeft = alloc<IntVar>()
-                val message = curl_multi_info_read(multiHandle, messagesLeft.ptr)?.pointed ?: continue
+    private fun drainCompletedTransfers(
+        messagesLeft: IntVarOf<Int>,
+        sharedRecorded: MutableList<Pair<Throwable, Throwable>>? = null,
+    ) {
+        var firstFailure: Throwable? = null
+        var recorded = sharedRecorded
+        do {
+            val message = curl_multi_info_read(multiHandle, messagesLeft.ptr)?.pointed ?: break
+            try {
                 val easyHandle = message.easy_handle ?: error("Curl completed a null easy handle")
                 val holder = activeHandles[easyHandle] ?: continue
                 val result = processCompletedEasyHandle(
@@ -494,9 +498,23 @@ internal class KodexCurlMultiApiHandler(
                     result = message.data.result,
                     holder = holder,
                 )
-                finishRequest(easyHandle, holder, result, (result as? KodexCurlFail)?.cause)
-            } while (messagesLeft.value != 0)
-        }
+                val cause = (result as? KodexCurlFail)?.cause
+                if (sharedRecorded != null) {
+                    finishRequest(easyHandle, holder, result, cause, recorded = sharedRecorded)
+                } else {
+                    finishRequest(easyHandle, holder, result, cause)
+                }
+            } catch (failure: Throwable) {
+                val first = firstFailure
+                if (first == null) {
+                    firstFailure = failure
+                } else {
+                    val shared = recorded ?: mutableListOf<Pair<Throwable, Throwable>>().also { recorded = it }
+                    attachCurlCleanup(first, failure, shared)
+                }
+            }
+        } while (messagesLeft.value != 0)
+        firstFailure?.let { throw it }
     }
 
     private fun removeEasyHandle(easyHandle: EasyHandle, cause: Throwable) {
@@ -528,37 +546,43 @@ internal class KodexCurlMultiApiHandler(
                 if (firstCleanup == null) firstCleanup = attached
             }
         }
-        fun attempt(operation: String, block: () -> Unit) {
+        fun attempt(block: () -> Unit) {
             try {
                 block()
-                testHooks?.afterOperation?.invoke(operation)
             } catch (cleanup: Throwable) {
                 recordCleanup(cleanup)
             }
         }
         val builder = holder.responseDataRef.get()
+        val requestBodyData = holder.requestWrapper.get()
         if (result == null && !closed.value) {
             // An unanswered stream may already share an H2 connection. Only discard
             // a known HTTP/1 transport; closing the multi releases the pool itself.
             var discard = false
-            attempt("cancelGetInfo") {
+            attempt {
                 memScoped {
                     val version = alloc<LongVar>()
                     easyHandle.getInfo(CURLINFO_HTTP_VERSION, version.ptr)
                     discard = version.value == CURL_HTTP_VERSION_1_0 || version.value == CURL_HTTP_VERSION_1_1
                 }
             }
-            if (discard) attempt("forbidReuse") { easyHandle.option(CURLOPT_FORBID_REUSE, 1L) }
+            if (discard) attempt { easyHandle.option(CURLOPT_FORBID_REUSE, 1L) }
         }
-        attempt("multiRemove") { curl_multi_remove_handle(multiHandle, easyHandle).verify() }
-        attempt("easyCleanup") { curl_easy_cleanup(easyHandle) }
-        attempt("responseHeaders") { builder.headersBytes.close() }
+        attempt { curl_multi_remove_handle(multiHandle, easyHandle).verify() }
+        attempt { curl_easy_cleanup(easyHandle) }
+        attempt { builder.headersBytes.clear() }
         // StableRefs and request headers remain alive through easy cleanup.
-        attempt("holderDispose") { holder.dispose(testHooks?.afterOperation, ::recordCleanup) }
+        attempt { holder.dispose(::recordCleanup) }
+        requestBodyData.cancelAwaitContent(primary)
+        try {
+            builder.request.cancelContent(primary)
+        } catch (cleanup: Throwable) {
+            primary?.let { original ->
+                attachCurlCleanup(original, cleanup, recorded, firstCleanup ?: original)
+            }
+        }
         // Do not publish successful EOF before a native release failure is known.
-        // A synthetic body-close fault still performs the real close with it.
-        attempt("beforeBodyClose") {}
-        attempt("bodyClose") { builder.responseBody.close(primary) }
+        attempt { builder.responseBody.close(primary) }
         try {
             val failure = primary
             if (failure != null) holder.responseCompletable.completeExceptionally(failure)
@@ -572,6 +596,19 @@ internal class KodexCurlMultiApiHandler(
             }
         } finally {
             activeHandles.remove(easyHandle)
+            val pendingFrame = pendingWebSocketSends.remove(easyHandle)
+            if (pendingFrame != null) {
+                val frameFailure = primary ?: if (closed.value) {
+                    CancellationException("Kodex Curl client engine closed")
+                } else {
+                    IOException("WebSocket connection is no longer active")
+                }
+                try {
+                    pendingFrame.completionHandler.completeExceptionally(frameFailure)
+                } catch (cleanup: Throwable) {
+                    recordCleanup(cleanup)
+                }
+            }
         }
         val failure = primary
         // Failure results/cancellation belong to this request, not the loop.
@@ -582,6 +619,25 @@ internal class KodexCurlMultiApiHandler(
         return if (cleanupFailed) firstCleanup else null
     }
 
+    private fun handleHeaderBlockEnd(
+        easyHandle: EasyHandle,
+        responseBuilder: KodexCurlResponseBuilder,
+    ) {
+        val activeHolder = activeHandles[easyHandle] ?: return
+        val statusCode = memScoped {
+            val code = alloc<LongVar>()
+            easyHandle.getInfo(CURLINFO_RESPONSE_CODE, code.ptr)
+            code.value
+        }
+        if (statusCode != 101L && statusCode < 200L) {
+            responseBuilder.headersBytes.clear()
+            return
+        }
+        val result = collectSuccessResponse(easyHandle, responseBuilder, statusCode)
+        responseBuilder.finalResponse = result
+        activeHolder.responseCompletable.complete(result)
+    }
+
     private fun processCompletedEasyHandle(
         message: CURLMSG?,
         easyHandle: EasyHandle,
@@ -589,6 +645,13 @@ internal class KodexCurlMultiApiHandler(
         holder: RequestHolder,
     ): KodexCurlResponseData {
         val responseBuilder = holder.responseDataRef.get()
+        val headerFailure = responseBuilder.headerFailure
+        if (message == CURLMSG.CURLMSG_DONE &&
+            headerFailure != null &&
+            (result == CURLE_WRITE_ERROR || result == CURLE_OK)
+        ) {
+            return KodexCurlFail(headerFailure)
+        }
         try {
             val completed = memScoped {
                 val httpStatusCode = alloc<LongVar>()
@@ -597,14 +660,18 @@ internal class KodexCurlMultiApiHandler(
                     getInfo(CURLINFO_RESPONSE_CODE, httpStatusCode.ptr)
                     getInfo(CURLINFO_PROXY_ERROR, proxyCode.ptr)
                 }
-                testHooks?.afterOperation?.invoke("completedGetInfo")
                 collectFailedResponse(
                     message = message,
                     request = responseBuilder.request,
                     result = result,
                     httpStatusCode = httpStatusCode.value,
                     proxyCode = proxyCode.value,
-                ) ?: checkNotNull(collectSuccessResponse(easyHandle, responseBuilder))
+                ) ?: responseBuilder.finalResponse ?: KodexCurlFail(
+                    IOException(
+                        "No final HTTP response headers received for request: " +
+                            "${responseBuilder.request} (status=${httpStatusCode.value})",
+                    ),
+                )
             }
             return completed
         } catch (failure: Throwable) {
@@ -655,19 +722,15 @@ internal class KodexCurlMultiApiHandler(
     private fun collectSuccessResponse(
         easyHandle: EasyHandle,
         responseBuilder: KodexCurlResponseBuilder,
-    ): KodexCurlSuccess? = memScoped {
+        httpStatusCode: Long,
+    ): KodexCurlSuccess = memScoped {
         val httpProtocolVersion = alloc<LongVar>()
-        val httpStatusCode = alloc<LongVar>()
-        easyHandle.apply {
-            getInfo(CURLINFO_RESPONSE_CODE, httpStatusCode.ptr)
-            getInfo(CURLINFO_HTTP_VERSION, httpProtocolVersion.ptr)
-        }
-        if (httpStatusCode.value == 0L) return@memScoped null
+        easyHandle.getInfo(CURLINFO_HTTP_VERSION, httpProtocolVersion.ptr)
 
         KodexCurlSuccess(
-            status = httpStatusCode.value.toInt(),
+            status = httpStatusCode.toInt(),
             version = httpProtocolVersion.value,
-            headersBytes = responseBuilder.headersBytes.build().readByteArray(),
+            headersBytes = responseBuilder.headersBytes.readByteArray(),
             responseBody = responseBuilder.responseBody,
         )
     }
@@ -718,33 +781,36 @@ internal class KodexCurlMultiApiHandler(
     private fun fixProxyUrl(url: String, proxyType: ProxyType): String =
         if (proxyType == ProxyType.SOCKS) url.replaceFirst("socks://", "socks5h://") else url
 
-    private fun closeResponse(responseBuilder: KodexCurlResponseBuilder, cause: Throwable? = null) {
-        try {
-            responseBuilder.responseBody.close(cause)
-        } finally {
-            responseBuilder.headersBytes.close()
-        }
-    }
-
-    private fun unpauseEasyHandle(request: KodexCurlRequestHandle) {
+    private fun unpauseEasyHandle(request: KodexCurlRequestHandle, direction: UnpauseDirection) {
         if (closed.value) return
         synchronized(easyHandlesToUnpauseLock) {
-            if (!closed.value) easyHandlesToUnpause.add(request)
+            if (!closed.value) easyHandlesToUnpause.add(UnpauseRequest(request, direction))
         }
         wakeup()
     }
 
-    private fun cleanupEasyHandle(easyHandle: EasyHandle) {
-        try {
-            curl_multi_remove_handle(multiHandle, easyHandle).verify()
-        } finally {
-            curl_easy_cleanup(easyHandle)
-        }
+    private enum class UnpauseDirection {
+        Recv,
+        Send,
     }
+
+    private class UnpauseRequest(
+        val handle: KodexCurlRequestHandle,
+        val direction: UnpauseDirection,
+    )
+
+    private class PendingWebSocketFrame(
+        val flags: Int,
+        val data: ByteArray,
+        val completionHandler: CompletableDeferred<Unit>,
+        val deadline: TimeMark = TimeSource.Monotonic.markNow() + WebSocketSendTimeout,
+        var offset: Int = 0,
+    )
 
     private companion object {
         private val HTTP_PROTOCOLS = setOf("http", "https")
         private const val DefaultPollTimeoutMs: Int = 100
+        private const val WebSocketSendRetryIntervalMs: Int = 5
         private val WebSocketSendTimeout = 15.seconds
         val pollTimeout: Int by lazy {
             getenv("KTOR_CURL_POLL_TIMEOUT")?.toKString()?.toInt() ?: DefaultPollTimeoutMs

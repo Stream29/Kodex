@@ -66,22 +66,24 @@ internal fun EasyHandle.getInfo(info: CURLINFO, optionValue: CPointer<*>) {
 @OptIn(InternalAPI::class, ExperimentalForeignApi::class)
 internal fun HttpRequestData.headersToKodexCurl(): CPointer<curl_slist> {
     var result: CPointer<curl_slist>? = null
-    fun append(header: String) {
-        val appended = curl_slist_append(result, header)
-        if (appended == null) {
-            curl_slist_free_all(result)
-            error("Could not append Curl request header")
+    return try {
+        fun append(header: String) {
+            val appended = curl_slist_append(result, header)
+                ?: error("Could not append Curl request header")
+            result = appended
         }
-        result = appended
-    }
 
-    val isUpgradeRequest = isUpgradeRequest()
-    forEachHeader { key, value ->
-        if (isUpgradeRequest && key in DISALLOWED_WEBSOCKET_HEADERS) return@forEachHeader
-        append("$key: $value")
+        val isUpgradeRequest = isUpgradeRequest()
+        forEachHeader { key, value ->
+            if (isUpgradeRequest && key in DISALLOWED_WEBSOCKET_HEADERS) return@forEachHeader
+            append("$key: $value")
+        }
+        append("Expect:")
+        checkNotNull(result)
+    } catch (cause: Throwable) {
+        curl_slist_free_all(result)
+        throw cause
     }
-    append("Expect:")
-    return checkNotNull(result)
 }
 
 internal fun Long.fromKodexCurl(): HttpProtocolVersion = when (this) {

@@ -6,7 +6,11 @@ package io.github.stream29.kodex.utils.ktorclientext.kodexwinhttp
 
 import io.ktor.client.network.sockets.*
 import kotlinx.cinterop.*
+import kotlinx.io.IOException
 import platform.windows.*
+import platform.winhttp.ERROR_WINHTTP_CANNOT_CONNECT
+import platform.winhttp.ERROR_WINHTTP_CONNECTION_ERROR
+import platform.winhttp.ERROR_WINHTTP_NAME_NOT_RESOLVED
 import platform.winhttp.ERROR_WINHTTP_TIMEOUT
 
 @OptIn(ExperimentalForeignApi::class)
@@ -21,25 +25,27 @@ private val languageId = makeLanguageId(LANG_NEUTRAL.convert(), SUBLANG_DEFAULT.
 private val ERROR_INSUFFICIENT_BUFFER: UInt = platform.windows.ERROR_INSUFFICIENT_BUFFER.convert()
 
 /**
- * Creates an exception from last WinAPI error.
+ * Creates an exception from a WinAPI error code, defaulting to the last error.
  */
-internal fun getWinHttpException(message: String): Exception {
-    val errorCode = GetLastError()
-    return getWinHttpException(message, errorCode)
-}
-
-/**
- * Creates an exception from WinAPI error code.
- */
-internal fun getWinHttpException(message: String, errorCode: UInt): Exception {
+internal fun getWinHttpException(
+    message: String,
+    errorCode: UInt = GetLastError(),
+    connectTimeout: Boolean = false,
+): Exception {
     val hResult = getHResultFromWin32Error(errorCode)
     val errorMessage = getErrorMessage(errorCode).trimEnd('.')
     val cause = "$message: $errorMessage. Error $errorCode (0x${hResult.toString(16)})"
 
-    return if (errorCode.toInt() == ERROR_WINHTTP_TIMEOUT) {
-        ConnectTimeoutException(cause)
-    } else {
-        IllegalStateException(cause)
+    return when (errorCode.toInt()) {
+        ERROR_WINHTTP_TIMEOUT ->
+            if (connectTimeout) ConnectTimeoutException(cause) else SocketTimeoutException(cause)
+
+        ERROR_WINHTTP_NAME_NOT_RESOLVED,
+        ERROR_WINHTTP_CANNOT_CONNECT,
+        ERROR_WINHTTP_CONNECTION_ERROR,
+        -> IOException(cause)
+
+        else -> IllegalStateException(cause)
     }
 }
 

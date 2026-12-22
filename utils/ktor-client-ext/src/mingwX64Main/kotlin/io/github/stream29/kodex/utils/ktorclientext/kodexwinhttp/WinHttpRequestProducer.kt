@@ -8,93 +8,114 @@ import io.ktor.client.call.*
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
+import io.ktor.util.*
 import io.ktor.utils.io.*
 import io.ktor.utils.io.core.*
-import io.ktor.utils.io.pool.*
-import kotlinx.atomicfu.atomic
 import kotlinx.cinterop.ExperimentalForeignApi
-import kotlinx.cinterop.usePinned
+import kotlinx.cinterop.convert
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.GlobalScope
+import platform.winhttp.WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH
 import kotlin.collections.set
 import kotlin.coroutines.coroutineContext
 
-@OptIn(InternalAPI::class)
+@OptIn(InternalAPI::class, ExperimentalForeignApi::class)
 internal class WinHttpRequestProducer(
     private val request: WinHttpRequest,
     private val data: HttpRequestData
 ) {
-    private val closed = atomic(false)
-    private val chunked: Boolean = request.isChunked(data)
+    private val headers: Map<String, String>
+    private val chunked: Boolean
+    val totalLength: UInt
 
-    fun getHeaders(): Map<String, String> {
-        val headers = data.headersToMap()
+    init {
+        val merged = data.headersToMap()
+        val canonicalContentLength = merged[HttpHeaders.ContentLength]?.let(::parseCanonicalContentLength)
+        if (canonicalContentLength != null) {
+            merged[HttpHeaders.ContentLength] = canonicalContentLength
+        }
+        val rawTransferEncoding = merged[HttpHeaders.TransferEncoding]
 
-        if (chunked) {
-            headers[HttpHeaders.TransferEncoding] = "chunked"
+        if (data.body.isEmpty()) {
+            require(rawTransferEncoding == null) {
+                "Transfer-Encoding is not allowed for an empty request body"
+            }
+            require(canonicalContentLength == null || canonicalContentLength == "0") {
+                "Non-zero Content-Length ($canonicalContentLength) is not allowed for an empty request body"
+            }
+        } else if (rawTransferEncoding != null) {
+            validateChunkedTransferEncoding(rawTransferEncoding)
+            merged.remove(HttpHeaders.ContentLength)
+        } else if (canonicalContentLength == null) {
+            merged[HttpHeaders.TransferEncoding] = "chunked"
         }
 
-        return headers
+        headers = merged
+        chunked = HttpHeaders.TransferEncoding in merged
+        totalLength = merged[HttpHeaders.ContentLength]?.toUIntOrNull()
+            ?: WINHTTP_IGNORE_REQUEST_TOTAL_LENGTH.convert()
     }
+
+    fun getHeaders(): Map<String, String> = headers
 
     suspend fun writeBody() {
-        if (closed.value) return
-
-        val requestBody = data.body.toByteChannel()
-        if (requestBody != null) {
-            val readBuffer = ByteArrayPool.borrow()
-            try {
-                if (chunked) {
-                    writeChunkedBody(requestBody, readBuffer)
-                } else {
-                    writeRegularBody(requestBody, readBuffer)
-                }
-            } finally {
-                ByteArrayPool.recycle(readBuffer)
-            }
+        val requestBody = data.body.toByteChannel() ?: return
+        val readBuffer = ByteArray(4096)
+        if (chunked) {
+            writeChunkedBody(requestBody, readBuffer)
+        } else {
+            writeRegularBody(requestBody, readBuffer)
         }
     }
 
-    @OptIn(ExperimentalForeignApi::class)
     private suspend fun writeChunkedBody(requestBody: ByteReadChannel, readBuffer: ByteArray) {
         while (true) {
             val readBytes = requestBody.readAvailable(readBuffer).takeIf { it > 0 } ?: break
             writeBodyChunk(readBuffer, readBytes)
         }
-        chunkTerminator.usePinned { src ->
-            request.writeData(src, chunkTerminator.size)
-        }
+        request.writeData(chunkTerminator, chunkTerminator.size)
     }
 
-    @OptIn(ExperimentalForeignApi::class)
     private suspend fun writeBodyChunk(readBuffer: ByteArray, length: Int) {
         // Write chunk length
         val chunkStart = "${length.toString(16)}\r\n".toByteArray()
-        chunkStart.usePinned { src ->
-            request.writeData(src, chunkStart.size)
-        }
+        request.writeData(chunkStart, chunkStart.size)
         // Write chunk data
-        readBuffer.usePinned { src ->
-            request.writeData(src, length)
-        }
+        request.writeData(readBuffer, length)
         // Write chunk ending
-        chunkEnd.usePinned { src ->
-            request.writeData(src, chunkEnd.size)
-        }
+        request.writeData(chunkEnd, chunkEnd.size)
     }
 
-    @OptIn(ExperimentalForeignApi::class)
     private suspend fun writeRegularBody(requestBody: ByteReadChannel, readBuffer: ByteArray) {
         while (true) {
             val readBytes = requestBody.readAvailable(readBuffer).takeIf { it > 0 } ?: break
-            readBuffer.usePinned { src ->
-                request.writeData(src, readBytes)
-            }
+            request.writeData(readBuffer, readBytes)
+        }
+    }
+
+    private fun parseCanonicalContentLength(raw: String): String {
+        val trimmed = raw.trim(::isHttpOws)
+        require(trimmed.isNotEmpty() && trimmed.all { it in '0'..'9' }) {
+            "Invalid Content-Length header: '$raw'"
+        }
+        return trimmed.trimStart('0').ifEmpty { "0" }
+    }
+
+    private fun validateChunkedTransferEncoding(raw: String) {
+        val codings = parseHeaderValue(raw)
+        val hasValidChunkedSuffix = codings.isNotEmpty() &&
+            codings.all { it.value.isNotEmpty() } &&
+            codings.last().value.equals("chunked", ignoreCase = true) &&
+            codings.last().params.isEmpty() &&
+            codings.dropLast(1).none { it.value.equals("chunked", ignoreCase = true) } &&
+            raw.substringAfterLast(',').trim(::isHttpOws).equals("chunked", ignoreCase = true)
+        require(hasValidChunkedSuffix) {
+            "Unsupported Transfer-Encoding header: '$raw'"
         }
     }
 
     private fun HttpRequestData.headersToMap(): MutableMap<String, String> {
-        val result = mutableMapOf<String, String>()
+        val result = caseInsensitiveMap<String>()
         val secure = url.protocol.isSecure()
         forEachHeader { key, value ->
             if (secure && key.equals(HttpHeaders.ProxyAuthorization, ignoreCase = true)) return@forEachHeader
@@ -124,5 +145,7 @@ internal class WinHttpRequestProducer(
     companion object {
         private val chunkEnd = "\r\n".toByteArray()
         private val chunkTerminator = "0\r\n\r\n".toByteArray()
+
+        private fun isHttpOws(char: Char): Boolean = char == ' ' || char == '\t'
     }
 }

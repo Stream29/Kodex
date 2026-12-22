@@ -18,9 +18,11 @@ import io.ktor.http.*
 import io.ktor.http.cio.*
 import io.ktor.util.date.*
 import io.ktor.utils.io.*
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
 import kotlinx.io.Source
 
@@ -30,7 +32,6 @@ internal class KodexCurlClientEngine(
     override val supportedCapabilities = setOf(HttpTimeoutCapability, WebSocketCapability, SSECapability)
 
     private val curlProcessor = KodexCurlProcessor(coroutineContext)
-    internal val cleanupCompleted get() = curlProcessor.cleanupCompleted
 
     @OptIn(InternalAPI::class)
     override fun install(client: HttpClient) {
@@ -47,48 +48,54 @@ internal class KodexCurlClientEngine(
     override suspend fun execute(data: HttpRequestData): HttpResponseData {
         val callContext = callContext()
         val requestTime = GMTDate()
-        val responseData = curlProcessor.executeRequest(data.toKodexCurlRequest(config, callContext.job))
+        val request = data.toKodexCurlRequest(config, callContext.job)
+        return try {
+            val responseData = curlProcessor.executeRequest(request)
 
-        return with(responseData) {
-            val headerBytes = ByteReadChannel(headersBytes).apply {
-                readLineStrict()
-            }
-            val rawHeaders = parseHeaders(headerBytes)
-            val headers = rawHeaders.toBuilder().apply {
-                dropCompressionHeaders(data.method, data.attributes)
-            }.build()
-            rawHeaders.release()
+            with(responseData) {
+                val headerBytes = ByteReadChannel(headersBytes).apply {
+                    readLineStrict()
+                }
+                val rawHeaders = parseHeaders(headerBytes)
+                val headers = rawHeaders.toBuilder().apply {
+                    dropCompressionHeaders(data.method, data.attributes)
+                }.build()
+                rawHeaders.release()
 
-            val status = HttpStatusCode.fromValue(status)
-            val adaptedResponseBody: Any = when {
-                data.isUpgradeRequest() && status == HttpStatusCode.SwitchingProtocols -> {
-                    val websocket = responseBody as KodexCurlWebSocketResponseBody
-                    val webSocketConfig = data.attributes[WEBSOCKETS_KEY]
-                    KodexCurlWebSocketSession(
-                        websocket = websocket,
-                        callContext = callContext,
-                        outgoingFramesConfig = webSocketConfig.channelsConfig.outgoing,
-                        curlProcessor = curlProcessor,
-                    )
+                val status = HttpStatusCode.fromValue(status)
+                val adaptedResponseBody: Any = when {
+                    data.isUpgradeRequest() && status == HttpStatusCode.SwitchingProtocols -> {
+                        val websocket = responseBody as KodexCurlWebSocketResponseBody
+                        val webSocketConfig = data.attributes[WEBSOCKETS_KEY]
+                        KodexCurlWebSocketSession(
+                            websocket = websocket,
+                            callContext = callContext,
+                            outgoingFramesConfig = webSocketConfig.channelsConfig.outgoing,
+                            curlProcessor = curlProcessor,
+                        )
+                    }
+
+                    data.isUpgradeRequest() -> ByteReadChannel.Empty
+                    else -> {
+                        val httpResponse = responseBody as KodexCurlHttpResponseBody
+                        data.attributes.getOrNull(ResponseAdapterAttributeKey)
+                            ?.adapt(data, status, headers, httpResponse.bodyChannel, data.body, callContext)
+                            ?: httpResponse.bodyChannel
+                    }
                 }
 
-                data.isUpgradeRequest() -> ByteReadChannel.Empty
-                else -> {
-                    val httpResponse = responseBody as KodexCurlHttpResponseBody
-                    data.attributes.getOrNull(ResponseAdapterAttributeKey)
-                        ?.adapt(data, status, headers, httpResponse.bodyChannel, data.body, callContext)
-                        ?: httpResponse.bodyChannel
-                }
+                HttpResponseData(
+                    status,
+                    requestTime,
+                    headers,
+                    version.fromKodexCurl(),
+                    adaptedResponseBody,
+                    callContext,
+                )
             }
-
-            HttpResponseData(
-                status,
-                requestTime,
-                headers,
-                version.fromKodexCurl(),
-                adaptedResponseBody,
-                callContext,
-            )
+        } catch (cause: Throwable) {
+            withContext(NonCancellable) { request.cancelWriterAndJoin(cause) }
+            throw cause
         }
     }
 

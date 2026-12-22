@@ -8,16 +8,20 @@ import io.ktor.client.engine.*
 import io.ktor.client.engine.winhttp.*
 import io.ktor.client.plugins.*
 import io.ktor.client.request.*
+import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.core.*
-import kotlinx.atomicfu.atomic
+import io.ktor.utils.io.locks.*
 import kotlinx.cinterop.*
+import platform.windows.GetLastError
 import platform.winhttp.*
 
-@OptIn(ExperimentalForeignApi::class)
+@OptIn(ExperimentalForeignApi::class, InternalAPI::class)
 internal class WinHttpSession(private val config: WinHttpClientEngineConfig) : Closeable {
 
-    private var hSession: COpaquePointer
-    private val closed = atomic(false)
+    private val hSession: COpaquePointer
+    private val sessionLock = SynchronizedObject()
+    private var closing = false
+    private var activeConnections = 0
 
     init {
         hSession = WinHttpOpen(
@@ -38,7 +42,32 @@ internal class WinHttpSession(private val config: WinHttpClientEngineConfig) : C
         }
     }
 
-    fun createRequest(data: HttpRequestData): WinHttpRequest = WinHttpRequest(hSession, data, config)
+    fun createRequest(data: HttpRequestData): WinHttpRequest {
+        synchronized(sessionLock) {
+            check(!closing) { "WinHTTP session is closed" }
+            activeConnections++
+        }
+        val hConnect = try {
+            WinHttpConnect(hSession, data.url.host, data.url.port.convert(), 0.convert())
+                ?: throw getWinHttpException("Unable to create connection")
+        } catch (failure: Throwable) {
+            releaseConnection()
+            throw failure
+        }
+        val connect = WinHttpConnect(hConnect, onClosed = ::releaseConnection)
+        return WinHttpRequest(connect, data, config)
+    }
+
+    private fun releaseConnection() {
+        val shouldClose = synchronized(sessionLock) {
+            check(activeConnections > 0) { "WinHTTP session connection refcount underflow" }
+            activeConnections--
+            closing && activeConnections == 0
+        }
+        if (shouldClose) {
+            closeSessionHandle()
+        }
+    }
 
     private fun setSecurityProtocols(protocol: WinHttpSecurityProtocol) = memScoped {
         val options = alloc<UIntVar> {
@@ -78,9 +107,21 @@ internal class WinHttpSession(private val config: WinHttpClientEngineConfig) : C
     }
 
     override fun close() {
-        if (!closed.compareAndSet(expect = false, update = true)) return
+        val shouldClose = synchronized(sessionLock) {
+            if (closing) return
+            closing = true
+            activeConnections == 0
+        }
+        if (shouldClose) {
+            closeSessionHandle()
+        }
+    }
 
-        WinHttpCloseHandle(hSession)
+    private fun closeSessionHandle() {
+        if (WinHttpCloseHandle(hSession) == 0) {
+            val error = GetLastError()
+            winHttpLogger.warn("Failed to close WinHTTP session handle: error $error (${getErrorMessage(error)})")
+        }
     }
 
     companion object {

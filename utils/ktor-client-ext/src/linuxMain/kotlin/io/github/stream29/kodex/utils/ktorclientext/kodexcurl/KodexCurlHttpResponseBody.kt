@@ -13,7 +13,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import platform.posix.size_t
-import kotlin.concurrent.Volatile
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -29,14 +28,9 @@ internal class KodexCurlHttpResponseBody(
         attachJob(job)
     }
 
-    @Volatile
-    private var paused: Boolean = false
-    internal val isPausedForBackpressure: Boolean get() = paused
-    // Filling the channel alone does not mean libcurl has seen a pause.
-    @Volatile
-    internal var receivePauseCount: Int = 0
+    internal var paused: Boolean = false
         private set
-    private var lastNetworkActivity: TimeMark = TimeSource.Monotonic.markNow()
+    private var lastNetworkActivity: TimeMark? = null
 
     @OptIn(ExperimentalForeignApi::class, InternalAPI::class)
     override fun onBodyChunkReceived(buffer: CPointer<ByteVar>, size: size_t, count: size_t): size_t {
@@ -44,7 +38,6 @@ internal class KodexCurlHttpResponseBody(
             return if (bodyChannel.closedCause != null) KodexLibcurl.WRITEFUNC_ERROR else 0.convert()
         }
         if (paused) {
-            receivePauseCount++
             return KodexLibcurl.WRITEFUNC_PAUSE
         }
 
@@ -70,20 +63,30 @@ internal class KodexCurlHttpResponseBody(
             } catch (_: Throwable) {
                 // The next Curl callback observes the write failure.
             } finally {
-                paused = false
-                // A reader abort still needs a Curl callback to retire the transfer.
-                if (!bodyChannel.isClosedForWrite || bodyChannel.closedCause != null) onUnpause()
+                onUnpause()
             }
         }
     }
 
-    override fun onNetworkActivity() {
+    fun onConnected() {
         lastNetworkActivity = TimeSource.Monotonic.markNow()
     }
 
+    override fun onNetworkActivity() {
+        if (lastNetworkActivity != null) lastNetworkActivity = TimeSource.Monotonic.markNow()
+    }
+
+    fun onRecvResumed(): Boolean {
+        if (!paused) return false
+        paused = false
+        onNetworkActivity()
+        return true
+    }
+
     fun isSocketTimeoutExpired(socketTimeoutMillis: Long): Boolean {
-        if (socketTimeoutMillis == Long.MAX_VALUE) return false
-        return lastNetworkActivity.elapsedNow().inWholeMilliseconds >= socketTimeoutMillis
+        if (socketTimeoutMillis == Long.MAX_VALUE || paused) return false
+        val lastActivity = lastNetworkActivity ?: return false
+        return lastActivity.elapsedNow().inWholeMilliseconds >= socketTimeoutMillis
     }
 
     override fun close(cause: Throwable?) {
