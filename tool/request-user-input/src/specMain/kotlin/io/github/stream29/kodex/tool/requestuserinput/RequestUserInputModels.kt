@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.tool.requestuserinput
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -17,16 +19,19 @@ public data class RequestUserInputArgs(
     public val autoResolutionMs: Long? = null,
 )
 
-/** One multiple-choice question rendered by the host UI. */
+/** One question rendered by the host UI, which always adds `Other` when choices exist and `Skip` on every question. */
 @Serializable
 public data class RequestUserInputQuestion(
     public val id: String,
     public val header: String,
     public val question: String,
+    /** Retained compatibility field; the host always offers `Other` whenever [options] is non-empty. */
     @SerialName("isOther")
     public val isOther: Boolean = false,
+    /** Masks free-form input in the UI and redacts non-skip answers in read-only history and index views. */
     @SerialName("isSecret")
     public val isSecret: Boolean = false,
+    /** Allows selecting multiple choices and optionally attaching an `Other` note. */
     @SerialName("isMultiSelect")
     public val isMultiSelect: Boolean = false,
     /**
@@ -49,8 +54,21 @@ public data class RequestUserInputResponse(
     public val answers: Map<String, RequestUserInputAnswer>,
 )
 
-/** One question's selected or free-form values. */
+/**
+ * One question's selected values, optional free-form note, or explicit skip flag.
+ *
+ * @property userNote Free-form or `Other` answer text stored outside [answers] so labels
+ * starting with `user_note: ` never collide with write-in input; `null` means no separate note
+ * was supplied.
+ */
 @Serializable
 public data class RequestUserInputAnswer(
     public val answers: List<String>,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("user_note")
+    public val userNote: String? = null,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val skipped: Boolean = false,
 )

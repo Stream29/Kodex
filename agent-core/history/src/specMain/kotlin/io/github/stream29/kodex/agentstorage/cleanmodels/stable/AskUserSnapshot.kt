@@ -61,10 +61,21 @@ public sealed interface AskUserSource {
 /**
  * One agent-local `ask_user` interaction stored on the `ask_user` snapshot timeline in `agent_commits`.
  *
- * Fork copies only answered entries and strips `answer.resolved_epoch` (pending entries are
- * omitted and the source branch's answer event identity is not inherited). `revert` restores the
- * [AskUserSnapshot] at the target history boundary, drops retained pending
- * [AskUserDeliveryMode.SynchronousCli] entries, and preserves answered entries as well as pending
+ * Fork copies only answered entries and strips `source` and `answer.resolved_epoch` (pending entries
+ * are omitted and the source branch's answer event identity is not inherited).
+ *
+ * Leaving an active ACP continuation via `switch_llm` without reuse preserves pending
+ * [AskUserSource.AcpNative] entries for that session and only clears `source = null` so they remain
+ * answerable as ordinary [AskUserDeliveryMode.SteerTurn] asks. Explicit `TurnAborted` (including
+ * Stop and cancel handoff), online confirmed `external_session_missing`, durable `cancel_unfenced`
+ * quarantine, cursor-dropping summary/native compaction, and turn sealing for an unhanded-over ACP
+ * dispatch (`waitingForAskIds == emptySet()`) withdraw matching pending [AskUserSource.AcpNative]
+ * entries without affecting answered history, ordinary unbound [AskUserDeliveryMode.SteerTurn] asks,
+ * or normal Subagent completion.
+ *
+ * `revert` restores the [AskUserSnapshot] at the target history boundary, drops retained pending
+ * [AskUserDeliveryMode.SynchronousCli] entries and still-bound pending [AskUserSource.AcpNative]
+ * entries, and preserves answered entries as well as unbound pending
  * [AskUserDeliveryMode.SteerTurn] entries.
  */
 @Serializable

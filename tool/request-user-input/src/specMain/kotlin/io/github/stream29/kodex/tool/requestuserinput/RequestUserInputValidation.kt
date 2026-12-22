@@ -16,8 +16,13 @@ public expect fun requireValidRequestUserInputArgs(args: RequestUserInputArgs): 
  * Matches [response] against the distinct IDs in [questions] without revalidating a historical
  * form. Values may be free text regardless of the declared options or selection mode.
  *
- * @throws InvalidAskUserException if the keys differ, an answer list is empty, or any value is
- * blank or contains NUL.
+ * Each question accepts either an explicit skip (`skipped == true` with empty `answers` and
+ * `userNote == null`) or a non-empty `answers` list and/or non-null `userNote`. Every supplied
+ * answer entry and note must be non-blank and free of NUL (`\u0000`).
+ *
+ * @throws InvalidAskUserException if the keys differ, a skipped answer includes entries or a note
+ * (even empty string), an unskipped answer has neither entries nor a note, or any supplied entry
+ * or note is blank or contains NUL.
  */
 public expect fun requireValidRequestUserInputResponse(
     questions: RequestUserInputArgs,

@@ -399,10 +399,31 @@ private fun StableAskUserEvent.toRequestUserInputDetail(): String {
                 }
             }
             answered[question.id]?.let { answer ->
+                val note = answer.userNote
+                val hasOptions = !question.options.isNullOrEmpty()
                 add("")
-                add("Answer:")
-                if (question.isSecret) add("[hidden]")
-                else answer.answers.ifEmpty { listOf("[empty]") }.forEach { add(it.ifBlank { "[empty]" }) }
+                when {
+                    answer.skipped && answer.answers.isEmpty() && note == null -> {
+                        add("Status:")
+                        add("Skipped")
+                    }
+                    question.isSecret -> {
+                        add("Answer:")
+                        add("[hidden]")
+                    }
+                    answer.answers.isEmpty() && note == null -> {
+                        add("Answer:")
+                        add("[empty]")
+                    }
+                    else -> {
+                        add("Answer:")
+                        answer.answers.forEach { add(it.ifBlank { "[empty]" }) }
+                        if (note != null) {
+                            if (hasOptions) add("Other:")
+                            add(note.ifBlank { "[empty]" })
+                        }
+                    }
+                }
             }
         }.joinToString("\n")
     }

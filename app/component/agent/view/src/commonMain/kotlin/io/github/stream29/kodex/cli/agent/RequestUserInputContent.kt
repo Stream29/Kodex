@@ -62,10 +62,24 @@ public actual fun RequestUserInputContent(
                             }
                         }
                     },
+                    onSelectSkip = {
+                        currentDraft() != null && viewModel.selectSkip(state.askId, question.id).also { admitted ->
+                            if (admitted) {
+                                val updated = currentDraft() ?: return@also
+                                val draft = updated.answers[question.id]
+                                when {
+                                    draft == RequestUserInputDraftAnswer.Skipped ->
+                                        updated.nextFocus(index)?.let(controls::requestFocus)
+                                    draft == null && question.options.isNullOrEmpty() ->
+                                        controls.requestFocus(UserInputFocusTarget.FreeForm(index))
+                                }
+                            }
+                        }
+                    },
                     onFreeFormChanged = { currentDraft() != null && viewModel.updateFreeForm(state.askId, question.id, it) },
                     onFreeFormSubmitted = {
                         val current = currentDraft()
-                        if (current != null && (question.options.isNullOrEmpty() || current.answers[question.id].isOtherSelected)) {
+                        if (current != null && question.showsFreeForm(current.answers[question.id])) {
                             current.nextFocus(index)?.let(controls::requestFocus)
                         }
                     },
@@ -90,9 +104,26 @@ public actual fun RequestUserInputContent(
 
 private fun RequestUserInputState.Pending.questionFocus(index: Int): UserInputFocusTarget {
     val question = arguments.questions[index]
-    return if (question.options.isNullOrEmpty() || answers[question.id].isOtherSelected) {
+    return if (question.showsFreeForm(answers[question.id])) {
         UserInputFocusTarget.FreeForm(index)
     } else UserInputFocusTarget.Option(index)
+}
+
+private fun RequestUserInputQuestion.showsFreeForm(draft: RequestUserInputDraftAnswer?): Boolean =
+    (options.isNullOrEmpty() && draft != RequestUserInputDraftAnswer.Skipped) || draft.isOtherSelected
+
+private fun hostActionLabel(
+    baseLabel: String,
+    fallbackLabel: String,
+    declaredLabels: Set<String>,
+): String {
+    if (baseLabel !in declaredLabels) return baseLabel
+    if (fallbackLabel !in declaredLabels) return fallbackLabel
+    var suffix = 2
+    while ("$fallbackLabel ($suffix)" in declaredLabels) {
+        suffix += 1
+    }
+    return "$fallbackLabel ($suffix)"
 }
 
 @Composable
@@ -100,9 +131,11 @@ public actual fun RequestUserInputQuestionContent(
     question: RequestUserInputQuestion, draft: RequestUserInputDraftAnswer?,
     renderer: UserInputQuestionRenderer, enabled: Boolean,
     onSelectOption: (String) -> Boolean, onSelectOther: () -> Boolean,
+    onSelectSkip: () -> Boolean,
     onFreeFormChanged: (String) -> Boolean, onFreeFormSubmitted: () -> Unit,
 ) {
     val options = question.options.orEmpty()
+    val declaredLabels = options.mapTo(mutableSetOf()) { it.label }
     renderer.Header(if (question.header.isBlank()) question.question else "${question.header}: ${question.question}")
     options.forEachIndexed { index, option ->
         renderer.Option(
@@ -115,11 +148,28 @@ public actual fun RequestUserInputQuestionContent(
         ) { onSelectOption(option.label) }
     }
     if (options.isNotEmpty()) {
-        renderer.Option("Other", "", draft.isOtherSelected, enabled, question.isMultiSelect, first = false) {
+        renderer.Option(
+            hostActionLabel("Other", "Other (write in)", declaredLabels),
+            "",
+            draft.isOtherSelected,
+            enabled,
+            question.isMultiSelect,
+            first = false,
+        ) {
             onSelectOther()
         }
     }
-    if (options.isEmpty() || draft.isOtherSelected) {
+    renderer.Option(
+        hostActionLabel("Skip", "Skip this question", declaredLabels),
+        "",
+        draft == RequestUserInputDraftAnswer.Skipped,
+        enabled,
+        options.isEmpty() || question.isMultiSelect,
+        first = options.isEmpty(),
+    ) {
+        onSelectSkip()
+    }
+    if (question.showsFreeForm(draft)) {
         renderer.FreeForm(
             draft.freeFormText,
             enabled,

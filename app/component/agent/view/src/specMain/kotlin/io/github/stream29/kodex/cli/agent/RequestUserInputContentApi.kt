@@ -55,5 +55,6 @@ public expect fun RequestUserInputQuestionContent(
     question: RequestUserInputQuestion, draft: RequestUserInputDraftAnswer?,
     renderer: UserInputQuestionRenderer, enabled: Boolean,
     onSelectOption: (String) -> Boolean, onSelectOther: () -> Boolean,
+    onSelectSkip: () -> Boolean,
     onFreeFormChanged: (String) -> Boolean, onFreeFormSubmitted: () -> Unit,
 )

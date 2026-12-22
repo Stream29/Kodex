@@ -49,11 +49,23 @@ public actual fun requireValidRequestUserInputResponse(
 }
 
 private fun RequestUserInputAnswer.validateForQuestion(questionId: String): String? {
-    val path = "response.answers['$questionId'].answers"
-    if (answers.isEmpty()) return "$path must contain at least one answer."
+    val base = "response.answers['$questionId']"
+    val note = userNote
+    if (skipped) {
+        if (answers.isNotEmpty()) return "$base.answers must be empty when skipped is true."
+        if (note != null) return "$base.user_note must be absent or null when skipped is true."
+        return null
+    }
+    if (answers.isEmpty() && note == null) {
+        return "$base must contain at least one answer, a user_note, or skipped = true."
+    }
     answers.forEachIndexed { index, value ->
-        if (value.isBlank()) return "$path[$index] must not be blank."
-        if ('\u0000' in value) return "$path[$index] must not contain NUL (\\u0000)."
+        if (value.isBlank()) return "$base.answers[$index] must not be blank."
+        if ('\u0000' in value) return "$base.answers[$index] must not contain NUL (\\u0000)."
+    }
+    if (note != null) {
+        if (note.isBlank()) return "$base.user_note must not be blank."
+        if ('\u0000' in note) return "$base.user_note must not contain NUL (\\u0000)."
     }
     return null
 }

@@ -114,12 +114,41 @@ internal class RequestUserInputViewModelImpl(
         )
     }
 
+    override fun selectSkip(
+        askId: AskId,
+        questionId: String,
+    ): Boolean = edit(askId, questionId) { current, question ->
+        val answer = current.answers[questionId]
+        val togglesOff = question.isMultiSelect || question.options.isNullOrEmpty()
+        val updatedAnswers = if (answer == RequestUserInputDraftAnswer.Skipped) {
+            if (!togglesOff) {
+                return@edit if (current.submission is RequestUserInputSubmissionState.Editing) {
+                    current
+                } else {
+                    current.copy(
+                        revision = current.nextRevision(),
+                        submission = RequestUserInputSubmissionState.Editing,
+                    )
+                }
+            }
+            current.answers - questionId
+        } else {
+            current.answers + (questionId to RequestUserInputDraftAnswer.Skipped)
+        }
+        current.copy(
+            answers = updatedAnswers,
+            revision = current.nextRevision(),
+            submission = RequestUserInputSubmissionState.Editing,
+        )
+    }
+
     override fun updateFreeForm(
         askId: AskId,
         questionId: String,
         text: String,
     ): Boolean = edit(askId, questionId) { current, question ->
         val answer = current.answers[questionId]
+        if (answer == RequestUserInputDraftAnswer.Skipped) return@edit null
         val hasOptions = question.options.orEmpty().isNotEmpty()
         if (question.isMultiSelect && hasOptions) {
             val existing = answer as? RequestUserInputDraftAnswer.MultiSelect
@@ -281,21 +310,30 @@ private fun RequestUserInputArgs.toResponse(
         val answer = requireNotNull(drafts[question.id]) {
             "Question ${question.id} has no answer draft."
         }
-        question.id to RequestUserInputAnswer(
-            answers = when (answer) {
-                is RequestUserInputDraftAnswer.Option -> listOf(answer.label)
-                is RequestUserInputDraftAnswer.FreeForm -> listOf("user_note: ${answer.text.trim()}")
-                is RequestUserInputDraftAnswer.MultiSelect -> buildList {
+        question.id to when (answer) {
+            is RequestUserInputDraftAnswer.Option -> RequestUserInputAnswer(listOf(answer.label))
+            is RequestUserInputDraftAnswer.FreeForm -> RequestUserInputAnswer(
+                answers = emptyList(),
+                userNote = answer.text.trim(),
+            )
+            is RequestUserInputDraftAnswer.MultiSelect -> {
+                val seen = HashSet<String>()
+                val selected = buildList {
                     question.options.orEmpty().forEach { option ->
-                        if (option.label in answer.selectedLabels) {
+                        if (option.label in answer.selectedLabels && seen.add(option.label)) {
                             add(option.label)
                         }
                     }
-                    if (answer.otherSelected) {
-                        add("user_note: ${answer.otherText.trim()}")
-                    }
                 }
-            },
-        )
+                RequestUserInputAnswer(
+                    answers = selected,
+                    userNote = if (answer.otherSelected) answer.otherText.trim() else null,
+                )
+            }
+            RequestUserInputDraftAnswer.Skipped -> RequestUserInputAnswer(
+                answers = emptyList(),
+                skipped = true,
+            )
+        }
     },
 )

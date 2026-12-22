@@ -47,12 +47,36 @@ public actual fun StableAskUserEvent.requestUserInputHistoryRows(
 private fun RequestUserInputAnswer.readOnlyRows(
     question: RequestUserInputQuestion,
 ): List<RequestUserInputHistoryRowModel> {
-    if (answers.isEmpty()) return emptyList()
+    val note = userNote
+    if (skipped && answers.isEmpty() && note == null) {
+        return listOf(supportingPlainRow("Skipped"))
+    }
+    if (answers.isEmpty() && note == null) return emptyList()
     if (question.isSecret) {
         return freeFormRows("[hidden]")
     }
 
     val options = question.options.orEmpty()
+    if (note != null) {
+        return buildList {
+            if (options.isEmpty()) {
+                answers.forEach { value -> addAll(freeFormRows(value)) }
+                addAll(freeFormRows(note))
+            } else {
+                answers.forEach { value ->
+                    add(selectedOptionRow(value))
+                    options
+                        .firstOrNull { option -> option.label == value }
+                        ?.description
+                        ?.takeIf(String::isNotBlank)
+                        ?.let { description -> add(optionDescriptionRow(description)) }
+                }
+                add(supportingPlainRow("Other"))
+                addAll(freeFormRows(note))
+            }
+        }
+    }
+
     if (options.isEmpty()) {
         return buildList {
             answers.forEach { value ->
@@ -64,31 +88,40 @@ private fun RequestUserInputAnswer.readOnlyRows(
     return buildList {
         var renderedOther = false
         answers.forEach { value ->
-            if (value.startsWith(UserNotePrefix)) {
-                if (!renderedOther) {
-                    add(selectedOptionRow("Other"))
-                    renderedOther = true
+            val matchedOption = options.firstOrNull { option -> option.label == value }
+            when {
+                matchedOption != null -> {
+                    add(selectedOptionRow(value))
+                    matchedOption.description
+                        .takeIf(String::isNotBlank)
+                        ?.let { description -> add(optionDescriptionRow(description)) }
                 }
-                addAll(freeFormRows(value.removePrefix(UserNotePrefix)))
-            } else {
-                add(selectedOptionRow(value))
-                options
-                    .firstOrNull { option -> option.label == value }
-                    ?.description
-                    ?.takeIf(String::isNotBlank)
-                    ?.let { description ->
-                        add(
-                            RequestUserInputHistoryRowModel(
-                                value = description,
-                                role = RequestUserInputHistoryRowRole.Supporting,
-                                kind = HistoryFormValueKind.OptionDescription,
-                            ),
-                        )
+                value.startsWith(UserNotePrefix) -> {
+                    if (!renderedOther) {
+                        add(supportingPlainRow("Other"))
+                        renderedOther = true
                     }
+                    addAll(freeFormRows(value.removePrefix(UserNotePrefix)))
+                }
+                else -> add(selectedOptionRow(value))
             }
         }
     }
 }
+
+internal fun supportingPlainRow(value: String): RequestUserInputHistoryRowModel =
+    RequestUserInputHistoryRowModel(
+        value = value,
+        role = RequestUserInputHistoryRowRole.Supporting,
+        kind = HistoryFormValueKind.Plain,
+    )
+
+private fun optionDescriptionRow(description: String): RequestUserInputHistoryRowModel =
+    RequestUserInputHistoryRowModel(
+        value = description,
+        role = RequestUserInputHistoryRowRole.Supporting,
+        kind = HistoryFormValueKind.OptionDescription,
+    )
 
 internal fun selectedOptionRow(label: String): RequestUserInputHistoryRowModel =
     RequestUserInputHistoryRowModel(

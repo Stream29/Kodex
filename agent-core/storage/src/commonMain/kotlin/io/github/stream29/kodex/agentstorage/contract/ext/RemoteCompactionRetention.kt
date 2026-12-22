@@ -13,11 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.openai.ResponseItem
 
 private const val RemoteCompactionV2RetainedItemTokenBudget: Int = 64_000
 private const val ApproximateCharactersPerToken: Int = 4
@@ -103,50 +99,8 @@ private fun CompactionRetainedItem.approximateTokenCount(): Long =
         is IndexEvent.NoSteer.ProgressNote -> formatRetainedProgressNote().orEmpty().approximateTokenCount()
         is StableScheduleEvent -> promptText.approximateTokenCount()
         is IndexEvent.NoSteer.SubagentCreated -> notice.approximateTokenCount()
-        is StableAskUserEvent ->
-            (
-                24L +
-                    askId.value.decimalDigitCount() +
-                    arguments.approximateTokenCount() +
-                    response.approximateTokenCount()
-                )
+        is StableAskUserEvent -> (toResponseHistoryItems().single() as ResponseItem.Message).content.textTokenCount()
     }
-
-private fun RequestUserInputArgs.approximateTokenCount(): Long =
-    (
-        24L +
-            questions.sumOf(RequestUserInputQuestion::approximateTokenCount) +
-            (autoResolutionMs?.decimalDigitCount() ?: 0L)
-        )
-
-private fun RequestUserInputQuestion.approximateTokenCount(): Long =
-    32L +
-        id.approximateTokenCount() +
-        header.approximateTokenCount() +
-        question.approximateTokenCount() +
-        (if (isOther) 12L else 0L) +
-        (if (isSecret) 12L else 0L) +
-        (options?.let { values ->
-            12L +
-                values.sumOf(RequestUserInputQuestionOption::approximateTokenCount) +
-                (values.size - 1).coerceAtLeast(0)
-        } ?: 0L)
-
-private fun RequestUserInputQuestionOption.approximateTokenCount(): Long =
-    16L + label.approximateTokenCount() + description.approximateTokenCount()
-
-private fun RequestUserInputResponse.approximateTokenCount(): Long =
-    (
-        16L +
-            answers.entries.sumOf { (key, answer) ->
-                4L + key.approximateTokenCount() + answer.approximateTokenCount()
-            }
-        )
-
-private fun RequestUserInputAnswer.approximateTokenCount(): Long =
-    16L +
-        answers.sumOf { answer -> answer.approximateTokenCount() } +
-        (answers.size - 1).coerceAtLeast(0)
 
 private fun List<ContentItem>.textTokenCount(): Long =
     sumOf { item ->
@@ -159,20 +113,6 @@ private fun List<ContentItem>.textTokenCount(): Long =
 
 private fun String.approximateTokenCount(): Long =
     ((length.toLong() + ApproximateCharactersPerToken - 1) / ApproximateCharactersPerToken)
-
-private fun Long.decimalDigitCount(): Long {
-    var value = this
-    var digits = 1L
-    if (value < 0) {
-        digits += 1
-        value = -value
-    }
-    while (value >= 10) {
-        value /= 10
-        digits += 1
-    }
-    return digits
-}
 
 private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
     is CompactionPoint.Pruned -> items.flatMap {

@@ -50,7 +50,7 @@ private val askCreateHelp = """
 
     Required: questions is a non-empty array of objects with string fields id, header, and question. Use a distinct, non-blank id for each question; the answer uses it as a key. The question text must not be blank. No form string may contain NUL (\u0000).
 
-    Optional per question: options is an array of objects with string fields label and description. Labels must be non-blank and distinct within each question. Omit options or set it to null or [] for free text. Do not add an Other choice yourself. isOther, isSecret, and isMultiSelect are booleans and default to false.
+    Optional per question: options is an array of objects with string fields label and description. Labels must be non-blank and distinct within each question. Omit options or set it to null or [] for free text. The host always provides Other when options is non-empty and Skip on every question, so do not add placeholder Other or Skip choices yourself. isOther, isSecret, and isMultiSelect are booleans and default to false. isOther is retained only for wire compatibility and round-trips old values; it does not enable or disable Other. isSecret masks free-form input and redacts non-skip answers in read-only history and index views. isMultiSelect allows selecting multiple choices and optionally attaching an Other note.
 
     Omit the optional top-level autoResolutionMs (nullable integer in the signed 64-bit range). It is accepted for compatibility but does not automatically answer a question.
 
@@ -66,11 +66,20 @@ private val askAnswerHelp = """
 
     Use the full ASK-ID (AGENT:LOCAL) from ask_id and the non-negative --expected-epoch from expected_epoch in the same question receipt or kodex ask list/get result.
 
-    Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. Its required answers object must contain exactly the question IDs (questions[].id) as keys, not ASK-ID. Each value is an object with a non-empty answers array. Every item must be a non-blank string without NUL (\u0000). Free text needs no prefix, even for questions with options.
+    Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. Its required answers object must contain exactly the question IDs (questions[].id) as keys, not ASK-ID. Each value is an object with a required answers array, optional user_note string (nullable; omitted when absent), and optional skipped boolean (default false).
 
-    Example for question id q (see kodex ask create --help). Replace 3483:7 and 0 with values from the same question, and Atlas with the answer:
+    For an explicit skip, set skipped to true, keep answers as [], and omit user_note (or set it to null; even "" is rejected). Otherwise, answers must be non-empty and/or user_note must be non-null; every string in answers and any provided user_note must be non-blank and contain no NUL (\u0000). Multi-select answers may include both selected option labels in answers and an Other note in user_note. CLI free-text answers may still be sent directly as bare strings in answers with no prefix, even for questions with options.
 
+    Examples for question id q (replace 3483:7 and 0 with values from the same question):
+
+    Option or bare CLI text:
     kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
+
+    Note only (Other or option-less free text):
+    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":[],"user_note":"Atlas"}}}'
+
+    Explicit skip:
+    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":[],"skipped":true}}}'
 
     On an epoch conflict or if the question has already been answered or withdrawn, inspect the original question with kodex ask get. Do not retry blindly with a different epoch.
 """.trimIndent()

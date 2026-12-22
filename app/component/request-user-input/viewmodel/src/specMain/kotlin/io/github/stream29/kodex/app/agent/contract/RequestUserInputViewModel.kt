@@ -51,6 +51,9 @@ public sealed interface RequestUserInputDraftAnswer {
             }
         }
     }
+
+    /** Explicitly skips this question without options or free-form text. */
+    public data object Skipped : RequestUserInputDraftAnswer
 }
 
 /** Submission phase for one ask-user answer draft. */
@@ -85,8 +88,9 @@ public sealed interface RequestUserInputState {
     public data object Idle : RequestUserInputState
 
     /**
-     * One exact unanswered `AskUserEntry` and all of its answer drafts; render options plus Other,
-     * or direct text for option-less questions. A text draft must be nonblank to enable Submit.
+     * One exact unanswered `AskUserEntry` and all of its answer drafts; render options plus Other
+     * and Skip, or direct text plus Skip for option-less questions. A text draft must be nonblank
+     * and free of NUL (`\u0000`) to enable Submit.
      * @property instanceId Initial revision of this entry, stable across edits and submission.
      * @throws IllegalArgumentException for a negative revision, negative instance ID or unknown answer keys.
      */
@@ -141,9 +145,10 @@ public interface RequestUserInputViewModel : AutoCloseable {
     public val state: StateFlow<RequestUserInputState>
 
     /**
-     * Selects a declared option (or toggles it for a multi-select question) and increments
-     * revision, even for a repeated selection. False for closed/stale/frozen entries,
-     * absent question or undeclared label. Clears Failed on an admitted edit.
+     * Selects a declared option (or toggles it for a multi-select question, starting from an empty
+     * selection when replacing [RequestUserInputDraftAnswer.Skipped]) and increments revision, even
+     * for a repeated selection. False for closed/stale/frozen entries, absent question or
+     * undeclared label. Clears Failed on an admitted edit.
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      * @throws IllegalArgumentException if the pending arguments declare a blank option label.
      */
@@ -155,9 +160,10 @@ public interface RequestUserInputViewModel : AutoCloseable {
 
     /**
      * Activates the Other draft on a question with choices, or toggles it for a multi-select
-     * question. Text is kept on reselection or across a toggle off/on. An unchanged selection
-     * in Editing does not advance revision. Clears Failed. False for closed/stale/frozen entries,
-     * absent question or a question without choices (which accepts direct [updateFreeForm]).
+     * question (starting from an empty selection when replacing [RequestUserInputDraftAnswer.Skipped]).
+     * Text is kept on reselection or across a toggle off/on. An unchanged selection in Editing does
+     * not advance revision. Clears Failed. False for closed/stale/frozen entries, absent question
+     * or a question without choices (which accepts direct [updateFreeForm]).
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      */
     public fun selectOther(
@@ -166,9 +172,23 @@ public interface RequestUserInputViewModel : AutoCloseable {
     ): Boolean
 
     /**
-     * Updates raw text; with options, Other must already be selected. False for
-     * closed/stale/frozen entries or absent/ineligible question. Unchanged text in
-     * Editing returns true without advancing revision; other admitted edits clear Failed.
+     * Explicitly marks a question as skipped, replacing any prior options or free-form draft
+     * without retaining hidden values. On a single-select question with choices, repeating Skip is
+     * idempotent in Editing. On a multi-select or option-less question, clicking Skip again clears
+     * the question back to unanswered. Clears Failed on an admitted edit. False for
+     * closed/stale/frozen entries or an absent question.
+     * @throws IllegalStateException if an admitted edit exhausts the revision counter.
+     */
+    public fun selectSkip(
+        askId: AskId,
+        questionId: String,
+    ): Boolean
+
+    /**
+     * Updates raw text; with options, Other must already be selected. Returns false when the
+     * current draft is [RequestUserInputDraftAnswer.Skipped] (including option-less questions), or
+     * for closed/stale/frozen entries or absent/ineligible question. Unchanged text in Editing
+     * returns true without advancing revision; other admitted edits clear Failed.
      * @throws IllegalStateException if an admitted change exhausts the revision counter.
      */
     public fun updateFreeForm(
@@ -181,7 +201,9 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * Checks [askId], revision, active submission, and completeness before freezing an answer snapshot.
      * Executes [RequestUserInputDependencies.submitAnswer] in the supplied owner scope with the
      * [RequestUserInputState.Pending.expectedEpoch] captured from the displayed snapshot.
-     * Free-form text is trimmed and prefixed with `user_note: `; options pass unchanged.
+     * Declared options pass unchanged in `answers`. Active free-form or Other text is trimmed and
+     * written to `user_note` (leaving `answers` empty when no options are selected). Skipped
+     * questions emit an empty `answers` list with `skipped = true`.
      * HTTP 200 freezes the draft until the parallel AskUser track publishes the persisted answer.
      * This never waits for a Turn or for a queued Steer to settle.
      *
@@ -233,7 +255,7 @@ public interface RequestUserInputDependencies {
 public fun RequestUserInputDraftAnswer?.isOptionSelected(label: String): Boolean = when (this) {
     is RequestUserInputDraftAnswer.Option -> this.label == label
     is RequestUserInputDraftAnswer.MultiSelect -> label in selectedLabels
-    is RequestUserInputDraftAnswer.FreeForm, null -> false
+    is RequestUserInputDraftAnswer.FreeForm, RequestUserInputDraftAnswer.Skipped, null -> false
 }
 
 /** Whether the free-form / Other input is active for this draft. */
@@ -241,7 +263,7 @@ public val RequestUserInputDraftAnswer?.isOtherSelected: Boolean
     get() = when (this) {
         is RequestUserInputDraftAnswer.FreeForm -> true
         is RequestUserInputDraftAnswer.MultiSelect -> otherSelected
-        is RequestUserInputDraftAnswer.Option, null -> false
+        is RequestUserInputDraftAnswer.Option, RequestUserInputDraftAnswer.Skipped, null -> false
     }
 
 /** Current free-form text for this draft, or empty when no free-form input is active. */
@@ -249,7 +271,7 @@ public val RequestUserInputDraftAnswer?.freeFormText: String
     get() = when (this) {
         is RequestUserInputDraftAnswer.FreeForm -> text
         is RequestUserInputDraftAnswer.MultiSelect -> if (otherSelected) otherText else ""
-        is RequestUserInputDraftAnswer.Option, null -> ""
+        is RequestUserInputDraftAnswer.Option, RequestUserInputDraftAnswer.Skipped, null -> ""
     }
 
 private fun RequestUserInputDraftAnswer?.isValidFor(
@@ -265,11 +287,15 @@ private fun RequestUserInputDraftAnswer?.isValidFor(
         } else {
             val declared = question.options.orEmpty().mapTo(mutableSetOf()) { it.label }
             val labelsValid = selectedLabels.all { it in declared }
-            val otherValid = !otherSelected || otherText.trim().isNotEmpty()
+            val otherValid = !otherSelected || otherText.isValidUserNoteDraft()
             labelsValid && otherValid && (selectedLabels.isNotEmpty() || otherSelected)
         }
     }
 
-    is RequestUserInputDraftAnswer.FreeForm -> text.trim().isNotEmpty()
+    is RequestUserInputDraftAnswer.FreeForm -> text.isValidUserNoteDraft()
+    RequestUserInputDraftAnswer.Skipped -> true
     null -> false
 }
+
+private fun String.isValidUserNoteDraft(): Boolean =
+    trim().isNotEmpty() && '\u0000' !in this
