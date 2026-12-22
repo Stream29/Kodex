@@ -8,9 +8,11 @@ import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
 import io.github.stream29.kodex.openai.ImageOutputFormat
 import io.github.stream29.kodex.openai.ImageQuality
+import io.github.stream29.kodex.openai.ImageResponse
 import io.github.stream29.kodex.openai.ImageUrl
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponseResult
 import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -43,10 +45,7 @@ public class ImageGenerationToolClient(
     public suspend fun generatePayload(
         arguments: ImageGenToolArguments,
     ): GeneratedImagePayload {
-        val response = when (val request = inMemoryRequestFor(arguments)) {
-            is ImageToolRequest.Generate -> client.generateImage(request.value, target = target)
-            is ImageToolRequest.Edit -> client.editImage(request.value, target = target)
-        }
+        val response = requestImage(arguments)
         val b64Json = try {
             response.getOrThrow()
         } catch (failure: OpenAiResponseResultException) {
@@ -67,9 +66,9 @@ public class ImageGenerationToolClient(
         )
     }
 
-    private fun inMemoryRequestFor(
+    private suspend fun requestImage(
         arguments: ImageGenToolArguments,
-    ): ImageToolRequest {
+    ): OpenAiResponseResult<ImageResponse> {
         if (arguments.prompt.isBlank()) {
             throw ImagePayloadInputRejected("`prompt` must not be blank")
         }
@@ -79,7 +78,7 @@ public class ImageGenerationToolClient(
             throw ImagePayloadInputRejected("`referenced_images` must contain at most $MaxImageReferenceImages images")
         }
         return if (refs.isEmpty()) {
-            ImageToolRequest.Generate(
+            client.generateImage(
                 ImageGenerationRequest(
                     prompt = arguments.prompt,
                     background = ImageBackground.Auto,
@@ -91,6 +90,7 @@ public class ImageGenerationToolClient(
                     frameCount = gif?.frameCount,
                     frameDurationMs = gif?.frameDurationMs,
                 ),
+                target = target,
             )
         } else {
             var totalEncodedBytes = 0L
@@ -108,7 +108,7 @@ public class ImageGenerationToolClient(
                 val mime = ref.mimeType.trim().ifEmpty { "image/png" }
                 ImageUrl("data:$mime;base64,$cleaned")
             }
-            ImageToolRequest.Edit(
+            client.editImage(
                 ImageEditRequest(
                     images = imageUrls,
                     prompt = arguments.prompt,
@@ -121,6 +121,7 @@ public class ImageGenerationToolClient(
                     frameCount = gif?.frameCount,
                     frameDurationMs = gif?.frameDurationMs,
                 ),
+                target = target,
             )
         }
     }
@@ -183,10 +184,5 @@ public class ImageGenerationToolClient(
         } else {
             ImageMimeType.Png
         }
-    }
-
-    private sealed interface ImageToolRequest {
-        data class Generate(val value: ImageGenerationRequest) : ImageToolRequest
-        data class Edit(val value: ImageEditRequest) : ImageToolRequest
     }
 }
