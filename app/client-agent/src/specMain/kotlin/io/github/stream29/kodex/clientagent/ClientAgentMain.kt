@@ -56,6 +56,18 @@ public expect suspend fun executeClientAgentRun(
 ): Int
 
 /**
+ * Reports local daemon configuration, instance lock, user service and log locations without
+ * network access or file creation. A diagnostic snapshot (even unavailable) returns 0;
+ * failure to produce or write it returns 1. Cancellation propagates to the CLI boundary.
+ */
+public expect suspend fun executeClientAgentStatus(
+    configPath: String? = null,
+    json: Boolean = false,
+    output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
+    env: ((String) -> String?)? = null,
+): Int
+
+/**
  * CLI options for `kodex daemon enroll`, which exchanges a single-use enrollment token,
  * persists unified `~/.kodex/auth.yml` (`daemon` + 1:1 `client_token`), and launches the daemon
  * as a background service (or foreground).

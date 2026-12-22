@@ -55,7 +55,7 @@ internal fun runLauncher(
         cached: BackendCore?,
         force: Boolean,
     ) -> BackendCore = { cache, targetPlatform, backend, cached, force ->
-        LauncherHttp().use { refreshCore(it, cache, targetPlatform, backend, cached, force) }
+        withLauncherHttp { refreshCore(it, cache, targetPlatform, backend, cached, force) }
     },
 ): Int {
     rootOptionRejectionMessage(args)?.let { message ->
@@ -90,6 +90,33 @@ internal fun runLauncher(
         is LauncherSubcommand.Update, null -> Unit
     }
 
+    fun launch(cache: LauncherCache, entry: BackendCore, windowsDaemonHandoff: Boolean): Int = handoff(
+        cache.binary(entry.sha256).toString(),
+        args,
+        buildMap {
+            put("KODEX_LAUNCHER_BIN", ownExecutablePath() ?: error("Could not resolve the launcher executable path."))
+            put("KODEX_CORE_SHA256", entry.sha256)
+            put("KODEX_BACKEND_ORIGIN_HASH", entry.origin)
+            put("KODEX_LAUNCHER_FORCE_UPDATE", null)
+            put("KODEX_LAUNCHER_RETRY_BACKEND_URL", null)
+            if (options.isDaemonStatus) put("KODEX_LAUNCHER_RETRIED", null)
+            put(LauncherDaemonAutoUpdateHandoffEnvVar, if (windowsDaemonHandoff) "1" else null)
+        },
+    )
+
+    // Do not resolve auth, refresh, lock the cache or roll back a mapping for this offline query.
+    if (options.isDaemonStatus) {
+        return try {
+            val cache = LauncherCache(options.cacheRoot(platform.windows), platform.coreName)
+            launch(cache, checkNotNull(cache.cached(null)), windowsDaemonHandoff = false)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            stderr("Could not start a cached Kodex core. Run 'kodex launcher update --backend-url <url>' while online.")
+            1
+        }
+    }
+
     val cache = LauncherCache(options.cacheRoot(platform.windows), platform.coreName)
     val backend = options.backendUrl()
     val previous = cache.cached(backend)
@@ -122,25 +149,12 @@ internal fun runLauncher(
     }
 
     val windowsDaemonHandoff = platform.windows && options.autoUpdate && options.daemonAutoUpdateHandoff
-    val ownPath = ownExecutablePath() ?: error("Could not resolve the launcher executable path.")
-    fun launch(entry: BackendCore): Int = handoff(
-        cache.binary(entry.sha256).toString(),
-        args,
-        mapOf(
-            "KODEX_LAUNCHER_BIN" to ownPath,
-            "KODEX_CORE_SHA256" to entry.sha256,
-            "KODEX_BACKEND_ORIGIN_HASH" to entry.origin,
-            "KODEX_LAUNCHER_FORCE_UPDATE" to null,
-            "KODEX_LAUNCHER_RETRY_BACKEND_URL" to null,
-            LauncherDaemonAutoUpdateHandoffEnvVar to if (windowsDaemonHandoff) "1" else null,
-        ),
-    )
 
     var current = selected
     var rollbackCandidate = previous
     while (true) {
         val exitCode = try {
-            launch(current)
+            launch(cache, current, windowsDaemonHandoff)
         } catch (failure: ProcessHandoffException) {
             val diagnostic = "Could not launch ${cache.binary(current.sha256)} (SHA-256 ${current.sha256}, " +
                 "OS error ${failure.platformError}). Check file permissions or quarantine."

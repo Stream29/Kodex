@@ -104,6 +104,7 @@ internal class LauncherOptions(
     private val readText: (Path) -> String? = ::launcherReadText,
 ) {
     val subcommand: LauncherSubcommand? = parseLauncherSubcommand(arguments)
+    val isDaemonStatus: Boolean get() = commandKey() == ("daemon" to "status")
     val interactive: Boolean get() = arguments.firstOrNull() == "tui"
     val force: Boolean get() = subcommand is LauncherSubcommand.Update || env("KODEX_LAUNCHER_FORCE_UPDATE") == "1"
     val autoUpdate: Boolean get() = env("KODEX_NO_AUTO_UPDATE") != "1"
@@ -118,6 +119,7 @@ internal class LauncherOptions(
             ?: Path(home(), ".kodex", "cache")
 
     fun backendUrl(): String? {
+        if (isDaemonStatus) return null
         val envLoopback = env(AllowInsecureLoopbackEnvironmentVariable) == "1"
         val refreshTarget = if (env("KODEX_LAUNCHER_FORCE_UPDATE") == "1" && env("KODEX_LAUNCHER_RETRIED") == "1") {
             env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()

@@ -5,3 +5,189 @@ static inline int agent_process_path(const char *path) { return kodex_process_pa
 static inline int agent_open(const char *path) { return kodex_open_regular(path); }
 static inline int agent_read(int fd, void *buf, int size) { return kodex_regular_read(fd, buf, size); }
 static inline void agent_close(int fd) { kodex_close_regular(fd); }
+
+/* Lock: 0 with an owned handle, -1 for contention, -2 for a special file, or the OS error.
+ * Probe: 0 absent/unlocked, 1 held, -1 denied, -2 unsafe, -3 incomplete, -4 unsupported, -5 I/O. */
+#ifdef _WIN32
+static inline int agent_daemon_open(const char *path, DWORD access, DWORD mode,
+                                    HANDLE *out, BY_HANDLE_FILE_INFORMATION *info) {
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, NULL, 0);
+    if (!n) return (int)GetLastError();
+    WCHAR *wide = (WCHAR *)malloc(sizeof(WCHAR) * n);
+    if (!wide) return ERROR_OUTOFMEMORY;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path, -1, wide, n)) {
+        DWORD error = GetLastError();
+        free(wide);
+        return (int)error;
+    }
+    HANDLE h = CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           NULL, mode, FILE_FLAG_OPEN_REPARSE_POINT | FILE_ATTRIBUTE_NORMAL, NULL);
+    DWORD error = GetLastError();
+    free(wide);
+    if (h == INVALID_HANDLE_VALUE) return (int)error;
+
+    int status;
+    if (GetFileType(h) != FILE_TYPE_DISK) {
+        status = -2;
+    } else if (!GetFileInformationByHandle(h, info)) {
+        status = (int)GetLastError();
+    } else if (info->dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        status = -2;
+    } else {
+        *out = h;
+        return 0;
+    }
+    CloseHandle(h);
+    return status;
+}
+static inline int agent_daemon_probe(const char *path) {
+    HANDLE h;
+    BY_HANDLE_FILE_INFORMATION info;
+    int status = agent_daemon_open(path, GENERIC_READ, OPEN_EXISTING, &h, &info);
+    if (status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND) return 0;
+    if (status == ERROR_ACCESS_DENIED) return -1;
+    if (status) return status == -2 ? -2 : -5;
+    if (!info.nFileSizeLow && !info.nFileSizeHigh) {
+        status = -4; /* An EOF read cannot detect a lock beyond EOF. */
+    } else {
+        BYTE first;
+        DWORD count;
+        if (ReadFile(h, &first, 1, &count, NULL)) status = count == 1 ? 0 : -4;
+        else status = GetLastError() == ERROR_LOCK_VIOLATION ? 1 : -5;
+    }
+    CloseHandle(h);
+    return status;
+}
+static inline int agent_daemon_lock(const char *path, long long *out) {
+    HANDLE h;
+    BY_HANDLE_FILE_INFORMATION info;
+    int status = agent_daemon_open(path, GENERIC_READ | GENERIC_WRITE, OPEN_ALWAYS, &h, &info);
+    if (status) return status;
+    OVERLAPPED overlap = {0};
+    if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &overlap)) {
+        DWORD error = GetLastError();
+        status = error == ERROR_LOCK_VIOLATION ? -1 : (int)error;
+    } else {
+        /* Keep byte zero readable by a non-competing status probe once the lock is released. */
+        if (!info.nFileSizeLow && !info.nFileSizeHigh) {
+            DWORD written;
+            if (!WriteFile(h, "\0", 1, &written, NULL) || written != 1) {
+                CloseHandle(h);
+                return ERROR_WRITE_FAULT;
+            }
+        }
+        *out = (long long)(intptr_t)h;
+        return 0;
+    }
+    CloseHandle(h);
+    return status;
+}
+static inline void agent_daemon_unlock(long long handle) { CloseHandle((HANDLE)(intptr_t)handle); }
+#else
+#include <sys/file.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <stdio.h>
+#include <sys/sysmacros.h>
+#include <sys/vfs.h>
+/* Linux flock and POSIX record locks are independent. /proc/locks is PID-namespace scoped. */
+static inline int agent_linux_flock(int fd, const struct stat *st) {
+    struct statfs fs;
+    /* Network filesystems can translate flock. Our Linux 4.9 headers lack the CIFS/SMB2 constants. */
+    if (fstatfs(fd, &fs) || fs.f_type == NFS_SUPER_MAGIC ||
+        fs.f_type == 0xff534d42UL /* CIFS */ || fs.f_type == 0xfe534d42UL /* SMB2 */) return -3;
+    FILE *locks = fopen("/proc/locks", "re");
+    if (!locks) return -3;
+    if (fstatfs(fileno(locks), &fs) || fs.f_type != PROC_SUPER_MAGIC) {
+        fclose(locks);
+        return -3;
+    }
+    int result = 0;
+    char line[512], kind[16], policy[16], mode[16], end[32];
+    unsigned int maj, min;
+    unsigned long long ino;
+    while (fgets(line, sizeof line, locks)) {
+        if (!strchr(line, '\n') || sscanf(line, "%*u: %15s", kind) != 1) {
+            result = -3;
+            break;
+        }
+        if (!strcmp(kind, "->")) continue; /* A waiter is not an owner. */
+        if (sscanf(line, "%*u: %15s %15s %15s %*d %x:%x:%llu %*s %31s",
+                   kind, policy, mode, &maj, &min, &ino, end) != 7) {
+            result = -3;
+            break;
+        }
+        if (maj == major(st->st_dev) && min == minor(st->st_dev) && ino == st->st_ino &&
+            !strcmp(kind, "FLOCK") && !strcmp(policy, "ADVISORY") && !strcmp(mode, "WRITE")) {
+            result = 1;
+            break;
+        }
+    }
+    if (ferror(locks)) result = -3;
+    fclose(locks);
+    return result;
+}
+#endif
+static inline int agent_daemon_probe(const char *path) {
+    int fd;
+    do { fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        if (errno == ENOENT) return 0;
+        if (errno == EACCES || errno == EPERM) return -1;
+        if (errno == ELOOP || errno == ENOTDIR) return -2;
+        return -5;
+    }
+    struct stat st;
+    int status;
+    if (fstat(fd, &st)) status = -5;
+    else if (!S_ISREG(st.st_mode)) status = -2;
+    else {
+#ifdef __APPLE__
+        /* XNU reports conflicting flock owners via F_GETLK without taking a lock. */
+        struct flock query = {0};
+        query.l_type = F_WRLCK;
+        query.l_whence = SEEK_SET;
+        int rc;
+        do { rc = fcntl(fd, F_GETLK, &query); } while (rc < 0 && errno == EINTR);
+        status = rc < 0 ? -5 : query.l_type == F_WRLCK ? 1 : query.l_type == F_UNLCK ? 0 : -3;
+#elif defined(__linux__)
+        status = agent_linux_flock(fd, &st);
+        struct stat after;
+        if (fstat(fd, &after) || st.st_dev != after.st_dev || st.st_ino != after.st_ino ||
+            lstat(path, &after) || st.st_dev != after.st_dev || st.st_ino != after.st_ino) status = -3;
+#else
+        status = -4;
+#endif
+    }
+    close(fd);
+    return status;
+}
+
+static inline int agent_daemon_lock(const char *path, long long *out) {
+    int fd;
+    do {
+        fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return errno;
+
+    struct stat st;
+    int rc, status;
+    do { rc = fstat(fd, &st); } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        status = errno;
+    } else if (!S_ISREG(st.st_mode)) {
+        status = -2;
+    } else {
+        /* Unlike a process-scoped record lock this survives unrelated opens and closes. */
+        do { rc = flock(fd, LOCK_EX | LOCK_NB); } while (rc < 0 && errno == EINTR);
+        if (rc == 0) {
+            *out = fd;
+            return 0;
+        }
+        status = (errno == EWOULDBLOCK || errno == EAGAIN) ? -1 : errno;
+    }
+    close(fd);
+    return status;
+}
+static inline void agent_daemon_unlock(long long handle) { close((int)handle); }
+#endif

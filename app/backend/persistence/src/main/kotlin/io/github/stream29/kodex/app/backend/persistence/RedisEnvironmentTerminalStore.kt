@@ -696,8 +696,18 @@ public class RedisEnvironmentTerminalStore(
         agentId = agentId,
     )
 
-    public suspend fun hasPendingExit(ref: EnvironmentTerminalRef): Boolean =
-        conn().async().hexists(provenanceKey(), ref.value.encodeToByteArray()).awaitRedisCancellable() == true
+    public suspend fun pendingExits(refs: Set<EnvironmentTerminalRef>): Set<EnvironmentTerminalRef> {
+        if (refs.isEmpty()) return emptySet()
+        if (refs.size == 1) {
+            val exists = conn().async().hexists(provenanceKey(), refs.single().value.encodeToByteArray()).awaitRedisCancellable()
+            return if (exists == true) refs else emptySet()
+        }
+        val pending = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
+            LUA_PENDING_EXITS, ScriptOutputType.MULTI, arrayOf(provenanceKey()),
+            refs.map { it.value.encodeToByteArray() }.toTypedArray(),
+        )
+        return checkNotNull(pending).mapTo(hashSetOf()) { EnvironmentTerminalRef(it.decodeToString()) }
+    }
 
     /** Verify the frozen bytes and ticket before delivery, ACK only after PG commits. */
     private suspend fun drainTerminalExitOutbox(
@@ -1578,6 +1588,16 @@ public class RedisEnvironmentTerminalStore(
                     and p.exitPayload == ARGV[2]
             end
         """.trimIndent()
+
+        private val LUA_PENDING_EXITS = RedisLuaScript(
+            """
+            local pending = {}
+            for _, ref in ipairs(ARGV) do
+                if redis.call('HEXISTS', KEYS[1], ref) == 1 then pending[#pending + 1] = ref end
+            end
+            return pending
+            """.trimIndent(),
+        )
 
         private val LUA_VERIFY_OUTBOX = RedisLuaScript(
             LUA_VERIFY_EXIT + "\n" + """

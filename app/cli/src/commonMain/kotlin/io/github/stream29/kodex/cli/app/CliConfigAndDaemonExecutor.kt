@@ -10,6 +10,7 @@ import io.github.stream29.kodex.clientagent.defaultKodexAuthFile
 import io.github.stream29.kodex.clientagent.executeClientAgentEnroll
 import io.github.stream29.kodex.clientagent.executeClientAgentRegister
 import io.github.stream29.kodex.clientagent.executeClientAgentRun
+import io.github.stream29.kodex.clientagent.executeClientAgentStatus
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -196,6 +197,14 @@ internal suspend fun executeCliConfigCommand(
         else -> error("Not a config command: ${command.id}")
     }
     return 0
+}
+
+internal suspend fun executeCliDaemonStatus(command: LocalCliCommand): Int = withCliInterrupt {
+    executeClientAgentStatus(
+        configPath = command.arguments.option("--config"),
+        json = command.arguments.flag("--json"),
+        output = ::printDaemonStatus,
+    )
 }
 
 internal suspend fun executeCliDaemonCommand(

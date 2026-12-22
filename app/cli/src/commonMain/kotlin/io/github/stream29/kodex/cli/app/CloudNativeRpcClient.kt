@@ -9,6 +9,7 @@ import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
@@ -21,8 +22,6 @@ import io.ktor.http.HttpHeaders
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -120,25 +119,15 @@ internal suspend fun <R> withCloudNativeBusinessClient(
 }
 
 private suspend fun withPreflightHttpClient(block: suspend (HttpClient) -> Unit) {
-    val http = createPlatformHttpClient {
+    createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 15_000
             requestTimeoutMillis = 25_000
         }
-    }
-    try {
+    }.useOwned { http ->
         withContext(Dispatchers.Default) {
             block(http)
-        }
-    } finally {
-        withContext(NonCancellable) {
-            http.close()
-            http.coroutineContext[Job]?.join()
-            val engineJob = http.engine.coroutineContext[Job]
-            if (engineJob != null && (engineJob.isCancelled || engineJob.isCompleted)) {
-                engineJob.join()
-            }
         }
     }
 }

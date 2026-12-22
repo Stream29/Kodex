@@ -30,7 +30,6 @@ import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.environment.host.InjectedEnvironment
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
-import io.github.stream29.kodex.environment.host.OnShellsDiscovered
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.mcp.cloud.EnvironmentStdioMcpControl
 import io.github.stream29.kodex.mcp.cloud.StdioMcpDirectory
@@ -53,7 +52,6 @@ import kotlinx.coroutines.withContext
 public class EnvironmentConnectionHub internal constructor(
     auth: CloudEnvironmentAuth,
     injector: EnvironmentEnvInjector,
-    onShellsDiscovered: OnShellsDiscovered,
     onRevoked: OnEnvironmentRevoked,
     environments: PostgresEnvironmentStore,
     internal val shellCatalog: ShellCatalogService,
@@ -67,8 +65,9 @@ public class EnvironmentConnectionHub internal constructor(
     internal val replicaId: String,
 ) {
     private val job = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.Default + job)
     internal val owners = RedisEnvironmentOwnerDirectory(bus, redis, namespace, config.deadTimeoutMillis)
-    internal val acp: RedisAcpBridges = RedisAcpBridges(::currentChannel, owners, agentCliRegistry, CoroutineScope(Dispatchers.Default + job), redis, bus, namespace, replicaId)
+    internal val acp: RedisAcpBridges = RedisAcpBridges(::currentChannel, owners, agentCliRegistry, scope, redis, bus, namespace, replicaId)
     private val stateLock = Any()
     internal val stdioMcp: EnvironmentStdioMcpControl = EnvironmentStdioMcpControl(
         stateLock = stateLock,
@@ -90,10 +89,9 @@ public class EnvironmentConnectionHub internal constructor(
         store = environments,
         auth = auth,
         injector = injector,
-        onShellsDiscovered = onShellsDiscovered,
         onRevoked = onRevoked,
         owners = owners,
-        commands = RedisEnvironmentCommandStore(redis, owners, namespace),
+        commands = RedisEnvironmentCommandStore(redis, bus, owners, scope, namespace, replicaId),
         replicaId = replicaId,
         config = config,
         clock = clock,
@@ -167,6 +165,8 @@ internal class CloudEnvironmentInjector(
     override suspend fun inject(
         environmentId: EnvironmentId, operation: EnvironmentOperation.SpawnTerminal, agentId: AgentId, invocationId: String?,
     ): InjectedEnvironment {
+        val backendUrl = backendUrlProvider().trim()
+        val backendId = auth.backendInstanceId.value
         val issuedCli = agentCliRegistry.issue(
             hostKey = AgentCliHostKey(
                 agentId = agentId,
@@ -177,22 +177,14 @@ internal class CloudEnvironmentInjector(
             ),
             ttl = config.agentCliTokenTtlSeconds.seconds,
         )
-        try {
-            val variables = buildMap {
-                val backendUrl = backendUrlProvider().trim()
-                if (backendUrl.isNotEmpty()) put("KODEX_BACKEND_URL", backendUrl)
-                put("KODEX_BACKEND_ID", auth.backendInstanceId.value)
-                put("KODEX_AGENT_ID", agentId.value.toString())
-                if (!invocationId.isNullOrBlank()) put("KODEX_INVOCATION_ID", invocationId)
-                put("KODEX_BACKEND_TOKEN", issuedCli.plaintextToken)
-            }
-            return InjectedEnvironment(issuedCli.credentialId, variables)
-        } catch (failure: Throwable) {
-            withContext(NonCancellable) {
-                kotlinx.coroutines.withTimeout(config.deadTimeoutMillis) { revokeCredential(issuedCli.credentialId) }
-            }
-            throw failure
+        val variables = buildMap {
+            if (backendUrl.isNotEmpty()) put("KODEX_BACKEND_URL", backendUrl)
+            put("KODEX_BACKEND_ID", backendId)
+            put("KODEX_AGENT_ID", agentId.value.toString())
+            if (!invocationId.isNullOrBlank()) put("KODEX_INVOCATION_ID", invocationId)
+            put("KODEX_BACKEND_TOKEN", issuedCli.plaintextToken)
         }
+        return InjectedEnvironment(issuedCli.credentialId, variables)
     }
 
     override suspend fun revokeCredential(credentialId: String) {

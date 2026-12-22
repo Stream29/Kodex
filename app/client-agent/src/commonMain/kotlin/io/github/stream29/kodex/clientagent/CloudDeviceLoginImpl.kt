@@ -2,6 +2,7 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
@@ -14,9 +15,7 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
 import kotlinx.serialization.DeserializationStrategy
@@ -79,19 +78,14 @@ internal suspend fun <T> withCloudAuthHttp(
     block: suspend (HttpClient) -> T,
 ): T {
     if (httpClient != null) return block(httpClient)
-    val client = createPlatformClientAgentHttpClient {
+    return createPlatformClientAgentHttpClient {
         followRedirects = false
         expectSuccess = false
         install(HttpTimeout) {
             connectTimeoutMillis = 10_000
             requestTimeoutMillis = 15_000
         }
-    }
-    try {
-        return block(client)
-    } finally {
-        withContext(NonCancellable) { client.close() }
-    }
+    }.useOwned(block)
 }
 
 internal suspend fun <T : Any> HttpClient.postCloudAuthJson(

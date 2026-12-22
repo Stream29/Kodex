@@ -3,6 +3,7 @@ package io.github.stream29.kodex.environment.host
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -26,12 +27,24 @@ internal class PendingCallHandle(
     val callId: ExecutionCallId,
     val generation: ConnectionGeneration,
     val deferred: CompletableDeferred<RemoteCallState> = CompletableDeferred(),
+    val relayKey: String? = null,
+) {
+    // Under stateLock: cancellation can reach a relay before its deferred is completed.
+    var unsentOnDetach = false
+}
+
+internal class EnqueuedDispatch(
+    val live: LiveAgentSession,
+    val handle: PendingCallHandle,
+    val operationType: String,
+    val isSpawnTerminal: Boolean,
+    val issuedCliTokenId: String?,
 )
 
-internal data class DispatchedCallOutcome(
-    val state: RemoteCallState,
-    val liveSession: LiveAgentSession?,
-)
+internal sealed interface EnqueueDispatchResult {
+    data class Enqueued(val dispatch: EnqueuedDispatch) : EnqueueDispatchResult
+    data class NotDispatched(val state: RemoteCallState.FailedNotDispatched) : EnqueueDispatchResult
+}
 
 internal suspend fun EnvironmentChannel.executeDispatchCall(
     environmentId: EnvironmentId,
@@ -41,14 +54,13 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
     invocationId: String?,
     exactSession: LiveAgentSession?,
     stdioAdmission: StdioMcpDispatchAdmission? = null,
+    relayKey: String? = null,
     admitRelay: (suspend () -> Boolean)? = null,
-): DispatchedCallOutcome {
+): RemoteCallState {
     currentCoroutineContext().ensureActive()
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
     val isStdio = operation is EnvironmentOperation.McpCallTool || operation is EnvironmentOperation.McpReconnect
-    fun offline(message: String) = DispatchedCallOutcome(
-        RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, message), null,
-    )
+    fun offline(message: String) = RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, message)
 
     // Bind once. A relay consumer always supplies its exact socket and must never route again.
     val owner = if (exactSession == null) {
@@ -58,17 +70,57 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
         if (isStdio && stdioAdmission?.generation != owner.generation) {
             return offline("The remote MCP server is unavailable or its configuration has changed.")
         }
-        return DispatchedCallOutcome(
-            relayEnvironmentCommand(environmentId, owner, effectiveCallId, operation, agentId, invocationId, stdioAdmission),
-            null,
+        return relayEnvironmentCommand(environmentId, owner, effectiveCallId, operation, agentId, invocationId, stdioAdmission)
+    }
+
+    return when (
+        val enqueued = enqueueDispatchCall(
+            environmentId = environmentId,
+            operation = operation,
+            agentId = agentId,
+            callId = effectiveCallId,
+            invocationId = invocationId,
+            exactSession = exactSession,
+            expectedGeneration = owner?.generation,
+            stdioAdmission = stdioAdmission,
+            relayKey = relayKey,
+            admitRelay = admitRelay,
+        )
+    ) {
+        is EnqueueDispatchResult.NotDispatched -> enqueued.state
+        is EnqueueDispatchResult.Enqueued -> awaitEnqueuedCall(
+            dispatch = enqueued.dispatch,
+            callerCancelledOnCancel = { admitRelay == null || it is RelayCallerCancelled },
         )
     }
+}
+
+internal suspend fun EnvironmentChannel.enqueueDispatchCall(
+    environmentId: EnvironmentId,
+    operation: EnvironmentOperation,
+    agentId: AgentId?,
+    callId: ExecutionCallId,
+    invocationId: String?,
+    exactSession: LiveAgentSession?,
+    expectedGeneration: ConnectionGeneration? = null,
+    stdioAdmission: StdioMcpDispatchAdmission? = null,
+    relayKey: String? = null,
+    admitRelay: (suspend () -> Boolean)? = null,
+    settled: CompletableDeferred<Unit>? = null,
+): EnqueueDispatchResult {
+    currentCoroutineContext().ensureActive()
+    val isStdio = operation is EnvironmentOperation.McpCallTool || operation is EnvironmentOperation.McpReconnect
+    val isSpawnTerminal = operation is EnvironmentOperation.SpawnTerminal
+    val operationType = operation.diagnosticTypeName()
+    fun notDispatched(message: String) = EnqueueDispatchResult.NotDispatched(
+        RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, message),
+    )
 
     fun resolveActiveSessionLocked(): Pair<LiveAgentSession?, RemoteCallState.FailedNotDispatched?> {
         val live = if (exactSession != null) {
-            if (!exactSession.closed && liveSessions[environmentId] === exactSession) exactSession else null
+            if (exactSession.phase == SessionPhase.Live && liveSessions[environmentId] === exactSession) exactSession else null
         } else {
-            liveSessions[environmentId]?.takeIf { !it.closed && it.generation == owner?.generation }
+            liveSessions[environmentId]?.takeIf { !it.closed && it.generation == expectedGeneration }
         }
         return when {
             live == null -> null to RemoteCallState.FailedNotDispatched(
@@ -86,13 +138,15 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
 
     val initialSession = synchronized(stateLock) {
         val (live, failed) = resolveActiveSessionLocked()
-        if (failed != null) return DispatchedCallOutcome(failed, null)
+        if (failed != null) return EnqueueDispatchResult.NotDispatched(failed)
         checkNotNull(live)
+        if (relayKey != null) live.admittingRelayKeys.add(relayKey)
+        live
     }
 
     var issuedCliTokenId: String? = null
     var registeredHandle: PendingCallHandle? = null
-    var retainCliTokenForTerminal = false
+    var primaryFailure: Throwable? = null
 
     try {
         val injectedEnv = if (operation is EnvironmentOperation.SpawnTerminal && agentId != null) {
@@ -104,7 +158,7 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
         }
 
         val dispatchFrame = EnvironmentControlFrame.DispatchCall(
-            callId = effectiveCallId,
+            callId = callId,
             generation = initialSession.generation,
             agentId = agentId,
             operation = operation,
@@ -118,14 +172,11 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                     initialSession.disconnect?.describe(environmentId, initialSession.generation)
                         ?: "Environment '${environmentId.value}' has no active connection."
                 }
-                return DispatchedCallOutcome(
-                    RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, diagnostic),
-                    null,
-                )
+                return notDispatched(diagnostic)
             }
             // Capacity waits and credential issuance can outlive the generation or queue deadline.
             val admitted = admitRelay?.invoke() ?: (owners.current(environmentId)?.generation == initialSession.generation)
-            if (!admitted) return offline("Environment '${environmentId.value}' dispatch expired or connection changed.")
+            if (!admitted) return notDispatched("Environment '${environmentId.value}' dispatch expired or connection changed.")
             currentCoroutineContext().ensureActive()
             val rejected = synchronized(stateLock) {
                 val (live, failed) = resolveActiveSessionLocked()
@@ -137,19 +188,21 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                             ?: "Environment '${environmentId.value}' connection changed before dispatch.",
                     )
                 }
-                check(effectiveCallId !in live.pendingCalls) {
-                    "Call ID '${effectiveCallId.value}' is already active on '${environmentId.value}'."
+                check(callId !in live.pendingCalls) {
+                    "Call ID '${callId.value}' is already active on '${environmentId.value}'."
                 }
                 // Order admission, config sync, and DispatchCall enqueue on controlOutgoing
                 // atomically under stateLock without ever suspending while holding the lock.
-                when (live.outgoing.tryEnqueueControl(dispatchFrame, frameBytes)) {
+                when (live.outgoing.tryEnqueueControl(dispatchFrame, frameBytes, settled = settled)) {
                     ControlEnqueueResult.Enqueued -> {
                         val handle = PendingCallHandle(
                             ownerSession = live,
-                            callId = effectiveCallId,
+                            callId = callId,
                             generation = live.generation,
+                            relayKey = relayKey,
                         )
-                        live.pendingCalls[effectiveCallId] = handle
+                        if (relayKey != null) live.admittingRelayKeys.remove(relayKey)
+                        live.pendingCalls[callId] = handle
                         registeredHandle = handle
                         null
                     }
@@ -161,83 +214,179 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
                     ControlEnqueueResult.NeedSpace -> null
                 }
             }
-            if (rejected != null) return DispatchedCallOutcome(rejected, null)
+            if (rejected != null) return EnqueueDispatchResult.NotDispatched(rejected)
         }
 
         val handle = checkNotNull(registeredHandle)
         logCallLifecycleDebug(dispatcherLogger) {
             "Dispatched environment call: env='${environmentId.safeDiagnosticId()}' " +
-                "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
-                "operationType=${operation.diagnosticTypeName()}"
+                "generation=${handle.generation.value} callId=${callId.safeDiagnosticId()} " +
+                "operationType=$operationType"
         }
+        return EnqueueDispatchResult.Enqueued(
+            EnqueuedDispatch(
+                live = initialSession,
+                handle = handle,
+                operationType = operationType,
+                isSpawnTerminal = isSpawnTerminal,
+                issuedCliTokenId = issuedCliTokenId,
+            ),
+        )
+    } catch (cancel: CancellationException) {
+        primaryFailure = cancel
+        val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
+        logCallLifecycleDebug(dispatcherLogger) {
+            "Consumed environment call cancellation: env='${environmentId.safeDiagnosticId()}' " +
+                "generation=${initialSession.generation.value} callId=${callId.safeDiagnosticId()} " +
+                "operationType=$operationType callerCancelled=$callerCancelled dispatched=false"
+        }
+        throw cancel
+    } catch (failure: Throwable) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        if (registeredHandle == null) {
+            if (relayKey != null) {
+                synchronized(stateLock) { initialSession.admittingRelayKeys.remove(relayKey) }
+            }
+            revokeEphemeralCliCredential(
+                environmentId = environmentId,
+                generation = initialSession.generation,
+                callId = callId,
+                credentialId = issuedCliTokenId,
+                primaryFailure = primaryFailure,
+            )
+        }
+    }
+}
+
+internal suspend fun EnvironmentChannel.awaitEnqueuedCall(
+    dispatch: EnqueuedDispatch,
+    callerCancelledOnCancel: (CancellationException) -> Boolean,
+): RemoteCallState {
+    val live = dispatch.live
+    val handle = dispatch.handle
+    var retainCliTokenForTerminal = false
+    var cancelled = false
+    var primaryFailure: Throwable? = null
+    try {
         val terminal = handle.deferred.await()
         logCallLifecycleDebug(dispatcherLogger) {
-            "Consumed environment call result: env='${environmentId.safeDiagnosticId()}' " +
-                "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
-                "operationType=${operation.diagnosticTypeName()} state=${terminal.diagnosticTypeName()}"
+            "Consumed environment call result: env='${live.environmentId.safeDiagnosticId()}' " +
+                "generation=${handle.generation.value} callId=${handle.callId.safeDiagnosticId()} " +
+                "operationType=${dispatch.operationType} state=${terminal.diagnosticTypeName()}"
         }
-        if (operation is EnvironmentOperation.SpawnTerminal && issuedCliTokenId != null) {
+        if (dispatch.isSpawnTerminal && dispatch.issuedCliTokenId != null) {
             // Keep terminal-scoped AgentCli credentials alive across short WS disconnects.
             // They are revoked explicitly on terminal exit, kill, spawn rollback, env revoke, or TTL.
             retainCliTokenForTerminal = terminal is RemoteCallState.Succeeded ||
                 terminal is RemoteCallState.FailedDisconnectedUnknownOutcome
         }
-        return DispatchedCallOutcome(terminal, initialSession)
+        return terminal
     } catch (cancel: CancellationException) {
-        withContext(NonCancellable) {
-            val handle = registeredHandle
-            val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
-            if (handle != null) {
-                var removedFromPending = false
-                var unsent = false
-                val shouldSendCancel = synchronized(stateLock) {
-                    if (initialSession.pendingCalls[effectiveCallId] === handle && !initialSession.closed) {
-                        initialSession.pendingCalls.remove(effectiveCallId)
-                        removedFromPending = true
-                        unsent = initialSession.outgoing.removeUnsentDispatch(effectiveCallId)
-                        // The socket pump may stop before detachSession classifies in-flight calls.
-                        retainCliTokenForTerminal = !unsent && !callerCancelled
-                        !unsent && callerCancelled
-                    } else {
-                        retainCliTokenForTerminal = !callerCancelled
-                        false
-                    }
-                }
-                val cancelSent = if (shouldSendCancel) {
-                    initialSession.outgoing.enqueuePriorityControl(
-                        EnvironmentControlFrame.CancelCall(
-                            callId = effectiveCallId,
-                            generation = handle.generation,
-                            reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
-                        ),
-                    )
-                } else {
-                    false
-                }
-                if (removedFromPending) {
-                    logCallLifecycleDebug(dispatcherLogger) {
-                        "Removed pending environment call: env='${environmentId.safeDiagnosticId()}' " +
-                            "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
-                            "reason=${if (callerCancelled) "caller_cancelled" else "relay_cancelled"} " +
-                            "unsent=$unsent cancelSent=$cancelSent"
-                    }
-                }
-            }
-            logCallLifecycleDebug(dispatcherLogger) {
-                "Consumed environment call cancellation: env='${environmentId.safeDiagnosticId()}' " +
-                    "generation=${initialSession.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
-                    "operationType=${operation.diagnosticTypeName()} callerCancelled=$callerCancelled " +
-                    "dispatched=${handle != null}"
+        cancelled = true
+        primaryFailure = cancel
+        cancelEnqueuedCall(dispatch, cancel, callerCancelled = callerCancelledOnCancel(cancel))
+        throw cancel
+    } catch (failure: Throwable) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        if (!cancelled && !retainCliTokenForTerminal) {
+            revokeEphemeralCliCredential(
+                environmentId = live.environmentId,
+                generation = live.generation,
+                callId = handle.callId,
+                credentialId = dispatch.issuedCliTokenId,
+                primaryFailure = primaryFailure,
+            )
+        }
+    }
+}
+
+internal suspend fun EnvironmentChannel.cancelEnqueuedCall(
+    dispatch: EnqueuedDispatch,
+    cancel: CancellationException,
+    callerCancelled: Boolean,
+) {
+    withContext(NonCancellable) {
+        val live = dispatch.live
+        val handle = dispatch.handle
+        val effectiveCallId = handle.callId
+        var retainCliTokenForTerminal = false
+        var removedFromPending = false
+        var unsent = false
+        val shouldSendCancel = synchronized(stateLock) {
+            if (live.pendingCalls[effectiveCallId] === handle && !live.closed) {
+                live.pendingCalls.remove(effectiveCallId)
+                removedFromPending = true
+                unsent = live.outgoing.removeUnsentDispatch(effectiveCallId)
+                // The socket pump may stop before detachSession classifies in-flight calls.
+                retainCliTokenForTerminal = dispatch.isSpawnTerminal && !unsent && !callerCancelled
+                !unsent && callerCancelled
+            } else {
+                retainCliTokenForTerminal = dispatch.isSpawnTerminal && !callerCancelled && !handle.unsentOnDetach
+                false
             }
         }
-        throw cancel
-    } finally {
+        val cancelSent = if (shouldSendCancel) {
+            live.outgoing.enqueuePriorityControl(
+                EnvironmentControlFrame.CancelCall(
+                    callId = effectiveCallId,
+                    generation = handle.generation,
+                    reason = cancel.message?.protectEnvironmentDiagnostic() ?: "Cancelled by backend",
+                ),
+            )
+        } else {
+            false
+        }
+        if (removedFromPending) {
+            logCallLifecycleDebug(dispatcherLogger) {
+                "Removed pending environment call: env='${live.environmentId.safeDiagnosticId()}' " +
+                    "generation=${handle.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                    "reason=${if (callerCancelled) "caller_cancelled" else "relay_cancelled"} " +
+                    "unsent=$unsent cancelSent=$cancelSent"
+            }
+        }
+        logCallLifecycleDebug(dispatcherLogger) {
+            "Consumed environment call cancellation: env='${live.environmentId.safeDiagnosticId()}' " +
+                "generation=${live.generation.value} callId=${effectiveCallId.safeDiagnosticId()} " +
+                "operationType=${dispatch.operationType} callerCancelled=$callerCancelled dispatched=true"
+        }
         if (!retainCliTokenForTerminal) {
-            issuedCliTokenId?.let { ephemeralCredentialId ->
-                withContext(NonCancellable) {
-                    withTimeout(config.deadTimeoutMillis) {
-                        injector.revokeCredential(ephemeralCredentialId)
-                    }
+            revokeEphemeralCliCredential(
+                environmentId = live.environmentId,
+                generation = live.generation,
+                callId = effectiveCallId,
+                credentialId = dispatch.issuedCliTokenId,
+                primaryFailure = cancel,
+            )
+        }
+    }
+}
+
+private suspend fun EnvironmentChannel.revokeEphemeralCliCredential(
+    environmentId: EnvironmentId,
+    generation: ConnectionGeneration,
+    callId: ExecutionCallId,
+    credentialId: String?,
+    primaryFailure: Throwable?,
+) {
+    if (credentialId == null) return
+    withContext(NonCancellable) {
+        try {
+            withTimeout(config.deadTimeoutMillis) {
+                injector.revokeCredential(credentialId)
+            }
+        } catch (cleanup: Throwable) {
+            if (primaryFailure == null && cleanup !is Exception) throw cleanup
+            if (cleanup !== primaryFailure) primaryFailure?.addSuppressed(cleanup)
+            // Callers normally consume cancellation without logging its suppressed failures.
+            if (primaryFailure == null || primaryFailure is CancellationException) {
+                dispatcherLogger.warn(diagnostics.forLog(cleanup)) {
+                    "Failed to revoke CLI credential: env='${environmentId.safeDiagnosticId()}' " +
+                        "generation=${generation.value} callId=${callId.safeDiagnosticId()} " +
+                        "credentialId=${credentialId.protectEnvironmentDiagnostic().singleLineDiagnostic()}"
                 }
             }
         }

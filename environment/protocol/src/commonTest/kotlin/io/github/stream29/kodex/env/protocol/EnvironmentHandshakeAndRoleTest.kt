@@ -27,16 +27,8 @@ class EnvironmentHandshakeAndRoleTest {
         kodexHome = kodexHome,
     )
 
-    private fun sampleAgentToken(
-        role: TokenRole = TokenRole.EnvironmentAgent,
-        boundEnvironmentId: EnvironmentId? = envId,
-        revoked: Boolean = false,
-    ): AuthenticatedTokenContext = AuthenticatedTokenContext(
-        tokenId = "tok-01",
-        role = role,
-        boundEnvironmentId = boundEnvironmentId,
-        revoked = revoked,
-    )
+    private fun sampleAgentToken(boundEnvironmentId: EnvironmentId? = envId): AuthenticatedTokenContext =
+        AuthenticatedTokenContext("tok-01", boundEnvironmentId)
 
     private fun validate(
         hello: EnvironmentControlFrame.AgentHello = sampleHello(),

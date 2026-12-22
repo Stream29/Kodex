@@ -176,7 +176,7 @@ public class CloudEnvironmentRuntimeBridge(
         ) {
             is RemoteExecutionResult.Success -> {
                 val scan = result.value
-                val qualifiedCwd = hub.channel.inventory.list().namedWorkspace(targetEnvId, cwd)
+                val qualifiedCwd = hub.channel.inventory.environmentsFlow.value.namedWorkspace(targetEnvId, cwd)
                 val documents = scan.files.map { file ->
                     RemoteContextDocument(
                         path = file.path,

@@ -104,6 +104,7 @@ internal suspend fun runDaemonLoop(
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String?,
     protocolVersion: String,
+    acquireLock: suspend (ClientAgentConfig, (String) -> String?) -> DaemonInstanceLockResult = DaemonInstanceLock::acquire,
     createDaemon: CoroutineScope.(ClientAgentConfig, Boolean) -> ClientAgentDaemon = { config, disableAutoUpdate ->
         if (disableAutoUpdate) {
             ClientAgentDaemon(this, config, null, null, protocolVersion, env, createAutoUpdater = { null })
@@ -111,7 +112,7 @@ internal suspend fun runDaemonLoop(
             ClientAgentDaemon(this, config, null, null, protocolVersion, env)
         }
     },
-): Int = coroutineScope {
+): Int {
     val explicitLoopback = allowDaemonLoopback(options.allowInsecureLocal, env)
     val explicitConfigPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
     if (explicitConfigPath != null) {
@@ -179,8 +180,44 @@ internal suspend fun runDaemonLoop(
         }
     }
 
-    val signalRegistration = installDaemonShutdownSignalHandler()
-    val daemon = createDaemon(config, disableAutoUpdater)
+    val target = "kodex daemon [${config.environmentId}] at ${config.endpoint.httpBaseUrl}"
+    val lockHandle = when (val lock = acquireLock(config, env)) {
+        is DaemonInstanceLockResult.Acquired -> lock.handle
+        is DaemonInstanceLockResult.AlreadyHeld -> {
+            val message = "$target is already running (instance lock: ${lock.path})"
+            output(message.redactClientAgentCredentials(listOf(config.token)), true)
+            return 1
+        }
+        is DaemonInstanceLockResult.Failed -> {
+            val location = lock.path?.let { " $it" }.orEmpty()
+            val message = "$target: failed to acquire instance lock$location: ${lock.cause}"
+            output(message.redactClientAgentCredentials(listOf(config.token)), true)
+            return 1
+        }
+    }
+    return try {
+        val signalRegistration = installDaemonShutdownSignalHandler()
+        try {
+            coroutineScope {
+                val daemon = createDaemon(config, disableAutoUpdater)
+                awaitDaemonExit(daemon, options, env, output)
+            }
+        } finally {
+            runCatching { signalRegistration.close() }
+        }
+    } finally {
+        // Keep the lock through all child cleanup, but not through a launcher handoff (exit 85).
+        withContext(NonCancellable) { runCatching { lockHandle.close() } }
+    }
+}
+
+private suspend fun CoroutineScope.awaitDaemonExit(
+    daemon: ClientAgentDaemon,
+    options: ClientAgentDaemonOptions,
+    env: (String) -> String?,
+    output: (message: String, error: Boolean) -> Unit,
+): Int {
+    val config = daemon.config
     val statusLogJob = launch {
         daemon.state.collect { state ->
             when (state) {
@@ -214,26 +251,27 @@ internal suspend fun runDaemonLoop(
         }
     }
 
-    var terminal: ClientAgentSessionState? = null
     var shutdownSignalObserved = false
-    daemon.start()
-    try {
-        terminal = daemon.state.first { state ->
+    val terminal = try {
+        daemon.start()
+        daemon.state.first { state ->
             state is ClientAgentSessionState.Rejected || state is ClientAgentSessionState.Closed
         }
     } finally {
         withContext(NonCancellable) {
             signalWatchJob.cancel()
-            withTimeoutOrNull(GracefulShutdownTimeoutMillis) {
-                daemon.shutdown("cli-exit")
+            try {
+                withTimeoutOrNull(GracefulShutdownTimeoutMillis) {
+                    daemon.shutdown("cli-exit")
+                }
+            } finally {
+                // A signal arriving during drain suppresses the automatic restart.
+                shutdownSignalObserved = isDaemonShutdownSignalRequested()
+                statusLogJob.cancel()
             }
-            // Sample before closing signalRegistration so late signals arriving during drain suppress handoff.
-            shutdownSignalObserved = isDaemonShutdownSignalRequested()
-            statusLogJob.cancel()
-            runCatching { signalRegistration.close() }
         }
     }
-    when (val end = terminal) {
+    return when (val end = terminal) {
         is ClientAgentSessionState.Rejected -> {
             output("Handshake rejected (${end.code}): ${end.message}", true)
             1

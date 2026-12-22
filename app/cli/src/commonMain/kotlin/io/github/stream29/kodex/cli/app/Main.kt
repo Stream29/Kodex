@@ -13,6 +13,7 @@ import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.processId
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.delay
 import kotlinx.io.files.Path
@@ -24,12 +25,15 @@ import kotlin.system.exitProcess
 public actual fun main(args: Array<String>) {
     initializeCliLogging()
     var daemonAutoUpdateHandoff = false
-    val result = runBlocking(CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())) {
-        val home = KodexHome
-        runCliSafely(reportFailure = { logCliFailure(it, home) }, output = { printCliMessage(it, true) }) {
+    val status = args.take(2) == LocalCliCommandId.DaemonStatus.path
+    val context = if (status) {
+        CoroutineExceptionHandler { _, _ -> printCliMessage("Unable to query daemon status.", true) }
+    } else CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())
+    val result = runBlocking(context) {
+        runCliSafely(reportFailure = { if (!status) logCliFailure(it, KodexHome) }, output = { printCliMessage(it, true) }) {
             dispatchCli(
                 arguments = args.asList(),
-                output = { message, error ->
+                output = if (status) ::printDaemonStatus else { message, error ->
                     writeCliText(if (message.endsWith('\n')) message else "$message\n", error)
                 },
                 remoteOutput = ::writeCliText,
@@ -39,7 +43,7 @@ public actual fun main(args: Array<String>) {
                     withInterrupt = ::withCliInterrupt,
                 ),
             ) { command ->
-                val exit = runLocalCommand(command, home)
+                val exit = runLocalCommand(command)
                 if (command.id == LocalCliCommandId.DaemonRun &&
                     command.arguments.flag(DaemonAutoUpdateHandoffFlag) &&
                     exit == DaemonAutoUpdateRestartExitCode
@@ -94,13 +98,11 @@ internal fun initializeCliLogging() {
     KotlinLoggingConfiguration.direct.logLevel = Level.OFF
 }
 
-private suspend fun runLocalCommand(
-    command: LocalCliCommand,
-    home: Path,
-): Int = when (command.id) {
-    LocalCliCommandId.Tui -> runLocalTui(home)
+private suspend fun runLocalCommand(command: LocalCliCommand): Int = when (command.id) {
+    LocalCliCommandId.Tui -> runLocalTui(KodexHome)
     LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
-        executeCliConfigCommand(command, defaultHome = { home })
+        executeCliConfigCommand(command)
+    LocalCliCommandId.DaemonStatus -> executeCliDaemonStatus(command)
     LocalCliCommandId.DaemonRegister, LocalCliCommandId.DaemonRun -> executeCliDaemonCommand(command)
     LocalCliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
     else -> error("Not a local CLI command: ${command.id}")

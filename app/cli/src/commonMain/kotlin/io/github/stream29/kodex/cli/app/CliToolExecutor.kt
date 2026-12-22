@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
@@ -26,16 +27,11 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.charsets.MalformedInputException
 import io.ktor.utils.io.readLineStrict
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import kotlinx.io.IOException
-import kotlin.native.OsFamily
-import kotlin.native.Platform
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeMark
@@ -45,17 +41,6 @@ internal fun newCliHttpClient(): HttpClient = createPlatformHttpClient {
     // Redirects could cross the scope of the selected credential or replay the command.
     followRedirects = false
     install(HttpTimeout) { connectTimeoutMillis = 10_000 }
-}
-
-private suspend fun <T> withCliHttpClient(client: HttpClient, block: suspend (HttpClient) -> T): T {
-    try {
-        return block(client)
-    } finally {
-        withContext(NonCancellable) {
-            client.close()
-            client.coroutineContext[Job]?.join()
-        }
-    }
 }
 
 internal class CliRemote(
@@ -70,7 +55,7 @@ internal class CliRemote(
         val request = CliInvocation.Command(args, cliCurrentWorkingDirectory())
         return try {
             withInterrupt {
-                withCliHttpClient(newHttpClient()) { http ->
+                newHttpClient().useOwned { http ->
                     postCli(http, config, request, CliContextHeaders(env), protocolVersion, output)
                 }
             }
@@ -180,7 +165,7 @@ internal suspend fun postCli(
             if (resume == null && summary != null && !readingStream) {
                 throw CliCredentialFailure("$summary Could not complete the CLI response.", failure, config.token)
             }
-            if (cursor == null || !failure.isCliDisconnect(beforeHeaders = summary == null)) {
+            if (cursor == null || !failure.isCliDisconnect()) {
                 throw CliOutcomeUnknown(failure, config.token, summary)
             }
             // Repeated acknowledgements followed by immediate EOF must not extend an outage.
@@ -206,14 +191,7 @@ internal suspend fun postCli(
 private val InitialResumeDelay = 100.milliseconds
 private val ResumeWindow = 12.seconds
 
-// Ktor WinHTTP reports connection failures as IllegalStateException, unlike Curl and Darwin.
-@OptIn(kotlin.experimental.ExperimentalNativeApi::class)
-private fun Exception.isCliDisconnect(beforeHeaders: Boolean): Boolean = when (this) {
-    is MalformedInputException -> false
-    is IOException -> true
-    is IllegalStateException -> beforeHeaders && Platform.osFamily == OsFamily.WINDOWS
-    else -> false
-}
+private fun Exception.isCliDisconnect(): Boolean = this is IOException && this !is MalformedInputException
 
 // Bound connection establishment and the first checkpoint, not the resumed business wait.
 private suspend fun receiveUntilAttached(

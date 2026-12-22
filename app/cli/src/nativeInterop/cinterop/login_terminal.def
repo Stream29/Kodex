@@ -6,6 +6,35 @@ static inline int kodex_password_file(const char *path, void *buf, int limit) {
 }
 #include <stdlib.h>
 #include <stdio.h>
+#ifndef _WIN32
+#include <signal.h>
+#endif
+
+/* A disconnected status consumer is an output error (exit 1), not a SIGPIPE exit.
+ * Restrict the disposition change to the final write, after all service queries. */
+static inline int kodex_cli_write_status(const void *bytes, int size, int error) {
+#ifdef _WIN32
+    FILE *stream = error ? stderr : stdout;
+    size_t written = fwrite(bytes, 1, (size_t)size, stream);
+    return fflush(stream) == 0 && !ferror(stream) && written == (size_t)size;
+#else
+    struct sigaction ignore = {0}, previous;
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGPIPE, &ignore, &previous)) return 0;
+    /* Avoid a second libc flush at exit after restoring the signal disposition. */
+    int fd = error ? STDERR_FILENO : STDOUT_FILENO;
+    int written = 0;
+    while (written < size) {
+        ssize_t n = write(fd, (const char *)bytes + written, (size_t)(size - written));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        written += (int)n;
+    }
+    sigaction(SIGPIPE, &previous, NULL);
+    return written == size;
+#endif
+}
 
 #ifdef _WIN32
 #include <windows.h>
@@ -133,7 +162,6 @@ static inline int kodex_password_begin(void) {
 
 #else
 #include <errno.h>
-#include <signal.h>
 #include <termios.h>
 #include <unistd.h>
 

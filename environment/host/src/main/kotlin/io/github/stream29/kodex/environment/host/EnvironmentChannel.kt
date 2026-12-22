@@ -21,7 +21,10 @@ import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -30,6 +33,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 private val hubLogger = KotlinLogging.logger {}
 
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
+internal const val SessionCleanupTimeoutMillis = 2_000L
+private const val InFlightHandshakeDrainTimeoutMillis = 5_000L
+
+internal class InFlightHandshake(parent: Job?) {
+    val handshakeJob = Job(parent)
+    val done = CompletableDeferred<Unit>()
+}
 
 /** One live socket per environment, fenced by both the durable generation and its replica lease. */
 public class EnvironmentChannel(
@@ -41,7 +51,6 @@ public class EnvironmentChannel(
     internal val store: EnvironmentStore,
     internal val auth: EnvironmentAuthPort,
     internal val injector: EnvironmentEnvInjector,
-    internal val onShellsDiscovered: OnShellsDiscovered,
     internal val onRevoked: OnEnvironmentRevoked,
     internal val owners: EnvironmentOwnerDirectory,
     internal val commands: EnvironmentCommandStore,
@@ -53,18 +62,59 @@ public class EnvironmentChannel(
     streams: BoundedByteStreamFactory,
     rateLimiter: IpAttemptLimiter,
     newEnrollmentToken: () -> String,
+    internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
 ) {
     public val inventory: EnvironmentInventory = EnvironmentInventory(this, rateLimiter, newEnrollmentToken)
     public val backendInstanceId: BackendInstanceId = auth.backendInstanceId
     public val fileTransfers: FileTransferHub = FileTransferHub(streams, owners, diagnostics)
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
+    private var acceptingConnections = true
+    private val inFlightHandshakes = linkedSetOf<InFlightHandshake>()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
+    internal val relayByteBudget: RelayByteBudget = RelayByteBudget(maxBytes = DefaultControlOutgoingMaxBytes)
+
+    public val isAcceptingConnections: Boolean get() = synchronized(stateLock) { acceptingConnections }
+
+    internal fun beginHandshakeAdmission(parent: Job?): InFlightHandshake? = synchronized(stateLock) {
+        if (!acceptingConnections) return null
+        InFlightHandshake(parent).also { inFlightHandshakes.add(it) }
+    }
+
+    // A lease can be visible to local callers before the claim response comes back.
+    internal fun stageSession(session: LiveAgentSession): Boolean = synchronized(stateLock) {
+        if (!acceptingConnections) return false
+        check(session.phase == SessionPhase.Staging && session.environmentId !in liveSessions)
+        liveSessions[session.environmentId] = session
+        true
+    }
+
+    internal fun tryPublishAdmittedSession(handshake: InFlightHandshake, session: LiveAgentSession): Boolean =
+        synchronized(stateLock) {
+            if (!acceptingConnections || !handshake.handshakeJob.isActive ||
+                session.phase != SessionPhase.Staging || liveSessions[session.environmentId] !== session ||
+                !inFlightHandshakes.remove(handshake)
+            ) return false
+            session.phase = SessionPhase.Live
+            onStdioConnected(session.environmentId, session.generation, session.outgoing::enqueueConfigSync)
+            true
+        }
+
+    internal fun finishHandshakeAdmission(handshake: InFlightHandshake) {
+        synchronized(stateLock) { inFlightHandshakes.remove(handshake) }
+        handshake.handshakeJob.cancel()
+        handshake.done.complete(Unit)
+    }
+
+    /** Stop accepting sockets without interrupting work on already published connections. */
+    public fun closeAdmission() {
+        val handshakes = synchronized(stateLock) {
+            acceptingConnections = false
+            inFlightHandshakes.toList()
+        }
+        for (handshake in handshakes) handshake.handshakeJob.cancel()
+    }
 
     internal fun liveSession(id: EnvironmentId): LiveAgentSession? = synchronized(stateLock) { liveSessions[id] }
-
-    public fun localKodexHome(id: EnvironmentId): String? = synchronized(stateLock) {
-        liveSessions[id]?.takeIf { !it.closed }?.kodexHome
-    }
 
     @Volatile
     internal var callDiagnosticObserverForTest: ((Level, String) -> Unit)? = null
@@ -96,7 +146,7 @@ public class EnvironmentChannel(
 
     public fun attachAcpBridge(live: LiveAgentSession, id: String, maxChunks: Int): EnvironmentAcpTransport =
         synchronized(stateLock) {
-            check(!live.closed && liveSessions[live.environmentId] === live)
+            check(live.phase == SessionPhase.Live && liveSessions[live.environmentId] === live)
             val bridge = EnvironmentAcpTransport(maxChunks, id, live) { closed ->
                 synchronized(stateLock) { live.acpBridges.remove(id, closed) }
             }
@@ -109,7 +159,7 @@ public class EnvironmentChannel(
 
     private fun currentAcpBridge(live: LiveAgentSession, generation: ConnectionGeneration, bridgeId: String) =
         synchronized(stateLock) {
-            if (live.closed || liveSessions[live.environmentId] !== live || live.generation != generation) {
+            if (live.phase != SessionPhase.Live || liveSessions[live.environmentId] !== live || live.generation != generation) {
                 null
             } else live.acpBridges[bridgeId]
         }
@@ -160,9 +210,6 @@ public class EnvironmentChannel(
     public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
         owners.current(environmentId)?.generation
 
-    public suspend fun isGenerationLive(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean =
-        activeGeneration(environmentId) == generation
-
     public suspend fun kodexHome(environmentId: EnvironmentId): String? = owners.current(environmentId)?.kodexHome
 
     public suspend fun dispatchCall(
@@ -180,22 +227,6 @@ public class EnvironmentChannel(
         invocationId = invocationId,
         exactSession = null,
         stdioAdmission = stdioAdmission,
-    ).state
-
-    internal suspend fun dispatchCallWithSession(
-        environmentId: EnvironmentId,
-        operation: EnvironmentOperation,
-        agentId: AgentId? = null,
-        callId: ExecutionCallId? = null,
-        invocationId: String? = null,
-        exactSession: LiveAgentSession? = null,
-    ): DispatchedCallOutcome = executeDispatchCall(
-        environmentId = environmentId,
-        operation = operation,
-        agentId = agentId,
-        callId = callId,
-        invocationId = invocationId,
-        exactSession = exactSession,
     )
 
     /**
@@ -236,8 +267,18 @@ public class EnvironmentChannel(
 
     public suspend fun closeAll() {
         withContext(NonCancellable) {
-            val snapshot = synchronized(stateLock) { liveSessions.values.toList() }
-            for (live in snapshot) detachSession(live, DisconnectReason.SocketClosed)
+            val (sessions, handshakes) = synchronized(stateLock) {
+                acceptingConnections = false
+                liveSessions.values.toList() to inFlightHandshakes.toList()
+            }
+            for (handshake in handshakes) handshake.handshakeJob.cancel()
+            for (live in sessions) detachSession(live, DisconnectReason.SocketClosed)
+            val drained = withTimeoutOrNull(InFlightHandshakeDrainTimeoutMillis) {
+                for (handshake in handshakes) handshake.done.await()
+            }
+            if (drained == null) hubLogger.warn {
+                "Timed out draining ${handshakes.count { !it.done.isCompleted }} environment handshakes."
+            }
         }
     }
 
@@ -251,32 +292,29 @@ public class EnvironmentChannel(
         val disconnect = EnvironmentDisconnect(reason, details)
         val diagnostic = disconnect.describe(live.environmentId, live.generation)
         val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState>>()
+        val relayFailures = mutableListOf<Pair<String, RemoteCallState>>()
         val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
             if (live.closed || (requireCurrent && liveSessions[live.environmentId] !== live)) return
+            val wasLive = live.phase == SessionPhase.Live
             live.disconnect = disconnect
-            live.closed = true
+            live.phase = SessionPhase.Closed
             val unsentCallIds = live.outgoing.closeAndCollectUnsentCallIds()
             if (liveSessions[live.environmentId] === live) {
                 liveSessions.remove(live.environmentId)
-                onStdioDisconnected(live.environmentId)
+                if (wasLive) onStdioDisconnected(live.environmentId)
             }
             acpBridges = live.acpBridges.values.toList()
             live.acpBridges.clear()
+            val notSent = RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, diagnostic)
+            val unknown = RemoteCallState.FailedDisconnectedUnknownOutcome(live.generation, reason, diagnostic)
+            for (key in live.admittingRelayKeys) relayFailures.add(key to notSent)
+            live.admittingRelayKeys.clear()
             for ((callId, handle) in live.pendingCalls) {
-                val failedState = if (callId in unsentCallIds) {
-                    RemoteCallState.FailedNotDispatched(
-                        reason = NotDispatchedReason.EnvironmentOffline,
-                        message = diagnostic,
-                    )
-                } else {
-                    RemoteCallState.FailedDisconnectedUnknownOutcome(
-                        generation = live.generation,
-                        reason = reason,
-                        message = diagnostic,
-                    )
-                }
+                handle.unsentOnDetach = callId in unsentCallIds
+                val failedState = if (handle.unsentOnDetach) notSent else unknown
                 failedHandles.add(handle to failedState)
+                handle.relayKey?.let { relayFailures.add(it to failedState) }
             }
             live.pendingCalls.clear()
         }
@@ -286,6 +324,7 @@ public class EnvironmentChannel(
         // Revoke only generation-bound AgentCli credentials (e.g. ACP bridges). Remote terminal
         // credentials (connectionGeneration == null) survive short WS disconnects until exit/kill/TTL.
         withContext(NonCancellable) {
+            live.sessionJob?.cancel()
             for ((handle, failedState) in failedHandles) {
                 val firstCompletion = handle.deferred.complete(failedState)
                 val classification = when (failedState) {
@@ -299,11 +338,13 @@ public class EnvironmentChannel(
                         "classification=$classification firstCompletion=$firstCompletion"
                 }
             }
-            live.sessionJob?.cancel()
             try {
-                cleanup(live, "release owner") {
-                    owners.release(live.environmentId, live.owner(replicaId))
+                if (reason != DisconnectReason.GenerationSuperseded && relayFailures.isNotEmpty()) {
+                    cleanup(live, "flush relayed call failures", minOf(SessionCleanupTimeoutMillis, recheck)) {
+                        flushRelayedCallFailures(live, relayFailures)
+                    }
                 }
+                releaseOwner(live)
                 cleanup(live, "revoke credentials") {
                     injector.revokeByEnvironment(
                         live.environmentId,
@@ -312,17 +353,25 @@ public class EnvironmentChannel(
                 }
                 cleanup(live, "notify ACP disconnect") { notifyAcpDisconnected(live) }
             } finally {
-                closeLiveSession(
-                    live = live,
-                    closeReason = EnvironmentClose(1001, reason.name),
-                )
+                try {
+                    closeSocket(live.wsSession, EnvironmentClose(1001, reason.name))
+                } finally {
+                    live.socketCloseDone.complete(Unit)
+                }
             }
         }
     }
 
-    private suspend fun cleanup(live: LiveAgentSession, operation: String, block: suspend () -> Unit) {
+    internal suspend fun releaseOwner(live: LiveAgentSession) = cleanup(live, "release owner") {
+        owners.release(live.environmentId, live.owner(replicaId))
+    }
+
+    private suspend fun cleanup(
+        live: LiveAgentSession, operation: String, timeoutMillis: Long = SessionCleanupTimeoutMillis,
+        block: suspend () -> Unit,
+    ) {
         try {
-            if (withTimeoutOrNull(2_000L) { block() } == null) {
+            if (withTimeoutOrNull(timeoutMillis) { block() } == null) {
                 hubLogger.warn { "Timed out trying to $operation for ${live.environmentId}/${live.generation}." }
             }
         } catch (failure: Exception) {

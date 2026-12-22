@@ -10,6 +10,7 @@ import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
+import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
@@ -34,11 +35,16 @@ import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
 import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
+import io.ktor.client.plugins.plugin
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
-import io.ktor.client.plugins.websocket.webSocketSession
 import io.ktor.client.request.header
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.request.url
+import io.ktor.client.statement.HttpStatement
 import io.ktor.http.HttpHeaders
+import io.ktor.http.URLProtocol
+import io.ktor.http.takeFrom
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
@@ -193,8 +199,8 @@ public actual class ClientAgentDaemon internal constructor(
         }
         if (ownsHttpClient) {
             diagnoseCleanup("close HTTP client") {
-                // webSocketSession launches its request in the client scope. Closing the
-                // socket alone does not wait for that request or its native engine to exit.
+                // Terminal reports, transfers and updates also use this client.
+                // Wait for their requests and the engine only when we own it.
                 httpClient.close()
                 val engine = httpClient.engine.coroutineContext[Job]
                 withTimeoutOrNull(SocketShutdownTimeoutMillis) {
@@ -212,6 +218,7 @@ public actual class ClientAgentDaemon internal constructor(
     }
 
     private suspend fun runConnectionLoop() {
+        val policy = SupersededReconnectPolicy(config.reconnectDelayMillis)
         var reconnecting = false
         try {
             while (drainReason.value == null) {
@@ -222,42 +229,41 @@ public actual class ClientAgentDaemon internal constructor(
                 currentCoroutineContext().ensureActive()
                 if (drainReason.value != null) return
                 mutableState.value = ClientAgentSessionState.Connecting
-                var reconnectReason: String? = null
-                val terminalRejection = try {
-                    reconnectReason = runSingleSession()
-                    null
-                } catch (rejected: HandshakeTerminalRejection) {
-                    ClientAgentSessionState.Rejected(rejected.code, rejected.reason)
-                } catch (cancelled: CancellationException) {
-                    currentCoroutineContext().ensureActive()
-                    reconnectReason = cancelled.safeClientAgentCause(listOf(config.token))
-                    null
+                val disconnect = try {
+                    runSingleSession()
                 } catch (failure: Exception) {
-                    classifyHttpUpgradeRejection(failure) ?: run {
-                        reconnectReason = failure.safeClientAgentCause(listOf(config.token))
-                        DaemonLogger.warn {
-                            "ClientAgentDaemon (${config.environmentId}) connection error: $reconnectReason"
-                        }
-                        null
+                    currentCoroutineContext().ensureActive()
+                    if (drainReason.value != null) return
+                    val rejection = when (failure) {
+                        is HandshakeTerminalRejection -> ClientAgentSessionState.Rejected(failure.code, failure.reason)
+                        is CancellationException -> null
+                        else -> classifyHttpUpgradeRejection(failure)
                     }
+                    if (rejection != null) {
+                        if ((rejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
+                                rejection.code == HandshakeErrorCode.INVALID_HELLO) &&
+                            autoUpdater?.checkAndStageUpgrade(force = true) == true
+                        ) {
+                            requestShutdown(AutoUpdateDrainReason)
+                        } else if (drainReason.value == null) {
+                            mutableState.value = rejection
+                        }
+                        return
+                    }
+                    SessionDisconnectResult(connectionError(failure))
                 }
 
                 if (drainReason.value != null) return
-                if (terminalRejection != null) {
-                    if ((terminalRejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
-                            terminalRejection.code == HandshakeErrorCode.INVALID_HELLO) &&
-                        autoUpdater?.checkAndStageUpgrade(force = true) == true
-                    ) {
-                        requestShutdown(AutoUpdateDrainReason)
-                    } else if (drainReason.value == null) {
-                        mutableState.value = terminalRejection
-                    }
-                    return
+                val nextDelayMillis = policy.nextDelayMillis(disconnect.superseded, disconnect.connectedUptimeMillis)
+                var reason = disconnect.reason
+                if (disconnect.superseded && policy.consecutiveSuperseded >= 2) {
+                    reason += "; superseded ${policy.consecutiveSuperseded} times; another daemon may be using " +
+                        "the same environment credentials; backing off for ${nextDelayMillis}ms"
+                    DaemonLogger.warn { "ClientAgentDaemon (${config.environmentId}): $reason" }
                 }
-                val reason = reconnectReason ?: "Connection closed"
                 mutableState.value = ClientAgentSessionState.Reconnecting(reason)
                 reconnecting = true
-                delay(config.reconnectDelayMillis)
+                delay(nextDelayMillis)
             }
         } finally {
             withContext(NonCancellable) {
@@ -269,7 +275,15 @@ public actual class ClientAgentDaemon internal constructor(
         }
     }
 
-    private suspend fun runSingleSession(): String {
+    private fun connectionError(failure: Exception): String {
+        val reason = failure.safeClientAgentCause(listOf(config.token))
+        if (failure !is CancellationException) {
+            DaemonLogger.warn { "ClientAgentDaemon (${config.environmentId}) connection error: $reason" }
+        }
+        return reason
+    }
+
+    private suspend fun runSingleSession(): SessionDisconnectResult {
         val shellDiscovery = try {
             withTimeoutOrNull(ShellDiscoveryTimeoutMillis) { probeHostShells() } ?: run {
                 DaemonLogger.warn {
@@ -286,13 +300,133 @@ public actual class ClientAgentDaemon internal constructor(
             HostShellDiscovery(emptyList(), null)
         }
         val resolvedKodexHome = pathResolver.resolveKodexHome(env("KODEX_HOME"))
-        val socket = withTimeout(ConnectTimeoutMillis) {
-            httpClient.webSocketSession(wsUrl) {
+        httpClient.plugin(WebSockets)
+        val attempt = WebSocketAttempt(
+            httpClient.prepareRequest {
+                url {
+                    protocol = URLProtocol.WS
+                    port = protocol.defaultPort
+                }
+                url.takeFrom(wsUrl)
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
+            },
+        )
+        try {
+            val socket = withTimeout(ConnectTimeoutMillis) { attempt.handoff.await() }
+            currentCoroutineContext().ensureActive()
+            return runSocketSession(attempt, socket, shellDiscovery, resolvedKodexHome)
+        } finally {
+            // Also covers cancellation between delivery of the socket and entry into the session.
+            attempt.abortIfPending()
+        }
+    }
+
+    // Keep the request a sibling of the reader: cancelling the reader must leave the
+    // transport available for AgentDraining, but abandoning an upgrade must cancel the call.
+    private inner class WebSocketAttempt(statement: HttpStatement) {
+        val handoff = CompletableDeferred<DefaultClientWebSocketSession>()
+        private val releaseRequest = CompletableDeferred<Unit>()
+        private val requestJob = daemonScope.launch {
+            try {
+                statement.body<DefaultClientWebSocketSession, Unit> { socket ->
+                    if (!handoff.complete(socket)) {
+                        val abort = CancellationException("WebSocket upgrade abandoned")
+                        socket.abort(abort)
+                        throw abort
+                    }
+                    releaseRequest.await()
+                }
+            } catch (cause: Throwable) {
+                val delivered = handoff.completeExceptionally(cause)
+                if (cause is Error || cause is CancellationException) throw cause
+                if (!delivered) DaemonLogger.warn {
+                    "WebSocket request failed for ${config.environmentId}: ${cause.safeClientAgentCause(listOf(config.token))}"
+                }
+            }
+        }.also { job ->
+            job.invokeOnCompletion { cause ->
+                handoff.completeExceptionally(cause ?: CancellationException("WebSocket upgrade ended before handoff"))
             }
         }
+
+        // Peer Close, watchdog and session cleanup all spend the same deadline.
+        private val shutdownStarted by lazy { TimeSource.Monotonic.markNow() }
+        private val remainingMillis: Long
+            get() = SocketShutdownTimeoutMillis - shutdownStarted.elapsedNow().inWholeMilliseconds
+        private var finished = false
+
+        suspend fun awaitPeerClose(socket: DefaultClientWebSocketSession): CloseReason? =
+            withTimeoutOrNull(remainingMillis) { socket.closeReason.await() }
+
+        suspend fun finish(socket: DefaultClientWebSocketSession, close: suspend () -> Unit) {
+            if (finished) return
+            val closed = try {
+                withTimeoutOrNull(remainingMillis) {
+                    close()
+                    // Ktor close swallows cancellation; Native engines can still have queued writes.
+                    currentCoroutineContext().ensureActive()
+                    val socketJob = socket.coroutineContext[Job] ?: return@withTimeoutOrNull false
+                    socketJob.join()
+                    releaseRequest.complete(Unit)
+                    requestJob.join()
+                    true
+                }
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                DaemonLogger.warn {
+                    "Could not close WebSocket for ${config.environmentId}: ${failure.safeClientAgentCause(listOf(config.token))}"
+                }
+                false
+            }
+            currentCoroutineContext().ensureActive()
+            if (closed == true) {
+                finished = true
+            } else {
+                if (closed == null) DaemonLogger.warn {
+                    "Timed out closing WebSocket for ${config.environmentId} after ${SocketShutdownTimeoutMillis}ms"
+                }
+                abortIfPending()
+            }
+        }
+
+        suspend fun abortIfPending() {
+            if (finished) return
+            withContext(NonCancellable) {
+                val abort = CancellationException("WebSocket attempt cancelled")
+                if (!handoff.completeExceptionally(abort)) {
+                    // The producer may have won the race even though await never returned the socket.
+                    runCatching { handoff.await() }.getOrNull()?.abort(abort)
+                }
+                releaseRequest.complete(Unit)
+                requestJob.cancel(abort)
+                val remaining = remainingMillis
+                if (remaining > 0 && withTimeoutOrNull(remaining) { requestJob.join() } == null) {
+                    DaemonLogger.warn { "Timed out cancelling WebSocket request for ${config.environmentId}" }
+                }
+                finished = true
+            }
+        }
+    }
+
+    private fun DefaultClientWebSocketSession.abort(cause: CancellationException) {
+        cancel(cause)
+        call.cancel(cause)
+    }
+
+    private suspend fun runSocketSession(
+        attempt: WebSocketAttempt,
+        socket: DefaultClientWebSocketSession,
+        shellDiscovery: HostShellDiscovery,
+        resolvedKodexHome: String,
+    ): SessionDisconnectResult {
         val sendMutex = Mutex()
-        val sendFailure = MutableStateFlow<IllegalStateException?>(null)
+        val sessionTermination = MutableStateFlow<SessionTermination?>(null)
+
+        fun failSend(failure: IllegalStateException) {
+            if (!sessionTermination.compareAndSet(null, SessionTermination.SendFailure(failure))) return
+            DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
+            socket.cancel(CancellationException("WebSocket send failed", failure))
+        }
 
         suspend fun sendFrame(frame: EnvironmentControlFrame) {
             try {
@@ -312,9 +446,8 @@ public actual class ClientAgentDaemon internal constructor(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: IllegalStateException) {
-                DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
-                sendFailure.compareAndSet(null, failure)
-                socket.cancel(CancellationException("Control frame send failed", failure))
+                currentCoroutineContext().ensureActive()
+                failSend(failure)
             }
         }
 
@@ -328,24 +461,18 @@ public actual class ClientAgentDaemon internal constructor(
             val wireBytes = encodeAcpBinaryFrame(generation, bridgeId, encoding, encoded.bytes)
             try {
                 sendMutex.withLock { socket.send(Frame.Binary(fin = true, data = wireBytes)) }
-            } catch (cancelled: CancellationException) {
-                currentCoroutineContext().ensureActive()
-                val failure = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", cancelled)
-                DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
-                sendFailure.compareAndSet(null, failure)
-                socket.cancel(CancellationException("ACP binary frame send failed", failure))
-                throw failure
             } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 val wrapped = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", failure)
-                DaemonLogger.warn { wrapped.safeClientAgentCause(listOf(config.token)) }
-                sendFailure.compareAndSet(null, wrapped)
-                socket.cancel(CancellationException("ACP binary frame send failed", wrapped))
+                failSend(wrapped)
                 throw wrapped
             }
         }
 
         var activeGeneration: ConnectionGeneration? = null
+        var connectedAt: TimeSource.Monotonic.ValueTimeMark? = null
         val callsScope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
+        var watchdog: Job? = null
         var connectionCalls: ConnectionCallRegistry? = null
         var mcpHost: ClientAgentStdioMcpHost? = null
         var currentAcpHost: ClientAgentAcpHost? = null
@@ -364,7 +491,7 @@ public actual class ClientAgentDaemon internal constructor(
             )
             sendFrame(hello)
 
-            val welcome = awaitBackendWelcome(socket)
+            val welcome = awaitBackendWelcome(socket, attempt)
             if (welcome.protocolVersion != protocolVersion) {
                 throw HandshakeTerminalRejection(
                     code = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
@@ -402,6 +529,7 @@ public actual class ClientAgentDaemon internal constructor(
             val registry = ConnectionCallRegistry()
             connectionCalls = registry
 
+            connectedAt = TimeSource.Monotonic.markNow()
             mutableState.value = ClientAgentSessionState.Connected(
                 backendInstanceId = welcome.backendInstanceId,
                 generation = welcome.connectionGeneration,
@@ -414,11 +542,11 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            var lastPeerActivity = TimeSource.Monotonic.markNow()
+            val lastPeerActivity = PeerActivity()
             val heartbeatInterval = welcome.heartbeatIntervalMillis.coerceAtLeast(25L)
             val deadTimeout = welcome.deadTimeoutMillis.coerceAtLeast(50L)
 
-            callsScope.launch {
+            val heartbeatJob = callsScope.launch {
                 while (true) {
                     delay(heartbeatInterval)
                     sendPush(
@@ -430,15 +558,19 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            callsScope.launch {
+            watchdog = callsScope.launch {
                 val pollInterval = (deadTimeout / 4L).coerceIn(20L, 1_000L)
                 while (true) {
                     delay(pollInterval)
-                    if (lastPeerActivity.elapsedNow().inWholeMilliseconds > deadTimeout) {
+                    if (lastPeerActivity.elapsedMillis() > deadTimeout) {
+                        val timeout = SessionTermination.HeartbeatTimeout("Heartbeat timeout (peer silent > ${deadTimeout}ms)")
+                        if (!sessionTermination.compareAndSet(null, timeout)) return@launch
+                        heartbeatJob.cancel()
                         DaemonLogger.warn {
                             "ClientAgentDaemon (${config.environmentId}) peer silent > ${deadTimeout}ms; reconnecting"
                         }
-                        diagnoseCleanup("close WebSocket after heartbeat timeout") {
+                        // A stalled writer can hold sendMutex. Close directly and force cancellation on timeout.
+                        attempt.finish(socket) {
                             socket.close(CloseReason(CloseReason.Codes.GOING_AWAY, "Heartbeat timeout"))
                         }
                         return@launch
@@ -469,12 +601,12 @@ public actual class ClientAgentDaemon internal constructor(
                 for (rawFrame in socket.incoming) {
                     when (rawFrame) {
                         is Frame.Ping, is Frame.Pong -> {
-                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            lastPeerActivity.markNow()
                             continue
                         }
 
                         is Frame.Binary -> {
-                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            lastPeerActivity.markNow()
                             val decoded = acpAssembler.accept(rawFrame.data, rawFrame.fin) ?: continue
                             when (decoded) {
                                 is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable {
@@ -533,7 +665,7 @@ public actual class ClientAgentDaemon internal constructor(
                         }
 
                         is Frame.Text -> {
-                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            lastPeerActivity.markNow()
                             if (acpAssembler.hasPendingFragments) {
                                 logUnroutable {
                                     "Resetting incomplete ACP binary fragments before text frame on ${config.environmentId}"
@@ -571,6 +703,7 @@ public actual class ClientAgentDaemon internal constructor(
                             handleCancelCall(
                                 frame = decoded,
                                 activeGeneration = welcome.connectionGeneration,
+                                callsScope = callsScope,
                                 registry = registry,
                             )
                         }
@@ -584,7 +717,10 @@ public actual class ClientAgentDaemon internal constructor(
                         is EnvironmentControlFrame.AgentDraining -> {
                             if (decoded.generation == welcome.connectionGeneration) {
                                 val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
-                                return if (reason.isNullOrBlank()) "Backend draining" else "Backend draining: $reason"
+                                return SessionDisconnectResult(
+                                    reason = if (reason.isNullOrBlank()) "Backend draining" else "Backend draining: $reason",
+                                    connectedUptimeMillis = connectedAt.elapsedNow().inWholeMilliseconds,
+                                )
                             }
                         }
                         is EnvironmentControlFrame.AgentHello,
@@ -598,30 +734,50 @@ public actual class ClientAgentDaemon internal constructor(
             } finally {
                 acpAssembler.reset()
             }
-            sendFailure.value?.let { throw it }
-            return peerCloseDiagnostic(socket) ?: "WebSocket receive channel closed without a close status"
+            currentCoroutineContext().ensureActive()
+            val uptime = connectedAt.elapsedNow().inWholeMilliseconds
+            when (val termination = sessionTermination.value) {
+                is SessionTermination.SendFailure -> throw termination.failure
+                is SessionTermination.HeartbeatTimeout ->
+                    return SessionDisconnectResult(termination.reason, connectedUptimeMillis = uptime)
+                null -> Unit
+            }
+            val close = attempt.awaitPeerClose(socket)
+            return SessionDisconnectResult(
+                reason = close?.diagnostic() ?: "WebSocket receive channel closed without a close status",
+                superseded = close.isSuperseded(),
+                connectedUptimeMillis = uptime,
+            )
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (failure is HandshakeTerminalRejection) throw failure
-            sendFailure.value?.let { throw it }
-            // An abnormal close can also fail the receive channel. Keep both when Ktor
-            // has already supplied the peer's close frame, without waiting during other errors.
-            if (socket.closeReason.isCompleted) {
-                val close = try {
-                    peerCloseDiagnostic(socket)
+            val uptime = connectedAt?.elapsedNow()?.inWholeMilliseconds
+            val error = when (val termination = sessionTermination.value) {
+                is SessionTermination.SendFailure -> termination.failure
+                is SessionTermination.HeartbeatTimeout ->
+                    return SessionDisconnectResult(termination.reason, connectedUptimeMillis = uptime)
+                null -> failure
+            }
+            // A failed send can race a peer Close. Prefer an available frame, never wait on error.
+            val close = if (socket.closeReason.isCompleted) {
+                try {
+                    socket.closeReason.await()
                 } catch (closeFailure: Exception) {
                     currentCoroutineContext().ensureActive()
-                    if (closeFailure !== failure) failure.addSuppressed(closeFailure)
+                    if (closeFailure !== error) error.addSuppressed(closeFailure)
                     null
                 }
-                if (close != null) throw IllegalStateException(close, failure)
-            }
-            throw failure
+            } else null
+            val cause = if (close == null) error else IllegalStateException(close.diagnostic(), error)
+            if (activeGeneration == null) throw cause
+            return SessionDisconnectResult(connectionError(cause), close.isSuperseded(), uptime)
         } finally {
             withContext(NonCancellable) {
                 callsScope.cancel()
+                // Only the reader may continue shutdown after taking it back from the watchdog.
+                watchdog?.join()
                 val draining = drainReason.value
-                withTimeoutOrNull(SocketShutdownTimeoutMillis) {
+                attempt.finish(socket) {
                     if (draining != null && activeGeneration != null) {
                         diagnoseCleanup("send AgentDraining and flush WebSocket") {
                             sendFrame(
@@ -636,16 +792,9 @@ public actual class ClientAgentDaemon internal constructor(
                         diagnoseCleanup("close draining WebSocket") {
                             socket.close(CloseReason(CloseReason.Codes.NORMAL, draining))
                         }
-                    } else {
+                    } else if (sessionTermination.value !is SessionTermination.HeartbeatTimeout) {
                         diagnoseCleanup("close WebSocket") { socket.close() }
                     }
-                    // Native engines can queue Close and return before it is sent.
-                    // Keep the client alive through socket shutdown even on a rejected welcome.
-                    socket.coroutineContext[Job]?.join()
-                    Unit
-                } ?: run {
-                    DaemonLogger.warn { "Timed out closing WebSocket for ${config.environmentId} after ${SocketShutdownTimeoutMillis}ms" }
-                    socket.cancel()
                 }
                 callsScope.cancelAndJoin()
                 if (activeGeneration != null) {
@@ -660,6 +809,7 @@ public actual class ClientAgentDaemon internal constructor(
 
     private suspend fun awaitBackendWelcome(
         socket: DefaultClientWebSocketSession,
+        attempt: WebSocketAttempt,
     ): EnvironmentControlFrame.BackendWelcome = try {
         withTimeout(HandshakeTimeoutMillis) {
             for (frame in socket.incoming) {
@@ -682,7 +832,7 @@ public actual class ClientAgentDaemon internal constructor(
                     }
                 }
             }
-            val close = peerCloseDiagnostic(socket) ?: "WebSocket receive channel closed without a close status"
+            val close = attempt.awaitPeerClose(socket)?.diagnostic() ?: "WebSocket receive channel closed without a close status"
             throw IllegalStateException("$close before BackendWelcome was received")
         }
     } catch (timeout: TimeoutCancellationException) {
@@ -690,10 +840,12 @@ public actual class ClientAgentDaemon internal constructor(
         throw IllegalStateException("Timed out waiting for BackendWelcome", timeout)
     }
 
-    private suspend fun peerCloseDiagnostic(socket: DefaultClientWebSocketSession): String? {
-        val close = withTimeoutOrNull(SocketShutdownTimeoutMillis) { socket.closeReason.await() } ?: return null
-        val reason = close.message.redactClientAgentCredentials(listOf(config.token))
-        return "WebSocket closed (code ${close.code})" + if (reason.isBlank()) "" else ": $reason"
+    private fun CloseReason?.isSuperseded(): Boolean =
+        this?.code == CloseReason.Codes.GOING_AWAY.code && message == DisconnectReason.GenerationSuperseded.name
+
+    private fun CloseReason.diagnostic(): String {
+        val reason = message.redactClientAgentCredentials(listOf(config.token))
+        return "WebSocket closed (code $code)" + if (reason.isBlank()) "" else ": $reason"
     }
 
     private inline fun diagnoseCleanup(action: String, block: () -> Unit) {
@@ -811,19 +963,25 @@ public actual class ClientAgentDaemon internal constructor(
         return job
     }
 
+    @OptIn(DelicateCoroutinesApi::class)
     internal suspend fun handleCancelCall(
         frame: EnvironmentControlFrame.CancelCall,
         activeGeneration: ConnectionGeneration,
+        callsScope: CoroutineScope,
         registry: ConnectionCallRegistry,
-    ) {
-        if (frame.generation != activeGeneration) return
+    ): Job? {
+        if (frame.generation != activeGeneration) return null
         val handle = registry.findActive(frame.callId)
         if (handle != null) {
             handle.cancelledByBackend = true
             val job = handle.jobReady.await()
             job.cancel(CancellationException(frame.reason ?: "Cancelled by backend"))
         }
-        diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+        return callsScope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+            }
+        }
     }
 }
 
@@ -874,6 +1032,59 @@ internal class ActiveCallHandle {
 
     @Volatile
     var cancelledByBackend: Boolean = false
+}
+
+private sealed interface SessionTermination {
+    class SendFailure(val failure: IllegalStateException) : SessionTermination
+    class HeartbeatTimeout(val reason: String) : SessionTermination
+}
+
+private class PeerActivity {
+    private val origin = TimeSource.Monotonic.markNow()
+
+    @Volatile
+    private var lastElapsedMillis = 0L
+
+    fun markNow() {
+        lastElapsedMillis = origin.elapsedNow().inWholeMilliseconds
+    }
+
+    fun elapsedMillis(): Long = origin.elapsedNow().inWholeMilliseconds - lastElapsedMillis
+}
+
+private class SessionDisconnectResult(
+    val reason: String,
+    val superseded: Boolean = false,
+    val connectedUptimeMillis: Long? = null,
+)
+
+internal class SupersededReconnectPolicy(
+    baseDelayMillis: Long,
+    private val sample: (LongRange) -> Long = { it.random() },
+) {
+    private val base = baseDelayMillis.coerceAtLeast(1L)
+    private val cap = maxOf(base, 60_000L)
+    // A peer backing off at the cap must not look like a stable connection.
+    private val stableResetWindow = if (cap > (Long.MAX_VALUE - 30_000L) / 2L) {
+        Long.MAX_VALUE
+    } else {
+        maxOf(cap * 2L + 30_000L, 150_000L)
+    }
+    private var ceiling = base
+    var consecutiveSuperseded: Long = 0L
+        private set
+
+    fun nextDelayMillis(superseded: Boolean, connectedUptimeMillis: Long?): Long {
+        if (connectedUptimeMillis != null && connectedUptimeMillis >= stableResetWindow) {
+            consecutiveSuperseded = 0L
+            ceiling = base
+        }
+        if (!superseded) return base
+        if (consecutiveSuperseded < Long.MAX_VALUE) consecutiveSuperseded++
+        if (consecutiveSuperseded == 1L) return base
+        ceiling = if (ceiling > cap - ceiling) cap else ceiling * 2L
+        return sample(maxOf(base, ceiling / 2L)..ceiling)
+    }
 }
 
 private class HandshakeTerminalRejection(

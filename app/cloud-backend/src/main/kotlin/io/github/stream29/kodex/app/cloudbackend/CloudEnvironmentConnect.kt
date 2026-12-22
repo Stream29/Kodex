@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import com.github.luben.zstd.ZstdInputStream
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -23,21 +24,25 @@ import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.OutputStreamContent
+import io.ktor.http.defaultForFile
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
-import io.ktor.server.response.respondFile
-import io.ktor.server.response.respondOutputStream
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.route
+import java.io.ByteArrayOutputStream
+import java.io.EOFException
 import java.io.File
-import java.io.FilterOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.URI
@@ -54,6 +59,7 @@ import java.nio.file.attribute.BasicFileAttributes
 import java.security.MessageDigest
 import java.time.Duration as JavaDuration
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.Deflater
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
@@ -67,6 +73,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -590,65 +599,67 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
 
     route("$EnvironmentCliDownloadPrefix/{asset}") {
         install(NoStoreHeadersPlugin)
+        install(PureResponseWritePlugin)
         get {
+            call.trackBusinessDisconnect()
+            val routeLabel = "GET $EnvironmentCliDownloadPrefix/{asset}"
             val asset = call.parameters["asset"].orEmpty()
             if (cliAssets.isCoreName(asset)) {
-                val core = cliAssets.resolveCore(asset, acceptsCliGzip(call.request.headers.getAll(HttpHeaders.AcceptEncoding).orEmpty()))
-                    ?: return@get call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI core '$asset' is not staged on this backend."))
-                call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
-                if (core.responseGzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
-                return@get call.respondOutputStream(ContentType.Application.OctetStream) {
-                    withContext(Dispatchers.IO) {
-                        core.open().use { input ->
-                            when (core.sourceEncoding) {
-                                CloudCliAssetService.CoreSourceEncoding.Raw ->
-                                    input.copyTo(this@respondOutputStream)
-                                CloudCliAssetService.CoreSourceEncoding.Gzip -> {
-                                    if (core.responseGzip) input.copyTo(this@respondOutputStream)
-                                    else GZIPInputStream(input).use { it.copyTo(this@respondOutputStream) }
-                                }
-                                CloudCliAssetService.CoreSourceEncoding.Zstd -> {
-                                    ZstdInputStream(input).use { decoded ->
-                                        if (core.responseGzip) {
-                                            FastGzipOutputStream(NonClosingOutputStream(this@respondOutputStream)).use { gzipOut ->
-                                                decoded.copyTo(gzipOut)
-                                            }
-                                        } else {
-                                            decoded.copyTo(this@respondOutputStream)
-                                        }
-                                    }
-                                }
-                            }
+                val acceptGzip = acceptsCliGzip(call.request.headers.getAll(HttpHeaders.AcceptEncoding).orEmpty())
+                val core = runInterruptibleIo { cliAssets.resolveCore(asset, acceptGzip) }
+                    ?: return@get call.respondWithPureWrite(
+                        routeLabel, HttpStatusCode.NotFound, environmentConnectLogger,
+                        CloudErrorResponse("CLI core '$asset' is not staged on this backend."),
+                    )
+                return@get call.respondCliAssetStream(
+                    routeLabel, ContentType.Application.OctetStream, core.open,
+                    decode = { input ->
+                        when (core.sourceEncoding) {
+                            CloudCliAssetService.CoreSourceEncoding.Raw -> input
+                            CloudCliAssetService.CoreSourceEncoding.Gzip ->
+                                if (core.responseGzip) input else GZIPInputStream(input)
+                            CloudCliAssetService.CoreSourceEncoding.Zstd -> ZstdInputStream(input)
                         }
-                    }
+                    },
+                    gzipTranscode = core.sourceEncoding == CloudCliAssetService.CoreSourceEncoding.Zstd && core.responseGzip,
+                ) {
+                    call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+                    if (core.responseGzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
                 }
             }
             when (val resolved = cliAssets.resolveAsset(asset)) {
                 CliAssetResolution.InvalidName ->
-                    call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Unsupported CLI asset name."))
+                    call.respondWithPureWrite(
+                        routeLabel, HttpStatusCode.BadRequest, environmentConnectLogger,
+                        CloudErrorResponse("Unsupported CLI asset name."),
+                    )
                 is CliAssetResolution.Missing ->
-                    call.respond(
-                        HttpStatusCode.NotFound,
+                    call.respondWithPureWrite(
+                        routeLabel, HttpStatusCode.NotFound, environmentConnectLogger,
                         CloudErrorResponse(
                             "CLI archive '${resolved.assetName}' is not staged on this backend." +
                                 resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
                         ),
                     )
                 is CliAssetResolution.Failed ->
-                    call.respond(
-                        resolved.responseStatus,
+                    call.respondWithPureWrite(
+                        routeLabel, resolved.responseStatus, environmentConnectLogger,
                         CloudErrorResponse(
                             "CLI asset '${resolved.assetName}' could not be served. ${resolved.details}" +
                                 resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
                         ),
                     )
-                is CliAssetResolution.LocalFile -> {
-                    call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"${resolved.file.name}\"")
-                    call.respondFile(resolved.file)
-                }
-                is CliAssetResolution.Bytes -> {
-                    call.respondBytes(resolved.bytes, resolved.contentType)
-                }
+                is CliAssetResolution.LocalFile ->
+                    call.respondCliAssetStream(
+                        routeLabel, ContentType.defaultForFile(resolved.file), resolved.file::inputStream,
+                        lengthOf = { it.channel.size() },
+                    ) {
+                        call.response.header(HttpHeaders.ContentDisposition, "attachment; filename=\"${resolved.file.name}\"")
+                    }
+                is CliAssetResolution.Bytes ->
+                    call.withPureResponseWriteScope(routeLabel, HttpStatusCode.OK, environmentConnectLogger) {
+                        call.respondBytes(resolved.bytes, resolved.contentType)
+                    }
             }
         }
     }
@@ -885,13 +896,250 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
     """.trimIndent() + "\n"
 }
 
-private class NonClosingOutputStream(out: OutputStream) : FilterOutputStream(out) {
-    override fun write(b: ByteArray, off: Int, len: Int) = out.write(b, off, len)
-    override fun close() = flush()
+private suspend fun <T> runInterruptibleIo(block: () -> T): T = try {
+    runInterruptible(Dispatchers.IO, block)
+} catch (failure: Exception) {
+    // Interrupting a channel can surface as ClosedByInterruptException, not cancellation.
+    currentCoroutineContext().ensureActive()
+    throw failure
+}
+
+private suspend fun <S : InputStream> ApplicationCall.respondCliAssetStream(
+    routeLabel: String,
+    contentType: ContentType,
+    open: () -> S,
+    lengthOf: (S) -> Long? = { null },
+    decode: (S) -> InputStream = { it },
+    gzipTranscode: Boolean = false,
+    setHeaders: () -> Unit,
+) {
+    val requestId = callId ?: "none"
+    val callJob = currentCoroutineContext().job
+    val observerDisconnected = AtomicReference<Throwable?>()
+    val respondCompletedNormally = AtomicBoolean(false)
+    val logged = AtomicBoolean(false)
+    fun logDisconnect(cause: Throwable?) {
+        if (callJob.isCancelled || !logged.compareAndSet(false, true)) return
+        val detail = cause?.businessDiagnostic()?.singleLineDiagnostic() ?: "peer closed during write"
+        environmentConnectLogger.info {
+            "$routeLabel response write interrupted " +
+                "(requestId=$requestId, status=200, committed=${response.isCommitted}, cause=$detail)"
+        }
+    }
+
+    var activeSource: InputStream? = null
+    fun closeSource() {
+        val source = activeSource ?: return
+        activeSource = null
+        source.close()
+    }
+    suspend fun closeRemaining(primary: Exception?) {
+        if (activeSource == null) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            try {
+                closeSource()
+            } catch (failure: Exception) {
+                when {
+                    primary != null -> primary.addSuppressed(failure)
+                    response.isCommitted -> environmentConnectLogger.warn(failure.forDiagnosticLog()) {
+                        "Could not close source for $routeLabel (requestId=$requestId)"
+                    }
+                    else -> throw failure
+                }
+            }
+        }
+    }
+
+    var primaryFailure: Exception? = null
+    try {
+        val expectedLength = runInterruptibleIo {
+            // Publish ownership before size(), decoder construction or dispatch back can fail.
+            val raw = open()
+            activeSource = raw
+            val length = lengthOf(raw)
+            activeSource = decode(raw)
+            length
+        }
+        val source = checkNotNull(activeSource)
+        val buffer = ByteArray(16 * 1024)
+        var totalRead = 0L
+        fun readChunk(): Int {
+            val count = source.read(buffer)
+            if (expectedLength != null) {
+                if (count > 0) totalRead += count
+                if (totalRead > expectedLength) throw IOException("CLI asset grew: read $totalRead of $expectedLength bytes")
+                if (count == -1 && totalRead != expectedLength) {
+                    throw EOFException("CLI asset truncated: read $totalRead of $expectedLength bytes")
+                }
+            }
+            return count
+        }
+
+        // A decoder may defer reading its header until the first read. Leave failures to StatusPages.
+        val firstRead = runInterruptibleIo(::readChunk)
+        if (peerClosed()) {
+            logDisconnect(null)
+            throw pureResponseWriteDisconnect()
+        }
+
+        var producerFailure: Exception? = null
+        var bodyReturnedNormally = false
+        fun disconnected(failure: Throwable): Boolean =
+            failure.isClosedBusinessTransport() || isDisconnectedWrite(failure)
+
+        val content = OutputStreamContent(
+            contentType = contentType,
+            contentLength = expectedLength,
+            body = {
+                try {
+                    writeCliAssetBody(this, gzipTranscode, buffer, firstRead, ::readChunk, observerDisconnected)
+                    runInterruptibleIo(::closeSource)
+                    bodyReturnedNormally = true
+                } catch (caught: Exception) {
+                    // Abort before Jetty's use/closeFinally can send a clean END_STREAM.
+                    if (caught is CancellationException) {
+                        if (response.isCommitted) abortCliAsset(caught, caught)
+                        throw caught
+                    }
+                    if (caught is CliAssetWriteBoundaryException &&
+                        (caught.cause == null || disconnected(caught.cause) || observerDisconnected.get() != null)
+                    ) {
+                        abortCliAsset(caught.cause ?: observerDisconnected.get(), caught)
+                        throw caught
+                    }
+                    // Aborting can itself set PeerClosed. Pin the original failure before that happens.
+                    val actualCause = (caught as? CliAssetWriteBoundaryException)?.cause as? Exception ?: caught
+                    producerFailure = actualCause
+                    closeRemaining(actualCause)
+                    abortCliAsset(actualCause, actualCause)
+                    throw actualCause
+                }
+            },
+        )
+        setHeaders()
+        observeJettyWriteFailure { failure ->
+            if (disconnected(failure)) {
+                // Publish before checking the other side, mirrored after respond returns.
+                observerDisconnected.compareAndSet(null, failure)
+                if (respondCompletedNormally.get()) logDisconnect(failure)
+            }
+        }
+        try {
+            respond(content)
+        } catch (caught: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (caught is CancellationException) throw caught
+            producerFailure?.let { failure ->
+                if (!response.isCommitted) throw failure
+                environmentConnectLogger.error(failure.forDiagnosticLog()) {
+                    "Unhandled error on $routeLabel after response commit (requestId=$requestId)"
+                }
+                return
+            }
+            // Once the body has returned, Jetty still has to close the response sink.
+            val disconnectCause = when {
+                caught is CliAssetWriteBoundaryException -> caught.cause ?: observerDisconnected.get()
+                bodyReturnedNormally && (disconnected(caught) || observerDisconnected.get() != null) -> caught
+                else -> throw caught
+            }
+            logDisconnect(disconnectCause)
+            if (response.isCommitted) return
+            if (peerClosed()) throw pureResponseWriteDisconnect(disconnectCause)
+            throw caught
+        }
+        respondCompletedNormally.set(true)
+        observerDisconnected.get()?.let(::logDisconnect)
+    } catch (failure: Exception) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        closeRemaining(primaryFailure)
+    }
+}
+
+private fun ApplicationCall.abortCliAsset(cause: Throwable?, primary: Exception) {
+    try {
+        abortBusinessTransport(cause)
+    } catch (failure: Exception) {
+        primary.addSuppressed(failure)
+    }
+}
+
+private suspend fun ApplicationCall.writeCliAssetBody(
+    rawOut: OutputStream,
+    gzipTranscode: Boolean,
+    buffer: ByteArray,
+    firstRead: Int,
+    readChunk: () -> Int,
+    observerDisconnected: AtomicReference<Throwable?>,
+) = withContext(Dispatchers.IO) {
+    val guardedOut = ResponseWriteBoundaryStream(rawOut, bufferInitialWrites = gzipTranscode)
+    val gzipOut = if (gzipTranscode) FastGzipOutputStream(guardedOut) else null
+    try {
+        val out = gzipOut ?: guardedOut
+        if (gzipOut != null) {
+            currentCoroutineContext().ensureActive()
+            runInterruptibleIo { guardedOut.flushBufferedHeaderAndPassThrough() }
+        }
+        // Ktor has committed, but Jetty commits a non-empty file only on the first write.
+        // Write the prefetched bytes before consulting reset evidence, even for an early RST.
+        if (firstRead > 0) {
+            currentCoroutineContext().ensureActive()
+            runInterruptibleIo { out.write(buffer, 0, firstRead) }
+        }
+        var count = firstRead
+        while (count != -1) {
+            currentCoroutineContext().ensureActive()
+            if (peerClosed() || observerDisconnected.get() != null) {
+                throw CliAssetWriteBoundaryException(observerDisconnected.get())
+            }
+            count = runInterruptibleIo(readChunk)
+            if (count > 0) runInterruptibleIo { out.write(buffer, 0, count) }
+        }
+        if (gzipOut != null) runInterruptibleIo {
+            gzipOut.finish()
+            gzipOut.flush()
+        }
+    } finally {
+        // close() would finish even a truncated source and close Jetty's sink.
+        gzipOut?.endDeflater()
+    }
+}
+
+private class CliAssetWriteBoundaryException(override val cause: Throwable? = null) : IOException(cause)
+
+private class ResponseWriteBoundaryStream(
+    private val rawOut: OutputStream,
+    bufferInitialWrites: Boolean,
+) : OutputStream() {
+    // GZIPOutputStream writes its header in the constructor, before we can release its Deflater.
+    private var header = if (bufferInitialWrites) ByteArrayOutputStream(10) else null
+
+    fun flushBufferedHeaderAndPassThrough() {
+        val buffered = checkNotNull(header)
+        header = null
+        buffered.writeTo(this)
+    }
+
+    private inline fun writeThrough(block: (OutputStream) -> Unit) {
+        header?.let { return block(it) }
+        try {
+            block(rawOut)
+        } catch (failure: Exception) {
+            throw CliAssetWriteBoundaryException(failure)
+        }
+    }
+
+    override fun write(b: Int) = writeThrough { it.write(b) }
+    override fun write(b: ByteArray) = writeThrough { it.write(b) }
+    override fun write(b: ByteArray, off: Int, len: Int) = writeThrough { it.write(b, off, len) }
+    override fun flush() = writeThrough { it.flush() }
 }
 
 private class FastGzipOutputStream(out: OutputStream) : GZIPOutputStream(out, 16 * 1024) {
     init {
         def.setLevel(Deflater.BEST_SPEED)
     }
+
+    fun endDeflater() = def.end()
 }

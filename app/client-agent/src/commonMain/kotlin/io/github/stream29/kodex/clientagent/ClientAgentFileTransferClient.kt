@@ -5,10 +5,12 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.ktor.client.HttpClient
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.request.preparePut
 import io.ktor.client.request.setBody
+import io.ktor.client.request.url
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -20,8 +22,11 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.io.Buffer
 import kotlinx.io.files.Path
 import kotlinx.io.readTo
@@ -67,13 +72,22 @@ internal class ClientAgentFileTransferClient(
         }
         // A zero-byte HTTP body need not invoke the writer on every engine.
         if (length == 0L) result.complete(FileTransferDigest(0, SHA256().digest().toHexString()))
-        return httpClient.preparePut(endpoint(transferId)) {
+        val requestBuilder = HttpRequestBuilder().apply {
+            url(endpoint(transferId))
             header(HttpHeaders.Authorization, "Bearer $token")
             setBody(body)
-        }.execute { response ->
-            check(response.status.isSuccess()) { "File upload failed (HTTP ${response.status.value})." }
-            check(result.isCompleted) { "Backend acknowledged the upload before its request body completed." }
-            result.await()
+        }
+        val requestJob = requestBuilder.executionContext
+        return try {
+            httpClient.preparePut(requestBuilder).execute { response ->
+                check(response.status.isSuccess()) { "File upload failed (HTTP ${response.status.value})." }
+                check(result.isCompleted) { "Backend acknowledged the upload before its request body completed." }
+                result.await()
+            }
+        } finally {
+            withContext(NonCancellable) {
+                requestJob.cancelAndJoin()
+            }
         }
     }
 

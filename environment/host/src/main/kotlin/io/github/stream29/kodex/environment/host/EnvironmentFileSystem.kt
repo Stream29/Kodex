@@ -288,14 +288,8 @@ public class EnvironmentFileSystem(
         operation: EnvironmentOperation,
         callId: ExecutionCallId? = null,
     ): RemoteExecutionResult<T> {
-        val outcome = hub.dispatchCallWithSession(
-            environmentId = environmentId,
-            operation = operation,
-            agentId = agentId,
-            invocationId = invocationId,
-            callId = callId,
-        )
-        val result: RemoteExecutionResult<T> = when (val state = outcome.state) {
+        val state = hub.dispatchCall(environmentId, operation, agentId, callId, invocationId)
+        return when (state) {
             is RemoteCallState.Succeeded -> {
                 val typed = state.result as? T
                 if (typed != null) {
@@ -319,7 +313,6 @@ public class EnvironmentFileSystem(
                 agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, state),
             )
         }
-        return result
     }
 }
 

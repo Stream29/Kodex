@@ -17,6 +17,7 @@ import io.github.stream29.kodex.cli.app.LocalCliCommandId.ConfigStatus
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonEnroll
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRegister
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRun
+import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonStatus
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.Launcher
 import io.github.stream29.kodex.cli.app.LocalCliCommandId.Tui
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
@@ -29,6 +30,7 @@ internal enum class LocalCliCommandId(vararg words: String) {
     ConfigLogout("config", "logout"),
     DaemonRegister("daemon", "register"),
     DaemonRun("daemon", "run"),
+    DaemonStatus("daemon", "status"),
     DaemonEnroll("daemon", "enroll"),
     ;
 
@@ -154,7 +156,7 @@ private const val OfflineRootHelpEpilog: String =
 
 private val localGroupHelp: Map<List<String>, String> = mapOf(
     listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
-    listOf("daemon") to "Register, enroll, or run the local Client Agent execution daemon (~/.kodex/auth.yml).",
+    listOf("daemon") to "Register, enroll, run, or inspect the local Client Agent execution daemon (~/.kodex/auth.yml).",
 )
 
 private val clientBackendUrlOption = LocalCliOption(
@@ -253,6 +255,11 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
         "Run the Client Agent outbound WebSocket daemon against a Kodex Cloud Backend.",
         options = daemonOptions + daemonAutoUpdateHandoffOption,
     ) { validateDaemonOptions() },
+    LocalCliLeaf(
+        DaemonStatus,
+        "Inspect daemon configuration, local instance, service, and log paths offline. For remote status use 'kodex environment list'.",
+        options = listOf(configOption, LocalCliOption("--json", description = "Print a single JSON status document.")),
+    ) { nonBlank("--config") },
     LocalCliLeaf(
         DaemonEnroll,
         "Redeem a single-use connect token, save ~/.kodex/auth.yml, and start the daemon service.",

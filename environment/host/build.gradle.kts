@@ -15,4 +15,5 @@ dependencies {
     api(libs.ktor.utils)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlin.logging)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -8,6 +8,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.environment.host.EnvironmentStore
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
+import io.github.stream29.kodex.shell.withDetectedShells
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineDispatcher
@@ -17,10 +19,10 @@ import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.plus
+import org.jetbrains.exposed.v1.jdbc.insertIgnore
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import org.jetbrains.exposed.v1.jdbc.updateReturning
-import org.jetbrains.exposed.v1.jdbc.upsertReturning
 
 public class PostgresEnvironmentStore(
     private val database: PostgresDatabase,
@@ -33,35 +35,51 @@ public class PostgresEnvironmentStore(
         listOf(environmentId, displayName, customDisplayName, osPlatform, hostname, revokedAt, lastHeartbeatAt, createdAt)
     }
 
-    override fun upsertEnvironment(
+    override fun registerHandshake(
         environmentId: EnvironmentId,
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-    ): PersistedEnvironmentRecord {
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+    ): ConnectionGeneration? {
         val name = displayName.trim()
         val host = hostname.trim()
         require(name.isNotEmpty()) { "Environment displayName must not be blank." }
         require(host.isNotEmpty()) { "Environment hostname must not be blank." }
-        val now = clock.now()
         return database.transaction {
-            env.upsertReturning(
-                env.environmentId,
-                returning = fields,
-                onUpdate = {
+            fun lockRow() = env.select(
+                env.revokedAt, env.autoDetectedShellsJson, env.hostDefaultShell, env.nextConnectionGeneration,
+            ).where { env.environmentId eq environmentId.value }.forUpdate().singleOrNull()
+
+            val row = lockRow() ?: run {
+                env.insertIgnore {
+                    it[env.environmentId] = environmentId.value
                     it[env.displayName] = name
                     it[env.osPlatform] = osPlatform.name
                     it[env.hostname] = host
-                    it[env.lastHeartbeatAt] = now
-                },
-            ) {
-                it[env.environmentId] = environmentId.value
+                    it[env.createdAt] = clock.now()
+                    it[env.nextConnectionGeneration] = 0L
+                }
+                checkNotNull(lockRow())
+            }
+            if (row[env.revokedAt] != null) return@transaction null
+            val shells = if (discoveredShells.isNotEmpty() || hostDefaultShell != null) {
+                row.shellState(environmentId, osPlatform).withDetectedShells(discoveredShells, hostDefaultShell)
+            } else null
+            env.updateReturning(listOf(env.nextConnectionGeneration), where = {
+                (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
+            }) {
                 it[env.displayName] = name
                 it[env.osPlatform] = osPlatform.name
                 it[env.hostname] = host
-                it[env.lastHeartbeatAt] = now
-                it[env.createdAt] = now
-            }.single().let(::record)
+                it[env.lastHeartbeatAt] = clock.now()
+                if (shells != null) {
+                    it[env.autoDetectedShellsJson] = encodeAutoDetectedShells(shells.autoDetected)
+                    it[env.hostDefaultShell] = shells.hostDefaultShell
+                }
+                it[env.nextConnectionGeneration] = env.nextConnectionGeneration + 1L
+            }.singleOrNull()?.let { ConnectionGeneration(it[env.nextConnectionGeneration]) }
         }
     }
 
@@ -76,14 +94,6 @@ public class PostgresEnvironmentStore(
                 it[customDisplayName] = name
             }.singleOrNull()?.let(::record)
         }
-    }
-
-    override fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration? = database.transaction {
-        env.updateReturning(listOf(env.nextConnectionGeneration), where = {
-            (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
-        }) {
-            it[nextConnectionGeneration] = nextConnectionGeneration + 1L
-        }.singleOrNull()?.let { ConnectionGeneration(it[env.nextConnectionGeneration]) }
     }
 
     private fun current(environmentId: EnvironmentId, generation: ConnectionGeneration) =

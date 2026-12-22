@@ -3,13 +3,12 @@ package io.github.stream29.kodex.env.protocol
 import kotlinx.serialization.Serializable
 
 /**
- * Authenticated principal metadata extracted from an HTTP Bearer token or session cookie.
+ * An active [TokenRole.EnvironmentAgent] credential authenticated during the HTTP upgrade.
+ * The backend retains [tokenId] for revocation checks after authentication.
  */
 public data class AuthenticatedTokenContext(
     public val tokenId: String,
-    public val role: TokenRole,
     public val boundEnvironmentId: EnvironmentId?,
-    public val revoked: Boolean = false,
 )
 
 /**
@@ -17,7 +16,9 @@ public data class AuthenticatedTokenContext(
  * local [backendInstanceId], and revocation state [isEnvironmentRevoked].
  * The Backend supplies its runtime version as [expectedProtocolVersion]; an exact match is required.
  *
- * Returns `null` when the handshake is admitted, or a [HandshakeErrorCode] explaining rejection.
+ * Returns `null` on admission. The only post-upgrade rejection codes are `UNSUPPORTED_PROTOCOL`,
+ * `ENVIRONMENT_MISMATCH`, `ENVIRONMENT_REVOKED`, `BACKEND_INSTANCE_MISMATCH` and `INVALID_HELLO`.
+ * Authentication and role failures are handled before upgrade (HTTP 401/403).
  */
 public expect fun validateAgentHandshake(
     hello: EnvironmentControlFrame.AgentHello,

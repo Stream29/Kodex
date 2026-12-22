@@ -69,13 +69,6 @@ public class EnvironmentInventory internal constructor(
     private val clock = channel.clock
     private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
 
-    internal fun resolveEnvironmentName(environmentId: EnvironmentId): String {
-        val desc = _environments.value.firstOrNull { it.environmentId == environmentId }
-        return normalizeOptionalEnvironmentDisplayName(desc?.displayName)
-            ?: normalizeOptionalEnvironmentDisplayName(desc?.hostname)
-            ?: environmentId.value
-    }
-
     public fun addEnvironmentTokenRevocationListener(listener: (List<String>) -> Unit): () -> Unit {
         environmentTokenRevocationListeners += listener
         return { environmentTokenRevocationListeners -= listener }
@@ -98,19 +91,27 @@ public class EnvironmentInventory internal constructor(
     /** Hot path: inventory changes are observed separately. Only leases are volatile per read. */
     public suspend fun list(): List<EnvironmentDescriptor> = projectOwners(_environments.value)
 
-    public suspend fun get(environmentId: EnvironmentId): EnvironmentDescriptor? =
-        list().firstOrNull { it.environmentId == environmentId }
+    public suspend fun get(environmentId: EnvironmentId): EnvironmentDescriptor? {
+        val descriptor = _environments.value.firstOrNull { it.environmentId == environmentId } ?: return null
+        if (descriptor.status == EnvironmentStatus.Revoked) return descriptor
+        return descriptor.withOwner(owners.current(environmentId))
+    }
 
     private suspend fun projectOwners(inventory: List<EnvironmentDescriptor>): List<EnvironmentDescriptor> {
-        val online = owners.snapshot(inventory.map { it.environmentId })
-        return inventory.map { descriptor ->
-            if (descriptor.status == EnvironmentStatus.Revoked) return@map descriptor
-            val generation = online[descriptor.environmentId]?.generation
-            descriptor.copy(
-                status = if (generation == null) EnvironmentStatus.Offline else EnvironmentStatus.Online,
-                connectionGeneration = generation,
-            )
+        val activeIds = inventory.mapNotNull { descriptor ->
+            if (descriptor.status == EnvironmentStatus.Revoked) null else descriptor.environmentId
         }
+        val online = owners.snapshot(activeIds)
+        return inventory.map { it.withOwner(online[it.environmentId]) }
+    }
+
+    private fun EnvironmentDescriptor.withOwner(owner: EnvironmentOwner?): EnvironmentDescriptor {
+        if (status == EnvironmentStatus.Revoked) return this
+        val generation = owner?.generation
+        return copy(
+            status = if (generation == null) EnvironmentStatus.Offline else EnvironmentStatus.Online,
+            connectionGeneration = generation,
+        )
     }
 
     public suspend fun refreshEnvironments(): List<EnvironmentDescriptor> = inventoryLock.withLock {

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.serialization.Serializable
 
+/** Keep generation first in the JSON object: lease takeover compares its exact decimal digits. */
 @Serializable
 public data class EnvironmentOwner(
     public val generation: ConnectionGeneration,
@@ -12,7 +13,10 @@ public data class EnvironmentOwner(
     public val kodexHome: String,
 )
 
-/** A lease is routable from the instant it exists. Claims and releases must compare the exact owner. */
+/**
+ * A lease is immediately routable. Claim only an empty lease, an exact replay or a higher
+ * generation; renewal and release must match the entire owner.
+ */
 public interface EnvironmentOwnerDirectory {
     public val changes: String
     public fun takeover(id: EnvironmentId): String

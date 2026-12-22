@@ -760,7 +760,7 @@ private class ManagedTerminal(
 private val EnvironmentHookTimeout = 10.seconds
 private val ExecutorLogger = KotlinLogging.logger {}
 private const val ProcessShutdownWaitMillis: Long = 3_000L
-private val OneShotScrubbedEnv: Map<String, String> = mapOf(
+internal val OneShotScrubbedEnv: Map<String, String> = mapOf(
     "KODEX_BACKEND_TOKEN" to "",
     "KODEX_AGENT_TOKEN" to "",
     "KODEX_AGENT_ID" to "",

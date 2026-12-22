@@ -5,7 +5,6 @@ import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
 import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
-import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
 import io.github.stream29.kodex.utils.zlib.ZlibFormat
 import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
@@ -23,6 +22,7 @@ public class EnvironmentAcpTransport internal constructor(
     private val live: LiveAgentSession,
     private val release: (EnvironmentAcpTransport) -> Unit,
 ) {
+    private val outbound: AgentSessionOutgoing.AcpBridgeOutgoing = live.outgoing.openAcpBridge(bridgeId)
     private val closeCause = AtomicReference<AcpBridgeCloseCause?>(null)
     private val ready = CompletableDeferred<Unit>()
     public val closed: CompletableDeferred<AcpBridgeCloseCause> = CompletableDeferred<AcpBridgeCloseCause>()
@@ -36,7 +36,7 @@ public class EnvironmentAcpTransport internal constructor(
     public fun notifyAcked(ackedChunks: Long) {
         require(ackedChunks > 0L) { "ACP ackedChunks must be positive, got $ackedChunks." }
         if (!isOpen) return
-        live.outgoing.enqueueAcpAck(bridgeId, ackedChunks)
+        outbound.enqueueAck(ackedChunks)
     }
 
     internal fun acceptChunk(chunk: ByteArray): AcpBridgeCloseCause? {
@@ -61,7 +61,7 @@ public class EnvironmentAcpTransport internal constructor(
             encoding = if (encoded.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity,
             payload = encoded.bytes,
         )
-        if (!live.outgoing.sendAcpBinaryFrame(bridgeId, wire, ::isOpen)) {
+        if (!outbound.sendBinaryFrame(wire, ::isOpen)) {
             if (cleanExit) throw CancellationException("ACP process exited")
             error("ACP bridge disconnected: $bridgeId")
         }
@@ -76,14 +76,10 @@ public class EnvironmentAcpTransport internal constructor(
         if (cleanExit) bytes.close() else bytes.cancel(CancellationException(diagnostic))
         ready.completeExceptionally(IllegalStateException(diagnostic))
         acpTransportLogger.info { diagnostic.singleLineDiagnostic() }
-        if (!live.closed) {
-            if (cause.notifyDaemon) {
-                val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
-                if (cause.urgentClose) live.outgoing.enqueueUrgentAcpClose(frame)
-                else live.outgoing.enqueueAcpCloseBarrier(frame)
-            } else {
-                live.outgoing.sealAcpBridge(bridgeId)
-            }
+        if (!live.closed && cause.notifyDaemon) {
+            if (cause.urgentClose) outbound.enqueueUrgentClose() else outbound.enqueueCloseBarrier()
+        } else {
+            outbound.seal()
         }
         closed.complete(cause)
         return true

@@ -31,7 +31,9 @@ import io.github.stream29.kodex.utils.zlib.ZlibFormat
 import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.time.Instant
+import kotlin.time.ComparableTimeMark
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -72,7 +74,10 @@ internal enum class ControlEnqueueResult {
 }
 
 internal sealed interface OutboundWsItem {
-    data class Control(val frame: EnvironmentControlFrame) : OutboundWsItem
+    data class Control(
+        val frame: EnvironmentControlFrame,
+        val settled: CompletableDeferred<Unit>? = null,
+    ) : OutboundWsItem
     class AcpData(val bridgeId: String, val frame: EnvironmentFrame.Binary) : OutboundWsItem
     class AcpCloseBarrier(
         val frame: EnvironmentFrame.Text,
@@ -99,21 +104,22 @@ internal class AgentSessionOutgoing(
     }
 
     private sealed interface AcpLaneEntry {
-        val bridgeId: String
-
         class Data(
-            override val bridgeId: String,
+            val bridge: AcpBridgeOutgoing,
             val frame: EnvironmentFrame.Binary,
         ) : AcpLaneEntry
 
         class CloseBarrier(
-            override val bridgeId: String,
             val frame: EnvironmentFrame.Text,
             val controlFrame: EnvironmentControlFrame.AcpBridgeClose,
         ) : AcpLaneEntry
     }
 
-    private data class QueuedItem<T>(val value: T, val bytes: Long)
+    private data class QueuedItem<T>(
+        val value: T,
+        val bytes: Long,
+        val settled: CompletableDeferred<Unit>? = null,
+    )
 
     private class BoundedLane<T>(val maxFrames: Int, val maxBytes: Long) {
         val queue = ArrayDeque<QueuedItem<T>>()
@@ -123,24 +129,30 @@ internal class AgentSessionOutgoing(
         fun hasCapacity(frameBytes: Long): Boolean =
             queue.isEmpty() || (queue.size < maxFrames && bytes + frameBytes <= maxBytes)
 
-        fun push(value: T, frameBytes: Long) {
-            queue.addLast(QueuedItem(value, frameBytes))
+        fun push(value: T, frameBytes: Long, settled: CompletableDeferred<Unit>? = null) {
+            queue.addLast(QueuedItem(value, frameBytes, settled))
             bytes += frameBytes
         }
 
-        fun pop(): T {
+        fun popItem(): QueuedItem<T> {
             val item = queue.removeFirst()
             bytes -= item.bytes
-            return item.value
+            return item
         }
 
-        fun removeMatching(predicate: (T) -> Boolean): Long {
+        fun pop(): T = popItem().value
+
+        fun removeMatching(
+            predicate: (T) -> Boolean,
+            onRemoved: ((QueuedItem<T>) -> Unit)? = null,
+        ): Long {
             var reclaimed = 0L
             val iterator = queue.iterator()
             while (iterator.hasNext()) {
                 val item = iterator.next()
                 if (predicate(item.value)) {
                     reclaimed += item.bytes
+                    onRemoved?.invoke(item)
                     iterator.remove()
                 }
             }
@@ -164,8 +176,7 @@ internal class AgentSessionOutgoing(
     private val writerWakeup = Channel<Unit>(Channel.CONFLATED)
     private val control = BoundedLane<EnvironmentControlFrame>(Int.MAX_VALUE, controlMaxBytes)
     private val acpData = BoundedLane<AcpLaneEntry>(acpDataMaxFrames, acpDataMaxBytes)
-    private val pendingAcpAcks = LinkedHashMap<String, Long>()
-    private val sealedAcpBridges = mutableSetOf<String>()
+    private val pendingAcpAcks = LinkedHashMap<AcpBridgeOutgoing, Long>()
     private var consecutiveControlWrites: Int = 0
     private var consecutiveAcpAckWrites: Int = 0
     private var closed: Boolean = false
@@ -176,32 +187,93 @@ internal class AgentSessionOutgoing(
         writerWakeup.trySend(Unit)
     }
 
-    fun enqueueAcpAck(bridgeId: String, ackedChunks: Long): Boolean {
-        require(bridgeId.isNotBlank()) { "ACP bridge ack bridgeId must not be blank." }
-        require(ackedChunks > 0L) { "ACP bridge ackedChunks must be positive, got $ackedChunks." }
-        val updated = synchronized(lock) {
-            if (closed || bridgeId in sealedAcpBridges) return false
-            val current = pendingAcpAcks[bridgeId]
-            if (current == null || ackedChunks > current) {
-                pendingAcpAcks[bridgeId] = ackedChunks
-                true
-            } else {
-                false
-            }
-        }
-        if (updated) writerWakeup.trySend(Unit)
-        return true
+    fun openAcpBridge(bridgeId: String): AcpBridgeOutgoing {
+        require(bridgeId.isNotBlank()) { "ACP bridgeId must not be blank." }
+        return AcpBridgeOutgoing(bridgeId)
     }
 
-    fun sealAcpBridge(bridgeId: String) {
-        val waiters = synchronized(lock) {
-            if (closed) return
-            sealedAcpBridges += bridgeId
-            pendingAcpAcks.remove(bridgeId)
-            acpData.removeMatching { it is AcpLaneEntry.Data && it.bridgeId == bridgeId }
-            acpData.drainWaiters()
+    internal inner class AcpBridgeOutgoing internal constructor(val bridgeId: String) {
+        // Guarded by the mailbox lock. Late senders retain the seal, not the session.
+        private var sealed: Boolean = false
+
+        fun enqueueAck(ackedChunks: Long): Boolean {
+            require(ackedChunks > 0L) { "ACP bridge ackedChunks must be positive, got $ackedChunks." }
+            synchronized(lock) {
+                if (closed || sealed) return false
+                if (ackedChunks <= (pendingAcpAcks[this] ?: 0L)) return true
+                pendingAcpAcks[this] = ackedChunks
+            }
+            writerWakeup.trySend(Unit)
+            return true
         }
-        waiters.forEach { it.complete(Unit) }
+
+        suspend fun sendBinaryFrame(
+            wireBytes: ByteArray,
+            isStillOpen: () -> Boolean = { true },
+        ): Boolean {
+            val binaryFrame = EnvironmentFrame.Binary(fin = true, data = wireBytes)
+            val frameBytes = wireBytes.size.toLong()
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (!isStillOpen()) return false
+                val waiter = synchronized(lock) {
+                    if (closed || sealed || !isStillOpen()) return false
+                    if (acpData.hasCapacity(frameBytes)) {
+                        acpData.push(AcpLaneEntry.Data(this, binaryFrame), frameBytes)
+                        null
+                    } else {
+                        CompletableDeferred<Unit>().also { acpData.waiters.addLast(it) }
+                    }
+                }
+                if (waiter == null) {
+                    writerWakeup.trySend(Unit)
+                    return true
+                }
+                awaitWaiter(acpData, waiter)
+            }
+        }
+
+        fun seal(): Boolean = sealOnce(wakeWriter = false) { discardQueuedData() }
+
+        fun enqueueUrgentClose(): Boolean {
+            val frame = EnvironmentControlFrame.AcpBridgeClose(generation, bridgeId)
+            val frameBytes = estimateControlFrameBytes(frame)
+            return sealOnce(wakeWriter = true) {
+                discardQueuedData()
+                control.push(frame, frameBytes)
+            }
+        }
+
+        fun enqueueCloseBarrier(): Boolean {
+            val frame = EnvironmentControlFrame.AcpBridgeClose(generation, bridgeId)
+            val encodedBytes = EnvironmentControlJson
+                .encodeToString(EnvironmentControlFrame.serializer(), frame)
+                .encodeToByteArray()
+            val barrier = AcpLaneEntry.CloseBarrier(
+                frame = EnvironmentFrame.Text(fin = true, data = encodedBytes),
+                controlFrame = frame,
+            )
+            return sealOnce(wakeWriter = true) {
+                acpData.push(barrier, encodedBytes.size.toLong())
+            }
+        }
+
+        private fun discardQueuedData() {
+            acpData.removeMatching(predicate = { it is AcpLaneEntry.Data && it.bridge === this })
+        }
+
+        private inline fun sealOnce(wakeWriter: Boolean, updateQueues: () -> Unit): Boolean {
+            val waiters = synchronized(lock) {
+                if (closed || sealed) return false
+                sealed = true
+                pendingAcpAcks.remove(this)
+                updateQueues()
+                acpData.drainWaiters()
+            }
+            waiters.forEach { it.complete(Unit) }
+            if (wakeWriter) writerWakeup.trySend(Unit)
+            return true
+        }
     }
 
     suspend fun awaitControlCapacity(frameBytes: Long): Boolean = awaitLaneCapacity(control, frameBytes)
@@ -209,11 +281,12 @@ internal class AgentSessionOutgoing(
     fun tryEnqueueControl(
         frame: EnvironmentControlFrame,
         frameBytes: Long = estimateControlFrameBytes(frame),
+        settled: CompletableDeferred<Unit>? = null,
     ): ControlEnqueueResult {
         val result = synchronized(lock) {
             if (closed) return ControlEnqueueResult.Closed
             if (!control.hasCapacity(frameBytes)) return ControlEnqueueResult.NeedSpace
-            control.push(frame, frameBytes)
+            control.push(frame, frameBytes, settled)
             ControlEnqueueResult.Enqueued
         }
         writerWakeup.trySend(Unit)
@@ -234,21 +307,24 @@ internal class AgentSessionOutgoing(
 
     fun enqueueConfigSync(frame: EnvironmentControlFrame.McpStdioConfigSync): Boolean {
         val frameBytes = estimateControlFrameBytes(frame)
+        val settledItems = mutableListOf<CompletableDeferred<Unit>>()
         val waiters = synchronized(lock) {
             if (closed) return false
-            val reclaimed = control.removeMatching { it is EnvironmentControlFrame.McpStdioConfigSync }
+            val reclaimed = control.removeMatching(
+                predicate = { it is EnvironmentControlFrame.McpStdioConfigSync },
+                onRemoved = { it.settled?.let(settledItems::add) },
+            )
             control.push(frame, frameBytes)
             if (reclaimed > 0L) control.drainWaiters() else emptyList()
         }
+        settledItems.forEach { it.complete(Unit) }
         waiters.forEach { it.complete(Unit) }
         writerWakeup.trySend(Unit)
         return true
     }
 
     fun enqueuePriorityControl(frame: EnvironmentControlFrame): Boolean {
-        if (frame is EnvironmentControlFrame.AcpBridgeClose) {
-            return enqueueUrgentAcpClose(frame)
-        }
+        require(frame !is EnvironmentControlFrame.AcpBridgeClose) { "Close ACP bridges through their outgoing handle." }
         val frameBytes = estimateControlFrameBytes(frame)
         synchronized(lock) {
             if (closed) return false
@@ -258,77 +334,18 @@ internal class AgentSessionOutgoing(
         return true
     }
 
-    fun enqueueUrgentAcpClose(frame: EnvironmentControlFrame.AcpBridgeClose): Boolean {
-        val frameBytes = estimateControlFrameBytes(frame)
-        val waiters = synchronized(lock) {
-            if (closed) return false
-            sealedAcpBridges += frame.bridgeId
-            pendingAcpAcks.remove(frame.bridgeId)
-            acpData.removeMatching { it is AcpLaneEntry.Data && it.bridgeId == frame.bridgeId }
-            control.push(frame, frameBytes)
-            acpData.drainWaiters()
-        }
-        waiters.forEach { it.complete(Unit) }
-        writerWakeup.trySend(Unit)
-        return true
-    }
-
-    fun enqueueAcpCloseBarrier(frame: EnvironmentControlFrame.AcpBridgeClose): Boolean {
-        val encodedBytes = EnvironmentControlJson
-            .encodeToString(EnvironmentControlFrame.serializer(), frame)
-            .encodeToByteArray()
-        val barrier = AcpLaneEntry.CloseBarrier(
-            bridgeId = frame.bridgeId,
-            frame = EnvironmentFrame.Text(fin = true, data = encodedBytes),
-            controlFrame = frame,
-        )
-        val frameBytes = encodedBytes.size.toLong()
-        val waiters = synchronized(lock) {
-            if (closed) return false
-            sealedAcpBridges += frame.bridgeId
-            pendingAcpAcks.remove(frame.bridgeId)
-            acpData.push(barrier, frameBytes)
-            acpData.drainWaiters()
-        }
-        waiters.forEach { it.complete(Unit) }
-        writerWakeup.trySend(Unit)
-        return true
-    }
-
     fun removeUnsentDispatch(callId: ExecutionCallId): Boolean {
+        val settledItems = mutableListOf<CompletableDeferred<Unit>>()
         val waiters = synchronized(lock) {
-            val reclaimed = control.removeMatching { (it as? EnvironmentControlFrame.DispatchCall)?.callId == callId }
+            val reclaimed = control.removeMatching(
+                predicate = { (it as? EnvironmentControlFrame.DispatchCall)?.callId == callId },
+                onRemoved = { it.settled?.let(settledItems::add) },
+            )
             if (reclaimed > 0L) control.drainWaiters() else return false
         }
+        settledItems.forEach { it.complete(Unit) }
         waiters.forEach { it.complete(Unit) }
         return true
-    }
-
-    suspend fun sendAcpBinaryFrame(
-        bridgeId: String,
-        wireBytes: ByteArray,
-        isStillOpen: () -> Boolean = { true },
-    ): Boolean {
-        val binaryFrame = EnvironmentFrame.Binary(fin = true, data = wireBytes)
-        val frameBytes = wireBytes.size.toLong()
-        while (true) {
-            currentCoroutineContext().ensureActive()
-            if (!isStillOpen()) return false
-            val waiter = synchronized(lock) {
-                if (closed || bridgeId in sealedAcpBridges || !isStillOpen()) return false
-                if (acpData.hasCapacity(frameBytes)) {
-                    acpData.push(AcpLaneEntry.Data(bridgeId, binaryFrame), frameBytes)
-                    null
-                } else {
-                    CompletableDeferred<Unit>().also { acpData.waiters.addLast(it) }
-                }
-            }
-            if (waiter == null) {
-                writerWakeup.trySend(Unit)
-                return true
-            }
-            awaitWaiter(acpData, waiter)
-        }
     }
 
     suspend fun nextItemOrNull(): OutboundWsItem? {
@@ -367,7 +384,7 @@ internal class AgentSessionOutgoing(
                             popped = OutboundWsItem.Control(
                                 EnvironmentControlFrame.AcpBridgeAck(
                                     generation = generation,
-                                    bridgeId = entry.key,
+                                    bridgeId = entry.key.bridgeId,
                                     ackedChunks = entry.value,
                                 ),
                             )
@@ -375,7 +392,7 @@ internal class AgentSessionOutgoing(
                         }
                         OutboundLane.AcpData -> {
                             popped = when (val entry = acpData.pop()) {
-                                is AcpLaneEntry.Data -> OutboundWsItem.AcpData(entry.bridgeId, entry.frame)
+                                is AcpLaneEntry.Data -> OutboundWsItem.AcpData(entry.bridge.bridgeId, entry.frame)
                                 is AcpLaneEntry.CloseBarrier -> OutboundWsItem.AcpCloseBarrier(entry.frame, entry.controlFrame)
                             }
                             consecutiveControlWrites = 0
@@ -383,7 +400,8 @@ internal class AgentSessionOutgoing(
                             waiters = acpData.drainWaiters()
                         }
                         OutboundLane.Control -> {
-                            popped = OutboundWsItem.Control(control.pop())
+                            val item = control.popItem()
+                            popped = OutboundWsItem.Control(item.value, item.settled)
                             consecutiveControlWrites = if (hasAcpData) consecutiveControlWrites + 1 else 0
                             consecutiveAcpAckWrites = 0
                             waiters = control.drainWaiters()
@@ -402,18 +420,20 @@ internal class AgentSessionOutgoing(
 
     fun closeAndCollectUnsentCallIds(): Set<ExecutionCallId> {
         val unsentCallIds = linkedSetOf<ExecutionCallId>()
+        val settledItems = mutableListOf<CompletableDeferred<Unit>>()
         val allWaiters = synchronized(lock) {
             closed = true
             heartbeatPending.set(false)
-            sealedAcpBridges.clear()
             pendingAcpAcks.clear()
             consecutiveControlWrites = 0
             consecutiveAcpAckWrites = 0
             for (item in control.queue) {
                 (item.value as? EnvironmentControlFrame.DispatchCall)?.let { unsentCallIds += it.callId }
+                item.settled?.let(settledItems::add)
             }
             control.clear() + acpData.clear()
         }
+        settledItems.forEach { it.complete(Unit) }
         allWaiters.forEach { it.complete(Unit) }
         writerWakeup.close()
         return unsentCallIds
@@ -424,12 +444,13 @@ internal class AgentSessionOutgoing(
     }
 
     internal fun pollControlForTest(): EnvironmentControlFrame? {
-        val (frame, waiters) = synchronized(lock) {
+        val (item, waiters) = synchronized(lock) {
             if (control.queue.isEmpty()) return null
-            control.pop() to control.drainWaiters()
+            control.popItem() to control.drainWaiters()
         }
+        item.settled?.complete(Unit)
         waiters.forEach { it.complete(Unit) }
-        return frame
+        return item.value
     }
 
     internal fun acpDataQueuedBytesForTest(): Long = synchronized(lock) { acpData.bytes }
@@ -488,6 +509,8 @@ internal fun estimateControlFrameBytes(frame: EnvironmentControlFrame): Long = w
     else -> 256L
 }
 
+internal enum class SessionPhase { Staging, Live, Closed }
+
 public class LiveAgentSession internal constructor(
     public val environmentId: EnvironmentId,
     internal val tokenId: String,
@@ -495,25 +518,31 @@ public class LiveAgentSession internal constructor(
     internal val kodexHome: String,
     internal val wsSession: EnvironmentFrameSession,
     internal val outgoing: AgentSessionOutgoing = AgentSessionOutgoing(generation),
-    @Volatile internal var lastActivityEpochMillis: Long,
+    @Volatile internal var lastActivityMark: ComparableTimeMark = TimeSource.Monotonic.markNow(),
     @Volatile internal var sessionJob: Job? = null,
-    @Volatile internal var closed: Boolean = false,
+    @Volatile internal var phase: SessionPhase = SessionPhase.Live,
 ) {
+    internal val closed: Boolean get() = phase == SessionPhase.Closed
+    internal val socketCloseDone = CompletableDeferred<Unit>()
     @Volatile internal var disconnect: EnvironmentDisconnect? = null
     public fun owner(replicaId: String): EnvironmentOwner = EnvironmentOwner(generation, replicaId, kodexHome)
-    internal val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     // Accessed only under the hub state lock.
+    internal val admittingRelayKeys: MutableSet<String> = mutableSetOf()
+    internal val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
     internal val acpBridges: MutableMap<String, EnvironmentAcpTransport> = mutableMapOf()
 }
 
-public suspend fun EnvironmentChannel.runAgentWebSocketSession(
+private const val DrainingMessage = "Backend is draining."
+
+private suspend fun EnvironmentChannel.readAgentHello(
     session: EnvironmentFrameSession,
-    tokenContext: AuthenticatedTokenContext,
     expectedProtocolVersion: String,
-) {
+    reject: suspend (HandshakeErrorCode, String) -> Unit,
+): EnvironmentControlFrame.AgentHello? {
     val firstRead = withTimeoutOrNull(HandshakeTimeoutMillis) {
         runCatching { session.receive() }.also { currentCoroutineContext().ensureActive() }
     }
+    if (!isAcceptingConnections) return null
     val firstFrame = firstRead?.getOrNull()
     if (firstFrame !is EnvironmentFrame.Text) {
         val reason = when {
@@ -525,99 +554,90 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             ).joinToString(" ")
             else -> "Expected a text agent_hello frame, got ${firstFrame::class.simpleName}."
         }
-        sendHandshakeRejection(
-            session = session,
-            code = HandshakeErrorCode.INVALID_HELLO,
-            message = reason,
-        )
-        return
+        reject(HandshakeErrorCode.INVALID_HELLO, reason)
+        return null
     }
     val mismatchedVersion = mismatchedAgentHelloProtocolVersion(firstFrame.data.decodeToString(), expectedProtocolVersion)
     if (mismatchedVersion != null) {
-        sendHandshakeRejection(
-            session,
+        reject(
             HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
             unsupportedProtocolMessage(mismatchedVersion, expectedProtocolVersion),
         )
-        return
+        return null
     }
     val decodedFirst = try {
         EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(firstFrame.data.decodeToString())
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
-        sendHandshakeRejection(
-            session = session,
-            code = HandshakeErrorCode.INVALID_HELLO,
-            message = "Malformed agent_hello frame: ${describeEnvironmentFrameFailure(failure)}",
-        )
-        return
+        reject(HandshakeErrorCode.INVALID_HELLO, "Malformed agent_hello frame: ${describeEnvironmentFrameFailure(failure)}")
+        return null
     }
     val hello = decodedFirst as? EnvironmentControlFrame.AgentHello
     if (hello == null) {
-        sendHandshakeRejection(
-            session = session,
-            code = HandshakeErrorCode.INVALID_HELLO,
-            message = "Expected agent_hello as initial frame, got ${decodedFirst::class.simpleName}.",
-        )
-        return
+        reject(HandshakeErrorCode.INVALID_HELLO, "Expected agent_hello as initial frame, got ${decodedFirst::class.simpleName}.")
     }
-    val loopJob = Job(currentCoroutineContext()[Job])
+    return hello
+}
+
+public suspend fun EnvironmentChannel.runAgentWebSocketSession(
+    session: EnvironmentFrameSession,
+    tokenContext: AuthenticatedTokenContext,
+    expectedProtocolVersion: String,
+) {
+    val parent = currentCoroutineContext()[Job]
+    val handshake = beginHandshakeAdmission(parent) ?: return withContext(NonCancellable) {
+        closeSocket(session, EnvironmentClose(1001, DrainingMessage))
+    }
+    val loopJob = Job(parent)
     var publishedSession: LiveAgentSession? = null
     var transportFailure: Throwable? = null
+    var rejected = false
 
-    try {
-        // Gate Hello admission and revokeEnvironment under a shared per-environment admission lock.
-        val admittedSession = admissionLockFor(hello.environmentId).withLock {
-            val isRevoked = withContext(store.ioDispatcher) {
-                store.isEnvironmentRevoked(hello.environmentId)
-            }
+    suspend fun reject(code: HandshakeErrorCode, message: String) {
+        if (!isAcceptingConnections) return
+        rejected = true
+        sendHandshakeRejection(session, code, message)
+    }
+
+    suspend fun admit(hello: EnvironmentControlFrame.AgentHello): LiveAgentSession? =
+        admissionLockFor(hello.environmentId).withLock {
+            if (!isAcceptingConnections) return@withLock null
             val rejection = validateAgentHandshake(
                 hello = hello,
                 token = tokenContext,
                 backendInstanceId = backendInstanceId,
-                isEnvironmentRevoked = isRevoked,
+                isEnvironmentRevoked = false,
                 expectedProtocolVersion = expectedProtocolVersion,
             )
             if (rejection != null) {
-                sendHandshakeRejection(
-                    session = session,
-                    code = rejection,
-                    message = handshakeRejectionMessage(rejection, hello, backendInstanceId, expectedProtocolVersion),
-                )
+                reject(rejection, handshakeRejectionMessage(rejection, hello, backendInstanceId, expectedProtocolVersion))
                 return@withLock null
             }
 
-            withContext(store.ioDispatcher) {
-                store.upsertEnvironment(
+            if (!isAcceptingConnections) return@withLock null
+            val nextGeneration = withContext(store.ioDispatcher) {
+                store.registerHandshake(
                     environmentId = hello.environmentId,
                     displayName = hello.displayName,
                     osPlatform = hello.osPlatform,
                     hostname = hello.hostname,
+                    discoveredShells = hello.discoveredShells,
+                    hostDefaultShell = hello.hostDefaultShell,
                 )
-                if (hello.discoveredShells.isNotEmpty() || hello.hostDefaultShell != null) {
-                    onShellsDiscovered.sync(
-                        environmentId = hello.environmentId,
-                        discoveredShells = hello.discoveredShells,
-                        hostDefaultShell = hello.hostDefaultShell,
-                    )
-                }
             }
-            val nextGeneration = withContext(store.ioDispatcher) {
-                store.nextConnectionGeneration(hello.environmentId)
-            }
+            if (!isAcceptingConnections) return@withLock null
             if (nextGeneration == null) {
-                sendHandshakeRejection(
-                    session = session,
-                    code = HandshakeErrorCode.ENVIRONMENT_REVOKED,
-                    message = "Environment '${hello.environmentId}' has been revoked.",
-                )
+                reject(HandshakeErrorCode.ENVIRONMENT_REVOKED, "Environment '${hello.environmentId}' has been revoked.")
                 return@withLock null
             }
 
-            val previous = synchronized(stateLock) { liveSessions[hello.environmentId] }
+            val previous = liveSession(hello.environmentId)
             if (previous != null) detachSession(previous, DisconnectReason.GenerationSuperseded)
-            if (!retirePreviousOwner(hello.environmentId, nextGeneration, tokenContext.tokenId)) return@withLock null
+            val authorized = withContext(store.ioDispatcher) {
+                store.isCurrentGeneration(hello.environmentId, nextGeneration) && auth.isTokenActive(tokenContext.tokenId)
+            }
+            if (!authorized || !isAcceptingConnections) return@withLock null
             val welcome = EnvironmentControlFrame.BackendWelcome(
                 protocolVersion = expectedProtocolVersion,
                 backendInstanceId = backendInstanceId,
@@ -638,41 +658,58 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 return@withLock null
             }
 
-            val nowMs = clock.now().toEpochMilliseconds()
+            val connectedAt = timeSource.markNow()
             val created = LiveAgentSession(
                 environmentId = hello.environmentId,
                 tokenId = tokenContext.tokenId,
                 generation = nextGeneration,
                 kodexHome = hello.kodexHome,
                 wsSession = session,
-                lastActivityEpochMillis = nowMs,
+                lastActivityMark = connectedAt,
                 sessionJob = loopJob,
+                phase = SessionPhase.Staging,
             )
-            // Install cleanup before issuing SET: a cancelled await can still have acquired the lease.
+            if (!stageSession(created)) return@withLock null
             publishedSession = created
-            if (!owners.claim(hello.environmentId, created.owner(replicaId))) return@withLock null
-            if (!isCurrent(created)) return@withLock null
-            synchronized(stateLock) {
-                liveSessions[hello.environmentId] = created
-                onStdioConnected(created.environmentId, created.generation, created.outgoing::enqueueConfigSync)
+            if (!isAcceptingConnections || created.closed) return@withLock null
+            val claimed = try {
+                owners.claim(hello.environmentId, created.owner(replicaId))
+            } finally {
+                // Detach may have released before the in-flight claim took effect.
+                if (created.closed) withContext(NonCancellable) { releaseOwner(created) }
             }
-            inventory.refreshEnvironments()
-            created
-        } ?: return
+            if (!claimed || !isCurrent(created)) {
+                if (isAcceptingConnections) detachSession(created, DisconnectReason.GenerationSuperseded)
+                return@withLock null
+            }
+            created.takeIf { tryPublishAdmittedSession(handshake, it) }
+        }
 
+    try {
+        val admittedSession = withContext(handshake.handshakeJob) {
+            val hello = readAgentHello(session, expectedProtocolVersion, ::reject) ?: return@withContext null
+            admit(hello)
+        } ?: return
+        finishHandshakeAdmission(handshake)
+        val startedAt = admittedSession.lastActivityMark
         withContext(loopJob) {
+            inventory.refreshEnvironments()
             runEnvironmentSessionTasks(
                 {
                     while (true) {
                         val outgoingItem = admittedSession.outgoing.nextItemOrNull() ?: break
                         when (outgoingItem) {
-                            is OutboundWsItem.Control -> session.sendControl(outgoingItem.frame)
+                            is OutboundWsItem.Control -> try {
+                                session.sendControl(outgoingItem.frame)
+                            } finally {
+                                outgoingItem.settled?.complete(Unit)
+                            }
                             is OutboundWsItem.AcpData -> session.send(outgoingItem.frame)
                             is OutboundWsItem.AcpCloseBarrier -> session.send(outgoingItem.frame)
                         }
                     }
                 },
-                { sessionHeartbeatWatchdog(this@runAgentWebSocketSession, admittedSession) },
+                { sessionHeartbeatWatchdog(this@runAgentWebSocketSession, admittedSession, startedAt) },
                 { maintainOwnership(admittedSession) },
                 { runEnvironmentCommands(admittedSession) },
                 { processIncomingAgentFrames(this@runAgentWebSocketSession, session, admittedSession) },
@@ -681,19 +718,26 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     } catch (cancel: CancellationException) {
         val current = publishedSession
         if (current?.closed == false) transportFailure = cancel.cause ?: cancel
-        if (current == null || !current.closed || !currentCoroutineContext().isActive) {
-            throw cancel
-        }
+        val drainingHandshake = !handshake.done.isCompleted && !isAcceptingConnections
+        if (!currentCoroutineContext().isActive || (!drainingHandshake && current?.closed != true)) throw cancel
     } catch (failure: Exception) {
         if (publishedSession == null) throw failure
         transportFailure = failure
     } finally {
-        val current = publishedSession
-        if (current != null) {
+        try {
             withContext(NonCancellable) {
+                val current = publishedSession
+                if (current == null) {
+                    if (!rejected && !isAcceptingConnections) closeSocket(session, EnvironmentClose(1001, DrainingMessage))
+                    return@withContext
+                }
                 if (!current.closed) {
                     val details = listOfNotNull(
-                        readWebSocketCloseDiagnostic(session),
+                        when {
+                            !isAcceptingConnections -> DrainingMessage
+                            current.phase == SessionPhase.Live -> readWebSocketCloseDiagnostic(session)
+                            else -> null
+                        },
                         transportFailure?.let { "Transport failure: ${diagnostics.describe(it)}" },
                     ).joinToString(" ").ifBlank { "WebSocket ended without a close reason." }
                     val disconnect = EnvironmentDisconnect(DisconnectReason.SocketClosed, details)
@@ -707,14 +751,24 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                     }
                     detachSession(current, disconnect.reason, disconnect.details)
                 }
+                // An external detach cancels the loop before releasing the lease. Do not let
+                // the route return and send its default 1000 ahead of the detacher's 1001.
+                if (!current.socketCloseDone.isCompleted) {
+                    withTimeoutOrNull(recheck + 3 * SessionCleanupTimeoutMillis + CloseHandshakeTimeoutMillis) {
+                        current.socketCloseDone.await()
+                    }
+                }
+                if (!isAcceptingConnections) return@withContext
                 try {
                     inventory.refreshEnvironments()
                 } catch (failure: Exception) {
                     wsSessionLogger.warn(diagnostics.forLog(failure)) { "Could not refresh environment inventory after disconnect." }
                 }
             }
+        } finally {
+            finishHandshakeAdmission(handshake)
+            loopJob.cancel()
         }
-        loopJob.cancel()
     }
 }
 
@@ -727,23 +781,6 @@ internal suspend fun runEnvironmentSessionTasks(vararg tasks: suspend CoroutineS
         }
     } finally {
         running.forEach { it.cancel() }
-    }
-}
-
-private suspend fun EnvironmentChannel.retirePreviousOwner(
-    id: EnvironmentId,
-    generation: ConnectionGeneration,
-    tokenId: String,
-): Boolean {
-    // PostgreSQL has already fenced older generations. Compare-delete only that exact lease:
-    // a crashed replica cannot acknowledge takeover within the daemon's handshake deadline.
-    val previous = owners.current(id)
-    if (previous != null) {
-        if (previous.generation >= generation) return false
-        owners.release(id, previous)
-    }
-    return withContext(store.ioDispatcher) {
-        store.isCurrentGeneration(id, generation) && auth.isTokenActive(tokenId)
     }
 }
 
@@ -787,20 +824,20 @@ internal fun describeEnvironmentFrameFailure(failure: Throwable): String =
             if (cause is SerializationException) "$type: ${cause.serializationDiagnostic()}" else type
         }.joinToString("; caused by ")
 
-private suspend fun CoroutineScope.sessionHeartbeatWatchdog(
+internal suspend fun CoroutineScope.sessionHeartbeatWatchdog(
     hub: EnvironmentChannel,
     newSession: LiveAgentSession,
+    startedAt: ComparableTimeMark = newSession.lastActivityMark,
 ) {
-    val checkPeriodMs = minOf(
-        hub.config.heartbeatIntervalMillis,
-        (hub.config.deadTimeoutMillis / 4L).coerceAtLeast(20L),
-    ).coerceAtLeast(20L)
-    var lastSentHeartbeatMs = hub.clock.now().toEpochMilliseconds()
+    val heartbeatInterval = hub.config.heartbeatIntervalMillis.milliseconds
+    val deadTimeout = hub.config.deadTimeoutMillis.milliseconds
+    var nextHeartbeatAt = startedAt + heartbeatInterval
     while (isActive && !newSession.closed) {
-        delay(checkPeriodMs)
-        val now = hub.clock.now().toEpochMilliseconds()
-        val elapsedSinceActivity = now - newSession.lastActivityEpochMillis
-        if (elapsedSinceActivity >= hub.config.deadTimeoutMillis) {
+        val lastActivity = newSession.lastActivityMark
+        val now = hub.timeSource.markNow()
+        val deadAt = lastActivity + deadTimeout
+        if (now >= deadAt) {
+            val elapsedSinceActivity = (now - lastActivity).inWholeMilliseconds
             wsSessionLogger.warn {
                 "Heartbeat timeout for environment '${newSession.environmentId}' " +
                     "generation=${newSession.generation} (idle=${elapsedSinceActivity}ms)"
@@ -812,28 +849,30 @@ private suspend fun CoroutineScope.sessionHeartbeatWatchdog(
             )
             break
         }
-        if (now - lastSentHeartbeatMs >= hub.config.heartbeatIntervalMillis) {
-            lastSentHeartbeatMs = now
-            newSession.outgoing.requestHeartbeat(now)
+        if (now >= nextHeartbeatAt) {
+            nextHeartbeatAt = now + heartbeatInterval
+            newSession.outgoing.requestHeartbeat(hub.clock.now().toEpochMilliseconds())
         }
+        delay(minOf(deadAt, nextHeartbeatAt) - now)
     }
 }
 
-private suspend fun CoroutineScope.processIncomingAgentFrames(
+internal suspend fun CoroutineScope.processIncomingAgentFrames(
     hub: EnvironmentChannel,
     session: EnvironmentFrameSession,
     receivingSession: LiveAgentSession,
 ) {
-    var persistedAt = receivingSession.lastActivityEpochMillis
+    var persistedAt = receivingSession.lastActivityMark
     val acpAssembler = AcpBinaryFragmentAssembler()
-    var lastUnroutableLogMs = Long.MIN_VALUE
+    var lastUnroutableLog: ComparableTimeMark? = null
     var suppressedUnroutable = 0L
 
-    fun logUnroutable(nowMs: Long, message: () -> String) {
-        if (lastUnroutableLogMs == Long.MIN_VALUE || nowMs - lastUnroutableLogMs >= UnroutableBinaryLogWindowMillis) {
+    fun logUnroutable(now: ComparableTimeMark, message: () -> String) {
+        val previous = lastUnroutableLog
+        if (previous == null || now - previous >= UnroutableBinaryLogWindowMillis.milliseconds) {
             val suppressed = suppressedUnroutable
             suppressedUnroutable = 0L
-            lastUnroutableLogMs = nowMs
+            lastUnroutableLog = now
             wsSessionLogger.warn {
                 val suffix = if (suppressed > 0L) " (suppressed=$suppressed)" else ""
                 "${message()}$suffix"
@@ -844,17 +883,17 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     }
 
     try {
-        while (true) {
+        while (receivingSession.phase == SessionPhase.Live) {
             val frame = session.receive() ?: break
-            val receivedAtMs = hub.clock.now().toEpochMilliseconds()
-            receivingSession.lastActivityEpochMillis = receivedAtMs
+            val receivedAt = hub.timeSource.markNow()
+            receivingSession.lastActivityMark = receivedAt
             when (frame) {
                 EnvironmentFrame.Ping, EnvironmentFrame.Pong -> continue
 
                 is EnvironmentFrame.Binary -> {
                     val decoded = acpAssembler.accept(frame.data, frame.fin) ?: continue
                     when (decoded) {
-                        is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable(receivedAtMs) {
+                        is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable(receivedAt) {
                             "Dropping unroutable ACP binary frame from '${receivingSession.environmentId}' " +
                                 "generation=${receivingSession.generation.value}: kind=${decoded.kind} " +
                                 "reason=${decoded.reason} wireBytes=${decoded.wireBytes}"
@@ -916,7 +955,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
 
                 is EnvironmentFrame.Text -> {
                     if (acpAssembler.hasPendingFragments) {
-                        logUnroutable(receivedAtMs) {
+                        logUnroutable(receivedAt) {
                             "Resetting incomplete ACP binary fragments before text frame from " +
                                 "'${receivingSession.environmentId}' generation=${receivingSession.generation.value}"
                         }
@@ -942,7 +981,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             when (controlFrame) {
                 is EnvironmentControlFrame.Heartbeat -> {
                     val isCurrent = synchronized(hub.stateLock) {
-                        !receivingSession.closed &&
+                        receivingSession.phase == SessionPhase.Live &&
                             hub.liveSessions[receivingSession.environmentId] === receivingSession &&
                             controlFrame.generation == receivingSession.generation
                     }
@@ -953,10 +992,12 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                         }
                         continue
                     }
-                    hub.inventory.updateLiveHeartbeatInMemory(receivingSession.environmentId, receivingSession.generation, receivedAtMs)
-                    if (receivedAtMs - persistedAt >= DbHeartbeatPersistMinIntervalMillis) {
-                        persistedAt = receivedAtMs
-                        val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
+                    val heartbeatInstant = hub.clock.now()
+                    hub.inventory.updateLiveHeartbeatInMemory(
+                        receivingSession.environmentId, receivingSession.generation, heartbeatInstant.toEpochMilliseconds(),
+                    )
+                    if (receivedAt - persistedAt >= DbHeartbeatPersistMinIntervalMillis.milliseconds) {
+                        persistedAt = receivedAt
                         launch(hub.store.ioDispatcher) {
                             try {
                                 if (!hub.store.updateEnvironmentHeartbeat(
@@ -979,7 +1020,7 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
 
                 is EnvironmentControlFrame.AgentDraining -> {
                     val isCurrent = synchronized(hub.stateLock) {
-                        !receivingSession.closed &&
+                        receivingSession.phase == SessionPhase.Live &&
                             hub.liveSessions[receivingSession.environmentId] === receivingSession &&
                             controlFrame.generation == receivingSession.generation
                     }
@@ -1054,8 +1095,8 @@ internal fun resolveCallResult(
     controlFrame: EnvironmentControlFrame.CallResult,
 ): CallResultResolution = synchronized(hub.stateLock) {
     val liveSession = hub.liveSessions[receivingSession.environmentId]
-    val activeGeneration = liveSession?.takeIf { !it.closed }?.generation
-    if (receivingSession.closed || liveSession !== receivingSession) {
+    val activeGeneration = liveSession?.takeIf { it.phase == SessionPhase.Live }?.generation
+    if (receivingSession.phase != SessionPhase.Live || liveSession !== receivingSession) {
         return@synchronized CallResultResolution.Dropped(
             reason = CallResultDropReason.SessionInactive,
             activeGeneration = activeGeneration,
@@ -1126,24 +1167,21 @@ internal fun outcomeToRemoteCallState(outcome: EnvironmentCallOutcome): RemoteCa
     is EnvironmentCallOutcome.Cancelled -> RemoteCallState.CancelledByBackend(outcome.reason?.protectEnvironmentDiagnostic())
 }
 
-internal suspend fun EnvironmentChannel.closeLiveSession(
-    live: LiveAgentSession,
+internal suspend fun EnvironmentChannel.closeSocket(
+    session: EnvironmentFrameSession,
     closeReason: EnvironmentClose,
 ) {
-    live.closed = true
-    live.outgoing.close()
     try {
         withTimeoutOrNull(CloseHandshakeTimeoutMillis) {
-            live.wsSession.close(closeReason)
+            session.close(closeReason)
         }
     } catch (cancelled: CancellationException) {
-        throw cancelled
+        currentCoroutineContext().ensureActive()
     } catch (failure: Exception) {
         wsSessionLogger.debug(diagnostics.forLog(failure)) {
-            "Could not send WebSocket close to '${live.environmentId}' generation=${live.generation.value}."
+            "Could not send environment WebSocket close (${closeReason.message})."
         }
     }
-    live.sessionJob?.cancel(CancellationException("Environment session closed (${closeReason.message})"))
 }
 
 private suspend fun EnvironmentChannel.sendHandshakeRejection(
@@ -1200,10 +1238,8 @@ private fun handshakeRejectionMessage(
         unsupportedProtocolMessage(hello.protocolVersion, expectedProtocolVersion)
     HandshakeErrorCode.BACKEND_INSTANCE_MISMATCH ->
         "BackendInstanceId mismatch: expected '${hello.expectedBackendInstanceId}', actual '$backendInstanceId'."
-    HandshakeErrorCode.UNAUTHORIZED ->
-        "EnvironmentAgent credential is unauthorized or revoked."
-    HandshakeErrorCode.ROLE_FORBIDDEN ->
-        "Authenticated token role is not permitted on /agent/v1/connect."
+    HandshakeErrorCode.UNAUTHORIZED, HandshakeErrorCode.ROLE_FORBIDDEN ->
+        error("Unexpected post-upgrade handshake rejection code: $code")
     HandshakeErrorCode.ENVIRONMENT_REVOKED ->
         "Environment '${hello.environmentId}' has been revoked."
     HandshakeErrorCode.ENVIRONMENT_MISMATCH ->

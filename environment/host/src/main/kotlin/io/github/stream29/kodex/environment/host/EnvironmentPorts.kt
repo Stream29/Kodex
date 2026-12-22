@@ -52,13 +52,15 @@ public interface EnvironmentStore {
     public val ioDispatcher: CoroutineDispatcher
     public fun listEnvironments(): List<PersistedEnvironmentRecord>
     public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
-    public fun upsertEnvironment(
+    /** Register metadata, detected shells and a fresh generation atomically, or return null if revoked. */
+    public fun registerHandshake(
         environmentId: EnvironmentId,
         displayName: String,
         osPlatform: OsPlatform,
         hostname: String,
-    ): PersistedEnvironmentRecord
-    public fun nextConnectionGeneration(environmentId: EnvironmentId): ConnectionGeneration?
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+    ): ConnectionGeneration?
     public fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
     public fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord?
@@ -78,10 +80,6 @@ public interface EnvironmentAuthPort {
     public suspend fun issueEnrollment(token: String, enrollment: StoredEnvironmentEnrollment, ttl: Duration)
     public suspend fun consumeEnrollment(token: String): StoredEnvironmentEnrollment?
     public suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String): Pair<String, String>
-}
-
-public fun interface OnShellsDiscovered {
-    public fun sync(environmentId: EnvironmentId, discoveredShells: List<AutoDetectedShell>, hostDefaultShell: String?)
 }
 
 /** Atomically revoke the node and its device tokens under the same admission lock as Hello. */

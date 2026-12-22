@@ -4,6 +4,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
+import io.github.stream29.kodex.utils.ktorclientext.useOwned
+import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.header
@@ -26,13 +28,15 @@ private val StrongTag = Regex("\"[!#-~]*\"")
 
 internal class ManifestUnavailable(message: String, val silentWithCache: Boolean) : IllegalStateException(message)
 
-internal class LauncherHttp : AutoCloseable {
-    private val http = createPlatformHttpClient {
+internal suspend fun <R> withLauncherHttp(block: suspend (LauncherHttp) -> R): R =
+    createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 1_500
         }
-    }
+    }.useOwned { block(LauncherHttp(it)) }
+
+internal class LauncherHttp(private val http: HttpClient) {
 
     internal data class ManifestReply(val manifest: EnvironmentCliManifest?, val etag: String?)
 
@@ -91,8 +95,6 @@ internal class LauncherHttp : AutoCloseable {
             }
         } ?: error("Timed out downloading Kodex core.")
     }
-
-    override fun close() = http.close()
 }
 
 internal expect suspend fun streamCoreBytes(channel: ByteReadChannel, consume: (ByteArray, Int) -> Unit)

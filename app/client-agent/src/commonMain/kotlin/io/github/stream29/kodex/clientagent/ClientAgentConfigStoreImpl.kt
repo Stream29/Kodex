@@ -44,11 +44,13 @@ public actual fun defaultKodexAuthFile(
     if (overridePath != null) {
         return Path(overridePath)
     }
-    val envHome = effectiveEnv("HOME")?.trim()?.takeIf(String::isNotEmpty)
-        ?: effectiveEnv("USERPROFILE")?.trim()?.takeIf(String::isNotEmpty)
-    val home = envHome?.let(::Path) ?: userHomeDirectory() ?: Path(".")
-    return Path(home, DefaultKodexAuthRelativePath)
+    return Path(daemonUserHome(effectiveEnv) ?: Path("."), DefaultKodexAuthRelativePath)
 }
+
+internal fun daemonUserHome(env: (String) -> String?): Path? =
+    env("HOME")?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
+        ?: env("USERPROFILE")?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)
+        ?: userHomeDirectory()
 
 public actual object ClientAgentConfigStore {
     public actual suspend fun resolveAuthPath(path: Path, fileSystem: CoroutineFileSystem): Path =
@@ -75,6 +77,7 @@ public actual object ClientAgentConfigStore {
         yamlText: String,
         sourcePath: Path?,
         allowInsecureLoopback: Boolean,
+        fallbackHostname: () -> String = ::defaultHostname,
     ): KodexAuthSnapshot {
         if (yamlText.isBlank()) return KodexAuthSnapshot()
         val parsed = try {
@@ -104,7 +107,7 @@ public actual object ClientAgentConfigStore {
                 environmentId = EnvironmentId(daemonSection.environmentId),
                 displayName = daemonSection.displayName,
                 expectedBackendInstanceId = daemonSection.expectedBackendInstanceId?.let(::BackendInstanceId),
-                hostname = daemonSection.hostname ?: defaultHostname(),
+                hostname = daemonSection.hostname ?: fallbackHostname(),
                 osPlatform = daemonSection.osPlatform ?: currentOsPlatform(),
                 allowInsecureLoopback = allowInsecureLoopback || savedConsent,
                 reconnectDelayMillis = daemonSection.reconnectDelayMillis,
@@ -226,9 +229,10 @@ public actual object ClientAgentConfigStore {
         path: Path,
         fileSystem: CoroutineFileSystem,
         allowInsecureLoopback: Boolean = false,
+        fallbackHostname: () -> String = ::defaultHostname,
     ): KodexAuthSnapshot? {
         val text = fileSystem.readAuthOrNull(path) ?: return null
-        return decodeAuthInternal(text, path, allowInsecureLoopback).also { snapshot ->
+        return decodeAuthInternal(text, path, allowInsecureLoopback, fallbackHostname).also { snapshot ->
             val url = snapshot.backendUrl
             if (url != null) normalizeAuthEndpoint(url, path)
             require(snapshot.clientToken == null || url != null) { "Missing 'backend_url' in $path." }

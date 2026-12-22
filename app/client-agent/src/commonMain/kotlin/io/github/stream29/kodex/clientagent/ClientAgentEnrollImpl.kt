@@ -11,7 +11,6 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
-import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellClient
 import io.github.stream29.kodex.utils.shellclient.ShellKind
@@ -180,9 +179,15 @@ private fun resolveKodexBinaryPath(
 }
 
 private fun homeDirectory(env: (String) -> String?): Path =
-    env("HOME")?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
-        ?: env("USERPROFILE")?.trim()?.takeIf { it.isNotEmpty() }?.let(::Path)
-        ?: requireUserHomeDirectory()
+    daemonUserHome(env) ?: error("User home directory was not found.")
+
+internal const val DaemonSystemdUnit = "kodex-daemon.service"
+internal const val DaemonLaunchAgent = "io.github.stream29.kodex.daemon"
+internal const val DaemonWindowsTask = "KodexDaemon"
+internal fun daemonUnitFile(home: Path) = Path(home, ".config", "systemd", "user", DaemonSystemdUnit)
+internal fun daemonPlist(home: Path) = Path(home, "Library", "LaunchAgents", "$DaemonLaunchAgent.plist")
+internal fun daemonMacLog(home: Path, stream: String) = Path(home, "Library", "Logs", "kodex-daemon.$stream.log")
+internal fun daemonFallbackLog(home: Path) = Path(home, ".kodex", "log", "daemon-service.log")
 
 private suspend fun installAndStartDaemonService(
     osPlatform: OsPlatform,
@@ -201,9 +206,8 @@ private suspend fun installAndStartDaemonService(
             val shell = ResolvedShellSpec("sh", ShellKind.Sh, "/bin/sh")
             val systemdAvailable = runner.run(shell, "command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1").exitCode == 0
             if (systemdAvailable) {
-                val unitDir = Path(home, ".config", "systemd", "user")
-                val unitFile = Path(unitDir, "kodex-daemon.service")
-                fileSystem.createDirectories(unitDir)
+                val unitFile = daemonUnitFile(home)
+                fileSystem.createDirectories(checkNotNull(unitFile.parent))
                 val execCmd = "exec ${posixSingleQuote(kodexBin.toString())} daemon run$configFlag"
                 val unitContents = """
                     [Unit]
@@ -222,10 +226,10 @@ private suspend fun installAndStartDaemonService(
                 fileSystem.writeString(unitFile, unitContents)
                 val startRes = runner.run(
                     shell,
-                    "systemctl --user daemon-reload && systemctl --user enable kodex-daemon.service && systemctl --user restart kodex-daemon.service",
+                    "systemctl --user daemon-reload && systemctl --user enable $DaemonSystemdUnit && systemctl --user restart $DaemonSystemdUnit",
                 )
                 if (startRes.exitCode == 0) {
-                    output("Installed and started systemd user service kodex-daemon.service ($unitFile).", false)
+                    output("Installed and started systemd user service $DaemonSystemdUnit ($unitFile).", false)
                     return 0
                 }
                 output("Warning: systemd user service start failed (${startRes.output.trim()}); falling back to background daemon.", true)
@@ -234,11 +238,11 @@ private suspend fun installAndStartDaemonService(
         }
         OsPlatform.Macos -> {
             val shell = ResolvedShellSpec("sh", ShellKind.Sh, "/bin/sh")
-            val launchAgentsDir = Path(home, "Library", "LaunchAgents")
-            val logsDir = Path(home, "Library", "Logs")
-            val plistFile = Path(launchAgentsDir, "io.github.stream29.kodex.daemon.plist")
-            fileSystem.createDirectories(launchAgentsDir)
-            fileSystem.createDirectories(logsDir)
+            val plistFile = daemonPlist(home)
+            val stdout = daemonMacLog(home, "stdout")
+            val stderr = daemonMacLog(home, "stderr")
+            fileSystem.createDirectories(checkNotNull(plistFile.parent))
+            fileSystem.createDirectories(checkNotNull(stdout.parent))
             val loginShell = resolveMacosDaemonLoginShell(env)
             val execCmd = buildMacosDaemonExecCommand(kodexBin, configFlag)
             val plist = buildString {
@@ -247,7 +251,7 @@ private suspend fun installAndStartDaemonService(
                 appendLine("""<plist version="1.0">""")
                 appendLine("""<dict>""")
                 appendLine("""    <key>Label</key>""")
-                appendLine("""    <string>io.github.stream29.kodex.daemon</string>""")
+                appendLine("""    <string>$DaemonLaunchAgent</string>""")
                 appendLine("""    <key>ProgramArguments</key>""")
                 appendLine("""    <array>""")
                 appendLine("""        <string>${xmlEscape(loginShell)}</string>""")
@@ -259,21 +263,21 @@ private suspend fun installAndStartDaemonService(
                 appendLine("""    <key>KeepAlive</key>""")
                 appendLine("""    <true/>""")
                 appendLine("""    <key>StandardOutPath</key>""")
-                appendLine("""    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stdout.log").toString())}</string>""")
+                appendLine("""    <string>${xmlEscape(stdout.toString())}</string>""")
                 appendLine("""    <key>StandardErrorPath</key>""")
-                appendLine("""    <string>${xmlEscape(Path(logsDir, "kodex-daemon.stderr.log").toString())}</string>""")
+                appendLine("""    <string>${xmlEscape(stderr.toString())}</string>""")
                 appendLine("""</dict>""")
                 appendLine("""</plist>""")
             }
             fileSystem.writeString(plistFile, plist)
             val uidRes = runner.run(
                 shell,
-                "uid=${'$'}(id -u); launchctl bootout \"gui/${'$'}uid/io.github.stream29.kodex.daemon\" >/dev/null 2>&1 || true; " +
+                "uid=${'$'}(id -u); launchctl bootout \"gui/${'$'}uid/$DaemonLaunchAgent\" >/dev/null 2>&1 || true; " +
                     "launchctl bootstrap \"gui/${'$'}uid\" ${posixSingleQuote(plistFile.toString())} && " +
-                    "launchctl kickstart -k \"gui/${'$'}uid/io.github.stream29.kodex.daemon\"",
+                    "launchctl kickstart -k \"gui/${'$'}uid/$DaemonLaunchAgent\"",
             )
             if (uidRes.exitCode == 0) {
-                output("Installed and started LaunchAgent io.github.stream29.kodex.daemon ($plistFile).", false)
+                output("Installed and started LaunchAgent $DaemonLaunchAgent ($plistFile).", false)
                 return 0
             }
             output("Warning: launchctl bootstrap failed (${uidRes.output.trim()}); falling back to background daemon.", true)
@@ -295,11 +299,11 @@ private suspend fun installAndStartDaemonService(
             val trArgs = argsList.joinToString(" ") { if (' ' in it) "\\\"$it\\\"" else it }
             val schRes = runner.run(
                 shell,
-                "& schtasks /Create /F /SC ONLOGON /TN KodexDaemon /TR ${psSingleQuote("\"${kodexBin}\" $trArgs")}; " +
-                    "if (${'$'}LASTEXITCODE -eq 0) { & schtasks /Run /TN KodexDaemon }",
+                "& schtasks /Create /F /SC ONLOGON /TN $DaemonWindowsTask /TR ${psSingleQuote("\"${kodexBin}\" $trArgs")}; " +
+                    "if (${'$'}LASTEXITCODE -eq 0) { & schtasks /Run /TN $DaemonWindowsTask }",
             )
             if (schRes.exitCode == 0) {
-                output("Installed and started Windows scheduled task KodexDaemon.", false)
+                output("Installed and started Windows scheduled task $DaemonWindowsTask.", false)
                 return 0
             }
             val bgRes = runner.run(
@@ -326,9 +330,8 @@ private suspend fun launchPosixBackgroundDaemon(
     runner: EnrollShellRunner,
     output: (String, Boolean) -> Unit,
 ): Int {
-    val logDir = Path(home, ".kodex", "log")
-    val logFile = Path(logDir, "daemon-service.log")
-    fileSystem.createDirectories(logDir)
+    val logFile = daemonFallbackLog(home)
+    fileSystem.createDirectories(checkNotNull(logFile.parent))
     val cmd = "nohup ${posixSingleQuote(kodexBin.toString())} daemon run $DaemonAutoUpdateHandoffFlag$configFlag </dev/null >>${posixSingleQuote(logFile.toString())} 2>&1 & echo ${'$'}!"
     val res = runner.run(shell, cmd)
     return if (res.exitCode == 0) {

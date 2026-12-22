@@ -56,8 +56,26 @@ public class RedisEnvironmentOwnerDirectory(
 
 private val acquireLease = RedisLuaScript(
     """
-    if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', ARGV[2]) then return 0 end
+    -- Lua numbers lose adjacent generations above 2^53. Compare canonical decimal strings.
+    local function parseGen(raw)
+        local gen = string.match(raw, '^{"generation":([1-9][0-9]*),')
+        if not gen or #gen > 19 or (#gen == 19 and gen > '9223372036854775807') then return nil end
+        return gen
+    end
+    local newGen = parseGen(ARGV[1])
+    if not newGen then return 0 end
+    local existing = redis.call('GET', KEYS[1])
+    if existing == ARGV[1] then
+        redis.call('PEXPIRE', KEYS[1], ARGV[2])
+    else
+        if existing then
+            local oldGen = parseGen(existing)
+            if not oldGen or #newGen < #oldGen or (#newGen == #oldGen and newGen <= oldGen) then return 0 end
+        end
+        redis.call('SET', KEYS[1], ARGV[1], 'PX', ARGV[2])
+    end
     redis.call('PUBLISH', ARGV[3], '1')
+    if existing and existing ~= ARGV[1] then redis.call('PUBLISH', ARGV[4], '1') end
     return 1
     """.trimIndent(),
 )

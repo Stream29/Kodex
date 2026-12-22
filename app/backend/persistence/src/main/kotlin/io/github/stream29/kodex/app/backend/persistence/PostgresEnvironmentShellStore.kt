@@ -13,6 +13,7 @@ import kotlin.time.Clock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -48,7 +49,7 @@ public class PostgresEnvironmentShellStore(
         transform: (EnvironmentShellState) -> EnvironmentShellState,
     ): EnvironmentShellState = withContext(database.ioDispatcher) { updateBlocking(environmentId, transform) }
 
-    public fun updateBlocking(
+    private fun updateBlocking(
         id: EnvironmentId,
         transform: (EnvironmentShellState) -> EnvironmentShellState,
     ): EnvironmentShellState = database.transaction {
@@ -56,7 +57,7 @@ public class PostgresEnvironmentShellStore(
         val after = transform(before)
         if (before.autoDetected != after.autoDetected || before.hostDefaultShell != after.hostDefaultShell) {
             CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq id.value }) {
-                it[autoDetectedShellsJson] = ShellCatalogJson.encodeToString(AutoDetectedShellListSerializer, after.autoDetected)
+                it[autoDetectedShellsJson] = encodeAutoDetectedShells(after.autoDetected)
                 it[hostDefaultShell] = after.hostDefaultShell
             }
         }
@@ -119,39 +120,21 @@ public class PostgresEnvironmentShellStore(
                 "Environment '${environmentId.value}' does not exist or has been revoked.",
             )
         }
-        val osPlatform = parseShellOsPlatform(envRow[CloudEnvironmentsTable.osPlatform])
-        val autoDetected = decodeAutoDetectedShells(
-            environmentId = environmentId,
-            rawJson = envRow[CloudEnvironmentsTable.autoDetectedShellsJson],
-        )
-        val hostDefault = envRow[CloudEnvironmentsTable.hostDefaultShell]?.trim()?.takeIf(String::isNotEmpty)
-
-        val registered = CloudEnvironmentShellsTable
-            .selectAll()
-            .where { CloudEnvironmentShellsTable.environmentId eq environmentId.value }
-            .map { row ->
-                RegisteredEnvironmentShell(
-                    name = row[CloudEnvironmentShellsTable.name],
-                    base = row[CloudEnvironmentShellsTable.baseShell],
-                    script = row[CloudEnvironmentShellsTable.script],
-                    description = row[CloudEnvironmentShellsTable.description],
-                )
-            }
-
-        return EnvironmentShellState(
-            environmentId = environmentId,
-            osPlatform = osPlatform,
-            autoDetected = autoDetected,
-            hostDefaultShell = hostDefault,
-            registered = registered,
-        )
+        return envRow.shellState(environmentId, parseShellOsPlatform(envRow[CloudEnvironmentsTable.osPlatform]))
     }
 
-    private fun decodeAutoDetectedShells(
-        environmentId: EnvironmentId,
-        rawJson: String,
-    ): List<AutoDetectedShell> = try {
-        ShellCatalogJson.decodeFromString(AutoDetectedShellListSerializer, rawJson)
+    private fun parseShellOsPlatform(raw: String): OsPlatform =
+        OsPlatform.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
+            ?: error("Unknown os_platform in cloud_environments: '$raw'")
+}
+
+internal fun encodeAutoDetectedShells(shells: List<AutoDetectedShell>): String =
+    ShellCatalogJson.encodeToString(AutoDetectedShellListSerializer, shells)
+
+/** Read the child rows in the transaction that selected the parent environment. */
+internal fun ResultRow.shellState(environmentId: EnvironmentId, osPlatform: OsPlatform): EnvironmentShellState {
+    val autoDetected = try {
+        ShellCatalogJson.decodeFromString(AutoDetectedShellListSerializer, this[CloudEnvironmentsTable.autoDetectedShellsJson])
     } catch (failure: Exception) {
         rejectBusiness(
             BusinessErrorCode.INTERNAL,
@@ -160,7 +143,20 @@ public class PostgresEnvironmentShellStore(
         )
     }
 
-    private fun parseShellOsPlatform(raw: String): OsPlatform =
-        OsPlatform.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
-            ?: error("Unknown os_platform in cloud_environments: '$raw'")
+    return EnvironmentShellState(
+        environmentId = environmentId,
+        osPlatform = osPlatform,
+        autoDetected = autoDetected,
+        hostDefaultShell = this[CloudEnvironmentsTable.hostDefaultShell]?.trim()?.takeIf(String::isNotEmpty),
+        registered = CloudEnvironmentShellsTable.selectAll()
+            .where { CloudEnvironmentShellsTable.environmentId eq environmentId.value }
+            .map { row ->
+                RegisteredEnvironmentShell(
+                    name = row[CloudEnvironmentShellsTable.name],
+                    base = row[CloudEnvironmentShellsTable.baseShell],
+                    script = row[CloudEnvironmentShellsTable.script],
+                    description = row[CloudEnvironmentShellsTable.description],
+                )
+            },
+    )
 }
