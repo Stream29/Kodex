@@ -74,42 +74,44 @@ private fun ToolWindowBarButton(
 
 internal data class ToolWindowBarItem(val id: ToolWindowId, val label: String)
 
-/** Labels are ASCII: length equals terminal columns, including the brackets. */
+/** Full TUI support in display order, with ASCII labels from widest to narrowest. */
+private val toolWindowLabels = mapOf(
+    ToolWindowId.Sessions to listOf("[Sessions]", "[Sessions]", "[Sess]", "[S]", "S"),
+    ToolWindowId.Tasks to listOf("[Tasks]", "[Tasks]", "[Task]", "[T]", "T"),
+    ToolWindowId.Schedules to listOf("[Schedules]", "[Sched]", "[Sch]", "[C]", "C"),
+    ToolWindowId.HistoryIndex to listOf("[History]", "[History]", "[Idx]", "[H]", "H"),
+    ToolWindowId.Subagents to listOf("[Subagents]", "[Subagents]", "[Sub]", "[A]", "A"),
+    ToolWindowId.TerminalSessions to listOf("[Terminal]", "[Terminal]", "[Term]", "[X]", "X"),
+)
+
+internal fun supportedTuiWindow(side: ToolWindowSide, id: ToolWindowId?): ToolWindowId? =
+    id?.takeIf { it.side == side && it in toolWindowLabels }
+
 internal fun toolWindowBarButtons(
     columns: Int,
     activeLeft: ToolWindowId?,
     activeRight: ToolWindowId?,
 ): List<ToolWindowBarItem> {
-    val labels = when {
-        columns >= 58 -> listOf("[Sessions]", "[Tasks]", "[Schedules]", "[History]", "[Subagents]", "[Terminal]")
-        columns >= 54 -> listOf("[Sessions]", "[Tasks]", "[Sched]", "[History]", "[Subagents]", "[Terminal]")
-        columns >= 33 -> listOf("[Sess]", "[Task]", "[Sch]", "[Idx]", "[Sub]", "[Term]")
-        columns >= 18 -> listOf("[S]", "[T]", "[C]", "[H]", "[A]", "[X]")
-        else -> listOf("S", "T", "C", "H", "A", "X")
-    }
-    val left = listOf(
-        ToolWindowBarItem(ToolWindowId.Sessions, labels[0]),
-        ToolWindowBarItem(ToolWindowId.Tasks, labels[1]),
-        ToolWindowBarItem(ToolWindowId.Schedules, labels[2]),
-    )
-    val right = listOf(
-        ToolWindowBarItem(ToolWindowId.HistoryIndex, labels[3]),
-        ToolWindowBarItem(ToolWindowId.Subagents, labels[4]),
-        ToolWindowBarItem(ToolWindowId.TerminalSessions, labels[5]),
-    )
-    val visibleLeft = activeLeft?.takeIf { id -> left.any { it.id == id } }
-    val visibleRight = activeRight?.takeIf { id -> right.any { it.id == id } }
-    val activeLeftButton = left.firstOrNull { it.id == visibleLeft } ?: left.first()
-    val activeRightButton = right.firstOrNull { it.id == visibleRight } ?: right.first()
-    return when {
-        columns <= 0 -> emptyList()
-        columns == 1 && visibleLeft == null && visibleRight != null -> listOf(activeRightButton)
-        columns == 1 -> listOf(activeLeftButton)
-        columns == 2 -> listOf(activeLeftButton, activeRightButton)
-        columns == 3 -> left.filter { it == activeLeftButton || it == left.first { it != activeLeftButton } } +
-            activeRightButton
-        columns == 4 -> left + activeRightButton
-        columns == 5 -> left + right.filter { it == activeRightButton || it == right.first { it != activeRightButton } }
+    if (columns <= 0) return emptyList()
+    val (left, right) = toolWindowLabels.keys.partition { it.side == ToolWindowSide.Left }
+    val selectedLeft = supportedTuiWindow(ToolWindowSide.Left, activeLeft)
+    val selectedRight = supportedTuiWindow(ToolWindowSide.Right, activeRight)
+    val leftButton = selectedLeft ?: left.first()
+    val rightButton = selectedRight ?: right.first()
+    val visible = when (columns) {
+        1 -> listOf(if (selectedLeft == null && selectedRight != null) rightButton else leftButton)
+        2 -> listOf(leftButton, rightButton)
+        3 -> left.filter { it == leftButton || it == left.first { it != leftButton } } + rightButton
+        4 -> left + rightButton
+        5 -> left + right.filter { it == rightButton || it == right.first { it != rightButton } }
         else -> left + right
     }
+    val labelIndex = when {
+        columns >= 58 -> 0
+        columns >= 54 -> 1
+        columns >= 33 -> 2
+        columns >= 18 -> 3
+        else -> 4
+    }
+    return visible.map { id -> ToolWindowBarItem(id, toolWindowLabels.getValue(id)[labelIndex]) }
 }

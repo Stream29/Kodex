@@ -104,19 +104,15 @@ public actual fun SessionTreeCliScreen(
     val tabStates = tabProjection.tabs
     val selectedAgent = frame.selectedAgent
     // Unsupported selections stay in settings but take up no space in the terminal.
-    val activeLeft = when (val tool = sidebarConfiguration.activeLeft) {
-        ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules -> tool
-        else -> null
-    }
-    val preferredRight = sidebarConfiguration.activeRight
+    val activeLeft = supportedTuiWindow(ToolWindowSide.Left, sidebarConfiguration.activeLeft)
+    val activeRight = supportedTuiWindow(ToolWindowSide.Right, sidebarConfiguration.activeRight)
     // Existing right-hand renderers still consume their body kind, not preference state.
-    val rightContent = when (preferredRight) {
+    val rightContent = when (activeRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
         else -> SidebarContent.None
     }
-    val subagentsSelected = preferredRight == ToolWindowId.Subagents
-    val activeRight = preferredRight.takeIf { subagentsSelected || rightContent != SidebarContent.None }
+    val subagentsSelected = activeRight == ToolWindowId.Subagents
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
     TerminalTitleEffect(navigation.tabs)
@@ -180,31 +176,23 @@ public actual fun SessionTreeCliScreen(
 
     fun canResize(side: SessionSidebarSide, renderedWindow: ToolWindowId?): Boolean {
         val currentSettings = sidebarSettings.state.value
+        val currentLeft = supportedTuiWindow(ToolWindowSide.Left, currentSettings.activeLeft)
+        val currentRight = supportedTuiWindow(ToolWindowSide.Right, currentSettings.activeRight)
         val selectedWindow = when (side) {
-            SessionSidebarSide.Left -> currentSettings.activeLeft
-            SessionSidebarSide.Right -> currentSettings.activeRight
+            SessionSidebarSide.Left -> currentLeft
+            SessionSidebarSide.Right -> currentRight
         }
-        val currentLeft = currentSettings.activeLeft
-        val currentRight = currentSettings.activeRight
+        if (renderedWindow == null || selectedWindow != renderedWindow) return false
         val liveColumns = resolveSessionSidebarColumns(
             columns = columns,
-            leftColumns = when (currentLeft) {
-                ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules ->
-                    leftSidebarResizeColumns ?: currentSettings.leftWidth
-                else -> 0
-            },
-            rightColumns = when (currentRight) {
-                ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions, ToolWindowId.Subagents ->
-                    rightSidebarResizeColumns ?: currentSettings.rightWidth
-                else -> 0
-            },
+            leftColumns = if (currentLeft != null) leftSidebarResizeColumns ?: currentSettings.leftWidth else 0,
+            rightColumns = if (currentRight != null) rightSidebarResizeColumns ?: currentSettings.rightWidth else 0,
         )
         val (width, opposite) = when (side) {
             SessionSidebarSide.Left -> liveColumns.left to liveColumns.right
             SessionSidebarSide.Right -> liveColumns.right to liveColumns.left
         }
-        return renderedWindow != null && selectedWindow == renderedWindow &&
-            width > SessionSidebarSplitterColumns && clampSessionSidebarResize(columns, opposite, width) != null &&
+        return width > SessionSidebarSplitterColumns && clampSessionSidebarResize(columns, opposite, width) != null &&
             viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
             !runtimeDropdowns.model.expanded
     }
