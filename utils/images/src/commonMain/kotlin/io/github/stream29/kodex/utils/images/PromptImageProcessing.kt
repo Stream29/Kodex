@@ -38,3 +38,40 @@ public actual suspend fun ByteArray.toPromptImage(
     }
     return transformed
 }
+
+public actual class PromptImageTransformRequest actual constructor(
+    sourceBytes: ByteArray,
+    public actual val plan: PromptImagePlan,
+) {
+    private val content: ByteArray = sourceBytes.copyOf()
+
+    public actual val sourceBytes: ByteArray
+        get() = content.copyOf()
+
+    internal fun copySourceRange(
+        position: Int,
+        destination: ByteArray,
+        destinationOffset: Int,
+        length: Int,
+    ): Int {
+        if (position !in 0..content.size) {
+            throw IndexOutOfBoundsException("source position out of range: $position")
+        }
+        if (length < 0) {
+            throw IllegalArgumentException("length must not be negative: $length")
+        }
+        val count = minOf(length, content.size - position)
+        if (count > 0) {
+            content.copyInto(
+                destination = destination,
+                destinationOffset = destinationOffset,
+                startIndex = position,
+                endIndex = position + count,
+            )
+        }
+        return count
+    }
+
+    internal fun detectJpegExifOrientation(): Int? =
+        content.detectJpegExifOrientation()
+}

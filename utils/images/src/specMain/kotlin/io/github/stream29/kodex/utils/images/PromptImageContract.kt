@@ -37,14 +37,12 @@ public class EncodedImage(
  * Image transformation request for platform codec implementations.
  * Copies constructor input and every [sourceBytes] result.
  */
-public class PromptImageTransformRequest(
+public expect class PromptImageTransformRequest(
     sourceBytes: ByteArray,
-    public val plan: PromptImagePlan,
+    plan: PromptImagePlan,
 ) {
-    private val content: ByteArray = sourceBytes.copyOf()
-
+    public val plan: PromptImagePlan
     public val sourceBytes: ByteArray
-        get() = content.copyOf()
 }
 
 /**

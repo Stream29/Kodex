@@ -53,3 +53,12 @@ public expect fun ByteArray.requireImageInfo(): ImageInfo
  * uses an unsupported or non-keyframe bitstream header, or declares non-positive dimensions.
  */
 public expect fun ByteArray.detectWebpDimensions(): ImageDimensions?
+
+/**
+ * Detects the primary image EXIF orientation tag (`0x0112`, IFD0) from JPEG APP1 metadata.
+ *
+ * Returns a value in `1..8`, or `null` when the bytes do not start with a JPEG signature, no
+ * valid orientation is found before the first SOS/EOI marker, or outer segment bounds fail
+ * before one is found. Does not certify the full image or inspect thumbnails or sub-IFDs.
+ */
+public expect fun ByteArray.detectJpegExifOrientation(): Int?

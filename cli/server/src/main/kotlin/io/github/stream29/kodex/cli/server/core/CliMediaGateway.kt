@@ -173,14 +173,18 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
 }
 
 internal fun decodeCliMediaBase64(raw: String): ByteArray? {
-    val compact = buildString {
-        for (ch in raw) {
-            if (ch.isWhitespace()) continue
-            if (length == MaxMediaPayloadBytes) return null
-            append(ch)
-        }
+    var nonWhitespaceCount = 0
+    for (ch in raw) {
+        if (ch.isWhitespace()) continue
+        if (nonWhitespaceCount == MaxMediaPayloadBytes) return null
+        nonWhitespaceCount++
     }
-    if (compact.isEmpty()) return null
+    if (nonWhitespaceCount == 0) return null
+    val compact: CharSequence = if (nonWhitespaceCount == raw.length) {
+        raw
+    } else {
+        raw.filterNotTo(StringBuilder(nonWhitespaceCount), Char::isWhitespace)
+    }
     return try {
         Base64.Default.decode(compact).takeIf { it.isNotEmpty() }
     } catch (_: IllegalArgumentException) {
