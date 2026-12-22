@@ -65,7 +65,7 @@ internal suspend fun KodexAgentStorage.assessSamplingRecovery(
     val latest = mutableMapOf<String, String>()
     for (row in getCommitsIn((boundary + 1)..head, samplingEvidence, clock)) {
         when (val commit = row.commit) {
-            is StableRetry -> retries++
+            is StableRetry -> if (commit.recoveryScope == null) retries++
             is StableResponsesObservation -> commit.diagnostics.responses?.let {
                 latest[it.logicalRequestId] = it.outcome.removePrefix("Gemini:")
             }

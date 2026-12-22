@@ -87,12 +87,14 @@ internal fun renderToolCliInstructions(): String =
 internal fun renderBuiltInSessionRuntimeInstructions(): String = buildString {
     appendLine("<built_in_session_runtime_instructions>")
     appendLine(
-        "- After completing a sequence of tool actions or a key milestone, record a concise summary with `kodex agent commit -m \"<completed summary>\"` (which folds the completed actions above). " +
-            "Prefer `<command> && kodex agent commit -m \"<completed summary>\"` for shell work.",
+        "- Progress notes: fold each coherent sub-task (typically ~8–20 tool calls, never exceeding ~25) into a concise, information-rich summary " +
+            "in the conversation's language using `kodex agent commit -m \"<completed summary with key outcomes>\"` (which folds the completed actions above; never wrap a commit in another commit). " +
+            "This applies to ALL work types—reading, searching, code review, planning, editing, and verification. " +
+            "Never go 3 consecutive tool batches without committing, and fold any remaining 4+ unfolded tools before your final answer, `kodex ask create`, or `await_event`. " +
+            "Prefer `<command> && kodex agent commit -m \"<summary>\"` when ending a shell/verification step, or a quick standalone commit after read/review batches.",
     )
     appendLine(
-        "- Use assistant commentary for immediate user-facing updates; skip redundant empty progress commits for short steps " +
-            "already covered by commentary, and do not wrap a commit in another commit.",
+        "- Use assistant commentary for immediate user-facing updates, but do not skip progress commits for multi-step tool work just because commentary was sent.",
     )
     appendLine(
         "Use the direct model tools advertised in this request. " +

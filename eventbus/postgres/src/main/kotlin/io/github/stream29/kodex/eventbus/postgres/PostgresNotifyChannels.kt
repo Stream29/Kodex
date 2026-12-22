@@ -27,6 +27,10 @@ public fun pendingEventsChannel(schema: String): String =
 public fun sessionCatalogChannel(schema: String): String =
     "kodex_catalog_${schemaHash(schema)}"
 
+/** Schema-scoped `NOTIFY` channel for `acp_client_configs` mutations. */
+public fun acpClientConfigsChannel(schema: String): String =
+    "kodex_acp_configs_${schemaHash(schema)}"
+
 internal fun allSharedListenChannels(schema: String): List<String> = listOf(
     schedulerWakeupChannel(schema),
     schedulerDeadLetterChannel(schema),
@@ -34,6 +38,7 @@ internal fun allSharedListenChannels(schema: String): List<String> = listOf(
     pendingEventsChannel(schema),
     schedulesChangedChannel(schema),
     sessionCatalogChannel(schema),
+    acpClientConfigsChannel(schema),
 )
 
 internal fun Connection.pgNotifyChannel(channel: String) {

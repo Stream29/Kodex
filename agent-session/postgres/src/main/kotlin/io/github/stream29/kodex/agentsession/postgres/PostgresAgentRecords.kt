@@ -59,6 +59,12 @@ private val NextAgentIdExpr = CustomFunction(
     ),
 )
 
+private val KotlinWhitespaceChars: String = buildString {
+    for (ch in Char.MIN_VALUE..Char.MAX_VALUE) {
+        if (ch.isWhitespace()) append(ch)
+    }
+}
+
 internal object PostgresAgentRecords {
     fun JdbcTransaction.requireRoot(rootAgentId: AgentId): StoredAgent {
         val record = get(rootAgentId)
@@ -130,6 +136,59 @@ internal object PostgresAgentRecords {
             ?.get(AgentsTable.name)
             ?.takeIf(String::isNotBlank)
 
+    fun JdbcTransaction.readUnnamedRootRevertClock(rootAgentId: AgentId): RevertClock? =
+        (connection.connection as Connection).prepareStatement(
+            """
+            SELECT revert_clock
+            FROM agents
+            WHERE agent_id = ?
+              AND parent_agent_id IS NULL
+              AND (name IS NULL OR btrim(name, ?) = '')
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, rootAgentId.value)
+            stmt.setString(2, KotlinWhitespaceChars)
+            stmt.executeQuery().use { rs -> if (rs.next()) RevertClock(rs.getLong(1)) else null }
+        }
+
+    fun JdbcTransaction.isUnnamedRootEligibleForAutoTitle(
+        rootAgentId: AgentId,
+        expectedRevertClock: RevertClock,
+    ): Boolean =
+        (connection.connection as Connection).prepareStatement(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM agents a
+                WHERE a.agent_id = ?
+                  AND a.parent_agent_id IS NULL
+                  AND (a.name IS NULL OR btrim(a.name, ?) = '')
+                  AND a.revert_clock = ?
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM agent_commits c
+                      WHERE c.agent_id = a.agent_id
+                        AND c.commit_type = 'IndexEvent.Steer'
+                        AND c.payload->>'type' = 'IndexEvent.Steer.UserMessage'
+                        AND jsonb_typeof(c.payload->'content') = 'array'
+                        AND EXISTS (
+                            SELECT 1
+                            FROM jsonb_array_elements(c.payload->'content') AS item
+                            WHERE item->>'type' = 'input_text'
+                              AND jsonb_typeof(item->'text') = 'string'
+                              AND btrim(item->>'text', ?) <> ''
+                        )
+                  )
+            )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.setInt(1, rootAgentId.value)
+            stmt.setString(2, KotlinWhitespaceChars)
+            stmt.setLong(3, expectedRevertClock.value)
+            stmt.setString(4, KotlinWhitespaceChars)
+            stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
+        }
+
     fun JdbcTransaction.readAgentName(agentId: AgentId): String? =
         AgentsTable.select(AgentsTable.name)
             .where { AgentsTable.agentId eq agentId.value }
@@ -152,12 +211,17 @@ internal object PostgresAgentRecords {
         check(updated == 1) { "Missing Agent $agentId." }
     }
 
-    fun JdbcTransaction.setDefaultRootName(rootAgentId: AgentId, name: String): Boolean {
+    fun JdbcTransaction.setDefaultRootName(
+        rootAgentId: AgentId,
+        name: String,
+        expectedRevertClock: RevertClock,
+    ): Boolean {
         acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
         val trimmedName = CustomFunction("btrim", TextColumnType(), AgentsTable.name)
         return AgentsTable.update({
             (AgentsTable.agentId eq rootAgentId.value) and
+                (AgentsTable.revertClock eq expectedRevertClock.value) and
                 (AgentsTable.name.isNull() or (trimmedName eq ""))
         }) {
             it[AgentsTable.name] = name

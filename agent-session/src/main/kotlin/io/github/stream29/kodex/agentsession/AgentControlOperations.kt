@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -443,12 +444,17 @@ public class AgentControlOperations(
     }
 
     public suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
-        val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
         invocations.requireLive(agentId, request.expectedInvocationId)
         val events = if (request.content.isEmpty()) emptyList() else
             listOf(StableUserMessage(request.content).withVerifiedAuthor({ access.record(it) }, callerContext, invocations))
         val control = TurnControl.Steer(request.commandId, request.targetEpoch, events)
-        val result = acceptInteractive(agentId, control)
+        val record = validateInteractiveControl(agentId, control)
+        val prepared = if (record.parentAgentId == null) {
+            sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
+        } else {
+            null
+        }
+        val result = admitValidatedInteractive(agentId, control)
         val accepted = toAccepted(control, result.admission)
         if (result.firstAdmission) {
             sessionTitles?.launchPreparedTitle(prepared)
@@ -480,13 +486,27 @@ public class AgentControlOperations(
         agentId: AgentId,
         control: TurnControl,
     ): InteractiveControlAdmissionResult {
-        access.record(agentId)
+        validateInteractiveControl(agentId, control)
+        return admitValidatedInteractive(agentId, control)
+    }
+
+    private suspend fun validateInteractiveControl(
+        agentId: AgentId,
+        control: TurnControl,
+    ): StoredAgent {
+        val record = access.record(agentId)
         require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
         require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
-        return sessions.admitInteractiveControl(agentId, control) {
+        return record
+    }
+
+    private suspend fun admitValidatedInteractive(
+        agentId: AgentId,
+        control: TurnControl,
+    ): InteractiveControlAdmissionResult =
+        sessions.admitInteractiveControl(agentId, control) {
             controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
-    }
 
     private suspend fun acceptNonInteractive(agentId: AgentId, control: TurnControl): TurnControlAccepted {
         access.record(agentId)

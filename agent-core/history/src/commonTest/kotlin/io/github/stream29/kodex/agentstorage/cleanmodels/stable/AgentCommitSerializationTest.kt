@@ -82,6 +82,15 @@ val agentCommitSerializationTest by testSuite {
         }
         assertEquals("""{"type":"Snapshot.PendingTools","items":[]}""", Snapshot.PendingTools(emptyList()).encodePayloadJson())
         assertEquals("""{"type":"Snapshot.AskUser","entries":[]}""", Snapshot.AskUser(emptyList()).encodePayloadJson())
+        val unscopedRetry = StableRetry(1, "retry")
+        assertEquals("""{"type":"Log.Other.Retry","attempt":1,"message":"retry"}""", unscopedRetry.encodePayloadJson())
+        assertEquals(unscopedRetry, CommitType.LogOther.decodePayloadJson("""{"type":"Log.Other.Retry","attempt":1,"message":"retry"}"""))
+        val scopedRetry = StableRetry(2, "interrupted", recoveryScope = "acp-prompt:7")
+        assertEquals(
+            """{"type":"Log.Other.Retry","attempt":2,"message":"interrupted","recovery_scope":"acp-prompt:7"}""",
+            scopedRetry.encodePayloadJson(),
+        )
+        assertEquals(scopedRetry, CommitType.LogOther.decodePayloadJson(scopedRetry.encodePayloadJson()))
     }
 
     test("coordinates and explicit continuation compare both parts, including past Int capacity") {

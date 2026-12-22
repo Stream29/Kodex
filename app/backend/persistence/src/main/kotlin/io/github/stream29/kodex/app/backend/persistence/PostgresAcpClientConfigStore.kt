@@ -8,8 +8,8 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.eventbus.postgres.acpClientConfigsChannel
 import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
-import io.github.stream29.kodex.eventbus.postgres.sessionCatalogChannel
 import java.sql.Connection
 import java.sql.ResultSet
 import java.sql.Timestamp
@@ -26,7 +26,7 @@ private fun clientConfigIdOrNew(id: String?): String =
 /** PostgreSQL implementation of [AcpClientConfigStore] backed by `acp_client_configs`. */
 public class PostgresAcpClientConfigStore(
     private val database: PostgresDatabase,
-    private val notifyChannel: String? = sessionCatalogChannel(database.schema),
+    private val notifyChannel: String? = acpClientConfigsChannel(database.schema),
 ) : AcpClientConfigStore {
     private val configListSerializer = ListSerializer(AcpConfigOption.serializer())
     private val stringListSerializer = ListSerializer(String.serializer())

@@ -282,9 +282,17 @@ public class AcpBridgeHandle(
             attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }?.identity
         }
 
-    internal fun closeAttachmentIfMatches(expectedIdentity: Any?, planned: Boolean) {
+    internal fun closeAttachmentIfMatches(
+        expectedIdentity: Any?,
+        planned: Boolean,
+        urgent: Boolean = false,
+    ) {
         if (expectedIdentity == null) return
-        closeAttachmentLocked(expectedIdentity = expectedIdentity, planned = planned)
+        closeAttachmentLocked(
+            expectedIdentity = expectedIdentity,
+            planned = planned,
+            urgent = urgent,
+        )
     }
 
     internal fun planPromptPrefix(
@@ -2128,16 +2136,26 @@ public class AcpBridgeHandle(
     }
 
     public companion object {
+        private const val ExternalMissingSubjectNoun = "(?:session|conversation)"
+        private const val NonSessionChildSubject =
+            "(?:model|config(?:uration)?|resource|option|tool|file|path|command|method|workspace|dir(?:ectory)?|client|provider|permission|token|key|endpoint|route|handler)"
+        private val ExternalMissingPatterns = listOf(
+            Regex("""\b${ExternalMissingSubjectNoun}[_-]not[_-]found\b""", RegexOption.IGNORE_CASE),
+            Regex("""\b(?:unknown|no\s+such)\s+(?:external\s+|acp\s+)?${ExternalMissingSubjectNoun}\b""", RegexOption.IGNORE_CASE),
+            Regex(
+                """\b${ExternalMissingSubjectNoun}\b(?:\s+id)?(?:\s*:\s*|\s+)(?:(?!${NonSessionChildSubject}\b)(?:['"`][^\s'"`]+['"`]|[A-Za-z0-9_.:@/-]+)\s+)?(?:(?:is|was)\s+not\s+found|not\s+found|(?:could|can)\s*not\s+be\s+found|can't\s+be\s+found|does\s+not\s+exist|doesn't\s+exist)\b""",
+                RegexOption.IGNORE_CASE,
+            ),
+            Regex(
+                """\b(?:could\s+not|cannot|can't|failed\s+to|unable\s+to)\s+find\s+(?:the\s+)?(?:external\s+|acp\s+)?${ExternalMissingSubjectNoun}\b(?!\s+${NonSessionChildSubject}\b)""",
+                RegexOption.IGNORE_CASE,
+            ),
+        )
+
         internal fun isExternalMissingError(failure: AcpRpcException): Boolean {
             if (failure.code == MethodNotFound || failure.code == InvalidParams) return false
-            if (failure.code == "-32002") return true
             val message = failure.rpcMessage
-            return message.contains("unknown session", ignoreCase = true) ||
-                message.contains("no such session", ignoreCase = true) ||
-                message.contains("session_not_found", ignoreCase = true) ||
-                (message.contains("not found", ignoreCase = true) &&
-                    (message.contains("session", ignoreCase = true) ||
-                        message.contains("conversation", ignoreCase = true)))
+            return ExternalMissingPatterns.any { it.containsMatchIn(message) }
         }
 
         internal fun isDisconnectError(failure: Throwable): Boolean {

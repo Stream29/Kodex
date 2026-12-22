@@ -28,7 +28,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -66,24 +65,26 @@ public class AcpAccountUsageStore(
                 catalog.withLock {
                     if (!lifetime.isActive) return@withLock
                     slots.values.forEach { slot ->
-                        synchronized(slot) { slot.reconcileAvailability() }
+                        synchronized(slot) {
+                            if (!slot.retired && slot.inFlight == null && environments.isOnline(slot.client.environmentId)) {
+                                slot.offlineMessage = null
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    public suspend fun getUsage(clientId: String): AcpAccountUsageState = withSlot(clientId) { slot, state ->
+    public suspend fun getUsage(clientId: String): AcpAccountUsageState = withSlot(clientId) { slot ->
         slot.reconcileAvailability()
-        slot.state.value ?: state
     }
 
     public suspend fun refreshUsage(clientId: String, maxAge: Duration?): AcpAccountUsageState {
         require(maxAge == null || maxAge >= Duration.ZERO) { "maxAge must be non-negative." }
-        val (state, probe) = withSlot(clientId) { slot, _ ->
-            slot.reconcileAvailability()
-            val current = checkNotNull(slot.state.value)
-            val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe(current) else null
+        val (state, probe) = withSlot(clientId) { slot ->
+            val current = slot.reconcileAvailability()
+            val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe() else null
             current to inFlight
         }
         if (probe == null) return state
@@ -136,14 +137,14 @@ public class AcpAccountUsageStore(
 
     private suspend fun <T> withSlot(
         clientId: String,
-        action: (Slot, AcpAccountUsageState) -> T,
+        action: (Slot) -> T,
     ): T = catalog.withLock {
         check(lifetime.isActive) { StoreClosedMessage }
         val client = getClientConfig(clientId)
         val existing = evictIfStaleLocked(clientId, client)
         if (client == null) throw AcpClientNotFoundException(clientId)
-        val slot = existing ?: Slot(client, initialState(client)).also { slots[clientId] = it }
-        synchronized(slot) { action(slot, checkNotNull(slot.state.value)) }
+        val slot = existing ?: Slot(client, initialSettledState(client)).also { slots[clientId] = it }
+        synchronized(slot) { action(slot) }
     }
 
     private fun evictIfStaleLocked(clientId: String, current: AcpClientConfig?): Slot? {
@@ -163,30 +164,24 @@ public class AcpAccountUsageStore(
         }
     }
 
-    private fun initialState(client: AcpClientConfig): AcpAccountUsageState =
+    private fun initialSettledState(client: AcpClientConfig): AcpAccountUsageState =
         when (val eligibility = classifyAcpUsageEligibility(client.command, client.args)) {
             is AcpUsageEligibility.Unsupported -> Unavailable(eligibility.reason)
-            AcpUsageEligibility.SupportedAgyCli ->
-                if (environments.isOnline(client.environmentId)) Idle else Unavailable(EnvironmentOffline)
+            AcpUsageEligibility.SupportedAgyCli -> Idle
         }
 
     private fun shouldStart(state: AcpAccountUsageState, maxAge: Duration?): Boolean =
         if (maxAge == null) state.canRefresh()
         else state == Idle || (state is Available && state.snapshot.isStaleAt(clock.now(), maxAge))
 
-    private fun Slot.reconcileAvailability() {
-        val current = state.value ?: return
-        if (current.isStaticallyUnsupported() || inFlight != null) return
-        val offline = current is Unavailable && current.reason == EnvironmentOffline
-        if (environments.isOnline(client.environmentId)) {
-            if (offline) state.value = current.snapshotOrNull()?.let(::Available) ?: Idle
-        } else if (!offline) {
-            state.value = Unavailable(EnvironmentOffline, previous = current.snapshotOrNull())
-        }
+    private fun Slot.reconcileAvailability(): AcpAccountUsageState {
+        val online = environments.isOnline(client.environmentId)
+        if (online && inFlight == null) offlineMessage = null
+        return projectState(online)
     }
 
-    private fun Slot.startProbe(current: AcpAccountUsageState): Probe {
-        val previous = current.snapshotOrNull()
+    private fun Slot.startProbe(): Probe {
+        val previous = settled.snapshotOrNull()
         val result = CompletableDeferred<AcpAccountUsageState>()
         val slot = this
         val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -195,12 +190,12 @@ public class AcpAccountUsageStore(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                ProbeOutcome(Failed(usageDiagnostic(formatMcpDiagnostic(failure)), previous))
+                ProbeOutcome.Settled(Failed(usageDiagnostic(formatMcpDiagnostic(failure)), previous))
             }
             catalog.withLock {
                 if (!lifetime.isActive || slots[slot.client.id] !== slot) return@withLock
                 val activeBeforeRead = synchronized(slot) {
-                    slot.state.value != null && slot.inFlight?.result === result
+                    !slot.retired && slot.inFlight?.result === result
                 }
                 if (!activeBeforeRead) return@withLock
                 val latest = try {
@@ -209,33 +204,45 @@ public class AcpAccountUsageStore(
                     throw cancelled
                 } catch (failure: Exception) {
                     synchronized(slot) {
-                        if (slots[slot.client.id] === slot && slot.state.value != null && slot.inFlight?.result === result) {
+                        if (lifetime.isActive && slots[slot.client.id] === slot && !slot.retired && slot.inFlight?.result === result) {
                             val failed = Failed(usageDiagnostic(formatMcpDiagnostic(failure)), previous)
+                            slot.settled = failed
+                            slot.offlineMessage = null
                             slot.inFlight = null
-                            slot.state.value = failed
                             result.complete(failed)
                         }
                     }
                     return@withLock
                 }
-                if (evictIfStaleLocked(slot.client.id, latest) !== slot) return@withLock
+                if (!lifetime.isActive || evictIfStaleLocked(slot.client.id, latest) !== slot) return@withLock
                 synchronized(slot) {
                     // The catalog fence, slot identity, launch key, and probe handle all guard publication.
-                    if (slots[slot.client.id] === slot && slot.state.value != null && slot.inFlight?.result === result) {
-                        val next = if (environments.isOnline(slot.client.environmentId)) {
-                            if (refresh.disconnected) Failed(
-                                "Environment disconnected during usage refresh.\n${(refresh.state as Unavailable).message}",
-                                previous,
-                            ) else refresh.state
-                        } else {
-                            Unavailable(
-                                EnvironmentOffline,
-                                (refresh.state as? Unavailable)?.takeIf { refresh.disconnected }?.message,
-                                refresh.state.snapshotOrNull(),
-                            )
+                    if (lifetime.isActive && slots[slot.client.id] === slot && !slot.retired && slot.inFlight?.result === result) {
+                        val online = environments.isOnline(slot.client.environmentId)
+                        val next = when (refresh) {
+                            is ProbeOutcome.Settled -> {
+                                slot.settled = refresh.state
+                                slot.offlineMessage = null
+                                slot.inFlight = null
+                                slot.projectState(online)
+                            }
+                            is ProbeOutcome.Disconnected -> {
+                                if (online) {
+                                    val failed = Failed(
+                                        "Environment disconnected during usage refresh.\n${refresh.diagnostic}",
+                                        previous,
+                                    )
+                                    slot.settled = failed
+                                    slot.offlineMessage = null
+                                    slot.inFlight = null
+                                    failed
+                                } else {
+                                    slot.offlineMessage = refresh.diagnostic
+                                    slot.inFlight = null
+                                    slot.projectState(false)
+                                }
+                            }
                         }
-                        slot.inFlight = null
-                        slot.state.value = next
                         result.complete(next)
                     }
                 }
@@ -244,26 +251,22 @@ public class AcpAccountUsageStore(
         job.invokeOnCompletion { failure ->
             if (failure != null) result.completeExceptionally(failure)
         }
-        return Probe(job, result).also {
-            inFlight = it
-            state.value = Loading(previous)
-        }
+        offlineMessage = null
+        return Probe(job, result).also { inFlight = it }
     }
 
     private suspend fun probe(client: AcpClientConfig, previous: AcpAccountUsageSnapshot?): ProbeOutcome =
         when (val output = environments.runExecutable(client.environmentId, client.command, listOf("usage", "--json"), 20_000L)) {
-            is AcpShellExecutionResult.Completed -> ProbeOutcome(when (
-                val parsed = parseAgyUsageShellOutput(output.result, client.command, clock.now())
-            ) {
-                is AgyUsageParseOutcome.Parsed -> Available(parsed.snapshot)
-                is AgyUsageParseOutcome.NotAuthenticated -> Unavailable(NotAuthenticated, parsed.message)
-                is AgyUsageParseOutcome.UnsupportedCliVersion -> Unavailable(UnsupportedCliVersion, parsed.message)
-                is AgyUsageParseOutcome.Failed -> Failed(parsed.message, previous)
-            })
-            is AcpShellExecutionResult.EnvironmentOffline -> ProbeOutcome(
-                Unavailable(EnvironmentOffline, usageDiagnostic(output.diagnostic), previous), disconnected = true,
+            is AcpShellExecutionResult.Completed -> ProbeOutcome.Settled(
+                when (val parsed = parseAgyUsageShellOutput(output.result, client.command, clock.now())) {
+                    is AgyUsageParseOutcome.Parsed -> Available(parsed.snapshot)
+                    is AgyUsageParseOutcome.NotAuthenticated -> Unavailable(NotAuthenticated, parsed.message)
+                    is AgyUsageParseOutcome.UnsupportedCliVersion -> Unavailable(UnsupportedCliVersion, parsed.message)
+                    is AgyUsageParseOutcome.Failed -> Failed(parsed.message, previous)
+                },
             )
-            is AcpShellExecutionResult.Failed -> ProbeOutcome(Failed(usageDiagnostic(output.diagnostic), previous))
+            is AcpShellExecutionResult.EnvironmentOffline -> ProbeOutcome.Disconnected(usageDiagnostic(output.diagnostic))
+            is AcpShellExecutionResult.Failed -> ProbeOutcome.Settled(Failed(usageDiagnostic(output.diagnostic), previous))
         }
 
     private enum class SlotRetirementReason {
@@ -277,13 +280,22 @@ public class AcpAccountUsageStore(
         message: String,
     ) : CancellationException(message)
 
-    private class Slot(val client: AcpClientConfig, initial: AcpAccountUsageState) {
+    private class Slot(val client: AcpClientConfig, initialSettled: AcpAccountUsageState) {
         val launchKey: AcpLaunchKey = client.launchKey()
-        val state = MutableStateFlow<AcpAccountUsageState?>(initial)
+        var retired: Boolean = false
+        var settled: AcpAccountUsageState = initialSettled
+        var offlineMessage: String? = null
         var inFlight: Probe? = null
 
+        fun projectState(online: Boolean): AcpAccountUsageState = when {
+            settled.isStaticallyUnsupported() -> settled
+            inFlight != null -> Loading(settled.snapshotOrNull())
+            online -> settled
+            else -> Unavailable(EnvironmentOffline, offlineMessage, settled.snapshotOrNull())
+        }
+
         fun retire(reason: SlotRetirementReason) = synchronized(this) {
-            state.value = null
+            retired = true
             inFlight?.let {
                 val cause = when (reason) {
                     SlotRetirementReason.Replaced -> SlotRetiredCancellationException(
@@ -307,5 +319,9 @@ public class AcpAccountUsageStore(
     }
 
     private data class Probe(val job: Job, val result: CompletableDeferred<AcpAccountUsageState>)
-    private data class ProbeOutcome(val state: AcpAccountUsageState, val disconnected: Boolean = false)
+
+    private sealed interface ProbeOutcome {
+        data class Settled(val state: AcpAccountUsageState) : ProbeOutcome
+        data class Disconnected(val diagnostic: String) : ProbeOutcome
+    }
 }

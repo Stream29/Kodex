@@ -171,6 +171,18 @@ public interface SessionApplicationService : AgentReadService {
     /** Returns the persisted root title, or `null` if it is absent or blank. */
     public suspend fun getSessionName(rootAgentId: AgentId): String?
 
+    /** Reads `revert_clock` for an existing unnamed root Session, or `null` when absent, non-root, or named. */
+    public suspend fun readUnnamedRootRevertClock(rootAgentId: AgentId): RevertClock?
+
+    /**
+     * Checks in one read snapshot that [rootAgentId] is still an unnamed root at [expectedRevertClock]
+     * with no persisted non-blank user `InputText` in history.
+     */
+    public suspend fun isUnnamedRootEligibleForAutoTitle(
+        rootAgentId: AgentId,
+        expectedRevertClock: RevertClock,
+    ): Boolean
+
     public suspend fun getAgentName(agentId: AgentId): String? = getSessionName(agentId)
 
     /** Immediately renames a root or child without appending history or changing execution clocks. */
@@ -179,8 +191,15 @@ public interface SessionApplicationService : AgentReadService {
     /** Sets the title of an existing root Session and publishes a catalog change. */
     public suspend fun renameSession(rootAgentId: AgentId, name: String)
 
-    /** Names a root only if still unnamed, returning `false` when absent or already named. */
-    public suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean
+    /**
+     * Names a root only if still unnamed at [expectedRevertClock], returning `false` when absent,
+     * non-root, already named, or at a different revert epoch.
+     */
+    public suspend fun compareAndSetDefaultSessionName(
+        rootAgentId: AgentId,
+        name: String,
+        expectedRevertClock: RevertClock,
+    ): Boolean
 
     /** Persists the child identity, parent anchor and initial wakeup obligation before returning. */
     public suspend fun spawnSubagent(

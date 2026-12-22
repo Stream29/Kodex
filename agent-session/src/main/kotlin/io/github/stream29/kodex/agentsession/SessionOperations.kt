@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
@@ -12,22 +13,25 @@ import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResu
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.ext.withFreshHistoryIdentity
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.boundDiagnostic
+import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -39,8 +43,14 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import java.util.Collections
+import java.util.IdentityHashMap
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -50,6 +60,12 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+private val sessionTitleLogger = KotlinLogging.logger {}
+private val SessionTitleEligibilityTimeout: Duration = 2.seconds
+private val SessionTitleGenerationTimeout: Duration = 30.seconds
+private const val MaxOpenAiDiagnosticCauseDepth: Int = 16
 
 /** Optional dependencies enabling automatic default session title generation on first submit. */
 public class SessionTitleGenerationConfig(
@@ -57,6 +73,7 @@ public class SessionTitleGenerationConfig(
     public val readControls: suspend (AgentId) -> ControlsSnapshot,
     public val settings: () -> SessionTitleSettings,
     public val generator: SessionTitleGenerator,
+    public val sanitizeFailure: (Throwable) -> Throwable = { it },
 )
 
 /** Snapshot captured before interactive submit so title generation launches only on first admission. */
@@ -77,7 +94,7 @@ public class SessionOperations(
     private val onTreeDeleting: OnTreeDeleting = OnTreeDeleting {},
     private val titleGeneration: SessionTitleGenerationConfig? = null,
 ) {
-    private val inFlightTitles = mutableSetOf<Pair<AgentId, RevertClock>>()
+    private val inFlightTitles = mutableMapOf<Pair<AgentId, RevertClock>, Job>()
 
     public fun observeSessionCatalog(): Flow<Long> = flow {
         checkAdmission()
@@ -114,10 +131,8 @@ public class SessionOperations(
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
         checkAdmission()
         val name = request.name?.let {
-            if (it.isBlank() || it.any(Char::isISOControl)) {
-                return SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
-            }
-            it.trim()
+            normalizeSingleLineAgentName(it)
+                ?: return SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
         }
         val invalidSource = SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
         val inherited = request.source?.let {
@@ -157,9 +172,8 @@ public class SessionOperations(
         fun reject(reason: SubagentSpawnRejection): SubagentSpawnResult = SubagentSpawnResult.Rejected(reason)
         if (!invocations.isLive(parentId, invocation)) return reject(SubagentSpawnRejection.InvalidSource)
         if (request.message.isBlank()) return reject(SubagentSpawnRejection.InvalidMessage)
-        if (request.name.isBlank() || request.name.any { it.isISOControl() }) {
-            return reject(SubagentSpawnRejection.InvalidConfiguration)
-        }
+        val name = normalizeSingleLineAgentName(request.name)
+            ?: return reject(SubagentSpawnRejection.InvalidConfiguration)
         val parent = readCreationSource(repository, parentId) ?: return reject(SubagentSpawnRejection.InvalidSource)
         if (parent.subagentCreationMode == SubagentCreationMode.Reject) {
             return reject(SubagentSpawnRejection.CreationRejected)
@@ -181,7 +195,7 @@ public class SessionOperations(
         // The repository writes the child, parent anchor and first-input obligation in one transaction.
         val child = repository.spawnSubagent(
             parentId,
-            settings.copy(name = request.name.trim(), instructions = "").withFreshHistoryIdentity(),
+            settings.copy(name = name, instructions = "").withFreshHistoryIdentity(),
             StableUserMessage(listOf(ContentItem.InputText(request.message))),
         )
         return SubagentSpawnResult.Created(
@@ -208,8 +222,11 @@ public class SessionOperations(
         val canonical = normalizeSingleLineAgentName(name)
             ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
         checkAdmission()
-        repository.getAgentRecord(agentId) ?: throw AgentNotFound()
+        val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         repository.renameAgent(agentId, canonical)
+        if (record.parentAgentId == null) {
+            cancelInFlightTitles(agentId)
+        }
         return canonical
     }
 
@@ -220,6 +237,7 @@ public class SessionOperations(
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (record.parentAgentId != null) throw SessionNotFound()
         repository.renameSession(agentId, canonical)
+        cancelInFlightTitles(agentId)
         return canonical
     }
 
@@ -233,6 +251,7 @@ public class SessionOperations(
         } catch (_: RunningSubagentsPreventDeletion) {
             throw SessionHasRunningSubagents()
         }
+        cancelInFlightTitles(rootAgentId)
         return true
     }
 
@@ -269,12 +288,54 @@ public class SessionOperations(
         content: List<ContentItem>,
     ): PreparedSessionTitle? {
         val config = titleGeneration ?: return null
-        return try {
-            readTitleCandidate(config, agentId, targetEpoch, content)
+        val currentSettings = try {
+            config.settings()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
+            logTitleFailure(
+                stage = "eligibility",
+                agentId = agentId,
+                epoch = targetEpoch,
+                settings = null,
+                failure = failure,
+                sanitizeFailure = config.sanitizeFailure,
+            )
+            return null
+        }
+        if (currentSettings.providerId == null) return null
+        val text = content.firstNonblankInputText() ?: return null
+        var observedEpoch = targetEpoch
+        return try {
+            when (val probe = withTimeoutOrNull(SessionTitleEligibilityTimeout) {
+                readTitleCandidate(config, currentSettings, agentId, targetEpoch, text) { observedEpoch = it }
+            }) {
+                null -> {
+                    logTitleTimeout(
+                        stage = "eligibility",
+                        agentId = agentId,
+                        epoch = observedEpoch,
+                        settings = currentSettings,
+                        timeout = SessionTitleEligibilityTimeout,
+                    )
+                    null
+                }
+                EligibilityProbeResult.NotEligible -> null
+                is EligibilityProbeResult.Ready -> probe.prepared
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            logTitleFailure(
+                stage = "eligibility",
+                agentId = agentId,
+                epoch = observedEpoch,
+                settings = currentSettings,
+                failure = failure,
+                sanitizeFailure = config.sanitizeFailure,
+            )
             null // Title eligibility must not prevent an otherwise valid submit.
         }
     }
@@ -283,59 +344,150 @@ public class SessionOperations(
         val config = titleGeneration ?: return
         if (prepared == null) return
         val key = prepared.agentId to prepared.epoch
-        if (!synchronized(inFlightTitles) { inFlightTitles.add(key) }) return
-        config.backgroundScope.launch {
-            try {
+        val job = synchronized(inFlightTitles) {
+            if (key in inFlightTitles) return
+            val created = config.backgroundScope.launch(start = CoroutineStart.LAZY) {
+                runPreparedTitle(config, prepared)
+            }
+            inFlightTitles[key] = created
+            created.invokeOnCompletion {
+                synchronized(inFlightTitles) {
+                    if (inFlightTitles[key] === created) {
+                        inFlightTitles.remove(key)
+                    }
+                }
+            }
+            created
+        }
+        try {
+            job.start()
+        } catch (failure: Throwable) {
+            job.cancel()
+            throw failure
+        }
+    }
+
+    private fun cancelInFlightTitles(rootAgentId: AgentId) {
+        val jobs = synchronized(inFlightTitles) {
+            inFlightTitles.entries.mapNotNull { (key, job) -> if (key.first == rootAgentId) job else null }
+        }
+        jobs.forEach(Job::cancel)
+    }
+
+    private suspend fun runPreparedTitle(
+        config: SessionTitleGenerationConfig,
+        prepared: PreparedSessionTitle,
+    ) {
+        var stage = "precheck"
+        val stepResult = try {
+            withTimeoutOrNull(SessionTitleGenerationTimeout) {
+                if (config.settings().providerId == null) return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                if (repository.readUnnamedRootRevertClock(prepared.agentId) != prepared.epoch) {
+                    return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                }
+                stage = "generate"
                 val result = config.generator.generateTitle(
                     userText = prepared.userText,
                     model = prepared.settings.model,
                     reasoningEffort = prepared.settings.reasoningEffort,
                 )
-                if (result is SessionTitleGenerationResult.Generated) {
-                    repository.compareAndSetDefaultSessionName(prepared.agentId, result.title)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // An optional title request must never fail the session or turn.
+                TitleGenerationStepResult.Completed(result)
             }
-        }.invokeOnCompletion {
-            // Also release if the owner was cancelled before the coroutine started.
-            synchronized(inFlightTitles) { inFlightTitles.remove(key) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            logTitleFailure(
+                stage = stage,
+                agentId = prepared.agentId,
+                epoch = prepared.epoch,
+                settings = prepared.settings,
+                failure = failure,
+                sanitizeFailure = config.sanitizeFailure,
+            )
+            return
+        }
+
+        if (stepResult == null) {
+            logTitleTimeout(
+                stage = stage,
+                agentId = prepared.agentId,
+                epoch = prepared.epoch,
+                settings = prepared.settings,
+                timeout = SessionTitleGenerationTimeout,
+            )
+            return
+        }
+
+        val generated = when (stepResult) {
+            TitleGenerationStepResult.Skipped -> return
+            is TitleGenerationStepResult.Completed -> when (val result = stepResult.result) {
+                is SessionTitleGenerationResult.Generated -> result
+                is SessionTitleGenerationResult.Rejected -> {
+                    val stillEnabled = try {
+                        config.settings().providerId != null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        true
+                    }
+                    if (stillEnabled) {
+                        logTitleRejected(
+                            agentId = prepared.agentId,
+                            epoch = prepared.epoch,
+                            settings = prepared.settings,
+                            reason = result.reason,
+                        )
+                    }
+                    return
+                }
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+        try {
+            repository.compareAndSetDefaultSessionName(prepared.agentId, generated.title, prepared.epoch)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            logTitleFailure(
+                stage = "persist",
+                agentId = prepared.agentId,
+                epoch = prepared.epoch,
+                settings = prepared.settings,
+                failure = failure,
+                sanitizeFailure = config.sanitizeFailure,
+            )
         }
     }
 
     private suspend fun readTitleCandidate(
         config: SessionTitleGenerationConfig,
+        currentSettings: SessionTitleSettings,
         agentId: AgentId,
         targetEpoch: RevertClock?,
-        content: List<ContentItem>,
-    ): PreparedSessionTitle? {
-        val currentSettings = config.settings()
-        if (currentSettings.providerId == null) return null
-        val text = content.firstNonblankInputText() ?: return null
-        if (!isRootAgent(agentId) || repository.getSessionName(agentId) != null) return null
-        val storage = repository.getAgentStorage(agentId) ?: return null
-        val head = storage.currentHead()
-        if (targetEpoch != null && targetEpoch != head.revertClock) return null
-        val key = agentId to head.revertClock
-        if (synchronized(inFlightTitles) { key in inFlightTitles }) return null
+        text: String,
+        onEpochObserved: (RevertClock) -> Unit,
+    ): EligibilityProbeResult {
+        checkAdmission()
+        val epoch = repository.readUnnamedRootRevertClock(agentId) ?: return EligibilityProbeResult.NotEligible
+        onEpochObserved(epoch)
+        if (targetEpoch != null && targetEpoch != epoch) return EligibilityProbeResult.NotEligible
+        val key = agentId to epoch
+        if (synchronized(inFlightTitles) { key in inFlightTitles }) return EligibilityProbeResult.NotEligible
 
-        // Read pending messages before taking the history bound, so messages
-        // moving from the queue into history are considered on either side.
+        // Read pending messages before checking history so messages moving from
+        // the queue into history are observed on at least one side.
         val hasPendingText = config.readControls(agentId).commands
             .filterIsInstance<TurnControl.Steer>()
             .any { control ->
                 control.events.any { (it as? StableUserMessage)?.content?.firstNonblankInputText() != null }
             }
-        if (hasPendingText) return null
-        val historyHead = storage.currentHead()
-        if (historyHead.revertClock != head.revertClock) return null
-        if (historyHead.headIndex > 0L && storage
-                .getCommitsIn(1L..historyHead.headIndex, setOf(CommitType.IndexEventSteer))
-                .any { (it.commit as? StableUserMessage)?.content?.firstNonblankInputText() != null }
-        ) return null
-        return PreparedSessionTitle(agentId, head.revertClock, text, currentSettings)
+        if (hasPendingText) return EligibilityProbeResult.NotEligible
+        if (!repository.isUnnamedRootEligibleForAutoTitle(agentId, epoch)) return EligibilityProbeResult.NotEligible
+        return EligibilityProbeResult.Ready(PreparedSessionTitle(agentId, epoch, text, currentSettings))
     }
 
     private suspend fun fork(agentId: AgentId, boundary: Long?, epoch: RevertClock?): AgentId {
@@ -371,3 +523,80 @@ private fun SessionSpawnRejection.toSubagentRejection(): SubagentSpawnRejection 
 
 private fun List<ContentItem>.firstNonblankInputText(): String? =
     firstNotNullOfOrNull { (it as? ContentItem.InputText)?.text?.takeIf(String::isNotBlank) }
+
+private sealed interface EligibilityProbeResult {
+    data class Ready(val prepared: PreparedSessionTitle) : EligibilityProbeResult
+    data object NotEligible : EligibilityProbeResult
+}
+
+private sealed interface TitleGenerationStepResult {
+    data object Skipped : TitleGenerationStepResult
+    data class Completed(val result: SessionTitleGenerationResult) : TitleGenerationStepResult
+}
+
+private fun titleLogContext(
+    stage: String,
+    agentId: AgentId,
+    epoch: RevertClock?,
+    settings: SessionTitleSettings?,
+): String =
+    "stage=$stage, agentId=${agentId.value}, epoch=${epoch?.value}, " +
+        "providerId=${settings?.providerId}, model=${settings?.model?.value}, " +
+        "reasoningEffort=${settings?.reasoningEffort}"
+
+private fun extractOpenAiFailureDiagnostic(failure: Throwable): OpenAiFailureDiagnostic? {
+    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
+    var current: Throwable? = failure
+    var depth = 0
+    while (current != null && depth < MaxOpenAiDiagnosticCauseDepth && seen.add(current)) {
+        (current as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic?.let { return it }
+        current = current.cause
+        depth += 1
+    }
+    return null
+}
+
+private fun logTitleRejected(
+    agentId: AgentId,
+    epoch: RevertClock,
+    settings: SessionTitleSettings,
+    reason: String,
+) {
+    val safeReason = reason.protectDiagnosticCredentials().singleLineDiagnostic().boundDiagnostic()
+    sessionTitleLogger.warn {
+        "Auto session title rejected (${titleLogContext("generate", agentId, epoch, settings)}): $safeReason"
+    }
+}
+
+private fun logTitleTimeout(
+    stage: String,
+    agentId: AgentId,
+    epoch: RevertClock?,
+    settings: SessionTitleSettings?,
+    timeout: Duration,
+) {
+    sessionTitleLogger.warn {
+        "Auto session title timed out after $timeout (${titleLogContext(stage, agentId, epoch, settings)})"
+    }
+}
+
+private fun logTitleFailure(
+    stage: String,
+    agentId: AgentId,
+    epoch: RevertClock?,
+    settings: SessionTitleSettings?,
+    failure: Throwable,
+    sanitizeFailure: (Throwable) -> Throwable,
+) {
+    val diagnostic = extractOpenAiFailureDiagnostic(failure)
+        ?.toString()
+        ?.protectDiagnosticCredentials()
+        ?.singleLineDiagnostic()
+        ?.boundDiagnostic()
+    val sanitized = sanitizeFailure(failure)
+    sessionTitleLogger.warn(sanitized) {
+        val context = titleLogContext(stage, agentId, epoch, settings)
+        if (diagnostic != null) "Auto session title failed ($context, diagnostic=$diagnostic)"
+        else "Auto session title failed ($context)"
+    }
+}

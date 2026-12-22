@@ -39,7 +39,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         if (args.flag("--root") || source == null) return@command spawnRootSession(backend, args, source)
         args.operands(0)
         val name = args.option("--name") ?: cliUsage("Missing required --name.")
-        if (name.isBlank() || name.any { it.isISOControl() }) cliUsage("Name must be non-blank single-line text.")
         val spawn = parseSpawnArguments(args)
         val message = args.textInput("--message", required = true)!!
         if (message.isBlank()) cliUsage("Task text must not be blank.")

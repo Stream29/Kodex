@@ -17,6 +17,7 @@ public data class StableResponsesObservation(
 public data class StableRetry(
     public val attempt: Int,
     public val message: String,
+    @SerialName("recovery_scope") public val recoveryScope: String? = null,
 ) : AgentCommit
 
 @Serializable

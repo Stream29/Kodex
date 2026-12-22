@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
+import io.github.stream29.kodex.eventbus.postgres.DirectWakeup
 import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -50,17 +51,16 @@ internal fun Connection.isPendingSubagentAsk(parent: AgentId, event: StableSubag
     }
 
 /** Keep source identity in sync with the v12 -> v13 maintenance backfill. */
-internal fun JdbcTransaction.enqueueSubagentAskInTx(
-    schema: String,
+internal fun subagentAskWakeup(
     child: LockedAgentMetadata,
     askId: AskId,
     epoch: RevertClock,
     timestamp: Instant,
-) {
-    val parent = child.parentAgentId ?: return
+): DirectWakeup? {
+    val parent = child.parentAgentId ?: return null
     val event = StableSubagentAskEvent(child.agentId, askId, epoch)
     val source = "subagent-ask:${child.agentId}:${epoch.value}:$askId"
-    PostgresEventLedger(this, schema).enqueueDirectWakeup(
+    return DirectWakeup(
         agentId = parent,
         command = TurnControl.Steer(
             commandId = source,
@@ -70,4 +70,15 @@ internal fun JdbcTransaction.enqueueSubagentAskInTx(
         ),
         createdAt = timestamp,
     )
+}
+
+internal fun JdbcTransaction.enqueueSubagentAskInTx(
+    schema: String,
+    child: LockedAgentMetadata,
+    askId: AskId,
+    epoch: RevertClock,
+    timestamp: Instant,
+) {
+    val wakeup = subagentAskWakeup(child, askId, epoch, timestamp) ?: return
+    PostgresEventLedger(this, schema).enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
 }

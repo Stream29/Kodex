@@ -23,6 +23,8 @@ val samplingRecoveryTest by testSuite {
             observation("b", "Gemini:DispatchPending"), observation("b", "Gemini:Rejected"),
             observation("c", "Rejected"), observation("c", "OutcomeUnconfirmed"),
             observation("d", "Gemini:Success"), StableRetry(6, "backoff"),
+            StableRetry(1, "acp interrupted", recoveryScope = "acp-prompt:2"),
+            StableRetry(2, "acp compact missing", recoveryScope = "acp-compact:cmd-1"),
         )
         repeat(17) { memory.appendTestCommits(Resume(ResumeReason.Recovery)) }
         assertEquals(SamplingRecoveryDecision.Proceed(2), memory.assess())

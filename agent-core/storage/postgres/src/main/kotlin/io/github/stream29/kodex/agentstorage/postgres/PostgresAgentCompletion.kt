@@ -44,17 +44,21 @@ internal fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
 internal fun AgentCommit.isExecutionResult(): Boolean =
     !isTransparentSwitchCheckpoint() && commitType.isExecutionResult()
 
-internal fun JdbcTransaction.publishBatchCompletionInTx(
-    schema: String,
+internal data class PreparedCompletionEmission(
+    val eventId: String,
+    val payload: DynamicEventRecordPayload,
+)
+
+internal fun JdbcTransaction.resolveBatchCompletionInTx(
     source: LockedAgentMetadata,
     index: Long,
     commits: List<AgentCommit>,
-) {
+): PreparedCompletionEmission? {
     val selected = commits
         .filterNot { it.isTransparentSwitchCheckpoint() }
         .executionPositionInGroup { it.commitType }
-        ?: return
-    if (!selected.commitType.isExecutionResult()) return
+        ?: return null
+    if (!selected.commitType.isExecutionResult()) return null
     val jdbc = connection.connection as Connection
     val result = jdbc.readAgentStateRow(source.agentId, index) {
         if (getLong("state_index") != index || getString("state_type") != selected.commitType.wireName) {
@@ -62,11 +66,10 @@ internal fun JdbcTransaction.publishBatchCompletionInTx(
         }
         val completed = agentState() as? AgentState.Completed ?: return@readAgentStateRow null
         EffectiveCompletion(completed, getLong("state_id"))
-    } ?: return
-    PostgresEventLedger(this, schema).emit(
-        DynamicEventId.Completed(source.agentId).encode(),
-        completionPayload(source, result.eventId, result.outcome, result.reason, source.parentAgentId),
-        pgClockTimestamp(),
+    } ?: return null
+    return PreparedCompletionEmission(
+        eventId = DynamicEventId.Completed(source.agentId).encode(),
+        payload = completionPayload(source, result.eventId, result.outcome, result.reason, source.parentAgentId),
     )
 }
 

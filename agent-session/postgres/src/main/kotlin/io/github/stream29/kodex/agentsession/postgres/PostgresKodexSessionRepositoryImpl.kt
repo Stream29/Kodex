@@ -32,8 +32,10 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.creat
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.insertChildWithRevertClock
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.isUnnamedRootEligibleForAutoTitle as isUnnamedRootEligibleForAutoTitleInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentForChildInsert
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readUnnamedRootRevertClock as readUnnamedRootRevertClockInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readAgentName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameAgent as renameAgentInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
@@ -418,6 +420,15 @@ public class PostgresKodexSessionRepository internal constructor(
     public override suspend fun getSessionName(rootAgentId: AgentId): String? =
         dbTransaction { readRootName(rootAgentId) }
 
+    public override suspend fun readUnnamedRootRevertClock(rootAgentId: AgentId): RevertClock? =
+        dbTransaction { readUnnamedRootRevertClockInTx(rootAgentId) }
+
+    public override suspend fun isUnnamedRootEligibleForAutoTitle(
+        rootAgentId: AgentId,
+        expectedRevertClock: RevertClock,
+    ): Boolean =
+        dbTransaction { isUnnamedRootEligibleForAutoTitleInTx(rootAgentId, expectedRevertClock) }
+
     public override suspend fun getAgentName(agentId: AgentId): String? =
         dbTransaction { readAgentName(agentId) }
 
@@ -437,10 +448,14 @@ public class PostgresKodexSessionRepository internal constructor(
         }
     }
 
-    public override suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean {
+    public override suspend fun compareAndSetDefaultSessionName(
+        rootAgentId: AgentId,
+        name: String,
+        expectedRevertClock: RevertClock,
+    ): Boolean {
         val trimmed = requireNotNull(normalizeNonBlankName(name)) { "Session name must not be blank." }
         return withContext(NonCancellable) {
-            dbTransaction { setDefaultRootName(rootAgentId, trimmed) }
+            dbTransaction { setDefaultRootName(rootAgentId, trimmed, expectedRevertClock) }
                 .also { if (it) publishCatalogChange() }
         }
     }
@@ -645,15 +660,27 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
 }
 
 internal fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
+    if (agents.isEmpty()) return
     val jdbc = connection.connection as Connection
     val ids = jdbc.createArrayOf("integer", agents.map { it.value }.toTypedArray())
     try {
         jdbc.prepareStatement(
-            """UPDATE pending_events SET listeners = ARRAY(SELECT x FROM unnest(listeners) x WHERE x <> ALL(?)),
-                updated_at = now() WHERE payload IS NULL AND listeners && ?""",
+            """WITH targets AS (
+                   SELECT event_id
+                   FROM pending_events
+                   WHERE payload IS NULL AND listeners && ?
+                   ORDER BY event_id COLLATE "C" ASC
+                   FOR UPDATE
+               )
+               UPDATE pending_events p
+               SET listeners = ARRAY(SELECT x FROM unnest(p.listeners) x WHERE x <> ALL(?)),
+                   updated_at = now()
+               FROM targets t
+               WHERE p.event_id = t.event_id AND p.payload IS NULL AND p.listeners && ?""",
         ).use {
             it.setArray(1, ids)
             it.setArray(2, ids)
+            it.setArray(3, ids)
             it.executeUpdate()
         }
     } finally {

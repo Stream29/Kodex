@@ -388,6 +388,7 @@ private class ComposedRuntime(
                 if (live?.leaseId != leaseId || live.turnClock != proposed) throw TurnOwnershipLost()
             }
             release.boundTurnClock = frontier.turnClock
+            release.boundInitialFrontier = frontier
             onLeaseAcquired()
             controls.refresh()
             val host = RuntimeProviderHost(
@@ -544,23 +545,41 @@ private class ComposedRuntime(
                                 } else {
                                     var pendingCleanupFailure: Throwable? = null
                                     var settledOwnError = false
+                                    var turnCommittedTerminal = false
                                     var endState: AgentState? = null
                                     try {
                                         val frontier = storage.currentMainTrackFrontier()
                                         if (terminalFailure != null) {
                                             // If PG is unreachable here, releaseAndWake lets Watchdog perform disconnect recovery.
                                             if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
-                                            run {
-                                                val host = RuntimeProviderHost(
-                                                    storage, store, agentId, leaseId, frontier, worker, controls,
-                                                    dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
-                                                    isSubagent = isSubagent,
-                                                )
-                                                failActiveTurn(
-                                                    host, controls, leaseId, leaseId.value, "turn", "EXECUTION_FAILED",
-                                                    terminalFailure.failureMessage(), cleanup = true,
-                                                )
-                                                settledOwnError = true
+                                            val stateAtEnd = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
+                                            endState = stateAtEnd
+                                            val alreadyCommittedTerminal = stateAtEnd is AgentState.Completed &&
+                                                release.boundInitialFrontier?.let { initialFrontier ->
+                                                    frontier.revertClock == initialFrontier.revertClock &&
+                                                        frontier.mainTrackIndex > initialFrontier.mainTrackIndex
+                                                } == true
+                                            if (alreadyCommittedTerminal) {
+                                                turnCommittedTerminal = true
+                                                logger.warn(terminalFailure) {
+                                                    "Turn $leaseId for agent $agentId already committed terminal state " +
+                                                        "$stateAtEnd at frontier $frontier; skipping Completed.Failure overwrite."
+                                                }
+                                                republishRecoveredHead()
+                                                settledOwnError = stateAtEnd is AgentState.Completed.Failure
+                                            } else {
+                                                run {
+                                                    val host = RuntimeProviderHost(
+                                                        storage, store, agentId, leaseId, frontier, worker, controls,
+                                                        dependencies.clock, streamPublisher, streamSink, turnNotificationCallbacks,
+                                                        isSubagent = isSubagent,
+                                                    )
+                                                    failActiveTurn(
+                                                        host, controls, leaseId, leaseId.value, "turn", "EXECUTION_FAILED",
+                                                        terminalFailure.failureMessage(), cleanup = true,
+                                                    )
+                                                    settledOwnError = true
+                                                }
                                             }
                                         } else {
                                             val stateAtEnd = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
@@ -589,7 +608,7 @@ private class ComposedRuntime(
                                             release.released = true
                                             closePgTurnBestEffort(live.turnClock ?: release.boundTurnClock, leaseId)
                                             if (releasePhase == TurnReleasePhase.Active &&
-                                                failure == null &&
+                                                (failure == null || turnCommittedTerminal) &&
                                                 pendingCleanupFailure == null &&
                                                 !release.parked &&
                                                 endState is AgentState.Completed.Success
@@ -710,6 +729,7 @@ private class ComposedRuntime(
         @Volatile var suppressStopCancel = false
         @Volatile var activeHost: RuntimeProviderHost? = null
         @Volatile var boundTurnClock: TurnClock? = null
+        @Volatile var boundInitialFrontier: MainTrackFrontier? = null
         var released = false
         var parked = false
         var completedNotified = false
@@ -1123,6 +1143,7 @@ private class ComposedRuntime(
             var commitFrontier: MainTrackFrontier? = null
             var committedIndex: Long? = null
             val manualHost = object : ProviderHost by host {
+                override val compactionCommandId: String get() = command.commandId
                 override suspend fun commit(
                     expected: MainTrackFrontier,
                     commits: List<AgentCommit>,
@@ -1172,6 +1193,7 @@ private class ComposedRuntime(
                     logger.warn { "Compaction ${command.commandId} committed at $committedIndex despite a subsequent error." }
                     republishRecoveredHead()
                 } else {
+                    if (failure is RecoverableTurnInterruptionException) throw failure
                     val committing = expected != null
                     if (committing && failure !is MainTrackFrontierMismatchException) {
                         throw RecoverableTurnInterruptionException(
@@ -1185,6 +1207,7 @@ private class ComposedRuntime(
                         failure is ProviderUnavailableException -> "ProviderUnavailable"
                         failure is RejectedControl -> failure.code
                         else -> diagnostic?.reason?.name ?: diagnostic?.termination?.name
+                            ?: failure.message?.takeIf(String::isNotBlank)
                     }
                     val message = when {
                         committing -> "Could not commit the compaction checkpoint. Check the timeline before retrying."
@@ -1193,7 +1216,8 @@ private class ComposedRuntime(
                         diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
                             diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded ->
                             "Compaction provider quota exhausted. Switch to an available provider."
-                        else -> "Could not generate a compaction checkpoint. Check the provider and compaction settings."
+                        else -> failure.message?.takeIf(String::isNotBlank)
+                            ?: "Could not generate a compaction checkpoint. Check the provider and compaction settings."
                     }
                     val status = if (committing) ManualCompactionResult.Status.CommitFailed
                         else ManualCompactionResult.Status.GenerationFailed
@@ -1661,7 +1685,9 @@ private class ComposedRuntime(
                         continue
                     } catch (e: Exception) {
                         acknowledge = false
-                        if (e is TurnInvalidException || e is TurnCancellingException || e.isProviderWriteOwnershipLost()) throw e
+                        if (e is TurnInvalidException || e is TurnCancellingException ||
+                            e is RecoverableTurnInterruptionException || e.isProviderWriteOwnershipLost()
+                        ) throw e
                         throw RecoverableTurnInterruptionException(
                             "Control ${command.commandId} did not reach a confirmed outcome; retaining the queue item.", e,
                         )
@@ -1887,7 +1913,10 @@ private class ComposedRuntime(
                                 val prepared = checkNotNull(preparedByCall[record.callId])
                                 val adjustedCommit = if (outcome is EventOutcome.TimedOut) {
                                     val result = prepared.commit.result
-                                    if (result is StableSpawnTerminalResult.Output && !result.value.timedOut) {
+                                    if (result is StableSpawnTerminalResult.Output &&
+                                        result.value.status == TerminalExecutionStatus.Running &&
+                                        !result.value.timedOut
+                                    ) {
                                         prepared.commit.copy(
                                             result = StableSpawnTerminalResult.Output(result.value.copy(timedOut = true)),
                                         )

@@ -76,6 +76,15 @@ public fun CliHandlers.registerCliEventAwaitCommand(
     }
 }
 
+private fun PendingEvent.toOccurredOrNull(): EventOutcome.Occurred? = payload?.let { fact ->
+    EventOutcome.Occurred(
+        eventId,
+        deadline?.minus(DefaultOccurredEventRetention),
+        DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), fact),
+        fact.ownerAgentId,
+    )
+}
+
 private suspend fun EventDatabase.awaitPrompt(
     turns: TurnStore, agent: AgentId, ids: List<String>, timeout: Duration,
 ): CliResult.Text {
@@ -91,19 +100,34 @@ private suspend fun EventDatabase.awaitPrompt(
                 if (host.turnClock != turn) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
                 val ledger = PostgresEventLedger(this, schema)
                 registered.clear()
+                val inputOrder = ids.withIndex().associate { (index, id) -> id to index }
+                val preExisting = HashSet<String>()
                 for (id in ids) {
-                    val existing = agent in ledger.read(id)?.listeners.orEmpty()
-                    val occurred = ledger.listen(id, agent)
-                    if (occurred == null) {
-                        if (!existing) registered.add(id)
-                        continue
+                    val snapshot = ledger.read(id) ?: continue
+                    snapshot.toOccurredOrNull()?.let { return@suspendTransactionRetryingDrift it }
+                    if (agent in snapshot.listeners) preExisting.add(id)
+                }
+                var bestHit: Pair<Int, EventOutcome.Occurred>? = null
+                for (id in ids.sortedWith(CollateCComparator)) {
+                    val index = inputOrder.getValue(id)
+                    if (bestHit == null) {
+                        val occurred = ledger.listen(id, agent)
+                        if (occurred == null) {
+                            if (id !in preExisting) registered.add(id)
+                        } else {
+                            bestHit = index to checkNotNull(occurred.toOccurredOrNull())
+                        }
+                    } else if (index < bestHit.first) {
+                        val occurred = ledger.read(id)?.toOccurredOrNull()
+                        if (occurred != null) {
+                            bestHit = index to occurred
+                        }
                     }
-                    val fact = checkNotNull(occurred.payload)
+                }
+                if (bestHit != null) {
                     for (previous in registered) ledger.unlisten(previous, agent)
-                    return@suspendTransactionRetryingDrift EventOutcome.Occurred(
-                        id, occurred.deadline?.minus(DefaultOccurredEventRetention),
-                        DynamicEventJson.encodeToString(DynamicEventRecordPayload.serializer(), fact), fact.ownerAgentId,
-                    )
+                    registered.clear()
+                    return@suspendTransactionRetryingDrift bestHit.second
                 }
                 val anchor = AwaitTimeoutAnchor.Acp(host.revertClock.value, turn.value, active.promptSeq, ids)
                 val payload = AwaitTimeoutJobPayload(agent, anchor)
@@ -129,7 +153,7 @@ private suspend fun EventDatabase.awaitPrompt(
                 try {
                     suspendTransaction {
                         val ledger = PostgresEventLedger(this, schema)
-                        for (id in registered.sorted()) ledger.unlisten(id, agent)
+                        for (id in registered.sortedWith(CollateCComparator)) ledger.unlisten(id, agent)
                         withJobs { cancel(ref, version) }
                     }
                 } catch (failure: Exception) {

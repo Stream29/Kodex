@@ -1,20 +1,32 @@
 package io.github.stream29.kodex.eventbus.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.eventbus.contract.*
-import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.sanitizePostgresText
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.eventbus.contract.*
 import kotlinx.serialization.json.*
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 import java.sql.ResultSet
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.Arrays
 import kotlin.time.Instant
 import kotlin.time.toJavaInstant
 import kotlin.time.toKotlinInstant
+
+/** Bytewise UTF-8 comparator matching PostgreSQL `COLLATE "C"` ordering. */
+public val CollateCComparator: Comparator<String> = Comparator { a, b ->
+    Arrays.compareUnsigned(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+}
+
+/** Deferred Level 5 (`pg_wakeup_outbox`) write emitted by a Level 4 ledger operation. */
+public data class DirectWakeup(
+    public val agentId: AgentId,
+    public val command: TurnControl,
+    public val createdAt: Instant? = null,
+)
 
 /** The caller owns the transaction, including notification and relay writes. */
 public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String) : EventLedger {
@@ -70,7 +82,15 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         }
     }
 
-    override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
+    /**
+     * Level 4 emission only: acquires the row lock on [eventId], persists [payload], emits `pg_notify`,
+     * and returns the Level 5 wakeups sorted by `agentId` ascending (or `null` if skipped by guard).
+     */
+    public fun recordEmission(
+        eventId: String,
+        payload: DynamicEventRecordPayload,
+        now: Instant,
+    ): List<DirectWakeup>? {
         val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
         val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
         val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
@@ -85,8 +105,53 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
             stmt.setString(1, eventId)
             stmt.setString(2, completionSourceId)
             stmt.setString(3, completionSourceId)
-            stmt.executeQuery().use { if (!it.next()) return false else it.event(eventId) }
+            stmt.executeQuery().use { if (!it.next()) return null else it.event(eventId) }
         }
+        return writeEmissionAndNotify(pending, encoded, stored, now)
+    }
+
+    /**
+     * Locks [eventId] in `pending_events` at its `COLLATE "C"` ascending position without modifying
+     * `updated_at`, returning the locked row snapshot for a subsequent [finishEmission] in the same tx.
+     */
+    public fun lockRowForEmission(eventId: String): PendingEvent = jdbc.prepareStatement(
+        """INSERT INTO pending_events AS p(event_id) VALUES (?)
+           ON CONFLICT (event_id) DO UPDATE SET updated_at = p.updated_at
+           RETURNING listeners, payload, deadline""",
+    ).use { stmt ->
+        stmt.setString(1, eventId)
+        stmt.executeQuery().use { rows ->
+            check(rows.next())
+            rows.event(eventId)
+        }
+    }
+
+    /**
+     * Completes a Level 4 emission for a row previously locked via [lockRowForEmission], applying
+     * the same idempotency guard as [recordEmission] and returning Level 5 wakeups sorted by `agentId`.
+     */
+    public fun finishEmission(
+        lockedPending: PendingEvent,
+        payload: DynamicEventRecordPayload,
+        now: Instant,
+    ): List<DirectWakeup>? {
+        val encoded = DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), payload).cleanText()
+        val stored = DynamicEventJson.decodeFromJsonElement(DynamicEventRecordPayload.serializer(), encoded)
+        val completionSourceId = (stored.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank)
+        if (lockedPending.payload != null) {
+            val existingSourceId = (lockedPending.payload?.body as? DynamicEventBody.SubagentCompleted)?.sourceEventId
+            if (completionSourceId == null || existingSourceId == completionSourceId) return null
+        }
+        return writeEmissionAndNotify(lockedPending, encoded, stored, now)
+    }
+
+    private fun writeEmissionAndNotify(
+        pending: PendingEvent,
+        encoded: JsonElement,
+        stored: DynamicEventRecordPayload,
+        now: Instant,
+    ): List<DirectWakeup> {
+        val eventId = pending.eventId
         jdbc.prepareStatement(
             """UPDATE pending_events SET payload = ?::jsonb, listeners = '{}',
                deadline = ?::timestamptz + interval '24 hours', updated_at = now() WHERE event_id = ?""",
@@ -96,22 +161,31 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
             it.setString(3, eventId)
             check(it.executeUpdate() == 1)
         }
-        val recipients = pending.listeners.toMutableSet()
-        payload.ownerAgentId?.let { recipients.add(it) }
-        for (agent in recipients.sorted()) {
-            val id = stored.deliveryCommandId(eventId, agent)
-            val owner = if (agent == payload.ownerAgentId) stored.toOwnerSteerableOrNull() else null
-            val steer = TurnControl.Steer(
-                commandId = id, targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
-                events = listOf(owner ?: stored.toObservedSteerable(eventId)),
-                sourceEventId = id, ownerAgentId = payload.ownerAgentId,
-            )
-            enqueueDirectWakeup(agent, steer, now)
-        }
         jdbc.prepareStatement("SELECT pg_catalog.pg_notify(?, ?)").use {
             it.setString(1, pendingEventsChannel(schema))
             it.setString(2, eventId)
             it.executeQuery().close()
+        }
+        val recipients = pending.listeners.toMutableSet()
+        stored.ownerAgentId?.let { recipients.add(it) }
+        return recipients.sorted().map { agent ->
+            val id = stored.deliveryCommandId(eventId, agent)
+            val owner = if (agent == stored.ownerAgentId) stored.toOwnerSteerableOrNull() else null
+            val steer = TurnControl.Steer(
+                commandId = id,
+                targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
+                events = listOf(owner ?: stored.toObservedSteerable(eventId)),
+                sourceEventId = id,
+                ownerAgentId = stored.ownerAgentId,
+            )
+            DirectWakeup(agent, steer, now)
+        }
+    }
+
+    override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
+        val wakeups = recordEmission(eventId, payload, now) ?: return false
+        for (wakeup in wakeups) {
+            enqueueDirectWakeup(wakeup.agentId, wakeup.command, wakeup.createdAt)
         }
         return true
     }
@@ -123,19 +197,21 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         }
     }
 
-    override fun gc(now: Instant): Int {
-        val expired = jdbc.prepareStatement(
-            "DELETE FROM pending_events WHERE payload IS NOT NULL AND deadline <= ?",
-        ).use {
-            it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
-            it.executeUpdate()
-        }
-        val empty = jdbc.prepareStatement(
-            "DELETE FROM pending_events WHERE payload IS NULL AND listeners = '{}'::integer[]",
-        ).use {
-            it.executeUpdate()
-        }
-        return expired + empty
+    override fun gc(now: Instant): Int = jdbc.prepareStatement(
+        """WITH victims AS (
+               SELECT event_id
+               FROM pending_events
+               WHERE (payload IS NOT NULL AND deadline <= ?)
+                  OR (payload IS NULL AND listeners = '{}'::integer[])
+               ORDER BY event_id COLLATE "C" ASC
+               FOR UPDATE SKIP LOCKED
+           )
+           DELETE FROM pending_events p
+           USING victims v
+           WHERE p.event_id = v.event_id""",
+    ).use {
+        it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+        it.executeUpdate()
     }
 
     override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?) {

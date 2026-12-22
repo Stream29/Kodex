@@ -312,6 +312,7 @@ internal class CloudBackendAssembly(
                             ?: SessionTitleGenerationResult.Rejected("The generated title was invalid after normalization.")
                     }
                 },
+                sanitizeFailure = Throwable::forDiagnosticLog,
             ),
         )
         val heads = turnStore.asTimelineHeadBus()

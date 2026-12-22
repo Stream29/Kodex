@@ -60,6 +60,7 @@ public class PostgresListenHub(
     private val dynamicEvents = pendingEventsChannel(schema)
     private val schedulesChanged = schedulesChangedChannel(schema)
     private val sessionCatalog = sessionCatalogChannel(schema)
+    private val acpConfigs = acpClientConfigsChannel(schema)
     private val allChannels = allSharedListenChannels(schema)
 
     private val dynamicWaitersLock = Any()
@@ -75,6 +76,7 @@ public class PostgresListenHub(
     private val _dynamicEventWakeups = conflatedSignal()
     private val _scheduleWakeups = conflatedSignal()
     private val _catalogWakeups = conflatedSignal()
+    private val _acpConfigWakeups = conflatedSignal()
 
     public val schedulerWakeups: Flow<Unit> = _schedulerWakeups.asSharedFlow()
     public val schedulerDeadLetters: Flow<Unit> = _schedulerDeadLetters.asSharedFlow()
@@ -82,6 +84,7 @@ public class PostgresListenHub(
     public val dynamicEventWakeups: Flow<Unit> = _dynamicEventWakeups.asSharedFlow()
     public val scheduleWakeups: Flow<Unit> = _scheduleWakeups.asSharedFlow()
     public val catalogWakeups: Flow<Unit> = _catalogWakeups.asSharedFlow()
+    public val acpConfigWakeups: Flow<Unit> = _acpConfigWakeups.asSharedFlow()
 
     /**
      * Synchronously registers a conflated wakeup channel for canonical [eventIds] before running
@@ -202,6 +205,7 @@ public class PostgresListenHub(
             dynamicEvents -> notifyDynamicEvent(payload)
             schedulesChanged -> _scheduleWakeups.tryEmit(Unit)
             sessionCatalog -> _catalogWakeups.tryEmit(Unit)
+            acpConfigs -> _acpConfigWakeups.tryEmit(Unit)
         }
     }
 
@@ -223,6 +227,7 @@ public class PostgresListenHub(
         _dynamicEventWakeups.tryEmit(Unit)
         _scheduleWakeups.tryEmit(Unit)
         _catalogWakeups.tryEmit(Unit)
+        _acpConfigWakeups.tryEmit(Unit)
         val waiters = synchronized(dynamicWaitersLock) {
             if (allDynamicWaiters.isEmpty()) null else allDynamicWaiters.toTypedArray()
         } ?: return

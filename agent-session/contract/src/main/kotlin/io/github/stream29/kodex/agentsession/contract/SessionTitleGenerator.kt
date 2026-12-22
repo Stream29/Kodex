@@ -45,11 +45,10 @@ public fun sanitizeGeneratedSessionTitle(value: String): String? {
         .split(Regex("\\s+"))
         .joinToString(" ")
         .trimEnd('.', '?', '!')
-        .trim()
-    if (normalized.isEmpty()) return null
-    val length = normalized.unicodeScalarCount()
-    if (length <= SessionTitleMaximumLength) return normalized
-    return normalized
+    val validated = normalizeSingleLineAgentName(normalized) ?: return null
+    val length = validated.unicodeScalarCount()
+    if (length <= SessionTitleMaximumLength) return validated
+    return validated
         .takeUnicodeScalars(SessionTitleMaximumLength - 1)
         .trimEnd() + "…"
 }

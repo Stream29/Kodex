@@ -50,7 +50,6 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
@@ -242,8 +241,7 @@ public class CloudStorage internal constructor(
         CoroutineName("cloud-acp-catalog-invalidation"),
         start = CoroutineStart.UNDISPATCHED,
     ) {
-        catalog.changesNonce
-            .drop(1)
+        listenHub.acpConfigWakeups
             .collect {
                 acpClientConfigService.notifyCatalogChanged()
                 delay(25)

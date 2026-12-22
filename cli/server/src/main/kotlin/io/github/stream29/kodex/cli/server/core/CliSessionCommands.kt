@@ -105,7 +105,7 @@ internal suspend fun CliContext.spawnRootSession(backend: CliCoreBackend, args: 
     return executeSessionAgentEnvelope(initialPhase = "spawn") {
         val (cwd, provider) = foldSpawnOptions(backend, spawn, source) { phase = it }
         phase = "spawn"
-        val request = SessionSpawnRequest(cwd, provider, source, name = args.option("--name")?.trim())
+        val request = SessionSpawnRequest(cwd, provider, source, name = args.option("--name"))
         val reply = when (val result = backend.spawnSession(request)) {
             is SessionSpawnResult.Created -> result
             is SessionSpawnResult.Rejected -> throw mapSessionSpawnRejection(result.reason)

@@ -358,23 +358,47 @@ class AcpAttachModelTest {
         val methodNotFoundWithSuppressed = AcpRpcException(MethodNotFound, "Method not found").apply {
             addSuppressed(AcpRpcException("-32002", "Session not found"))
         }
+        val resourceNotFoundWithSuppressed = AcpRpcException("-32002", "Resource not found").apply {
+            addSuppressed(AcpRpcException("-32002", "Session not found"))
+        }
         for (nonMissing in listOf(
             methodNotFoundWithSuppressed,
+            resourceNotFoundWithSuppressed,
+            AcpRpcException(MethodNotFound, "Session not found"),
             AcpRpcException(InvalidParams, "session not found"),
+            AcpRpcException("-32002", "Resource not found"),
+            AcpRpcException("-32002", "Resource not found for session s-1"),
             AcpRpcException("-32603", "configuration not found"),
+            AcpRpcException("-32603", "configuration not found for session s-1"),
             AcpRpcException("-32603", "model not found"),
+            AcpRpcException("-32603", "model not found for session s-1"),
+            AcpRpcException("-32603", "session model not found"),
+            AcpRpcException("-32603", "session resource not found"),
             AcpRpcException("-32603", "Method not found"),
+            AcpRpcException("-32001", "Permission denied for session s-1"),
+            AcpRpcException("-32603", "Session s-1 timed out"),
+            AcpRpcException("-32603", "Session s-1 disconnected"),
         )) {
-            assertFalse(AcpBridgeHandle.isExternalMissingError(nonMissing))
+            assertFalse(
+                AcpBridgeHandle.isExternalMissingError(nonMissing),
+                "Expected non-missing for (${nonMissing.code}): ${nonMissing.rpcMessage}",
+            )
         }
         for (missing in listOf(
-            AcpRpcException("-32002", "Resource not found"),
+            AcpRpcException("-32002", "Session not found"),
+            AcpRpcException("-32002", "Session not found: ext-1"),
+            AcpRpcException("-32002", "Session 'ext-1' was not found"),
             AcpRpcException("-32603", "unknown session s-1"),
             AcpRpcException("-32603", "No such session"),
             AcpRpcException("-32603", "SESSION_NOT_FOUND"),
             AcpRpcException("-32603", "Conversation c-1 not found"),
+            AcpRpcException("-32603", "Session ext-1 does not exist"),
+            AcpRpcException("-32603", "Could not find session ext-1"),
         )) {
-            assertTrue(AcpBridgeHandle.isExternalMissingError(missing))
+            assertTrue(
+                AcpBridgeHandle.isExternalMissingError(missing),
+                "Expected external-missing for (${missing.code}): ${missing.rpcMessage}",
+            )
         }
 
         // Write-ownership-loss classification: same-clock !stopped drift is false; stopped, turnClock change, and revert are true.

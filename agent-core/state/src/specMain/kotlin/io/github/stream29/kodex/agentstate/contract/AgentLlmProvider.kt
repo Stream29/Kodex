@@ -128,6 +128,8 @@ public interface AgentLlmProvider {
 public interface ProviderHost {
     public val storage: KodexAgentStorage
 
+    public val compactionCommandId: String? get() = null
+
     public suspend fun currentFrontier(): MainTrackFrontier
 
     public suspend fun requireActiveTurn()
