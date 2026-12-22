@@ -12,8 +12,10 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
@@ -22,12 +24,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+
+// Blocking pipes must not exhaust the default IO permits needed to terminate them.
+private val processIo = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessIO")
 
 internal actual class PlatformProcessClient actual constructor(
     scope: CoroutineScope,
@@ -36,7 +43,7 @@ internal actual class PlatformProcessClient actual constructor(
     ProcessClient {
 
     actual override suspend fun start(command: ProcessCommand): ProcessSession =
-        this@PlatformProcessClient.acquireProcessSession(Dispatchers.IO) {
+        this@PlatformProcessClient.acquireProcessSession(processIo) {
             this@PlatformProcessClient.requireOpen()
             command.startJvmProcess(this@PlatformProcessClient)
         }
@@ -46,7 +53,7 @@ internal actual class PlatformProcessClient actual constructor(
     }
 }
 
-private fun ProcessCommand.startJvmProcess(ownerScope: CoroutineScope): ProcessSession {
+private suspend fun ProcessCommand.startJvmProcess(ownerScope: CoroutineScope): ProcessSession {
     val builder = ProcessBuilder(
         buildList(arguments.size + 1) {
             add(executable)
@@ -65,7 +72,20 @@ private fun ProcessCommand.startJvmProcess(ownerScope: CoroutineScope): ProcessS
     } catch (failure: Throwable) {
         throw ProcessException("Failed to start process with $executable.", failure)
     }
-    return JvmProcessSession(process, ownerScope)
+    return try {
+        JvmProcessSession(process, ownerScope)
+    } catch (failure: Throwable) {
+        // The lifecycle is installed last. Until then the starter owns all pipes.
+        withContext(NonCancellable) {
+            val cleanup = ProcessCleanup(failure)
+            cleanup.attempt { terminateProcessTree(process) }
+            cleanup.attempt { process.outputStream.close() }
+            cleanup.attempt { process.inputStream.close() }
+            cleanup.attempt { process.errorStream.close() }
+            cleanup.attempt { awaitProcessExit(process) }
+        }
+        throw failure
+    }
 }
 
 private class JvmProcessSession(
@@ -84,37 +104,28 @@ private class JvmProcessSession(
     private val closeRequested = CompletableDeferred<Unit>()
     private val releaseResult = CompletableDeferred<Result<Unit>>()
 
-    // Owned child ensures parent cancellation or closeAndJoin waits for termination,
-    // pump completion, and exit observation before returning.
-    private val lifecycle = ownerScope.launch(start = CoroutineStart.ATOMIC) {
-        val stdoutPump = launch(Dispatchers.IO) { processStdout.pump() }
-        val stderrPump = launch(Dispatchers.IO) { processStderr.pump() }
-        launch { publishExit() }
+    // Joining this child also waits for both pumps, unlike observing exitCode.
+    private val lifecycle = ownerScope.launch(processIo, start = CoroutineStart.ATOMIC) {
+        val lifecycleJob = coroutineContext.job
+        val cleanup = ProcessCleanup()
         try {
+            launch { processStdout.pump() }
+            launch { processStderr.pump() }
+            launch { publishExit() }
             closeRequested.await()
+        } catch (failure: Throwable) {
+            if (failure !is CancellationException || lifecycleJob.isActive) cleanup.record(failure)
         } finally {
-            close()
-            withContext(NonCancellable + Dispatchers.IO) {
-                terminateProcessTree(process)
-                publishExit()
-                var cleanup: Throwable? = null
-                suspend fun release(action: suspend () -> Unit) {
-                    try {
-                        action()
-                    } catch (failure: Throwable) {
-                        val first = cleanup
-                        if (first == null) cleanup = failure
-                        else if (first !== failure) first.addSuppressed(failure)
-                    }
-                }
-                release { processStdin.close() }
-                release { processStdout.close() }
-                release { processStderr.close() }
-                stdoutPump.cancel()
-                stderrPump.cancel()
-                release { stdoutPump.join() }
-                release { stderrPump.join() }
-                releaseResult.complete(cleanup?.let { Result.failure(it) } ?: Result.success(Unit))
+            withContext(NonCancellable) {
+                cleanup.attempt { close() }
+                // A concurrent writer or closer may be waiting for the child to die.
+                cleanup.attempt { terminateProcessTree(process) }
+                cleanup.attempt { publishExit() }
+                cleanup.attempt { processStdin.close() }
+                cleanup.attempt { processStdout.close() }
+                cleanup.attempt { processStderr.close() }
+                cleanup.attempt { lifecycleJob.cancelChildren() }
+                releaseResult.complete(cleanup.result())
             }
         }
     }
@@ -150,7 +161,7 @@ private class JvmProcessInputSource(
     private val stateLock = Any()
     private val readMutex = Mutex()
     private val buffered = Buffer()
-    private val streamClosed = AtomicBoolean(false)
+    private val closeDone = AtomicReference<CompletableDeferred<Unit>?>()
     private var eof = false
     private var closed = false
     private var readFailure: Throwable? = null
@@ -185,8 +196,11 @@ private class JvmProcessInputSource(
                 )
             }
         } finally {
-            closeUnderlyingStream()
-            wakeAll()
+            try {
+                closeUnderlyingStream(inputStream, closeDone)
+            } finally {
+                wakeAll()
+            }
         }
     }
 
@@ -234,9 +248,7 @@ private class JvmProcessInputSource(
 
     override suspend fun close() {
         markClosed()
-        withContext(NonCancellable + Dispatchers.IO) {
-            closeUnderlyingStream()
-        }
+        closeUnderlyingStream(inputStream, closeDone)
     }
 
     private fun isClosed(): Boolean = synchronized(stateLock) { closed }
@@ -302,18 +314,13 @@ private class JvmProcessInputSource(
         }
     }
 
-    private fun closeUnderlyingStream() {
-        if (streamClosed.compareAndSet(false, true)) {
-            runCatching { inputStream.close() }
-        }
-    }
 }
 
 private class JvmProcessOutputSink(
     private val outputStream: OutputStream,
 ) : CoroutineRawSink {
     private val closed = AtomicBoolean(false)
-    private val streamClosed = AtomicBoolean(false)
+    private val closeDone = AtomicReference<CompletableDeferred<Unit>?>()
 
     override suspend fun write(source: Buffer, byteCount: Long) {
         require(byteCount >= 0L) { "byteCount: $byteCount" }
@@ -325,7 +332,7 @@ private class JvmProcessOutputSink(
             if (closed.get()) throw IOException("Process standard input is closed.")
             val chunkLength = minOf(remaining, ProcessStreamChunkSize.toLong()).toInt()
             val chunk = source.readByteArray(chunkLength)
-            withContext(Dispatchers.IO) {
+            withContext(processIo) {
                 try {
                     outputStream.write(chunk)
                     outputStream.flush()
@@ -340,7 +347,7 @@ private class JvmProcessOutputSink(
 
     override suspend fun flush() {
         if (closed.get()) throw IOException("Process standard input is closed.")
-        withContext(Dispatchers.IO) {
+        withContext(processIo) {
             try {
                 outputStream.flush()
             } catch (failure: IOException) {
@@ -356,10 +363,23 @@ private class JvmProcessOutputSink(
 
     override suspend fun close() {
         closed.set(true)
-        if (streamClosed.compareAndSet(false, true)) {
-            withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { outputStream.close() }
-            }
+        closeUnderlyingStream(outputStream, closeDone)
+    }
+}
+
+private suspend fun closeUnderlyingStream(
+    stream: Closeable,
+    closeDone: AtomicReference<CompletableDeferred<Unit>?>,
+) {
+    withContext(NonCancellable + processIo) {
+        val done = CompletableDeferred<Unit>()
+        val pending = closeDone.compareAndExchange(null, done)
+        if (pending != null) return@withContext pending.await()
+        try {
+            runCatching { stream.close() }
+        } finally {
+            // A best-effort JDK close has finished, not merely been claimed.
+            done.complete(Unit)
         }
     }
 }

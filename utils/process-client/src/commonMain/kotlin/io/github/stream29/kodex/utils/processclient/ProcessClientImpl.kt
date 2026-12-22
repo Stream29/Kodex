@@ -1,15 +1,19 @@
 package io.github.stream29.kodex.utils.processclient
 
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -35,68 +39,92 @@ internal fun CoroutineScope.requireOpen() {
     if (!isActive) throw ProcessException("Process client is closed.")
 }
 
-// Capture before the cancellable dispatcher return, so an unclaimed resource
-// is closed even when its long-lived client remains active.
+// The owner holds the session until the caller acknowledges it. Cancelling the
+// caller cancels its child ack even if its dispatcher cannot resume start().
+@OptIn(DelicateCoroutinesApi::class)
 internal suspend fun CoroutineScope.acquireProcessSession(
     dispatcher: CoroutineDispatcher,
     acquire: suspend () -> ProcessSession,
 ): ProcessSession {
     requireOpen()
-    val ownerJob = requireNotNull(coroutineContext[Job])
-    var acquired: ProcessSession? = null
-    var handedOff = false
-    var primary: Throwable? = null
-    val acquisitionDone = CompletableDeferred<Unit>()
+    val ownerJob = coroutineContext.job
+    val caller = currentCoroutineContext()
+    val ack = Job(caller[Job])
+    val registered = CompletableDeferred<Job>()
+    val startResult = CompletableDeferred<Result<ProcessSession>>()
     val releaseResult = CompletableDeferred<Result<Unit>>()
-    // Register before entering the OS acquisition. Even owner cancellation
-    // during spawn must wait for publication/rollback before join completes.
-    val acquisitionGuard = launch(start = CoroutineStart.UNDISPATCHED) {
-        try {
-            awaitCancellation()
-        } finally {
-            withContext(NonCancellable + dispatcher) {
-                acquisitionDone.await()
-                var cleanupFailure: Throwable? = null
-                if (!handedOff) {
-                    try {
-                        acquired?.closeAndJoin()
-                    } catch (cleanup: Throwable) {
-                        cleanupFailure = cleanup
-                    }
-                    try {
-                        acquired?.let { withTimeout(6.seconds) { it.exitCode.await() } }
-                    } catch (cleanup: Throwable) {
-                        val first = cleanupFailure
-                        if (first == null) cleanupFailure = cleanup
-                        else if (first !== cleanup) first.addSuppressed(cleanup)
-                    }
-                }
-                val failure = cleanupFailure
-                releaseResult.complete(failure?.let { Result.failure(it) } ?: Result.success(Unit))
-            }
-        }
-    }
+    var guard: Job? = null
     try {
-        ownerJob.ensureActive()
-        val session = withContext(dispatcher) { acquire().also { acquired = it } }
-        ownerJob.ensureActive()
-        handedOff = true
-        return session
-    } catch (failure: Throwable) {
-        primary = failure
-        throw failure
-    } finally {
-        acquisitionDone.complete(Unit)
-        acquisitionGuard.cancel()
-        if (!handedOff) {
-            withContext(NonCancellable) {
-                acquisitionGuard.join()
-                releaseResult.await().exceptionOrNull()?.let { cleanup ->
-                    val original = primary
-                    if (original == null) throw cleanup
-                    if (cleanup !== original) original.addSuppressed(cleanup)
+        guard = launch(dispatcher, start = CoroutineStart.ATOMIC) {
+            val guardJob = coroutineContext.job
+            if (!registered.complete(guardJob)) return@launch
+            val started = runCatching {
+                guardJob.ensureActive()
+                ownerJob.ensureActive()
+                caller.ensureActive()
+                acquire()
+            }
+            val session = started.getOrNull()
+            try {
+                startResult.complete(started)
+                if (session != null) ack.join()
+            } finally {
+                withContext(NonCancellable) {
+                    val cleanup = ProcessCleanup()
+                    cleanup.attempt { ack.cancelAndJoin() }
+                    if (session != null && ack.isCancelled) {
+                        cleanup.attempt { session.closeAndJoin() }
+                        cleanup.attempt { withTimeout(6.seconds) { session.exitCode.await() } }
+                    }
+                    releaseResult.complete(cleanup.result())
                 }
             }
         }
+
+        val session = startResult.await().getOrThrow()
+        caller.ensureActive()
+        ownerJob.ensureActive()
+        // complete() can race cancellation while the final state is being sealed.
+        if (ack.complete() && ack.isCompleted && !ack.isCancelled) return session
+        throw CancellationException("Process session handoff was cancelled.")
+    } catch (failure: Throwable) {
+        ack.cancel()
+        // launch may throw after attaching the guard. Only skip the join if
+        // we close registration before the guard can enter acquisition.
+        if (guard == null && registered.completeExceptionally(failure)) throw failure
+        throw withContext(NonCancellable) {
+            (guard ?: registered.await()).join()
+            val startFailure = startResult.await().exceptionOrNull()
+            val primary = if (failure is CancellationException &&
+                startFailure != null && startFailure !is CancellationException
+            ) {
+                startFailure
+            } else {
+                failure
+            }
+            releaseResult.await().exceptionOrNull()?.let { primary.suppressOnce(it) }
+            primary
+        }
     }
+}
+
+private fun Throwable.suppressOnce(next: Throwable) {
+    if (next !== this && suppressedExceptions.none { it === next }) addSuppressed(next)
+}
+
+internal class ProcessCleanup(private var failure: Throwable? = null) {
+    fun record(next: Throwable) {
+        val first = failure
+        if (first == null) failure = next else first.suppressOnce(next)
+    }
+
+    inline fun attempt(action: () -> Unit) {
+        try {
+            action()
+        } catch (next: Throwable) {
+            record(next)
+        }
+    }
+
+    fun result(): Result<Unit> = failure?.let { Result.failure(it) } ?: Result.success(Unit)
 }
