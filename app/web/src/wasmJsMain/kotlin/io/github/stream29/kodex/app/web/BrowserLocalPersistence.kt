@@ -35,6 +35,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogManualFolds
+import io.github.stream29.kodex.app.sessioncatalog.contract.isValid
 import io.github.stream29.kodex.cli.app.WorkspaceLocalSeed
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
@@ -463,7 +464,7 @@ internal fun encodeSessionCatalogFoldsSnapshot(folds: SessionCatalogManualFolds)
     }
     putJsonArray("groups") {
         for ((key, expanded) in folds.manualExpansion) {
-            if (key.environmentId.isBlank() || key.cwd == "") continue
+            if (!key.isValid()) continue
             add(buildJsonObject {
                 put("environmentId", key.environmentId)
                 if (key.cwd == null) put("cwd", JsonNull) else put("cwd", key.cwd)
@@ -490,19 +491,21 @@ internal fun decodeSessionCatalogFoldsSnapshot(raw: String): VersionedSnapshotDe
         for (element in groupsArray) {
             val item = element as? JsonObject ?: return@decodeVersionedJsonSnapshot null
             val envId = (item["environmentId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?.takeIf(String::isNotBlank) ?: return@decodeVersionedJsonSnapshot null
+                ?: return@decodeVersionedJsonSnapshot null
             val cwdElement = item["cwd"]
             val cwd = when (cwdElement) {
                 null, JsonNull -> null
                 is JsonPrimitive -> {
-                    if (!cwdElement.isString || cwdElement.content.isEmpty()) return@decodeVersionedJsonSnapshot null
+                    if (!cwdElement.isString) return@decodeVersionedJsonSnapshot null
                     cwdElement.content
                 }
                 else -> return@decodeVersionedJsonSnapshot null
             }
             val expanded = (item["expanded"] as? JsonPrimitive)?.takeIf { !it.isString }?.booleanOrNull
                 ?: return@decodeVersionedJsonSnapshot null
-            groups[SessionGroupKey(envId, cwd)] = expanded
+            val key = SessionGroupKey(envId, cwd)
+            if (!key.isValid()) return@decodeVersionedJsonSnapshot null
+            groups[key] = expanded
         }
         SessionCatalogManualFolds(
             manualEnvironmentExpansion = environments,

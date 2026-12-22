@@ -58,7 +58,12 @@ public sealed interface CatalogReadQuery {
     }
 }
 
-private fun Key.isValid(): Boolean = environmentId.isNotBlank() && cwd != ""
+/**
+ * Checks whether a session catalog group key has a non-blank environment ID and a non-empty cwd.
+ * `null` and whitespace-only paths stay valid and distinct; this is looser than a submitted `AgentCwd`.
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun Key.isValid(): Boolean = environmentId.isNotBlank() && cwd != ""
 
 public const val DefaultCatalogPageLimit: Int = 5
 
@@ -79,11 +84,20 @@ public class CatalogExpansion(groups: List<UnifiedSessionGroupSummary>, query: C
     private val defaultEnvironments = visibleGroups.asSequence().map { it.environmentId }.distinct().take(2).toSet()
     private val defaultDirectories = visibleGroups.take(2).map { Key(it.environmentId, it.cwd) }
 
-    public fun isEnvironmentExpanded(environmentId: String): Boolean =
-        environments[environmentId] ?: (focus?.environmentId == environmentId || environmentId in defaultEnvironments)
+    /**
+     * @param focusKey Optional focus key matched against [environmentId]; defaults to `query.focusKey`
+     * when omitted. An explicit `null` means no focus key is applied and never matches.
+     */
+    public fun isEnvironmentExpanded(environmentId: String, focusKey: Key? = focus): Boolean =
+        environments[environmentId] ?: (focusKey?.environmentId == environmentId || environmentId in defaultEnvironments)
 
-    public fun isDirectoryExpanded(key: Key): Boolean =
-        directories[key] ?: (key == focus || key in defaultDirectories)
+    /**
+     * @param focusKey Optional focus key matched against [key]; defaults to `query.focusKey`
+     * when omitted. An explicit `null` means no focus key is applied and never matches;
+     * `Key(env, null)` remains a valid directory key.
+     */
+    public fun isDirectoryExpanded(key: Key, focusKey: Key? = focus): Boolean =
+        directories[key] ?: (key == focusKey || key in defaultDirectories)
 
     public fun expandedLimits(): Map<Key, Int> = buildMap {
         for (group in visibleGroups) {

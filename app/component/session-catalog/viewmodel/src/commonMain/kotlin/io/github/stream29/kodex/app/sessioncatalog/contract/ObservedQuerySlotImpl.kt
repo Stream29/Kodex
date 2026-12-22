@@ -12,6 +12,24 @@ public actual fun <Q : Any, R> observeQuery(
     trailingWindow: Duration,
     onFailure: suspend (Q, Throwable) -> Unit,
     fetch: suspend (query: Q, invalidationEpoch: Long, previous: R?) -> R,
+): ObservedQuerySlot<Q, R> = observeQueryWithInvalidation(
+    scope = scope,
+    query = query,
+    revisions = revisions,
+    trailingWindow = trailingWindow,
+    onFailure = onFailure,
+    fetch = { current, invalidationEpoch, previous, _ ->
+        fetch(current, invalidationEpoch, previous)
+    },
+)
+
+internal fun <Q : Any, R> observeQueryWithInvalidation(
+    scope: CoroutineScope,
+    query: Flow<Q?>,
+    revisions: SharedFlow<Long>,
+    trailingWindow: Duration = Duration.ZERO,
+    onFailure: suspend (Q, Throwable) -> Unit,
+    fetch: suspend (query: Q, invalidationEpoch: Long, previous: R?, invalidate: () -> Unit) -> R,
 ): ObservedQuerySlot<Q, R> = object : ObservedQuerySlot<Q, R> {
     private val forced = MutableStateFlow(0L)
     private val worker = scope.launch {
@@ -25,15 +43,20 @@ public actual fun <Q : Any, R> observeQuery(
             }
             coroutineScope {
                 val wanted = MutableStateFlow(epoch)
+                lateinit var invalidate: () -> Unit
                 val scheduler = createTrailingRefreshScheduler(this, trailingWindow, initialActive = false, initialDirty = true) {
                     try {
-                        val result = fetch(current, wanted.value, previous)
+                        val result = fetch(current, wanted.value, previous, invalidate)
                         ensureActive()
                         previous = result
                     } catch (failure: Exception) {
                         ensureActive()
                         onFailure(current, failure)
                     }
+                }
+                invalidate = {
+                    wanted.update { it + 1 }
+                    scheduler.requestImmediateRefresh()
                 }
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     revisions.collect { revision ->
@@ -45,10 +68,7 @@ public actual fun <Q : Any, R> observeQuery(
                     }
                 }
                 launch(start = CoroutineStart.UNDISPATCHED) {
-                    forced.drop(1).collect {
-                        wanted.update { it + 1 }
-                        scheduler.requestImmediateRefresh()
-                    }
+                    forced.drop(1).collect { invalidate() }
                 }
                 scheduler.setRefreshEnabled(true)
                 try { awaitCancellation() } finally {

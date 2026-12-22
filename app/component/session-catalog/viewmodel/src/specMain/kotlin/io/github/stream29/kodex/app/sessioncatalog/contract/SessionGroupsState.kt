@@ -106,12 +106,19 @@ public data class SessionGroupsState(
     public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.let { expansion.visibleGroups }
     private val visibleKeys = visibleGroups.orEmpty().mapTo(hashSetOf()) { it.key }
 
+    /**
+     * @param focus Optional current focus; `null` or a focus with `key == null` means no focus
+     * key is applied and never matches.
+     */
     public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
-        if (focus?.key?.environmentId == environmentId) manualEnvironmentExpansion[environmentId] ?: true
-        else expansion.isEnvironmentExpanded(environmentId)
+        expansion.isEnvironmentExpanded(environmentId, focus?.key)
 
+    /**
+     * @param focus Optional current focus; `null` or a focus with `key == null` means no focus
+     * key is applied and never matches. `Key(env, null)` remains a valid directory key.
+     */
     public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
-        if (focus?.key == key) manualExpansion[key] ?: true else expansion.isDirectoryExpanded(key)
+        expansion.isDirectoryExpanded(key, focus?.key)
 
     public fun pageLimit(key: SessionGroupKey): Int = pageLimits[key] ?: DefaultCatalogPageLimit
 

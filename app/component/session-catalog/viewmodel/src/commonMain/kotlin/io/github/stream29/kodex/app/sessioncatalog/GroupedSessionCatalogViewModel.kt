@@ -7,6 +7,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlin.time.Duration
 
 private val EmptyEnvironments = MutableStateFlow(emptyList<EnvironmentDescriptor>()).asStateFlow()
 
@@ -48,11 +49,12 @@ private abstract class CatalogActions(
     }
 
     protected suspend fun <Q : Any, R> observe(
-        queries: Flow<Q>, onFailure: (Throwable) -> Unit, load: suspend (Q, Long, R?) -> R,
+        queries: Flow<Q>, onFailure: (Throwable) -> Unit, load: suspend (Q, Long, R?, () -> Unit) -> R,
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
-                slot = observeQuery(this, queries, reads.unifiedSessionCatalogNonce(),
+                slot = observeQueryWithInvalidation(this, queries, reads.unifiedSessionCatalogNonce(),
+                    trailingWindow = Duration.ZERO,
                     onFailure = { _, cause -> onFailure(cause) }, fetch = load)
                 try { awaitCancellation() } finally { slot?.close(); slot = null }
             }
@@ -76,7 +78,7 @@ private abstract class CatalogActions(
 private fun sanitizeSessionCatalogManualFolds(folds: SessionCatalogManualFolds): SessionCatalogManualFolds =
     SessionCatalogManualFolds(
         manualEnvironmentExpansion = folds.manualEnvironmentExpansion.filterKeys { it.isNotBlank() },
-        manualExpansion = folds.manualExpansion.filterKeys { it.environmentId.isNotBlank() && it.cwd != "" },
+        manualExpansion = folds.manualExpansion.filterKeys { it.isValid() },
     )
 
 private class GroupedCatalog(
@@ -173,7 +175,7 @@ private class GroupedCatalog(
         observe<CatalogReadQuery.View, LoadedGroups?>(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch, cache: LoadedGroups? ->
+        }) { query, epoch, cache: LoadedGroups?, invalidate ->
             val previous = cache?.takeIf {
                 it.epoch == epoch && it.query.showArchived == query.showArchived && it.query.showScheduled == query.showScheduled
             }
@@ -183,7 +185,15 @@ private class GroupedCatalog(
                 currentCoroutineContext().ensureActive()
                 if (model.value.query(latestFocusKey.value) != query) return@use cache
                 val pages = next.pages.mapValues { it.value.rows }
-                val members = pages.values.flatMapTo(mutableSetOf()) { page -> page.entries.map { it.agentId } }
+                val members = mutableSetOf<AgentId>()
+                if (!pages.values.all { page -> page.entries.all { members.add(it.agentId) } }) {
+                    members.clear()
+                    check(fresh.all { members.add(it.agentId) }) {
+                        "Session catalog response contains duplicate root agent IDs."
+                    }
+                    invalidate()
+                    return@use null
+                }
                 read.commit(fresh, this, retained = members)
                 model.update { it.copy(groups = next.groups, pages = pages, failure = null) }
                 next
@@ -280,7 +290,7 @@ private class TasksCatalog(
         observe(state.map { it.query() }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch, previous: Pair<UnifiedTasksQuery, Long>? ->
+        }) { query, epoch, previous: Pair<UnifiedTasksQuery, Long>?, _ ->
             if (previous != (query to epoch) || state.value.failure != null) store.beginRead().use { read ->
                 val snapshot = reads.listTaskSessions(query)
                 currentCoroutineContext().ensureActive()
