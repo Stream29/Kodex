@@ -12,7 +12,22 @@ import kotlinx.io.files.Path
  * requesting process-tree termination.
  */
 public interface ShellClient : CoroutineScope, AutoCloseable {
-    /** Layer 0: starts an executable with literal arguments, without a shell. */
+    /**
+     * Layer 0: starts an executable with literal arguments directly, without a shell or implicit
+     * shell fallback (for example, `ENOEXEC` or a missing interpreter is reported directly).
+     *
+     * Reportable startup failures fail [start] without returning a session, cancellation before
+     * session delivery propagates after rolling back any spawned child, and a real process exiting
+     * after startup (including exit code `127`) is reported through [ProcessSession.exitCode].
+     *
+     * Native POSIX diagnostics include command, working directory, and available OS error details
+     * (without arguments or environment values); other platforms do not necessarily report POSIX
+     * errno values.
+     *
+     * @throws ProcessException when the client is closed, PTY creation fails, startup fails, or
+     * this client does not implement raw process startup.
+     * @throws kotlinx.coroutines.CancellationException when startup is cancelled before session delivery.
+     */
     public suspend fun start(command: RawProcessCommand): ProcessSession =
         throw ProcessException("This shell client does not implement raw process startup.")
 

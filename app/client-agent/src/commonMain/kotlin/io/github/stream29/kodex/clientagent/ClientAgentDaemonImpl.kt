@@ -15,6 +15,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.AllowInsecureLoopbackEnvironmentVariable
@@ -66,6 +67,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -155,6 +157,7 @@ public actual class ClientAgentDaemon internal constructor(
         MutableStateFlow(ClientAgentSessionState.Disconnected)
     public actual val state: StateFlow<ClientAgentSessionState> = mutableState.asStateFlow()
 
+    @Volatile
     private var stdioMcpHost: ClientAgentStdioMcpHost? = null
     private var acpHost: ClientAgentAcpHost? = null
     private val drainReason = MutableStateFlow<String?>(null)
@@ -192,6 +195,7 @@ public actual class ClientAgentDaemon internal constructor(
     // Session work can request the same graceful shutdown without joining its own supervisor.
     private fun requestShutdown(reason: String) {
         drainReason.compareAndSet(null, reason)
+        stdioMcpHost?.releaseConfigurationNow()
         supervisorJob.start()
     }
 
@@ -424,11 +428,23 @@ public actual class ClientAgentDaemon internal constructor(
     ): SessionDisconnectResult {
         val sendMutex = Mutex()
         val sessionTermination = MutableStateFlow<SessionTermination?>(null)
+        val connectionJob = currentCoroutineContext().job
+        var activeGeneration: ConnectionGeneration? = null
+        var currentAcpHost: ClientAgentAcpHost? = null
 
-        fun failSend(failure: IllegalStateException) {
+        suspend fun revokePendingAcpOpenings() {
+            val generation = activeGeneration ?: return
+            val host = currentAcpHost ?: return
+            withContext(NonCancellable) {
+                diagnoseCleanup("cancel pending ACP openings") { host.cancelOpenings(generation) }
+            }
+        }
+
+        suspend fun failSend(failure: IllegalStateException) {
             if (!sessionTermination.compareAndSet(null, SessionTermination.SendFailure(failure))) return
             DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
             socket.cancel(CancellationException("WebSocket send failed", failure))
+            revokePendingAcpOpenings()
         }
 
         suspend fun sendFrame(frame: EnvironmentControlFrame) {
@@ -475,13 +491,11 @@ public actual class ClientAgentDaemon internal constructor(
             }
         }
 
-        var activeGeneration: ConnectionGeneration? = null
         var connectedAt: TimeSource.Monotonic.ValueTimeMark? = null
         val callsScope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
         var watchdog: Job? = null
         var connectionCalls: ConnectionCallRegistry? = null
         var mcpHost: ClientAgentStdioMcpHost? = null
-        var currentAcpHost: ClientAgentAcpHost? = null
 
         try {
             val hello = EnvironmentControlFrame.AgentHello(
@@ -521,15 +535,22 @@ public actual class ClientAgentDaemon internal constructor(
 
             activeGeneration = welcome.connectionGeneration
             if (executor.supportsHostBridges) {
-                mcpHost = (stdioMcpHost ?: ClientAgentStdioMcpHost(
-                    daemonScope,
-                    config.environmentId,
-                    executor.hostUserHomeDirectory(),
-                ).also { stdioMcpHost = it }).also { host ->
-                    host.attachSession(welcome.connectionGeneration, ::sendPush)
+                if (drainReason.value == null) {
+                    mcpHost = (stdioMcpHost ?: ClientAgentStdioMcpHost(
+                        daemonScope,
+                        config.environmentId,
+                        executor.hostUserHomeDirectory(),
+                    ).also { stdioMcpHost = it }).also { host ->
+                        host.attachSession(welcome.connectionGeneration, ::sendPush)
+                    }
                 }
                 currentAcpHost = (acpHost ?: createAcpHost(daemonScope).also { acpHost = it }).also { host ->
-                    host.attachSession(welcome.connectionGeneration, ::sendPush, ::sendAcpChunk)
+                    host.attachSession(
+                        generation = welcome.connectionGeneration,
+                        sendControl = ::sendPush,
+                        sendAcpChunk = ::sendAcpChunk,
+                        isAccepting = { connectionJob.isActive && sessionTermination.value == null },
+                    )
                 }
             }
             val registry = ConnectionCallRegistry()
@@ -572,6 +593,7 @@ public actual class ClientAgentDaemon internal constructor(
                         val timeout = SessionTermination.HeartbeatTimeout("Heartbeat timeout (peer silent > ${deadTimeout}ms)")
                         if (!sessionTermination.compareAndSet(null, timeout)) return@launch
                         heartbeatJob.cancel()
+                        revokePendingAcpOpenings()
                         DaemonLogger.warn {
                             "ClientAgentDaemon (${config.environmentId}) peer silent > ${deadTimeout}ms; reconnecting"
                         }
@@ -714,6 +736,7 @@ public actual class ClientAgentDaemon internal constructor(
                             )
                         }
                         is EnvironmentControlFrame.HandshakeRejected -> {
+                            stdioMcpHost?.releaseConfigurationNow()
                             throw HandshakeTerminalRejection(decoded.code, decoded.message.redactClientAgentCredentials(listOf(config.token)))
                         }
                         is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
@@ -739,6 +762,7 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             } finally {
                 acpAssembler.reset()
+                revokePendingAcpOpenings()
             }
             currentCoroutineContext().ensureActive()
             val uptime = connectedAt.elapsedNow().inWholeMilliseconds
@@ -779,6 +803,7 @@ public actual class ClientAgentDaemon internal constructor(
             return SessionDisconnectResult(connectionError(cause), close.isSuperseded(), uptime)
         } finally {
             withContext(NonCancellable) {
+                revokePendingAcpOpenings()
                 callsScope.cancel()
                 // Only the reader may continue shutdown after taking it back from the watchdog.
                 watchdog?.join()
@@ -831,6 +856,7 @@ public actual class ClientAgentDaemon internal constructor(
                 return@withTimeout when (parsed) {
                     is EnvironmentControlFrame.BackendWelcome -> parsed
                     is EnvironmentControlFrame.HandshakeRejected -> {
+                        stdioMcpHost?.releaseConfigurationNow()
                         throw HandshakeTerminalRejection(parsed.code, parsed.message.redactClientAgentCredentials(listOf(config.token)))
                     }
                     else -> {
@@ -890,84 +916,95 @@ public actual class ClientAgentDaemon internal constructor(
             return null
         }
 
-        // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
-        val job = callsScope.launch(start = CoroutineStart.ATOMIC) {
-            suspend fun deliver(outcome: EnvironmentCallOutcome) {
-                var reply = EnvironmentControlFrame.CallResult(frame.callId, activeGeneration, outcome)
-                if (frame.operation is EnvironmentOperation.RunOneShotCommand &&
-                    outcome is EnvironmentCallOutcome.ToolError &&
-                    outcome.message.length.toLong() + outcome.code.orEmpty().length > MaxOneShotOutputBytes
-                ) {
-                    // Short diagnostics fit even fully escaped. Measure the rest after redaction.
-                    val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), reply)
-                    if (encoded.length > DefaultEnvironmentMaxFrameBytes || encoded.encodeToByteArray().size > DefaultEnvironmentMaxFrameBytes) {
-                        reply = reply.copy(outcome = EnvironmentCallOutcome.ToolError("One-shot diagnostic exceeds frame limit"))
-                    }
-                }
-                ensureActive()
-                if (!handle.cancelledByBackend) sendFrame(reply)
-            }
+        // Capture SessionBinding, HostedServer slot, and coalesced attempt before scheduling.
+        val admittedMcpCall: AdmittedMcpCall<EnvironmentOperationResult>? = when (val operation = frame.operation) {
+            is EnvironmentOperation.McpCallTool -> mcpHost?.admitToolCall(operation)
+            is EnvironmentOperation.McpReconnect -> mcpHost?.admitReconnect(operation)
+            else -> null
+        }
 
-            try {
-                ensureActive()
-                val effectiveInjectedEnv = if (
-                    frame.operation is EnvironmentOperation.SpawnTerminal ||
-                    frame.operation is EnvironmentOperation.InvokeEnvironmentHook
-                ) {
-                    buildClientAgentShellEnvironment(
-                        frameInjectedEnv = frame.injectedEnv,
-                        backendUrl = config.backendUrl,
-                        allowInsecureLoopback = config.allowInsecureLoopback,
-                        osPlatform = config.osPlatform,
-                        executableDir = resolveKodexCliDirectory(
-                            launcherBin = environmentVariable("KODEX_LAUNCHER_BIN"),
-                            fallbackExecutableDir = currentExecutableDirectory(),
+        // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
+        val job = try {
+            callsScope.launch(start = CoroutineStart.ATOMIC) {
+                suspend fun deliver(outcome: EnvironmentCallOutcome) {
+                    var reply = EnvironmentControlFrame.CallResult(frame.callId, activeGeneration, outcome)
+                    if (frame.operation is EnvironmentOperation.RunOneShotCommand &&
+                        outcome is EnvironmentCallOutcome.ToolError &&
+                        outcome.message.length.toLong() + outcome.code.orEmpty().length > MaxOneShotOutputBytes
+                    ) {
+                        // Short diagnostics fit even fully escaped. Measure the rest after redaction.
+                        val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), reply)
+                        if (encoded.length > DefaultEnvironmentMaxFrameBytes || encoded.encodeToByteArray().size > DefaultEnvironmentMaxFrameBytes) {
+                            reply = reply.copy(outcome = EnvironmentCallOutcome.ToolError("One-shot diagnostic exceeds frame limit"))
+                        }
+                    }
+                    ensureActive()
+                    if (!handle.cancelledByBackend) sendFrame(reply)
+                }
+
+                try {
+                    ensureActive()
+                    val effectiveInjectedEnv = if (
+                        frame.operation is EnvironmentOperation.SpawnTerminal ||
+                        frame.operation is EnvironmentOperation.InvokeEnvironmentHook
+                    ) {
+                        buildClientAgentShellEnvironment(
+                            frameInjectedEnv = frame.injectedEnv,
+                            backendUrl = config.backendUrl,
+                            allowInsecureLoopback = config.allowInsecureLoopback,
+                            osPlatform = config.osPlatform,
+                            executableDir = resolveKodexCliDirectory(
+                                launcherBin = environmentVariable("KODEX_LAUNCHER_BIN"),
+                                fallbackExecutableDir = currentExecutableDirectory(),
+                            ),
+                            hostPath = environmentVariable("PATH"),
+                        )
+                    } else {
+                        frame.injectedEnv
+                    }
+                    val result = when (val operation = frame.operation) {
+                        is EnvironmentOperation.McpCallTool,
+                        is EnvironmentOperation.McpReconnect,
+                        -> {
+                            val admitted = admittedMcpCall ?: error("Stdio MCP requires an active control session.")
+                            admitted.execute()
+                        }
+                        else -> executor.execute(
+                            callId = frame.callId,
+                            agentId = frame.agentId,
+                            operation = operation,
+                            injectedEnv = effectiveInjectedEnv,
+                        )
+                    }
+                    deliver(EnvironmentCallOutcome.Succeeded(result))
+                } catch (cancelled: CancellationException) {
+                    if (handle.cancelledByBackend) {
+                        withContext(NonCancellable) {
+                            diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+                        }
+                    } else {
+                        throw cancelled
+                    }
+                } catch (failure: Throwable) {
+                    if (failure is Error) throw failure
+                    deliver(
+                        EnvironmentCallOutcome.ToolError(
+                            message = failure.safeClientAgentCause(
+                                listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
+                            ),
+                            code = (failure as? ClientAgentToolException)?.code,
                         ),
-                        hostPath = environmentVariable("PATH"),
                     )
-                } else {
-                    frame.injectedEnv
-                }
-                val result = when (val operation = frame.operation) {
-                    is EnvironmentOperation.McpCallTool -> {
-                        val host = checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
-                        host.callTool(operation)
-                    }
-                    is EnvironmentOperation.McpReconnect -> {
-                        val host = checkNotNull(mcpHost) { "Stdio MCP requires an active control session." }
-                        host.reconnect(operation)
-                    }
-                    else -> executor.execute(
-                        callId = frame.callId,
-                        agentId = frame.agentId,
-                        operation = operation,
-                        injectedEnv = effectiveInjectedEnv,
-                    )
-                }
-                deliver(EnvironmentCallOutcome.Succeeded(result))
-            } catch (cancelled: CancellationException) {
-                if (handle.cancelledByBackend) {
+                } finally {
                     withContext(NonCancellable) {
-                        diagnoseCleanup("cancel call ${frame.callId}") { executor.cancelCall(frame.callId) }
+                        registry.markCompleted(frame.callId, handle)
                     }
-                } else {
-                    throw cancelled
-                }
-            } catch (failure: Throwable) {
-                if (failure is Error) throw failure
-                deliver(
-                    EnvironmentCallOutcome.ToolError(
-                        message = failure.safeClientAgentCause(
-                            listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
-                        ),
-                        code = (failure as? ClientAgentToolException)?.code,
-                    ),
-                )
-            } finally {
-                withContext(NonCancellable) {
-                    registry.markCompleted(frame.callId, handle)
                 }
             }
+        } catch (failure: Throwable) {
+            admittedMcpCall?.abortIfUnused()
+            registry.markCompleted(frame.callId, handle)
+            throw failure
         }
         handle.jobReady.complete(job)
         return job

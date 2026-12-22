@@ -1,6 +1,8 @@
 #ifndef KODEX_POSIX_ENV_H
 #define KODEX_POSIX_ENV_H
 
+#include <errno.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef __APPLE__
@@ -20,7 +22,17 @@ static inline int kodex_environment_names_equal(const char *first, const char *s
 static inline char **kodex_merge_environment(const char *const *overrides, size_t override_count) {
     char **inherited = KODEX_ENVIRON;
     size_t count = 0;
-    while (inherited[count] != NULL) count++;
+    if (inherited != NULL) {
+        while (inherited[count] != NULL) count++;
+    }
+    if (
+        override_count == SIZE_MAX ||
+        count > SIZE_MAX - override_count - 1 ||
+        (count + override_count + 1) > SIZE_MAX / sizeof(char *)
+    ) {
+        errno = ENOMEM;
+        return NULL;
+    }
     char **merged = (char **)malloc((count + override_count + 1) * sizeof(char *));
     if (merged == NULL) return NULL;
 

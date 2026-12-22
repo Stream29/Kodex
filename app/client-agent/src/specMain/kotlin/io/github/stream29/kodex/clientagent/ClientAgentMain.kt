@@ -96,7 +96,17 @@ public data class ClientAgentEnrollOptions(
 }
 
 /**
- * Exchanges a single-use enrollment token, stores unified `~/.kodex/auth.yml`, and starts the daemon service.
+ * Exchanges a single-use enrollment token, stores unified `~/.kodex/auth.yml`, and runs the daemon
+ * in the foreground or submits it via the platform service manager (with at most one independent
+ * background fallback before any service run request is attempted).
+ *
+ * Returning `0` in background mode only confirms that the service manager or fallback submitter
+ * accepted the launch request, not that the daemon is online or which configuration a reused
+ * service loaded. Returning `1` after configuration is saved does not prove that no side effect
+ * occurred; inspect the saved configuration, service state, and running instance before retrying.
+ * Cancellation propagates to the caller.
+ *
+ * @throws kotlinx.coroutines.CancellationException when the caller is cancelled.
  */
 public expect suspend fun executeClientAgentEnroll(
     options: ClientAgentEnrollOptions,

@@ -204,7 +204,8 @@ internal fun EnvironmentPreviewPane(
                     EnvironmentOpenLocalState.Idle -> null
                     EnvironmentOpenLocalState.Opening -> "Opening…"
                     is EnvironmentOpenLocalState.Finished -> result.result.message
-                        ?: if (result.result.started) "Device launcher accepted the request." else "The device could not open the file."
+                        ?: if (result.result.started) "Device launcher accepted the request."
+                        else "Could not confirm whether the device opened the file. Check the device before retrying."
                     is EnvironmentOpenLocalState.Failed -> result.message
                 }
                 if (message != null) {

@@ -13,6 +13,8 @@ import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.writePrivateStringAtomically
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
+import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.ktor.client.HttpClient
@@ -26,8 +28,10 @@ import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -450,6 +454,7 @@ internal data class LauncherUpdateResult(val exitCode: Int, val stdout: String, 
     override fun toString(): String = "LauncherUpdateResult(exitCode=$exitCode${diagnosticOutput()})"
 }
 
+@OptIn(NativeProcessAdapterApi::class)
 internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateResult = coroutineScope {
     ProcessClient().use { client ->
         val process = client.start(command)
@@ -470,6 +475,15 @@ internal suspend fun runLauncherUpdate(command: ProcessCommand): LauncherUpdateR
             }
             val exitCode = process.exitCode.await()
             stderr.join()
+            if (process is NativeManagedProcessSession) {
+                val callerJob = currentCoroutineContext()[Job]
+                process.requestNaturalRelease { callerJob?.isActive != false }
+                // Wait for natural sealing/reap before finally calls closeAndJoin() (which claims Terminate).
+                process.awaitRelease().getOrThrow()
+                process.checkDeliverable()?.let {
+                    throw it.reason ?: IllegalStateException("Launcher update terminated before release.")
+                }
+            }
             LauncherUpdateResult(exitCode, stdout.readByteArray().decodeToString(), stderrTail.readByteArray().decodeToString())
         } finally {
             process.closeAndJoin()

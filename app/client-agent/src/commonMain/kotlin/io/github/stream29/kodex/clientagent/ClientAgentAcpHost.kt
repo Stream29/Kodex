@@ -6,13 +6,14 @@ import io.github.stream29.kodex.env.protocol.AcpStreamCreditWindowChunks
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.mcp.contract.McpDiagnosticTail
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.processclient.NativeManagedProcessHandle
+import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
+import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownKind
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessSession
@@ -20,11 +21,14 @@ import io.github.stream29.kodex.utils.zlib.BlockCodecException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -111,21 +115,6 @@ internal class StdoutCreditWindow(
     }
 }
 
-/** A native POSIX child can report exec failure only as exit 127. Check what the OS can still tell us. */
-internal expect fun acpExecutableAccessError(path: String): String?
-
-private fun acpExecutableLookupFailure(executable: String, environment: Map<String, String>): String? {
-    if (currentOsPlatform() == OsPlatform.Windows) return null
-    if ('/' in executable) return acpExecutableAccessError(executable)
-    val searchPath = environment["PATH"] ?: environmentVariable("PATH") ?: "/bin:/usr/bin"
-    val errors = linkedSetOf<String>()
-    for (dir in searchPath.split(':')) {
-        val candidate = if (dir.isEmpty()) executable else "$dir/$executable"
-        errors += acpExecutableAccessError(candidate) ?: return null
-    }
-    return errors.takeIf { it.isNotEmpty() }?.joinToString("; ", prefix = "PATH lookup: ")
-}
-
 /**
  * Thin transparent stdio byte-stream bridge host on the device daemon.
  *
@@ -144,9 +133,12 @@ internal class ClientAgentAcpHost(
 ) {
     private data class SessionBinding(
         val generation: ConnectionGeneration,
+        val isAccepting: () -> Boolean,
         val sendControl: suspend (EnvironmentControlFrame) -> Unit,
         val sendAcpChunk: suspend (generation: ConnectionGeneration, bridgeId: String, chunk: ByteArray) -> Unit,
-    )
+    ) {
+        fun canAccept(): Boolean = isAccepting()
+    }
 
     private sealed interface StdinEvent {
         class Data(val bytes: ByteArray) : StdinEvent
@@ -229,7 +221,7 @@ internal class ClientAgentAcpHost(
 
     private data class ProcessExitObservation(
         val code: Int?,
-        val failure: String?,
+        val failure: Throwable? = null,
     )
 
     private data class StdoutPumpResult(
@@ -260,6 +252,7 @@ internal class ClientAgentAcpHost(
     }
 
     private class ManagedBridge(
+        val generation: ConnectionGeneration,
         val bridgeId: String,
         val session: ProcessSession,
         val lifecycle: Job,
@@ -270,8 +263,6 @@ internal class ClientAgentAcpHost(
         val stderrTail = McpDiagnosticTail()
         val stopSignal = CompletableDeferred<BridgeStopSignal>()
         val stdoutPipeReadState = MutableStateFlow(StdoutPipeReadState())
-        private val exitReportMutex = Mutex()
-        private var exitReported: Boolean = false
 
         fun enterStdoutPipeRead() {
             val prev = stdoutPipeReadState.value
@@ -282,43 +273,47 @@ internal class ClientAgentAcpHost(
             val prev = stdoutPipeReadState.value
             stdoutPipeReadState.value = StdoutPipeReadState(inPipeRead = false, readEpoch = prev.readEpoch)
         }
-
-        suspend fun claimExitReport(): Boolean = exitReportMutex.withLock {
-            if (exitReported) {
-                false
-            } else {
-                exitReported = true
-                true
-            }
-        }
     }
 
     private val hostScope = daemonScope.supervisorChildScope()
     private val mutex = Mutex()
     private val bridges = linkedMapOf<String, ManagedBridge>()
-    private val opening = mutableMapOf<String, Any>()
+    private val opening = mutableMapOf<String, Job>()
     private var activeSession: SessionBinding? = null
 
     suspend fun attachSession(
         generation: ConnectionGeneration,
         sendControl: suspend (EnvironmentControlFrame) -> Unit,
         sendAcpChunk: suspend (generation: ConnectionGeneration, bridgeId: String, chunk: ByteArray) -> Unit = { _, _, _ -> },
+        isAccepting: () -> Boolean = { true },
     ) {
-        val stale = mutex.withLock {
-            val stale = if (activeSession?.generation != generation) takeBridges() else emptyList()
-            activeSession = SessionBinding(generation, sendControl, sendAcpChunk)
-            stale
+        val (stale, staleOpenings) = mutex.withLock {
+            val different = activeSession?.generation != generation
+            val stale = if (different) takeBridges() else emptyList()
+            val staleOpenings = if (different) takeOpenings() else emptyList()
+            activeSession = SessionBinding(generation, isAccepting, sendControl, sendAcpChunk)
+            stale to staleOpenings
         }
+        staleOpenings.forEach { it.cancel() }
         stale.forEach { closeManagedBridge(it) }
     }
 
     suspend fun detachSession(generation: ConnectionGeneration) {
-        val toClose = mutex.withLock {
+        val (toClose, toCancel) = mutex.withLock {
             if (activeSession?.generation != generation) return
             activeSession = null
-            takeBridges()
+            takeBridges() to takeOpenings()
         }
+        toCancel.forEach { it.cancel() }
         toClose.forEach { closeManagedBridge(it) }
+    }
+
+    suspend fun cancelOpenings(generation: ConnectionGeneration) {
+        val toCancel = mutex.withLock {
+            if (activeSession?.generation != generation) return@withLock emptyList()
+            takeOpenings()
+        }
+        toCancel.forEach { it.cancel() }
     }
 
     suspend fun hasLiveBridge(generation: ConnectionGeneration, bridgeId: String): Boolean =
@@ -327,26 +322,74 @@ internal class ClientAgentAcpHost(
         }
 
     suspend fun handleOpen(frame: EnvironmentControlFrame.AcpBridgeOpen) {
-        val slot = Any()
-        val binding = mutex.withLock {
-            val current = activeSession?.takeIf { it.generation == frame.generation } ?: return
-            if (frame.bridgeId in opening || frame.bridgeId in bridges) return
-            opening[frame.bridgeId] = slot
-            current
-        }
-        hostScope.launch {
-            val secrets = frame.environment.mapNotNull { (key, value) ->
-                val quoted = value.replace("\\", "\\\\").replace("\"", "\\\"")
-                value.takeIf { mcpCommandDiagnosticSecrets("$key=\"$quoted\"").isNotEmpty() }
-            } + frame.args.flatMapIndexed { index, argument ->
-                val next = frame.args.getOrNull(index + 1)
-                mcpCommandDiagnosticSecrets(argument) +
-                    if (next != null && mcpCommandDiagnosticSecrets("$argument fixture-diagnostic-value").isNotEmpty()) {
-                        listOf(next)
-                    } else emptyList()
+        lateinit var slotJob: Job
+        lateinit var binding: SessionBinding
+        val admitted = mutex.withLock {
+            val current = activeSession
+            if (current == null || current.generation != frame.generation || !current.canAccept()) {
+                return@withLock false
             }
-            val executable = redactMcpDiagnostic(frame.command, secrets)
-            val processSession = try {
+            if (frame.bridgeId in opening || frame.bridgeId in bridges) return@withLock false
+            binding = current
+            slotJob = hostScope.launch(start = CoroutineStart.LAZY) {
+                runOpeningBridge(frame, binding, currentCoroutineContext()[Job]!!)
+            }
+            opening[frame.bridgeId] = slotJob
+            true
+        }
+        if (admitted) slotJob.start()
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private suspend fun runOpeningBridge(
+        frame: EnvironmentControlFrame.AcpBridgeOpen,
+        binding: SessionBinding,
+        slotJob: Job,
+    ) {
+        val secrets = frame.environment.mapNotNull { (key, value) ->
+            val quoted = value.replace("\\", "\\\\").replace("\"", "\\\"")
+            value.takeIf { mcpCommandDiagnosticSecrets("$key=\"$quoted\"").isNotEmpty() }
+        } + frame.args.flatMapIndexed { index, argument ->
+            val next = frame.args.getOrNull(index + 1)
+            mcpCommandDiagnosticSecrets(argument) +
+                if (next != null && mcpCommandDiagnosticSecrets("$argument fixture-diagnostic-value").isNotEmpty()) {
+                    listOf(next)
+                } else emptyList()
+        }
+        val executable = redactMcpDiagnostic(frame.command, secrets)
+        var processSession: ProcessSession? = null
+        var acceptedBridge: ManagedBridge? = null
+        var deferredProtocolFailure: AcpBridgeState.Exited? = null
+        var exitObservationFailure: Throwable? = null
+        var reportObservationFailure: Throwable? = null
+        var primaryFailure: Throwable? = null
+        var cleanupFailure: Throwable? = null
+        fun recordCleanup(next: Throwable) {
+            val first = cleanupFailure
+            when {
+                first == null -> cleanupFailure = next
+                first is Exception && next is Error -> {
+                    next.suppressOnce(first)
+                    cleanupFailure = next
+                }
+                else -> first.suppressOnce(next)
+            }
+        }
+        try {
+            val stillValidBeforeStart = mutex.withLock {
+                if (opening[frame.bridgeId] !== slotJob) {
+                    false
+                } else if (activeSession !== binding || !binding.canAccept()) {
+                    opening.remove(frame.bridgeId)
+                    false
+                } else {
+                    true
+                }
+            }
+            if (!stillValidBeforeStart) return
+            currentCoroutineContext().ensureActive()
+
+            processSession = try {
                 // Do not pass the daemon's own connection token or a stale Agent CLI target.
                 val environment = frame.environment + ("KODEX_AGENT_TOKEN" to "")
                 val scopedEnvironment = if ("KODEX_ACP_SESSION_ID" in frame.environment) {
@@ -356,33 +399,59 @@ internal class ClientAgentAcpHost(
                     ProcessCommand(executable = frame.command, arguments = frame.args, environment = scopedEnvironment),
                 )
             } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { mutex.withLock { takeOpening(frame.bridgeId, slot) } }
                 throw cancelled
             } catch (failure: Exception) {
                 val message = "Failed to start ACP client '$executable': ${formatMcpDiagnostic(failure, secrets)}"
                 AcpHostLogger.warn { "Bridge '${frame.bridgeId}': $message" }
-                if (mutex.withLock { takeOpening(frame.bridgeId, slot) }) {
+                val shouldReport = mutex.withLock {
+                    takeOpening(frame.bridgeId, slotJob) && activeSession === binding && binding.canAccept()
+                }
+                if (shouldReport) {
                     pushState(binding, frame.bridgeId, AcpBridgeState.Exited(message = message), secrets)
                 }
-                return@launch
+                return
             }
 
             val managed = ManagedBridge(
+                generation = binding.generation,
                 bridgeId = frame.bridgeId,
                 session = processSession,
-                lifecycle = currentCoroutineContext()[Job]!!,
+                lifecycle = slotJob,
                 secrets = secrets,
                 stdinQueue = BoundedStdinQueue(maxStdinQueuedFrames, maxStdinQueuedBytes),
                 stdoutCredit = StdoutCreditWindow(stdoutCreditWindowChunks),
             )
-            var protocolFailureExit: AcpBridgeState.Exited? = null
-            try {
-                val accepted = mutex.withLock {
-                    takeOpening(frame.bridgeId, slot).also { if (it) bridges[frame.bridgeId] = managed }
+            val accepted = mutex.withLock {
+                if (!takeOpening(frame.bridgeId, slotJob) || activeSession !== binding || !binding.canAccept()) {
+                    return@withLock false
                 }
-                if (!accepted) return@launch
-                coroutineScope {
+                bridges[frame.bridgeId] = managed
+                acceptedBridge = managed
+                true
+            }
+            if (!accepted) return
+            coroutineScope {
+                try {
                     val stderr = async { drainStderr(managed) }
+                    @OptIn(NativeProcessAdapterApi::class)
+                    val managedHandle = processSession as? NativeManagedProcessHandle
+                    @OptIn(NativeProcessAdapterApi::class)
+                    managedHandle?.let { handle ->
+                        launch {
+                            val decided = handle.abnormalDecision.await()
+                            if (decided.kind == NativeProcessTeardownKind.TimedOut || decided.reason != null) {
+                                val reason = decided.reason?.let {
+                                    "ACP process terminated: ${formatMcpDiagnostic(it, secrets)}"
+                                } ?: "ACP process timed out waiting after exit"
+                                managed.stdinQueue.abortAndClear()
+                                managed.stopSignal.complete(BridgeStopSignal.ProtocolFailure(reason))
+                                managed.stdoutCredit.close()
+                            } else {
+                                managed.stopSignal.complete(BridgeStopSignal.SessionDetached)
+                                managed.stdoutCredit.close()
+                            }
+                        }
+                    }
                     // Report Ready before forwarding stdout or reporting a very fast exit.
                     pushState(binding, frame.bridgeId, AcpBridgeState.Ready, secrets)
                     val stdout = async { pumpStdout(managed) }
@@ -393,10 +462,7 @@ internal class ClientAgentAcpHost(
                         } catch (cancelled: CancellationException) {
                             throw cancelled
                         } catch (failure: Exception) {
-                            ProcessExitObservation(
-                                code = null,
-                                failure = "Failed to read ACP exit code: ${formatMcpDiagnostic(failure, secrets)}",
-                            )
+                            ProcessExitObservation(code = null, failure = failure)
                         }
                     }
 
@@ -404,87 +470,84 @@ internal class ClientAgentAcpHost(
                         managed.stopSignal.onAwait { BridgeRunOutcome.Stopped(it) }
                         exitObserver.onAwait { BridgeRunOutcome.ProcessExited(it) }
                     }
+                    // The process may have exited while stdout still waits for credit.
+                    // Keep observing teardown through both drains; finally cancels all pumps.
 
                     when (outcome) {
                         is BridgeRunOutcome.ProcessExited -> {
-                            managed.stdinQueue.abortAndClear()
-                            stdinWriter.cancelAndJoin()
-                            // A grandchild can keep inherited pipes open after the ACP process exits.
-                            // Apply the inherited-pipe timeout only while blocked in an OS pipe read,
-                            // never while waiting for d2c credit, and honor stopSignal immediately.
-                            val stdoutDrain = drainStdoutAfterExit(managed, stdout)
-                            if (stdoutDrain !is StdoutDrainOutcome.Completed) {
+                            val rawExitCode = outcome.observation.code
+                            val obsFailure = outcome.observation.failure
+                            if (obsFailure != null) {
+                                // Exit observation failed while process may still be alive: skip pipe drain.
+                                managed.stdinQueue.abortAndClear()
                                 managed.stdoutCredit.close()
-                                stdout.cancelAndJoin()
-                            }
-                            val stderrDrain = when (stdoutDrain) {
-                                is StdoutDrainOutcome.Stopped -> {
-                                    stderr.cancelAndJoin()
-                                    null
+                                exitObservationFailure = obsFailure
+                            } else {
+                                managed.stdinQueue.abortAndClear()
+                                stdinWriter.cancel()
+                                // A grandchild can keep inherited pipes open after the ACP process exits.
+                                // Apply the inherited-pipe timeout only while blocked in an OS pipe read,
+                                // never while waiting for d2c credit, and honor stopSignal immediately.
+                                val stdoutDrain = drainStdoutAfterExit(managed, stdout)
+                                if (stdoutDrain !is StdoutDrainOutcome.Completed) {
+                                    managed.stdoutCredit.close()
+                                    stdout.cancelAndJoin()
                                 }
-                                else -> drainStderrAfterExit(managed, stderr).also {
-                                    if (it !is StderrDrainOutcome.Completed) stderr.cancelAndJoin()
+                                val stderrDrain = when (stdoutDrain) {
+                                    is StdoutDrainOutcome.Stopped -> {
+                                        stderr.cancelAndJoin()
+                                        null
+                                    }
+                                    else -> drainStderrAfterExit(managed, stderr).also {
+                                        if (it !is StderrDrainOutcome.Completed) stderr.cancelAndJoin()
+                                    }
                                 }
-                            }
-                            val racedStop = when {
-                                stdoutDrain is StdoutDrainOutcome.Stopped -> stdoutDrain.signal
-                                stderrDrain is StderrDrainOutcome.Stopped -> stderrDrain.signal
-                                managed.stopSignal.isCompleted -> managed.stopSignal.await()
-                                else -> null
-                            }
-                            when (racedStop) {
-                                BridgeStopSignal.RemoteClose,
-                                BridgeStopSignal.SessionDetached,
-                                -> Unit
+                                when (val winningSignal = claimNaturalExitOrAwaitStop(managed, binding)) {
+                                    BridgeStopSignal.RemoteClose,
+                                    BridgeStopSignal.SessionDetached,
+                                    -> Unit
 
-                                is BridgeStopSignal.ProtocolFailure -> {
-                                    protocolFailureExit = AcpBridgeState.Exited(
-                                        exitCode = outcome.observation.code?.takeUnless { it == 0 },
-                                        message = racedStop.reason,
-                                    )
-                                }
+                                    is BridgeStopSignal.ProtocolFailure -> {
+                                        AcpHostLogger.warn { "Bridge '${frame.bridgeId}' terminated: ${winningSignal.reason}" }
+                                        deferredProtocolFailure = AcpBridgeState.Exited(
+                                            exitCode = rawExitCode?.takeUnless { it == 0 },
+                                            message = winningSignal.reason,
+                                        )
+                                    }
 
-                                null -> {
-                                    val rawExitCode = outcome.observation.code
-                                    val exitFailure = outcome.observation.failure
-                                    val stdoutResult = (stdoutDrain as? StdoutDrainOutcome.Completed)?.result
-                                    val stdoutCleanlyDrained = stdoutResult?.cleanEof == true
-                                    val reportedExitCode = if (!stdoutCleanlyDrained && rawExitCode == 0) null else rawExitCode
-                                    val lookupFailure = if (rawExitCode == 127) {
-                                        acpExecutableLookupFailure(frame.command, frame.environment)
-                                    } else null
-                                    val message = buildString {
-                                        append("ACP client '$executable' exited")
-                                        if (rawExitCode != null) append(" with code $rawExitCode")
-                                        lookupFailure?.let { append("\nExecutable lookup after exit: ").append(it) }
-                                        exitFailure?.let { append("\n").append(it) }
-                                        when (stdoutDrain) {
-                                            StdoutDrainOutcome.TimedOutInPipeRead -> {
-                                                append("\nTimed out draining ACP stdout pipe after exit")
-                                                if (rawExitCode == 0) {
-                                                    append(" (suppressing clean exitCode=0 because stdout did not reach EOF)")
-                                                }
-                                            }
-                                            is StdoutDrainOutcome.Completed -> {
-                                                stdoutDrain.result.error?.let { append("\n").append(it) }
-                                                if (!stdoutDrain.result.cleanEof) {
-                                                    append("\nACP stdout did not reach clean EOF")
+                                    null -> {
+                                        val stdoutResult = (stdoutDrain as? StdoutDrainOutcome.Completed)?.result
+                                        val stdoutCleanlyDrained = stdoutResult?.cleanEof == true
+                                        val reportedExitCode = if (!stdoutCleanlyDrained && rawExitCode == 0) null else rawExitCode
+                                        val message = buildString {
+                                            append("ACP client '$executable' exited")
+                                            if (rawExitCode != null) append(" with code $rawExitCode")
+                                            when (stdoutDrain) {
+                                                StdoutDrainOutcome.TimedOutInPipeRead -> {
+                                                    append("\nTimed out draining ACP stdout pipe after exit")
                                                     if (rawExitCode == 0) {
-                                                        append(" (suppressing clean exitCode=0)")
+                                                        append(" (suppressing clean exitCode=0 because stdout did not reach EOF)")
                                                     }
                                                 }
+                                                is StdoutDrainOutcome.Completed -> {
+                                                    stdoutDrain.result.error?.let { append("\n").append(it) }
+                                                    if (!stdoutDrain.result.cleanEof) {
+                                                        append("\nACP stdout did not reach clean EOF")
+                                                        if (rawExitCode == 0) {
+                                                            append(" (suppressing clean exitCode=0)")
+                                                        }
+                                                    }
+                                                }
+                                                is StdoutDrainOutcome.Stopped -> Unit
                                             }
-                                            is StdoutDrainOutcome.Stopped -> Unit
+                                            when (stderrDrain) {
+                                                StderrDrainOutcome.TimedOut -> append("\nTimed out draining ACP stderr pipe after exit")
+                                                is StderrDrainOutcome.Completed -> stderrDrain.error?.let { append("\n").append(it) }
+                                                is StderrDrainOutcome.Stopped, null -> Unit
+                                            }
+                                            managed.stderrTail.render(secrets)?.let { append("\nstderr tail:\n").append(it) }
                                         }
-                                        when (stderrDrain) {
-                                            StderrDrainOutcome.TimedOut -> append("\nTimed out draining ACP stderr pipe after exit")
-                                            is StderrDrainOutcome.Completed -> stderrDrain.error?.let { append("\n").append(it) }
-                                            is StderrDrainOutcome.Stopped, null -> Unit
-                                        }
-                                        managed.stderrTail.render(secrets)?.let { append("\nstderr tail:\n").append(it) }
-                                    }
-                                    AcpHostLogger.warn { "Bridge '${frame.bridgeId}': $message" }
-                                    if (managed.claimExitReport()) {
+                                        AcpHostLogger.warn { "Bridge '${frame.bridgeId}': $message" }
                                         pushState(binding, frame.bridgeId, AcpBridgeState.Exited(reportedExitCode, message), secrets)
                                     }
                                 }
@@ -492,61 +555,102 @@ internal class ClientAgentAcpHost(
                         }
 
                         is BridgeRunOutcome.Stopped -> {
-                            exitObserver.cancel()
                             when (val signal = outcome.signal) {
                                 BridgeStopSignal.RemoteClose -> {
-                                    managed.stdinQueue.requestGracefulClose()
                                     val drained = withTimeoutOrNull(StdinCloseDrainTimeoutMillis) { stdinWriter.join() }
-                                    if (drained == null) {
-                                        managed.stdinQueue.abortAndClear()
-                                        stdinWriter.cancelAndJoin()
-                                    }
-                                    managed.stdoutCredit.close()
-                                    stdout.cancelAndJoin()
-                                    stderr.cancelAndJoin()
+                                    if (drained == null) managed.stdinQueue.abortAndClear()
                                 }
 
                                 is BridgeStopSignal.ProtocolFailure -> {
-                                    managed.stdinQueue.abortAndClear()
-                                    stdinWriter.cancelAndJoin()
-                                    managed.stdoutCredit.close()
-                                    stdout.cancelAndJoin()
-                                    stderr.cancelAndJoin()
                                     AcpHostLogger.warn { "Bridge '${frame.bridgeId}' terminated: ${signal.reason}" }
-                                    protocolFailureExit = AcpBridgeState.Exited(exitCode = null, message = signal.reason)
+                                    deferredProtocolFailure = AcpBridgeState.Exited(exitCode = null, message = signal.reason)
                                 }
 
-                                BridgeStopSignal.SessionDetached -> {
-                                    managed.stdinQueue.abortAndClear()
-                                    stdinWriter.cancelAndJoin()
-                                    managed.stdoutCredit.close()
-                                    stdout.cancelAndJoin()
-                                    stderr.cancelAndJoin()
-                                }
+                                BridgeStopSignal.SessionDetached -> Unit
                             }
                         }
                     }
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    managed.stdinQueue.abortAndClear()
-                    managed.stdoutCredit.close()
+                } finally {
+                    // Cancel only this bridge's pumps/observer and immediately request process
+                    // termination without suspending so teardown never stalls on a blocked stdin write.
+                    this@coroutineScope.coroutineContext.cancelChildren()
                     try {
-                        processSession.closeAndJoin()
-                    } catch (failure: Exception) {
-                        AcpHostLogger.warn { "Failed closing ACP bridge '${frame.bridgeId}': ${formatMcpDiagnostic(failure, secrets)}" }
-                    } finally {
-                        val stillAttached = mutex.withLock {
-                            takeOpening(frame.bridgeId, slot)
-                            if (bridges[frame.bridgeId] === managed) bridges.remove(frame.bridgeId)
-                            activeSession === binding
-                        }
-                        val failureExit = protocolFailureExit
-                        if (failureExit != null && stillAttached && managed.claimExitReport()) {
-                            pushState(binding, frame.bridgeId, failureExit, secrets)
-                        }
+                        processSession.close()
+                    } catch (failure: Throwable) {
+                        recordCleanup(failure)
                     }
                 }
+            }
+            val failedObservation = exitObservationFailure
+            if (failedObservation != null) {
+                when (val winningSignal = claimNaturalExitOrAwaitStop(managed, binding)) {
+                    null -> reportObservationFailure = failedObservation
+                    is BridgeStopSignal.ProtocolFailure -> {
+                        AcpHostLogger.warn { "Bridge '${frame.bridgeId}' terminated: ${winningSignal.reason}" }
+                        deferredProtocolFailure = AcpBridgeState.Exited(exitCode = null, message = winningSignal.reason)
+                    }
+                    BridgeStopSignal.RemoteClose,
+                    BridgeStopSignal.SessionDetached,
+                    -> Unit
+                }
+            }
+        } catch (failure: Throwable) {
+            primaryFailure = failure
+            throw failure
+        } finally {
+            withContext(NonCancellable) {
+                try {
+                    acceptedBridge?.stdinQueue?.abortAndClear()
+                } catch (failure: Throwable) {
+                    recordCleanup(failure)
+                }
+                try {
+                    acceptedBridge?.stdoutCredit?.close()
+                } catch (failure: Throwable) {
+                    recordCleanup(failure)
+                }
+                try {
+                    processSession?.closeAndJoin()
+                } catch (failure: Throwable) {
+                    recordCleanup(failure)
+                } finally {
+                    mutex.withLock {
+                        takeOpening(frame.bridgeId, slotJob)
+                        if (bridges[frame.bridgeId] === acceptedBridge) bridges.remove(frame.bridgeId)
+                    }
+                    val exit = processSession?.exitCode
+                    if (acceptedBridge == null && exit != null && exit.isCompleted && !exit.isCancelled) {
+                        exit.getCompletionExceptionOrNull()?.let(::recordCleanup)
+                    }
+                }
+                val cleanup = cleanupFailure
+                val primary = primaryFailure
+                val obsFailure = reportObservationFailure
+                when {
+                    primary != null -> cleanup?.let { primary.suppressOnce(it) }
+                    cleanup is Error -> throw cleanup
+                    cleanup != null && obsFailure != null -> obsFailure.suppressOnce(cleanup)
+                    cleanup != null -> AcpHostLogger.warn {
+                        "Failed closing ACP bridge '${frame.bridgeId}': ${formatMcpDiagnostic(cleanup, secrets)}"
+                    }
+                }
+            }
+        }
+        val exitToReport = deferredProtocolFailure ?: reportObservationFailure?.let { obsFailure ->
+            val message = buildString {
+                append("ACP client '$executable' exited")
+                append("\nFailed to read ACP exit code: ")
+                append(formatMcpDiagnostic(obsFailure, secrets))
+                acceptedBridge?.stderrTail?.render(secrets)?.let { append("\nstderr tail:\n").append(it) }
+            }
+            AcpHostLogger.warn { "Bridge '${frame.bridgeId}': $message" }
+            AcpBridgeState.Exited(exitCode = null, message = message)
+        }
+        if (exitToReport != null) {
+            currentCoroutineContext().ensureActive()
+            val stillAttached = mutex.withLock { activeSession === binding && binding.canAccept() }
+            if (stillAttached) {
+                pushState(binding, frame.bridgeId, exitToReport, secrets)
             }
         }
     }
@@ -572,7 +676,12 @@ internal class ClientAgentAcpHost(
 
         when (managed.stdinQueue.tryEnqueue(chunk)) {
             StdinEnqueueResult.Enqueued, StdinEnqueueResult.Closed -> Unit
-            StdinEnqueueResult.Full -> failBridge(generation, bridgeId, "ACP stdin queue overflow for bridge '$bridgeId'")
+            StdinEnqueueResult.Full -> failBridgeIfCurrent(
+                generation = generation,
+                bridgeId = bridgeId,
+                reason = "ACP stdin queue overflow for bridge '$bridgeId'",
+                expected = managed,
+            )
         }
     }
 
@@ -589,35 +698,41 @@ internal class ClientAgentAcpHost(
         generation: ConnectionGeneration,
         bridgeId: String,
         reason: String,
+    ): Boolean = failBridgeIfCurrent(generation, bridgeId, reason, expected = null)
+
+    private suspend fun failBridgeIfCurrent(
+        generation: ConnectionGeneration,
+        bridgeId: String,
+        reason: String,
+        expected: ManagedBridge?,
     ): Boolean {
         val managed = mutex.withLock {
             val binding = activeSession
             if (binding == null || binding.generation != generation) return@withLock null
+            val current = bridges[bridgeId] ?: return@withLock null
+            if (expected != null && current !== expected) return@withLock null
             bridges.remove(bridgeId)
         } ?: return false
-        managed.stdinQueue.abortAndClear()
-        managed.stdoutCredit.close()
-        managed.stopSignal.complete(BridgeStopSignal.ProtocolFailure(reason))
+        stopClaimedBridge(managed, BridgeStopSignal.ProtocolFailure(reason))
         return true
     }
 
     suspend fun handleClose(frame: EnvironmentControlFrame.AcpBridgeClose) {
-        val managed = mutex.withLock {
+        val (openingJob, managed) = mutex.withLock {
             if (activeSession?.generation != frame.generation) return
-            opening.remove(frame.bridgeId)
-            bridges.remove(frame.bridgeId)
-        } ?: return
-        managed.stdinQueue.requestGracefulClose()
-        managed.stdoutCredit.close()
-        managed.stopSignal.complete(BridgeStopSignal.RemoteClose)
+            opening.remove(frame.bridgeId) to bridges.remove(frame.bridgeId)
+        }
+        openingJob?.cancel()
+        managed?.let { stopClaimedBridge(it, BridgeStopSignal.RemoteClose) }
     }
 
     suspend fun shutdownAndJoin() {
         withContext(NonCancellable) {
-            val toClose = mutex.withLock {
+            val (toClose, toCancel) = mutex.withLock {
                 activeSession = null
-                takeBridges()
+                takeBridges() to takeOpenings()
             }
+            toCancel.forEach { it.cancel() }
             toClose.forEach { closeManagedBridge(it) }
             hostScope.coroutineContext[Job]?.cancelAndJoin()
             runCatching { processClient.close() }.onFailure { failure ->
@@ -637,15 +752,11 @@ internal class ClientAgentAcpHost(
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (ex: Exception) {
+                        currentCoroutineContext().ensureActive()
                         val diag = "Failed writing ACP stdin for bridge '${managed.bridgeId}': ${formatMcpDiagnostic(ex, managed.secrets)}"
                         AcpHostLogger.warn { diag }
                         if (!managed.session.exitCode.isCompleted) {
-                            managed.stdinQueue.abortAndClear()
-                            managed.stdoutCredit.close()
-                            mutex.withLock {
-                                if (bridges[managed.bridgeId] === managed) bridges.remove(managed.bridgeId)
-                            }
-                            managed.stopSignal.complete(BridgeStopSignal.ProtocolFailure(diag))
+                            failBridgeIfCurrent(managed.generation, managed.bridgeId, diag, expected = managed)
                         }
                         return
                     }
@@ -714,6 +825,7 @@ internal class ClientAgentAcpHost(
                 if (outcome === StdoutDrainOutcome.TimedOutInPipeRead) {
                     if (stdout.isCompleted) return StdoutDrainOutcome.Completed(stdout.await())
                     if (managed.stopSignal.isCompleted) return StdoutDrainOutcome.Stopped(managed.stopSignal.await())
+                    if (managed.stdoutPipeReadState.value != snapshot) continue
                 }
                 return outcome
             }
@@ -775,14 +887,10 @@ internal class ClientAgentAcpHost(
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: BlockCodecException) {
+                    currentCoroutineContext().ensureActive()
                     val reason = "ACP stdout compression failed (${failure.kind}) for bridge '${managed.bridgeId}'"
                     AcpHostLogger.warn { reason }
-                    managed.stdinQueue.abortAndClear()
-                    managed.stdoutCredit.close()
-                    mutex.withLock {
-                        if (bridges[managed.bridgeId] === managed) bridges.remove(managed.bridgeId)
-                    }
-                    managed.stopSignal.complete(BridgeStopSignal.ProtocolFailure(reason))
+                    failBridgeIfCurrent(managed.generation, managed.bridgeId, reason, expected = managed)
                     return StdoutPumpResult(cleanEof = false, error = reason)
                 } catch (failure: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -794,6 +902,7 @@ internal class ClientAgentAcpHost(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (ex: Exception) {
+            currentCoroutineContext().ensureActive()
             val message = "Failed reading ACP stdout: ${formatMcpDiagnostic(ex, managed.secrets)}"
             AcpHostLogger.warn { "Bridge '${managed.bridgeId}': $message" }
             return StdoutPumpResult(cleanEof = false, error = message)
@@ -811,6 +920,7 @@ internal class ClientAgentAcpHost(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (ex: Exception) {
+            currentCoroutineContext().ensureActive()
             val message = "Failed reading ACP stderr: ${formatMcpDiagnostic(ex, managed.secrets)}"
             AcpHostLogger.warn { "Bridge '${managed.bridgeId}': $message" }
             return message
@@ -840,20 +950,67 @@ internal class ClientAgentAcpHost(
     }
 
     private fun takeBridges(): List<ManagedBridge> =
-        bridges.values.toList().also { bridges.clear(); opening.clear() }
+        bridges.values.toList().also { bridges.clear() }
 
-    private fun takeOpening(bridgeId: String, slot: Any): Boolean {
+    private fun takeOpenings(): List<Job> =
+        opening.values.toList().also { opening.clear() }
+
+    private fun takeOpening(bridgeId: String, slot: Job): Boolean {
         if (opening[bridgeId] !== slot) return false
         opening.remove(bridgeId)
         return true
     }
 
+    private suspend fun claimNaturalExitOrAwaitStop(
+        managed: ManagedBridge,
+        binding: SessionBinding,
+    ): BridgeStopSignal? {
+        val (claimed, stillAttached) = mutex.withLock {
+            if (bridges[managed.bridgeId] === managed) {
+                bridges.remove(managed.bridgeId)
+                true to (activeSession === binding)
+            } else {
+                false to (activeSession === binding)
+            }
+        }
+        return when {
+            !stillAttached -> BridgeStopSignal.SessionDetached
+            claimed -> null
+            else -> managed.stopSignal.await()
+        }
+    }
+
+    private suspend fun stopClaimedBridge(
+        managed: ManagedBridge,
+        signal: BridgeStopSignal,
+    ) {
+        withContext(NonCancellable) {
+            try {
+                if (signal === BridgeStopSignal.RemoteClose) {
+                    managed.stdinQueue.requestGracefulClose()
+                } else {
+                    managed.stdinQueue.abortAndClear()
+                }
+            } finally {
+                try {
+                    managed.stdoutCredit.close()
+                } finally {
+                    managed.stopSignal.complete(signal)
+                }
+            }
+        }
+    }
+
     private suspend fun closeManagedBridge(managed: ManagedBridge) {
         withContext(NonCancellable) {
-            managed.stdinQueue.abortAndClear()
-            managed.stdoutCredit.close()
-            managed.stopSignal.complete(BridgeStopSignal.SessionDetached)
+            stopClaimedBridge(managed, BridgeStopSignal.SessionDetached)
             managed.lifecycle.cancelAndJoin()
         }
+    }
+}
+
+private fun Throwable.suppressOnce(next: Throwable) {
+    if (next !== this && suppressedExceptions.none { it === next } && next.suppressedExceptions.none { it === this }) {
+        addSuppressed(next)
     }
 }

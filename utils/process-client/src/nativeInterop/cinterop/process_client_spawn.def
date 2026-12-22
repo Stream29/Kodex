@@ -25,54 +25,44 @@ headers = signal.h unistd.h
 #include <sys/event.h>
 #endif
 #include "kodex_close_inherited_fds.h"
-#include "kodex_posix_env.h"
-
-static inline int kodex_process_fcntl(int fd, int command, int value) {
-    int result;
-    do { result = fcntl(fd, command, value); } while (result < 0 && errno == EINTR);
-    return result;
-}
+#include "kodex_posix_exec.h"
 
 static inline int kodex_process_create_pipe(int descriptors[2]) {
-#ifdef __linux__
-    return pipe2(descriptors, O_CLOEXEC);
-#else
-    if (pipe(descriptors) != 0) return -1;
-    for (int index = 0; index < 2; index++) {
-        int flags = kodex_process_fcntl(descriptors[index], F_GETFD, 0);
-        if (flags == -1 || kodex_process_fcntl(descriptors[index], F_SETFD, flags | FD_CLOEXEC) == -1) {
-            int failure = errno;
-            close(descriptors[0]);
-            close(descriptors[1]);
-            errno = failure;
-            return -1;
-        }
-    }
-    return 0;
-#endif
+    return kodex_posix_create_pipe_cloexec(descriptors);
+}
+
+static inline int kodex_process_open_dev_null(int for_write) {
+    int flags = (for_write ? O_WRONLY : O_RDONLY) | O_CLOEXEC;
+    int fd;
+    do { fd = open("/dev/null", flags); } while (fd < 0 && errno == EINTR);
+    return fd;
+}
+
+static inline int kodex_process_create_error_pipe(int descriptors[2]) {
+    return kodex_posix_create_error_pipe(descriptors);
 }
 
 static inline int kodex_process_configure_stream(int fd, bool adopting) {
-    int fd_flags = kodex_process_fcntl(fd, F_GETFD, 0);
+    int fd_flags = kodex_posix_fcntl(fd, F_GETFD, 0);
     if (fd_flags < 0) return -1;
-    int status_flags = kodex_process_fcntl(fd, F_GETFL, 0);
+    int status_flags = kodex_posix_fcntl(fd, F_GETFL, 0);
     if (status_flags < 0) return -1;
 
-    int result = kodex_process_fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+    int result = kodex_posix_fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
     bool attempted_setfl = result >= 0;
-    if (attempted_setfl) result = kodex_process_fcntl(fd, F_SETFL, status_flags | O_NONBLOCK);
+    if (attempted_setfl) result = kodex_posix_fcntl(fd, F_SETFL, status_flags | O_NONBLOCK);
 #ifdef __APPLE__
     int mode = status_flags & O_ACCMODE;
     if (result >= 0 && adopting && (mode == O_WRONLY || mode == O_RDWR)) {
-        result = kodex_process_fcntl(fd, F_SETNOSIGPIPE, 1);
+        result = kodex_posix_fcntl(fd, F_SETNOSIGPIPE, 1);
     }
 #endif
     if (result >= 0) return 0;
 
     int failure = errno;
     // Darwin's F_SETFL can change flags before an underlying ioctl fails.
-    if (attempted_setfl) kodex_process_fcntl(fd, F_SETFL, status_flags);
-    kodex_process_fcntl(fd, F_SETFD, fd_flags);
+    if (attempted_setfl) kodex_posix_fcntl(fd, F_SETFL, status_flags);
+    kodex_posix_fcntl(fd, F_SETFD, fd_flags);
     errno = failure;
     return -1;
 }
@@ -203,6 +193,44 @@ static inline long long kodex_process_next_exit_event(int fd) {
     return 0;
 }
 
+static inline int kodex_process_check_sigchld_ownership(void) {
+    return kodex_posix_check_sigchld_ownership();
+}
+
+static inline int kodex_process_kill_retry(pid_t target, int sig) {
+    return kodex_posix_kill_retry(target, sig);
+}
+
+static inline int kodex_process_darwin_only_zombie_root_in_group(
+    pid_t pgid,
+    pid_t expected_root,
+    int *probe_errno
+) {
+    return kodex_posix_darwin_only_zombie_root_in_group(pgid, expected_root, probe_errno);
+}
+
+static inline int kodex_process_peek_exit(pid_t pid, int *exit_code) {
+    return kodex_posix_peek_exit(pid, exit_code);
+}
+
+static inline int kodex_process_terminate_and_reap_unwatched(
+    pid_t pid,
+    int may_have_group,
+    int *out_group_errno,
+    int *out_root_errno,
+    int *out_wait_errno,
+    int *out_darwin_resolved
+) {
+    return kodex_posix_terminate_and_reap_unwatched(
+        pid,
+        may_have_group,
+        out_group_errno,
+        out_root_errno,
+        out_wait_errno,
+        out_darwin_resolved
+    );
+}
+
 static inline int kodex_process_reap(pid_t pid, int *exit_code) {
     int status;
     pid_t result;
@@ -214,114 +242,17 @@ static inline int kodex_process_reap(pid_t pid, int *exit_code) {
     return 1;
 }
 
-static inline const char *kodex_process_environment_value(
-    char *const *environment,
-    const char *name
-) {
-    size_t name_length = strlen(name);
-    size_t index = 0;
-    while (environment[index] != NULL) {
-        if (
-            strncmp(environment[index], name, name_length) == 0 &&
-            environment[index][name_length] == '='
-        ) {
-            return environment[index] + name_length + 1;
-        }
-        index++;
-    }
-    return NULL;
-}
-
-static inline char *kodex_process_join_path(
-    const char *first,
-    size_t first_length,
-    const char *second,
-    size_t second_length,
-    const char *file
-) {
-    size_t file_length = strlen(file);
-    size_t length = first_length + second_length + file_length + 3;
-    char *path = (char *)malloc(length);
-    size_t offset = 0;
-    if (path == NULL) return NULL;
-
-    if (first_length > 0) {
-        memcpy(path + offset, first, first_length);
-        offset += first_length;
-        if (path[offset - 1] != '/') path[offset++] = '/';
-    }
-    if (second_length > 0) {
-        memcpy(path + offset, second, second_length);
-        offset += second_length;
-        if (path[offset - 1] != '/') path[offset++] = '/';
-    }
-    memcpy(path + offset, file, file_length);
-    path[offset + file_length] = '\0';
-    return path;
-}
-
-static inline char *kodex_process_resolve_executable(
-    const char *executable,
-    const char *working_directory,
-    char *const *environment
-) {
-    if (strchr(executable, '/') != NULL) {
-        char *candidate = executable[0] == '/'
-            ? strdup(executable)
-            : kodex_process_join_path(
-                working_directory,
-                strlen(working_directory),
-                "",
-                0,
-                executable
-            );
-        char *resolved;
-        if (candidate == NULL) return NULL;
-        resolved = realpath(candidate, NULL);
-        free(candidate);
-        return resolved;
-    }
-
-    {
-        const char *path = kodex_process_environment_value(environment, "PATH");
-        const char *cursor = path == NULL ? "/bin:/usr/bin" : path;
-        while (1) {
-            const char *separator = strchr(cursor, ':');
-            size_t directory_length = separator == NULL
-                ? strlen(cursor)
-                : (size_t)(separator - cursor);
-            int absolute_directory = directory_length > 0 && cursor[0] == '/';
-            char *candidate = kodex_process_join_path(
-                absolute_directory ? "" : working_directory,
-                absolute_directory ? 0 : strlen(working_directory),
-                cursor,
-                directory_length,
-                executable
-            );
-            if (candidate == NULL) return NULL;
-            if (access(candidate, X_OK) == 0) {
-                char *resolved = realpath(candidate, NULL);
-                free(candidate);
-                if (resolved != NULL) return resolved;
-            } else {
-                free(candidate);
-            }
-            if (separator == NULL) break;
-            cursor = separator + 1;
-        }
-    }
-    return NULL;
-}
-
+/* All descriptors are borrowed from the caller; exec_error_read/write are >= 3. */
 static inline int kodex_spawn_process(
     pid_t *pid,
-    int *process_group,
     int stdin_read,
     int stdin_write,
     int output_read,
     int output_write,
     int error_read,
     int error_write,
+    int exec_error_read,
+    int exec_error_write,
     const char *executable,
     const char *const *arguments,
     size_t argument_count,
@@ -329,56 +260,53 @@ static inline int kodex_spawn_process(
     size_t environment_override_count,
     const char *working_directory
 ) {
+    int result = kodex_posix_check_sigchld_ownership();
+    kodex_posix_exec_plan exec_plan;
+    memset(&exec_plan, 0, sizeof(exec_plan));
     char **argv = NULL;
-    char **merged_environment = NULL;
-    char *const *child_environment = KODEX_ENVIRON;
-    char *resolved_executable = NULL;
-    pid_t child;
-    int result = 0;
-    size_t argument_index;
-
-    if (environment_override_count > 0) {
-        merged_environment = kodex_merge_environment(
+    if (result == 0) {
+        result = kodex_posix_prepare_exec(
+            &exec_plan,
+            executable,
             environment_overrides,
-            environment_override_count
+            environment_override_count,
+            0
         );
-        if (merged_environment == NULL) {
-            result = ENOMEM;
-        } else {
-            child_environment = merged_environment;
-        }
     }
 
     if (result == 0) {
-        argv = (char **)malloc((argument_count + 2) * sizeof(char *));
-        if (argv == NULL) {
+        if (argument_count > SIZE_MAX / sizeof(char *) - 2) {
             result = ENOMEM;
         } else {
-            argv[0] = (char *)executable;
-            for (argument_index = 0; argument_index < argument_count; argument_index++) {
-                argv[argument_index + 1] = (char *)arguments[argument_index];
+            argv = (char **)malloc((argument_count + 2) * sizeof(char *));
+            if (argv == NULL) {
+                result = ENOMEM;
+            } else {
+                argv[0] = (char *)executable;
+                for (size_t argument_index = 0; argument_index < argument_count; argument_index++) {
+                    argv[argument_index + 1] = (char *)arguments[argument_index];
+                }
+                argv[argument_count + 1] = NULL;
             }
-            argv[argument_count + 1] = NULL;
-            resolved_executable = kodex_process_resolve_executable(
-                executable,
-                working_directory,
-                child_environment
-            );
         }
     }
 
     if (result == 0) {
-        child = fork();
+        pid_t child = fork();
         if (child < 0) {
-            result = errno;
+            result = errno != 0 ? errno : EIO;
         } else if (child == 0) {
+            if (close(exec_error_read) != 0) kodex_posix_report_exec_failure(exec_error_write, errno);
+            pid_t session_id = setsid();
+            if (session_id <= 1 || session_id != getpid()) {
+                kodex_posix_report_exec_failure(exec_error_write, session_id < 0 ? errno : EPERM);
+            }
             if (
-                setpgid(0, 0) != 0 ||
-                close(stdin_write) != 0 ||
-                close(output_read) != 0 ||
-                close(error_read) != 0
+                (stdin_write >= 0 && close(stdin_write) != 0) ||
+                (output_read >= 0 && close(output_read) != 0) ||
+                (error_read >= 0 && close(error_read) != 0)
             ) {
-                _exit(127);
+                kodex_posix_report_exec_failure(exec_error_write, errno);
             }
 
             // Move all low sources first: dup2(fd, fd) keeps FD_CLOEXEC, and
@@ -386,34 +314,34 @@ static inline int kodex_spawn_process(
             int src[3] = {stdin_read, output_write, error_write};
             for (int i = 0; i < 3; i++) {
                 if (src[i] >= 3) continue;
-                int copy;
-                do { copy = fcntl(src[i], F_DUPFD_CLOEXEC, 3); } while (copy < 0 && errno == EINTR);
-                if (copy < 0) _exit(127);
+                int copy = kodex_posix_fcntl(src[i], F_DUPFD_CLOEXEC, 3);
+                if (copy < 0) kodex_posix_report_exec_failure(exec_error_write, errno);
                 src[i] = copy;
             }
             for (int i = 0; i < 3; i++) {
-                int installed;
-                do { installed = dup2(src[i], i); } while (installed < 0 && errno == EINTR);
-                if (installed < 0 || close(src[i]) != 0) _exit(127);
+                if (kodex_posix_dup2(src[i], i) < 0 || close(src[i]) != 0) {
+                    kodex_posix_report_exec_failure(exec_error_write, errno);
+                }
             }
 #if defined(__linux__) || defined(__APPLE__)
-            if (kodex_close_inherited_fds() != 0) _exit(127);
-#endif
-            if (chdir(working_directory) != 0 || resolved_executable == NULL) {
-                _exit(127);
+            if (kodex_close_inherited_fds(exec_error_write) != 0) {
+                kodex_posix_report_exec_failure(exec_error_write, errno);
             }
-            execve(resolved_executable, argv, child_environment);
-            _exit(127);
+#endif
+            if (chdir(working_directory) != 0) {
+                kodex_posix_report_exec_failure(exec_error_write, errno);
+            }
+            kodex_posix_report_exec_failure(
+                exec_error_write,
+                kodex_posix_exec_prepared(&exec_plan, argv)
+            );
         } else {
-            int group_result = setpgid(child, child);
             *pid = child;
-            *process_group = group_result == 0 || errno == EACCES;
         }
     }
 
-    free(resolved_executable);
     free(argv);
-    free(merged_environment);
+    kodex_posix_cleanup_exec(&exec_plan);
     return result;
 }
 

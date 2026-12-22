@@ -6,9 +6,6 @@ import kotlinx.cinterop.UShortVar
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKStringFromUtf16
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
 import kotlinx.io.files.Path
 import platform.windows.CloseHandle
 import platform.windows.CreateDirectoryW
@@ -21,9 +18,6 @@ import platform.windows.GetTempPathW
 import platform.windows.INVALID_HANDLE_VALUE
 import platform.windows.OPEN_EXISTING
 import kotlin.uuid.Uuid
-
-internal actual val shellIoDispatcher: CoroutineDispatcher
-    get() = Dispatchers.IO
 
 internal actual fun executableRealPath(path: String): String? = memScoped {
     val candidate = Path(path)

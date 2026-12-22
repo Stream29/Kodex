@@ -8,7 +8,6 @@ headers = spawn.h unistd.h
 #include <util.h>
 #else
 #include <pty.h>
-#include <utmp.h>
 #endif
 
 #include <errno.h>
@@ -16,15 +15,38 @@ headers = spawn.h unistd.h
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
 #include "kodex_close_inherited_fds.h"
-#include "kodex_posix_env.h"
+#include "kodex_posix_exec.h"
+
+static inline int kodex_shell_create_error_pipe(int descriptors[2]) {
+    return kodex_posix_create_error_pipe(descriptors);
+}
+
+static inline int kodex_shell_terminate_and_reap_unwatched(
+    pid_t pid,
+    int may_have_group,
+    int *out_group_errno,
+    int *out_root_errno,
+    int *out_wait_errno,
+    int *out_darwin_resolved
+) {
+    return kodex_posix_terminate_and_reap_unwatched(
+        pid,
+        may_have_group,
+        out_group_errno,
+        out_root_errno,
+        out_wait_errno,
+        out_darwin_resolved
+    );
+}
 
 static inline int kodex_open_shell_pty(int *master_fd, int *slave_fd) {
     if (openpty(master_fd, slave_fd, NULL, NULL, NULL) != 0) return errno;
     if (
-        fcntl(*master_fd, F_SETFD, FD_CLOEXEC) == 0 &&
-        fcntl(*slave_fd, F_SETFD, FD_CLOEXEC) == 0
+        kodex_posix_fcntl(*master_fd, F_SETFD, FD_CLOEXEC) == 0 &&
+        kodex_posix_fcntl(*slave_fd, F_SETFD, FD_CLOEXEC) == 0
     ) return 0;
     int failure = errno;
     close(*master_fd);
@@ -32,98 +54,80 @@ static inline int kodex_open_shell_pty(int *master_fd, int *slave_fd) {
     return failure;
 }
 
-static inline void kodex_report_pty_failure(int fd, int failure) {
-    while (write(fd, &failure, sizeof(failure)) < 0 && errno == EINTR) {}
-    _exit(127);
-}
-
+/* All descriptors are borrowed from the caller; exec_error_read/write are >= 3. */
 static inline int kodex_spawn_pty_shell(
     pid_t *pid,
     int master_fd,
     int slave_fd,
+    int exec_error_read,
+    int exec_error_write,
     const char *const *environment_overrides,
     size_t environment_override_count,
     const char *working_directory,
     const char *const *argv
 ) {
-    char **merged_environment = NULL;
-    if (environment_override_count > 0) {
-        merged_environment = kodex_merge_environment(
+    int result = kodex_posix_check_sigchld_ownership();
+    kodex_posix_exec_plan exec_plan;
+    memset(&exec_plan, 0, sizeof(exec_plan));
+    if (result == 0) {
+        result = kodex_posix_prepare_exec(
+            &exec_plan,
+            argv[0],
             environment_overrides,
-            environment_override_count
+            environment_override_count,
+            1
         );
-        if (merged_environment == NULL) return ENOMEM;
     }
 
-    int errors[2];
-#ifdef __linux__
-    int pipe_result = pipe2(errors, O_CLOEXEC);
-#else
-    int pipe_result = pipe(errors);
-#endif
-    if (pipe_result != 0) {
-        int failure = errno;
-        free(merged_environment);
-        return failure;
-    }
-    for (int i = 0; i < 2; ++i) {
-        int fd = errors[i];
-        if (fd < 3) {
-            int replacement = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-            if (replacement >= 0) {
-                errors[i] = replacement;
-                close(fd);
-                continue;
+    if (result == 0) {
+        pid_t child = fork();
+        if (child < 0) {
+            result = errno != 0 ? errno : EIO;
+        } else if (child == 0) {
+            if (close(exec_error_read) != 0) kodex_posix_report_exec_failure(exec_error_write, errno);
+            if (close(master_fd) != 0) kodex_posix_report_exec_failure(exec_error_write, errno);
+            pid_t session_id = setsid();
+            if (session_id <= 1 || session_id != getpid()) {
+                kodex_posix_report_exec_failure(exec_error_write, session_id < 0 ? errno : EPERM);
             }
-        } else if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0) {
-            continue;
+            while (ioctl(slave_fd, TIOCSCTTY, 0) < 0) {
+                if (errno != EINTR) kodex_posix_report_exec_failure(exec_error_write, errno);
+            }
+            if (slave_fd < 3) {
+                int moved = kodex_posix_fcntl(slave_fd, F_DUPFD_CLOEXEC, 3);
+                if (moved < 0) kodex_posix_report_exec_failure(exec_error_write, errno);
+                slave_fd = moved;
+            }
+            for (int i = 0; i < 3; i++) {
+                if (slave_fd == i) {
+                    int flags = kodex_posix_fcntl(i, F_GETFD, 0);
+                    if (flags < 0 || kodex_posix_fcntl(i, F_SETFD, flags & ~FD_CLOEXEC) < 0) {
+                        kodex_posix_report_exec_failure(exec_error_write, errno);
+                    }
+                } else {
+                    if (kodex_posix_dup2(slave_fd, i) < 0) {
+                        kodex_posix_report_exec_failure(exec_error_write, errno);
+                    }
+                }
+            }
+            if (slave_fd >= 3 && close(slave_fd) != 0) {
+                kodex_posix_report_exec_failure(exec_error_write, errno);
+            }
+            if (kodex_close_inherited_fds(exec_error_write) != 0) {
+                kodex_posix_report_exec_failure(exec_error_write, errno);
+            }
+            if (chdir(working_directory) != 0) {
+                kodex_posix_report_exec_failure(exec_error_write, errno);
+            }
+            kodex_posix_report_exec_failure(
+                exec_error_write,
+                kodex_posix_exec_prepared(&exec_plan, (char *const *)argv)
+            );
+        } else {
+            *pid = child;
         }
-        int failure = errno;
-        close(errors[0]);
-        close(errors[1]);
-        free(merged_environment);
-        return failure;
     }
 
-    pid_t child = fork();
-    if (child < 0) {
-        int fork_error = errno;
-        close(errors[0]);
-        close(errors[1]);
-        free(merged_environment);
-        return fork_error;
-    }
-
-    if (child == 0) {
-        close(errors[0]);
-        close(master_fd);
-        // login_tty may dup2 the slave onto itself if a parent stdio fd was closed.
-        if (fcntl(slave_fd, F_SETFD, 0) != 0 || login_tty(slave_fd) != 0)
-            kodex_report_pty_failure(errors[1], errno);
-        /* Stash the error pipe in stdin while the shared helper sweeps inherited FDs. */
-        if (dup2(errors[1], STDIN_FILENO) < 0) kodex_report_pty_failure(errors[1], errno);
-        if (kodex_close_inherited_fds() != 0) kodex_report_pty_failure(STDIN_FILENO, EIO);
-        int error_fd = fcntl(STDIN_FILENO, F_DUPFD_CLOEXEC, 3);
-        if (error_fd < 0) kodex_report_pty_failure(STDIN_FILENO, errno);
-        if (dup2(STDOUT_FILENO, STDIN_FILENO) < 0 || chdir(working_directory) != 0)
-            kodex_report_pty_failure(error_fd, errno);
-        if (merged_environment != NULL) KODEX_ENVIRON = merged_environment;
-        execvp(argv[0], (char *const *)argv);
-        kodex_report_pty_failure(error_fd, errno);
-    }
-
-    free(merged_environment);
-    close(errors[1]);
-    int failure;
-    ssize_t size;
-    do { size = read(errors[0], &failure, sizeof(failure)); } while (size < 0 && errno == EINTR);
-    int read_failure = errno;
-    close(errors[0]);
-    if (size != 0) {
-        if (size < 0) kill(child, SIGKILL);
-        while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
-        return size == sizeof(failure) ? failure : size < 0 ? read_failure : EIO;
-    }
-    *pid = child;
-    return 0;
+    kodex_posix_cleanup_exec(&exec_plan);
+    return result;
 }

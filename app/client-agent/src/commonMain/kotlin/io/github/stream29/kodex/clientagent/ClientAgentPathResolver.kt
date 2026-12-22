@@ -168,7 +168,7 @@ internal fun parentLogicalPath(logicalPath: String, platform: OsPlatform): Strin
     }
 }
 
-private fun isLogicalAbsolute(path: String, platform: OsPlatform): Boolean = when (platform) {
+internal fun isLogicalAbsolute(path: String, platform: OsPlatform): Boolean = when (platform) {
     OsPlatform.Linux, OsPlatform.Macos -> path.startsWith("/")
     OsPlatform.Windows -> {
         (path.length >= 3 && path[0].isAsciiLetter() && path[1] == ':' && (path[2] == '\\' || path[2] == '/')) ||

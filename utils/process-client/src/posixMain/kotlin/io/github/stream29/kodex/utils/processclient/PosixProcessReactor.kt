@@ -13,12 +13,16 @@ import io.github.stream29.kodex.utils.processclient.cinterop.KODEX_POLL_HANGUP
 import io.github.stream29.kodex.utils.processclient.cinterop.KODEX_POLL_INVALID
 import io.github.stream29.kodex.utils.processclient.cinterop.KODEX_POLL_READ
 import io.github.stream29.kodex.utils.processclient.cinterop.KODEX_POLL_WRITE
+import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_check_sigchld_ownership
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_configure_stream
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_create_wake_pipe
+import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_darwin_only_zombie_root_in_group
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_drain_wake
+import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_kill_retry
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_next_exit_event
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_open_exit_queue
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_open_pidfd
+import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_peek_exit
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_poll
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_pty_eio_is_eof
 import io.github.stream29.kodex.utils.processclient.cinterop.kodex_process_reap
@@ -39,6 +43,7 @@ import kotlinx.cinterop.value
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Runnable
@@ -57,22 +62,25 @@ import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import platform.posix.EAGAIN
+import platform.posix.ECHILD
 import platform.posix.EINTR
 import platform.posix.EINVAL
 import platform.posix.EIO
 import platform.posix.ENOMEM
+import platform.posix.EPERM
 import platform.posix.ESRCH
 import platform.posix.EWOULDBLOCK
 import platform.posix.SIGKILL
 import platform.posix.close
 import platform.posix.errno
-import platform.posix.kill
+import platform.posix.getpgid
 import platform.posix.read
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.ComparableTimeMark
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.TimeMark
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
 @NativeProcessAdapterApi
@@ -88,6 +96,17 @@ public actual fun watchNativeProcessExit(process: Long, processTree: Long): Nati
     require(process in 1..Int.MAX_VALUE.toLong() && processTree in 0..Int.MAX_VALUE.toLong()) {
         "Expected a POSIX child PID and an optional process group ID."
     }
+    if (processTree > 0L) {
+        require(process > 1L && processTree == process) {
+            "Expected a managed POSIX session leader PID (> 1) matching its process group ID."
+        }
+        val sigchldError = kodex_process_check_sigchld_ownership()
+        if (sigchldError != 0) {
+            throw ProcessException(
+                "Host SIGCHLD disposition does not permit managed child ownership (errno $sigchldError).",
+            )
+        }
+    }
     val reactor = posixProcessReactor
     return PosixExit(reactor, process.toInt(), processTree.toInt()).also { child ->
         reactor.submit { register(child) }
@@ -98,6 +117,7 @@ private val posixProcessReactor by lazy { PosixProcessReactor.start() }
 private const val ProcessChunkSize = 8_192L
 private const val InitialIntervalMillis = 4
 private const val MaxIntervalMillis = 64
+private val PostExitGracePeriod = 120.seconds
 
 private class PosixStream(
     private val reactor: PosixProcessReactor,
@@ -183,21 +203,79 @@ private class PosixExit(
     private val reactor: PosixProcessReactor,
     val pid: Int,
     val pgid: Int,
-) : NativeProcessExit {
+) : NativeManagedProcessExit {
     val status = CompletableDeferred<Int>()
-    val released = CompletableDeferred<Unit>()
-    private val terminationRequested = AtomicBoolean(false)
+    override val released: CompletableDeferred<Unit> = CompletableDeferred()
+    override val abnormalDecision: CompletableDeferred<NativeProcessTeardownDecision> = CompletableDeferred()
+    val decisionRef = AtomicReference<NativeProcessTeardownDecision?>(null)
+    val observedExitDeadlineRef = AtomicReference<ComparableTimeMark?>(null)
+    val ownershipLost = AtomicBoolean(false)
 
     // Reactor-thread state.
     var token = 0L
     var pidfd = -1
     var kqueueRegistered = false
+    var rootObserved = false
+    var observedCode: Int? = null
+    var needsFinalReap = false
+    var exitDeadline: ComparableTimeMark? = null
+    var groupKilled = false
+    var rootKilled = false
+    var groupSignalErrno = 0
+    var groupSignalError: ProcessException? = null
+    var rootSignalError: ProcessException? = null
+    var observationError: ProcessException? = null
+    var darwinZombieNote: String? = null
     var terminationFailure: ProcessException? = null
 
     override suspend fun await(): Int = status.await()
 
+    override fun checkDeliverable(): NativeProcessTeardownDecision? {
+        decisionRef.load()?.let { current ->
+            return if (current.kind == NativeProcessTeardownKind.Natural) null else current
+        }
+        val deadline = observedExitDeadlineRef.load()
+        if (deadline != null && deadline.hasPassedNow()) {
+            decisionRef.load()?.let { return it.takeUnless { d -> d.kind == NativeProcessTeardownKind.Natural } }
+            reactor.submit { checkDeadlines() }
+            return NativeProcessTeardownDecision(
+                NativeProcessTeardownKind.TimedOut,
+                exitTimeoutException(pid),
+            )
+        }
+        return null
+    }
+
+    override fun isExitDeadlineExpired(): Boolean =
+        observedExitDeadlineRef.load()?.hasPassedNow() == true && decisionRef.load() == null
+
+    override fun requestDeadlineCheck() {
+        reactor.submit { checkDeadlines() }
+    }
+
+    override fun requestTerminate(reason: Throwable?): NativeProcessTeardownDecision {
+        val candidate = NativeProcessTeardownDecision(NativeProcessTeardownKind.Terminate, reason)
+        while (true) {
+            val current = decisionRef.load()
+            if (current != null) return current
+            if (decisionRef.compareAndSet(null, candidate)) {
+                publish { abnormalDecision.complete(candidate) }
+                reactor.submit { driveDecision(this@PosixExit) }
+                return candidate
+            }
+        }
+    }
+
+    override fun requestNaturalRelease(canSeal: () -> Boolean) {
+        reactor.submit { sealNaturalOrTerminate(this@PosixExit, canSeal) }
+    }
+
     override fun terminate() {
-        if (terminationRequested.compareAndSet(false, true)) reactor.submit { terminate(this@PosixExit) }
+        requestTerminate(null)
+    }
+
+    override suspend fun awaitRelease(): Result<Unit> = withContext(NonCancellable) {
+        runCatching { released.await() }
     }
 
     override suspend fun close() {
@@ -222,7 +300,7 @@ private class PosixProcessReactor(
     private var exitQueueUsable = true
     private var nextToken = 1L
     private var fallbackIntervalMillis = InitialIntervalMillis
-    private var fallbackDeadline: TimeMark? = null
+    private var fallbackDeadline: ComparableTimeMark? = null
     private var retryMillis = 0
     private var lastPollError = 0
     private var lastPollSize = 0
@@ -366,54 +444,313 @@ private class PosixProcessReactor(
 
     fun register(child: PosixExit) {
         if (children.containsKey(child.pid)) {
+            val failure = ProcessException("PID ${child.pid} already has an exit watcher.")
+            val decision = NativeProcessTeardownDecision(NativeProcessTeardownKind.Terminate, failure)
+            child.ownershipLost.store(true)
+            child.decisionRef.compareAndSet(null, decision)
             publish {
-                child.status.completeExceptionally(ProcessException("PID ${child.pid} already has an exit watcher."))
+                child.abnormalDecision.complete(decision)
+                child.status.completeExceptionally(failure)
+                child.released.completeExceptionally(failure)
             }
-            publish { child.released.complete(Unit) }
             return
         }
         children[child.pid] = child
         child.token = nextToken++
-        // Verify that we own this unreaped child before arming notifications (or accepting a kill).
-        if (reap(child)) return
+        // Observe without reaping before arming notifications so the PID/PGID stays pinned.
+        if (observeExit(child)) return
         child.pidfd = kodex_process_open_pidfd(child.pid)
         if (child.pidfd < 0 && exitQueueUsable && exitQueue >= 0) {
             child.kqueueRegistered = kodex_process_watch_kqueue(exitQueue, child.pid, child.token) == 0
             if (child.kqueueRegistered) kqueueChildren[child.token] = child
             else kodex_process_unwatch_kqueue(exitQueue, child.pid)
         }
-        // Covers the exit race between the first waitpid and NOTE_EXIT registration.
-        if (reap(child)) return
+        // Covers the exit race between the first waitid and NOTE_EXIT/pidfd registration.
+        if (observeExit(child)) return
         if (child.pidfd < 0 && !child.kqueueRegistered) useFallback(child)
+        if (child.decisionRef.load() != null) driveDecision(child)
     }
 
-    fun terminate(child: PosixExit) {
-        // waitpid and kill both run here. Once reaped, this token can never kill a reused PID.
-        if (children[child.pid] !== child) return
-        if (child.pgid > 0) killRetryingInterrupts(-child.pgid)
-        if (killRetryingInterrupts(child.pid) != 0 && errno != ESRCH) {
-            child.terminationFailure = ProcessException("Failed to terminate process ${child.pid}: errno $errno.")
+    private fun sealReactorDecision(child: PosixExit, kind: NativeProcessTeardownKind, reason: Throwable?) {
+        if (child.decisionRef.load() != null) return
+        val decision = NativeProcessTeardownDecision(kind, reason)
+        if (child.decisionRef.compareAndSet(null, decision) && kind != NativeProcessTeardownKind.Natural) {
+            publish { child.abnormalDecision.complete(decision) }
         }
-        if (child in fallback) fallbackDeadline = TimeSource.Monotonic.markNow()
     }
 
-    private fun reap(child: PosixExit): Boolean = memScoped {
+    fun sealNaturalOrTerminate(child: PosixExit, canSeal: () -> Boolean) {
+        if (children[child.pid] !== child) return
+        if (child.decisionRef.load() != null) {
+            driveDecision(child)
+            return
+        }
+        if (!child.rootObserved) return
+        if (child.exitDeadline?.hasPassedNow() == true) {
+            sealReactorDecision(child, NativeProcessTeardownKind.TimedOut, exitTimeoutException(child.pid))
+            driveDecision(child)
+            return
+        }
+        val allowed = try {
+            canSeal()
+        } catch (failure: Throwable) {
+            sealReactorDecision(child, NativeProcessTeardownKind.Terminate, failure)
+            driveDecision(child)
+            return
+        }
+        if (!allowed) {
+            sealReactorDecision(child, NativeProcessTeardownKind.Terminate, null)
+            driveDecision(child)
+            return
+        }
+        sealReactorDecision(child, NativeProcessTeardownKind.Natural, null)
+        driveDecision(child)
+    }
+
+    fun checkDeadlines() {
+        for (child in children.values.toList()) {
+            if (children[child.pid] !== child) continue
+            if (child.needsFinalReap) continue
+            val deadline = child.exitDeadline ?: continue
+            if (!deadline.hasPassedNow()) continue
+            if (child.decisionRef.load() == null) {
+                sealReactorDecision(child, NativeProcessTeardownKind.TimedOut, exitTimeoutException(child.pid))
+            }
+            driveDecision(child)
+        }
+    }
+
+    fun driveDecision(child: PosixExit, pendingRootExitCode: Int? = null) {
+        if (children[child.pid] !== child) {
+            if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+            return
+        }
+        val decided = child.decisionRef.load() ?: run {
+            if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+            return
+        }
+        if (decided.kind == NativeProcessTeardownKind.Natural) {
+            if (child.rootObserved) reapFinal(child, pendingRootExitCode = pendingRootExitCode)
+            else if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+            return
+        }
+        if (child.needsFinalReap) {
+            if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+            return
+        }
+        if (child.ownershipLost.load()) {
+            val failure = collectTerminationFailure(child) ?: ProcessException("Lost ownership of process ${child.pid}.")
+            revokeAndPublishReleased(
+                child = child,
+                releaseFailure = failure,
+                completedStatus = pendingRootExitCode,
+                unconfirmedStatus = if (pendingRootExitCode == null) failure else null,
+            )
+            return
+        }
+        if (child.pgid == 0) {
+            // Root-only observation (D5): never send process-group signals.
+            if (!child.rootObserved && !child.rootKilled) killRoot(child)
+            if (child.rootObserved) reapFinal(child, pendingRootExitCode = pendingRootExitCode)
+            else {
+                if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+                if (child in fallback) expediteFallback()
+            }
+            return
+        }
+        // The unreaped child and registration token establish ownership. getpgid only
+        // chooses signal order: a clean handshake alone is not proof of setsid().
+        if (child.rootObserved || (!child.rootKilled && getpgid(child.pid) == child.pgid)) {
+            if (!child.groupKilled) killGroup(child)
+            if (!child.rootObserved && !child.rootKilled) killRoot(child)
+            if (child.rootObserved) reapFinal(child, pendingRootExitCode = pendingRootExitCode)
+            else {
+                if (pendingRootExitCode != null) publish { child.status.complete(pendingRootExitCode) }
+                if (child in fallback) expediteFallback()
+            }
+            return
+        }
+        // Group creation is still pending: kill direct root first, then wait until root exit
+        // is observed before signalling the possibly-created group so we do not outrun setsid().
+        if (!child.rootKilled) killRoot(child)
+        if (child in fallback) expediteFallback()
+    }
+
+    private fun killGroup(child: PosixExit) {
+        if (child.groupKilled || child.ownershipLost.load() || child.pgid <= 1 || child.pgid != child.pid) return
+        child.groupKilled = true
+        if (kodex_process_kill_retry(-child.pgid, SIGKILL) != 0) {
+            val error = errno
+            if (error != ESRCH) {
+                child.groupSignalErrno = error
+                child.groupSignalError = ProcessException("Failed to terminate process group ${child.pgid}: errno $error.")
+            }
+        }
+    }
+
+    private fun killRoot(child: PosixExit) {
+        if (child.rootKilled || child.ownershipLost.load() || child.pid <= 0) return
+        child.rootKilled = true
+        if (kodex_process_kill_retry(child.pid, SIGKILL) != 0) {
+            val error = errno
+            if (error != ESRCH) {
+                child.rootSignalError = ProcessException("Failed to terminate process ${child.pid}: errno $error.")
+            }
+        }
+    }
+
+    private fun observeExit(child: PosixExit): Boolean = memScoped {
+        if (children[child.pid] !== child) return@memScoped false
+        if (child.rootObserved) return@memScoped true
+        val code = alloc<IntVar>()
+        val result = kodex_process_peek_exit(child.pid, code.ptr)
+        val error = if (result < 0) errno else 0
+        if (result == 0) return@memScoped false
+
+        fallback.remove(child)
+        if (fallback.isEmpty()) fallbackDeadline = null
+        removeExitWatch(child)
+
+        if (result > 0) {
+            child.rootObserved = true
+            val exitCode = code.value
+            child.observedCode = exitCode
+            if (child.pgid > 0) {
+                val deadline = TimeSource.Monotonic.markNow() + PostExitGracePeriod
+                child.exitDeadline = deadline
+                child.observedExitDeadlineRef.store(deadline)
+                if (child.decisionRef.load() != null) {
+                    driveDecision(child, pendingRootExitCode = exitCode)
+                } else {
+                    publish { child.status.complete(exitCode) }
+                }
+            } else {
+                // Root-only observation (D5): seal naturally if undecided and reap immediately.
+                if (child.decisionRef.load() == null) {
+                    sealReactorDecision(child, NativeProcessTeardownKind.Natural, null)
+                }
+                reapFinal(child, pendingRootExitCode = exitCode)
+            }
+            return@memScoped true
+        }
+
+        val observationError = ProcessException(
+            "Failed to observe exit for process ${child.pid}: errno $error.${recoveryContext(child)}",
+        )
+        child.observationError = observationError
+        sealReactorDecision(child, NativeProcessTeardownKind.Terminate, observationError)
+        if (error == ECHILD) {
+            child.ownershipLost.store(true)
+            val failure = collectTerminationFailure(child) ?: observationError
+            revokeAndPublishReleased(child, failure, unconfirmedStatus = observationError)
+            return@memScoped true
+        }
+
+        // Still holds exclusive ownership: attempt root and possible group termination
+        // before downgrading to waitpid; keep unconfirmed if setsid() race cannot be excluded.
+        if (!child.ownershipLost.load()) {
+            val pendingGroup = child.pgid > 0 && getpgid(child.pid) != child.pgid
+            if (!child.rootKilled) killRoot(child)
+            if (child.pgid > 0 && !child.groupKilled) killGroup(child)
+            if (pendingGroup) {
+                child.terminationFailure = ProcessException(
+                    "Cannot exclude setsid() race after observation error for process ${child.pid}.",
+                )
+            }
+        }
+        reapFinal(child)
+        true
+    }
+
+    private fun resolveDarwinZombieGroupAmbiguity(child: PosixExit) {
+        if (!child.rootObserved || child.groupSignalErrno != EPERM || child.ownershipLost.load()) return
+        if (child.pgid <= 1 || child.pgid != child.pid) return
+        memScoped {
+            val probeErrno = alloc<IntVar>()
+            if (kodex_process_darwin_only_zombie_root_in_group(child.pgid, child.pid, probeErrno.ptr) == 1) {
+                child.darwinZombieNote = "group kill(-${child.pgid}) errno=EPERM resolved as zombie-only root ${child.pid}"
+                child.groupSignalError = null
+            } else if (probeErrno.value != 0) {
+                child.groupSignalError = ProcessException(
+                    "Failed to terminate process group ${child.pgid}: errno EPERM (Darwin zombie probe errno ${probeErrno.value}).",
+                )
+            }
+        }
+    }
+
+    private fun collectTerminationFailure(child: PosixExit, reapError: ProcessException? = null): ProcessException? {
+        val cleanup = ProcessCleanup()
+        child.observationError?.let(cleanup::record)
+        child.groupSignalError?.let(cleanup::record)
+        child.rootSignalError?.let(cleanup::record)
+        child.terminationFailure?.let(cleanup::record)
+        reapError?.let(cleanup::record)
+        return cleanup.failure?.let { first ->
+            first as? ProcessException ?: ProcessException(first.message ?: "Process termination failed.", first)
+        }
+    }
+
+    private fun reapFinal(child: PosixExit, pendingRootExitCode: Int? = null): Boolean = memScoped {
+        if (children[child.pid] !== child) return@memScoped false
+        if (!child.needsFinalReap) resolveDarwinZombieGroupAmbiguity(child)
+        child.needsFinalReap = true
         val code = alloc<IntVar>()
         val result = kodex_process_reap(child.pid, code.ptr)
         val error = if (result < 0) errno else 0
-        if (result == 0) return@memScoped false
-        val status = if (result > 0) Result.success(code.value)
-        else Result.failure(ProcessException("Failed to reap process ${child.pid}: errno $error.${recoveryContext(child)}"))
+        if (result == 0) {
+            if (pendingRootExitCode != null) {
+                publish { child.status.complete(pendingRootExitCode) }
+            }
+            if (child !in fallback) useFallback(child)
+            return@memScoped false
+        }
+        val reapError = if (result < 0) {
+            if (error == ECHILD) child.ownershipLost.store(true)
+            ProcessException("Failed to reap process ${child.pid}: errno $error.${recoveryContext(child)}")
+        } else {
+            null
+        }
+        val statusCode = when {
+            pendingRootExitCode != null -> pendingRootExitCode
+            !child.rootObserved && result > 0 -> code.value
+            else -> null
+        }
+        val statusFailure = if (!child.rootObserved && reapError != null) reapError else null
+        val releaseFailure = collectTerminationFailure(child, reapError)
+        revokeAndPublishReleased(
+            child = child,
+            releaseFailure = releaseFailure,
+            completedStatus = statusCode,
+            unconfirmedStatus = statusFailure,
+        )
+        true
+    }
+
+    private fun revokeAndPublishReleased(
+        child: PosixExit,
+        releaseFailure: ProcessException?,
+        completedStatus: Int? = null,
+        unconfirmedStatus: ProcessException? = null,
+    ) {
         children.remove(child.pid)
         fallback.remove(child)
         if (fallback.isEmpty()) fallbackDeadline = null
         removeExitWatch(child)
-        publish { status.fold(child.status::complete, child.status::completeExceptionally) }
+        child.exitDeadline = null
+        child.observedExitDeadlineRef.store(null)
+        child.token = 0L
+        val status = completedStatus ?: child.observedCode
+        val decision = child.decisionRef.load()
         publish {
-            val failure = child.terminationFailure
-            if (failure == null) child.released.complete(Unit) else child.released.completeExceptionally(failure)
+            // Completions run on Default, not necessarily in dispatch order.
+            if (decision != null && decision.kind != NativeProcessTeardownKind.Natural) {
+                child.abnormalDecision.complete(decision)
+            }
+            if (status != null) child.status.complete(status)
+            else if (unconfirmedStatus != null) child.status.completeExceptionally(unconfirmedStatus)
+            if (releaseFailure == null) child.released.complete(Unit)
+            else child.released.completeExceptionally(releaseFailure)
         }
-        true
     }
 
     private fun removeExitWatch(child: PosixExit) {
@@ -452,7 +789,9 @@ private class PosixProcessReactor(
         val previousSize = fallback.size
         // useFallback disarms notifications but never reaps or removes a child.
         for (child in children.values) {
-            if (child.pidfd >= 0 || child.kqueueRegistered) useFallback(child)
+            if (!child.rootObserved && !child.needsFinalReap && (child.pidfd >= 0 || child.kqueueRegistered)) {
+                useFallback(child)
+            }
         }
         if (fallback.size == previousSize) return false
         expediteFallback()
@@ -461,7 +800,13 @@ private class PosixProcessReactor(
 
     private fun runFallbackIfDue() {
         if (fallbackDeadline?.hasPassedNow() == true) {
-            for (child in fallback.toList()) reap(child)
+            for (child in fallback.toList()) {
+                if (children[child.pid] !== child) {
+                    fallback.remove(child)
+                    continue
+                }
+                if (child.needsFinalReap) reapFinal(child) else observeExit(child)
+            }
             fallbackIntervalMillis = minOf(fallbackIntervalMillis * 2, MaxIntervalMillis)
             fallbackDeadline = if (fallback.isEmpty()) null
             else TimeSource.Monotonic.markNow() + fallbackIntervalMillis.milliseconds
@@ -520,11 +865,11 @@ private class PosixProcessReactor(
             target === wakeTarget -> if (wakeUsable.load()) kodex_process_drain_wake(target.fd)
             target.child != null -> {
                 val child = target.child
-                if (children[child.pid] === child && child.pidfd == target.fd && !reap(child)) useFallback(child)
+                if (children[child.pid] === child && child.pidfd == target.fd && !observeExit(child)) useFallback(child)
             }
             target.stream != null -> {
                 // A pipe may close before its root exits. Only accelerate the fallback
-                // sweep here; waitpid remains the sole source of exit status.
+                // sweep here; waitid(WNOWAIT) remains the sole source of exit status.
                 if (events and KODEX_POLL_HANGUP != 0 && fallback.isNotEmpty()) {
                     fallbackDeadline = TimeSource.Monotonic.markNow()
                 }
@@ -553,7 +898,7 @@ private class PosixProcessReactor(
                     }
                     if (token == 0L) return
                     val child = kqueueChildren[token]
-                    if (child != null && !reap(child)) useFallback(child)
+                    if (child != null && !observeExit(child)) useFallback(child)
                 }
             }
         }
@@ -589,6 +934,7 @@ private class PosixProcessReactor(
             }
         }
         drainCommands()
+        checkDeadlines()
         targets.forEachIndexed { index, target ->
             val events = rows[index * 3 + 2]
             if (events != 0) dispatch(target, events)
@@ -596,8 +942,18 @@ private class PosixProcessReactor(
         0
     }
 
+    private fun earliestDeadline(): ComparableTimeMark? {
+        var earliest = fallbackDeadline
+        for (child in children.values) {
+            if (child.needsFinalReap) continue
+            val candidate = child.exitDeadline ?: continue
+            if (earliest == null || candidate < earliest) earliest = candidate
+        }
+        return earliest
+    }
+
     private fun timeoutMillis(limit: Int): Int {
-        val deadline = fallbackDeadline ?: return limit
+        val deadline = earliestDeadline() ?: return limit
         val remaining = -deadline.elapsedNow()
         if (!remaining.isPositive()) return 0
         val millis = remaining.inWholeMilliseconds.toInt().coerceAtLeast(1)
@@ -618,6 +974,7 @@ private class PosixProcessReactor(
     private suspend fun run() {
         while (true) {
             val commandsRemain = drainCommands()
+            checkDeadlines()
             runFallbackIfDue()
             val targets = snapshot()
             if (targets.isEmpty()) {
@@ -626,7 +983,10 @@ private class PosixProcessReactor(
             }
             val timeout = if (commandsRemain) 0 else timeoutMillis(if (wakeUsable.load()) -1 else MaxIntervalMillis)
             val error = poll(targets, timeout)
-            if (error == 0 || error == EINTR) continue
+            if (error == 0 || error == EINTR) {
+                checkDeadlines()
+                continue
+            }
 
             lastPollError = error
             lastPollSize = targets.size
@@ -680,12 +1040,8 @@ private class PosixProcessReactor(
     }
 }
 
-private fun killRetryingInterrupts(pid: Int): Int {
-    while (true) {
-        val result = kill(pid, SIGKILL)
-        if (result == 0 || errno != EINTR) return result
-    }
-}
+private fun exitTimeoutException(pid: Int): ProcessException =
+    ProcessException("Timed out waiting ${PostExitGracePeriod.inWholeSeconds}s after process $pid exited before release was decided.")
 
 private fun closedStream(): IOException = IOException("Process stream is closed.")
 

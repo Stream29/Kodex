@@ -32,6 +32,7 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -40,16 +41,21 @@ import platform.windows.FreeEnvironmentStringsW
 import platform.windows.GetEnvironmentStringsW
 import platform.windows.GetLastError
 import platform.windows.ResumeThread
+import platform.windows.WAIT_OBJECT_0
+import platform.windows.WAIT_TIMEOUT
+import platform.windows.WaitForSingleObject
 import kotlin.time.Duration.Companion.seconds
 
 internal actual class PlatformProcessClient actual constructor(
     scope: CoroutineScope,
 ) : CoroutineScope by scope, ProcessClient {
-    actual override suspend fun start(command: ProcessCommand): ProcessSession =
-        acquireProcessSession(WindowsProcessStart) {
+    actual override suspend fun start(command: ProcessCommand): ProcessSession {
+        val observation = currentCoroutineContext()[ProcessStartObservation]
+        return acquireProcessSession(WindowsProcessStart, observation) {
             requireOpen()
-            command.startWindowsProcess(this@PlatformProcessClient)
+            command.startWindowsProcess(this@PlatformProcessClient, observation)
         }
+    }
 
     actual override fun close() {
         cancel()
@@ -58,13 +64,17 @@ internal actual class PlatformProcessClient actual constructor(
 
 internal val WindowsProcessStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessClientIO")
 
-private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): ProcessSession {
+private suspend fun ProcessCommand.startWindowsProcess(
+    owner: CoroutineScope,
+    observation: ProcessStartObservation?,
+): ProcessSession {
     val pipes = mutableListOf<ProcessPipe>()
     val streams = mutableListOf<NativeProcessStream>()
     var process: COpaquePointer? = null
     var thread: COpaquePointer? = null
     var job: COpaquePointer? = null
     var watch: NativeProcessExit? = null
+    var initialCloseFailed = false
     try {
         fun pipe(parentReads: Boolean): ProcessPipe = ProcessPipe(parentReads).also(pipes::add)
         fun adopt(pipe: ProcessPipe): NativeProcessStream = pipe.adopt().also(streams::add)
@@ -88,7 +98,12 @@ private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): P
         }
         process = processHandle
         thread = threadHandle
-        pipes.forEach { it.closeChild() }
+        try {
+            pipes.forEach { it.closeChild() }
+        } catch (failure: Throwable) {
+            initialCloseFailed = true
+            throw failure
+        }
         val jobHandle = memScoped {
             val out = alloc<COpaquePointerVar>()
             val result = kodex_create_process_job(processHandle, out.ptr)
@@ -101,31 +116,84 @@ private suspend fun ProcessCommand.startWindowsProcess(owner: CoroutineScope): P
         if (ResumeThread(threadHandle) == UInt.MAX_VALUE) {
             throw ProcessException("Failed to resume process: error ${GetLastError()}.")
         }
+        observation?.markMayStillRun()
         thread = null
-        closeHandle(threadHandle)
-        return WindowsProcessSession(processHandle, jobHandle, exitWatch, stdin, stdout, stderr, owner)
+        try {
+            closeHandle(threadHandle)
+        } catch (failure: Throwable) {
+            initialCloseFailed = true
+            throw failure
+        }
+        return WindowsProcessSession(processHandle, jobHandle, exitWatch, stdin, stdout, stderr, owner, observation)
     } catch (primary: Throwable) {
-        withContext(NonCancellable) {
-            val cleanup = ProcessCleanup(primary)
-            streams.forEach { cleanup.attempt { it.requestClose() } }
-            val terminated = cleanup.attempt {
-                val watcher = watch
-                if (watcher != null) watcher.terminate()
-                else process?.let { terminateWindowsProcessTree(it, job) }
+        throw withContext(NonCancellable) {
+            val cleanup = ProcessCleanup()
+            var unconfirmed = initialCloseFailed
+            streams.forEach { cleanup.attemptObserved(observation, "windows.rollbackRequestCloseStream") { it.requestClose() } }
+            val watcher = watch
+            if (watcher != null) {
+                val terminated = cleanup.attemptObserved(observation, "windows.rollbackTerminate") { watcher.terminate() }
+                if (!terminated) unconfirmed = true
+                val exited = if (terminated) {
+                    cleanup.attemptObserved(observation, "windows.rollbackAwaitTerminated") {
+                        watcher.awaitTerminated()
+                        observation?.confirmExited()
+                    }
+                } else {
+                    false
+                }
+                if (!exited) unconfirmed = true
+                val watchClosed = cleanup.attemptObserved(observation, "windows.rollbackWatchClose") { watcher.close() }
+                if (!watchClosed) unconfirmed = true
+                if (observation?.mayStillRun == true) {
+                    val finalExit = runCatching { watcher.await() }
+                    if (finalExit.isSuccess) {
+                        observation.confirmExited()
+                    } else {
+                        finalExit.exceptionOrNull()?.let {
+                            observation.recordFailure("windows.rollbackPostCloseExit", it)
+                        }
+                    }
+                }
+                if (watchClosed) {
+                    if (!cleanup.attemptObserved(observation, "windows.rollbackCloseJob") { closeHandle(job) }) unconfirmed = true
+                    if (!cleanup.attemptObserved(observation, "windows.rollbackCloseProcess") { closeHandle(process) }) unconfirmed = true
+                }
+            } else {
+                val processHandle = process
+                if (processHandle != null) {
+                    val terminated = cleanup.attemptObserved(observation, "windows.rollbackTerminate") {
+                        terminateWindowsProcessTree(processHandle, job)
+                    }
+                    if (!terminated) unconfirmed = true
+                    val exited = if (terminated) {
+                        cleanup.attemptObserved(observation, "windows.rollbackAwaitHandle") {
+                            awaitWindowsProcessHandle(processHandle)
+                            observation?.confirmExited()
+                        }
+                    } else {
+                        false
+                    }
+                    if (!exited) unconfirmed = true
+                }
+                if (!cleanup.attemptObserved(observation, "windows.rollbackCloseJob") { closeHandle(job) }) unconfirmed = true
+                if (!cleanup.attemptObserved(observation, "windows.rollbackCloseProcess") { closeHandle(process) }) unconfirmed = true
             }
             for (pipe in pipes) {
-                cleanup.attempt { pipe.closeChild() }
-                cleanup.attempt { pipe.closeParent() }
+                if (!cleanup.attemptObserved(observation, "windows.rollbackClosePipeChild") { pipe.closeChild() }) unconfirmed = true
+                if (!cleanup.attemptObserved(observation, "windows.rollbackClosePipeParent") { pipe.closeParent() }) unconfirmed = true
             }
-            for (stream in streams) cleanup.attempt { stream.close() }
-            if (terminated) cleanup.attempt { watch?.awaitTerminated() }
-            if (cleanup.attempt { watch?.close() }) {
-                cleanup.attempt { closeHandle(job) }
-                cleanup.attempt { closeHandle(process) }
+            for (stream in streams) {
+                if (!cleanup.attemptObserved(observation, "windows.rollbackCloseStream") { stream.close() }) unconfirmed = true
             }
-            cleanup.attempt { closeHandle(thread) }
+            if (!cleanup.attemptObserved(observation, "windows.rollbackCloseThread") { closeHandle(thread) }) unconfirmed = true
+            finalizeRollbackFailure(
+                primary = primary,
+                cleanupFailure = cleanup.failure,
+                unconfirmed = unconfirmed,
+                unconfirmedMessage = "Windows process rollback or handle close could not be confirmed.",
+            )
         }
-        throw primary
     }
 }
 
@@ -171,6 +239,7 @@ private class WindowsProcessSession(
     private val output: NativeProcessStream,
     private val error: NativeProcessStream,
     owner: CoroutineScope,
+    private val observation: ProcessStartObservation?,
 ) : ProcessSession {
     override val stdin: CoroutineRawSink = input
     override val stdout: CoroutineRawSource = output
@@ -185,27 +254,47 @@ private class WindowsProcessSession(
     private val lifecycle = owner.launch(Dispatchers.Default, start = CoroutineStart.ATOMIC) {
         var primary: Throwable? = null
         try {
-            exit.complete(watch.await())
+            val code = watch.await()
+            observation?.confirmExited()
+            exit.complete(code)
             awaitCancellation()
         } catch (_: CancellationException) {
             // Cancellation requests termination; publish its native status below.
         } catch (failure: Throwable) {
             primary = failure
+            observation?.recordFailure("windows.exitAwait", failure)
             exit.completeExceptionally(failure)
         } finally {
             withContext(NonCancellable) {
                 val cleanup = ProcessCleanup(primary)
-                streams.forEach { cleanup.attempt { it.requestClose() } }
-                val terminated = cleanup.attempt { watch.terminate() }
+                streams.forEach { cleanup.attemptObserved(observation, "windows.requestCloseStream") { it.requestClose() } }
+                val terminated = cleanup.attemptObserved(observation, "windows.terminate") { watch.terminate() }
                 if (!exit.isCompleted) {
-                    if (terminated) cleanup.attempt { exit.complete(watch.awaitTerminated()) }
+                    if (terminated) {
+                        cleanup.attemptObserved(observation, "windows.awaitTerminated") {
+                            val code = watch.awaitTerminated()
+                            observation?.confirmExited()
+                            exit.complete(code)
+                        }
+                    }
                     cleanup.failure?.let { exit.completeExceptionally(it) }
                 }
-                if (cleanup.attempt { watch.close() }) {
-                    cleanup.attempt { closeHandle(job) }
-                    cleanup.attempt { closeHandle(process) }
+                val watchClosed = cleanup.attemptObserved(observation, "windows.watchClose") { watch.close() }
+                if (observation?.mayStillRun == true) {
+                    val finalExit = runCatching { watch.await() }
+                    if (finalExit.isSuccess) {
+                        observation.confirmExited()
+                    } else {
+                        finalExit.exceptionOrNull()?.let {
+                            observation.recordFailure("windows.postCloseExit", it)
+                        }
+                    }
                 }
-                for (stream in streams) cleanup.attempt { stream.close() }
+                if (watchClosed) {
+                    cleanup.attemptObserved(observation, "windows.closeJob") { closeHandle(job) }
+                    cleanup.attemptObserved(observation, "windows.closeProcess") { closeHandle(process) }
+                }
+                for (stream in streams) cleanup.attemptObserved(observation, "windows.closeStream") { stream.close() }
                 released.complete(cleanup.result())
             }
         }
@@ -223,17 +312,25 @@ private class WindowsProcessSession(
     }
 }
 
-private suspend fun NativeProcessExit.awaitTerminated(): Int =
+internal suspend fun NativeProcessExit.awaitTerminated(): Int =
     withTimeoutOrNull(7.seconds) { await() }
         ?: throw ProcessException("Timed out waiting for terminated process to exit.")
 
-private fun closeHandle(handle: COpaquePointer?) {
+internal fun awaitWindowsProcessHandle(process: COpaquePointer) {
+    when (WaitForSingleObject(process, 7_000u)) {
+        WAIT_OBJECT_0 -> Unit
+        WAIT_TIMEOUT.toUInt() -> throw ProcessException("Timed out waiting for terminated process handle to exit.")
+        else -> throw ProcessException("Failed to wait for terminated process handle: error ${GetLastError()}.")
+    }
+}
+
+internal fun closeHandle(handle: COpaquePointer?) {
     if (handle != null && CloseHandle(handle) == 0) {
         throw ProcessException("Failed to close process handle: error ${GetLastError()}.")
     }
 }
 
-private fun processEnvironment(overrides: Map<String, String>): String? {
+internal fun processEnvironment(overrides: Map<String, String>): String? {
     if (overrides.isEmpty()) return null
     val block = GetEnvironmentStringsW() ?: run {
         val error = GetLastError()

@@ -401,7 +401,7 @@ public actual fun McpSettingsEffects(viewModel: McpSettingsViewModel, openUrl: s
                     if (!effect.isActive()) return@collect
                     val diagnostic = try {
                         if (currentOpen(effect.url)) null
-                        else "This host did not open the browser automatically."
+                        else "Could not confirm whether the browser opened. Check your browser before retrying."
                     } catch (cancelled: CancellationException) {
                         effect.cancel()
                         throw cancelled

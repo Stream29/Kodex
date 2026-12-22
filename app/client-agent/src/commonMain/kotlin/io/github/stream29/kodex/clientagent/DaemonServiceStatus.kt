@@ -23,6 +23,9 @@ internal data class DaemonServiceStatus(
     val reason: String? = null,
 )
 
+internal fun windowsSchtasksExecutable(env: (String) -> String?): String =
+    Path(env("SystemRoot") ?: "C:\\Windows", "System32", "schtasks.exe").toString()
+
 internal suspend fun observeDaemonService(
     platform: OsPlatform,
     home: Path?,
@@ -58,7 +61,7 @@ internal suspend fun observeDaemonService(
                         arguments = listOf("--user", "--no-pager", "show", DaemonSystemdUnit, "--property=LoadState,ActiveState,SubState")
                     }
                     OsPlatform.Windows -> {
-                        executable = Path(env("SystemRoot") ?: "C:\\Windows", "System32", "schtasks.exe").toString()
+                        executable = windowsSchtasksExecutable(env)
                         arguments = listOf("/Query", "/TN", DaemonWindowsTask, "/FO", "CSV", "/NH")
                     }
                 }

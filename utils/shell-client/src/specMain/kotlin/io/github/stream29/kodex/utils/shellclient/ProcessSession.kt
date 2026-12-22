@@ -41,6 +41,17 @@ public data class RawProcessCommand(
  * child-process tree while preserving the platform observer until it reports
  * the resulting [exitCode] or the session fails. [writeStdin] completes after
  * the corresponding platform write settles.
+ *
+ * On POSIX native targets, non-PTY children call `setsid()` before executing the target
+ * program and therefore do not inherit the host's controlling terminal (affecting
+ * `/dev/tty` and job control). Once the reactor first observes root exit, an undecided
+ * managed session waits at most 120 seconds before sealing a post-exit timeout,
+ * requesting termination of the original group, and performing the sole final reap.
+ * Natural completion of delivered sessions seals release before reporting shell success;
+ * root exit status, business outcome, and confirmed release remain separate.
+ * On PTY sessions, explicit [close] immediately closes the master descriptor and wakes
+ * blocked reads/writes rather than waiting for continuously writing descendants, while
+ * [closeStdin] leaves the master open.
  */
 public interface ProcessSession : AutoCloseable {
     /** Scope that owns this session's process and I/O resources. */

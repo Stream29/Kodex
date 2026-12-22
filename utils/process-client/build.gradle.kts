@@ -47,7 +47,9 @@ kotlin {
             compilations.named("main") {
                 cinterops.create("processClientSpawn") {
                     defFile(project.file("src/nativeInterop/cinterop/process_client_spawn.def"))
-                    compilerOpts("-I${project.layout.settingsDirectory.dir("utils/posix-fd").asFile.absolutePath}")
+                    val posixFd = project.layout.settingsDirectory.dir("utils/posix-fd").asFile
+                    includeDirs(posixFd)
+                    compilerOpts("-I${posixFd.absolutePath}")
                     if (konanTarget.family == Family.LINUX) {
                         compilerOpts("-D_GNU_SOURCE")
                     }

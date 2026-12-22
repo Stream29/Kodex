@@ -2,11 +2,13 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
-import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
-import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
+import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
+import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
 import io.github.stream29.kodex.utils.processclient.ProcessSession
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancelChildren
@@ -14,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
@@ -21,41 +24,64 @@ import kotlinx.io.readByteArray
 // Reserve the envelope (including the escaped call ID) and allow six JSON bytes per input byte.
 internal const val MaxOneShotOutputBytes = (DefaultEnvironmentMaxFrameBytes - 2_048) / 6
 
-internal suspend fun ProcessSession.captureOneShot(
+@OptIn(NativeProcessAdapterApi::class)
+internal suspend fun runOneShotCommand(
     timeoutMillis: Long,
     maxOutputBytes: Int,
+    start: suspend () -> ProcessSession,
     warn: (String) -> Unit,
 ): OneShotCommandOutput {
-    var captured = false
-    var cleanupFailure: Exception? = null
-    val result = CoroutineCloseable {
-        try {
-            closeAndJoin()
-        } catch (failure: Exception) {
-            val first = cleanupFailure
-            if (first == null) cleanupFailure = failure else if (first !== failure) first.addSuppressed(failure)
-        }
-        // With no result, use attaches cleanup failure to the original failure or cancellation.
-        if (!captured) cleanupFailure?.let { throw it }
-    }.use {
-        try {
-            stdin.close()
-        } catch (cancelled: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            throw IllegalStateException("Closing one-shot stdin was cancelled", cancelled)
-        }
-        val capture = OneShotPrefix(maxOutputBytes)
-        val out = Buffer()
-        val err = Buffer()
+    var process: ProcessSession? = null
+    var setupCancellation: CancellationException? = null
+    var cleanupFailure: Throwable? = null
+    var timedOut = false
+    val capture = OneShotPrefix(maxOutputBytes)
+    val out = Buffer()
+    val err = Buffer()
+    val outputResult: OneShotCommandOutput
+
+    fun recordCleanup(next: Throwable) {
+        val first = cleanupFailure
+        if (first == null) cleanupFailure = next
+        else first.addSuppressedOnce(next)
+    }
+
+    var thrown: Throwable? = null
+    try {
         val code = withTimeoutOrNull(timeoutMillis) {
+            val started = try {
+                start()
+            } catch (cancelled: CancellationException) {
+                // Rethrow untouched so only a genuine timeout of this scope maps to timedOut=true
+                // while preserving any cleanup errors carried on startup cancellation.
+                setupCancellation = cancelled
+                throw cancelled
+            }
+            process = started
+            try {
+                started.stdin.close()
+            } catch (cancelled: CancellationException) {
+                setupCancellation = cancelled
+                throw cancelled
+            }
             var drained = false
             try {
-                val output = async { capture.drain(stdout, out) }
-                val errors = async { capture.drain(stderr, err) }
-                val exit = exitCode
+                val output = async { capture.drain(started.stdout, out) }
+                val errors = async { capture.drain(started.stderr, err) }
+                val exit = started.exitCode
                 awaitAll(output, errors, exit)
                 drained = true
-                exit.await()
+                val exitCode = exit.await()
+                if (started is NativeManagedProcessSession) {
+                    val callerJob = currentCoroutineContext()[Job]
+                    started.requestNaturalRelease { callerJob?.isActive != false }
+                    // Wait for natural sealing/reap before finally calls closeAndJoin() (which claims Terminate).
+                    started.awaitRelease().exceptionOrNull()?.let(::recordCleanup)
+                    started.checkDeliverable()?.let {
+                        throw it.reason ?: IllegalStateException("One-shot process terminated before release.")
+                    }
+                }
+                exitCode
             } catch (cancelled: CancellationException) {
                 ensureActive()
                 throw IllegalStateException("One-shot process observation was cancelled", cancelled)
@@ -64,31 +90,98 @@ internal suspend fun ProcessSession.captureOneShot(
                     // Unblock the pipes before the timeout scope waits for its readers.
                     coroutineContext.cancelChildren()
                     try {
-                        close()
+                        started.close()
                     } catch (failure: Exception) {
-                        cleanupFailure = failure
+                        recordCleanup(failure)
                     }
                 }
             }
         }
         if (code == null) {
-            // Both readers have stopped. A read may have succeeded just before cancellation at the lock.
+            timedOut = true
+            // Both readers have stopped (or never started). Commit any read bytes.
             capture.commit(out)
             capture.commit(err)
         }
-        capture.result(code).also { captured = true }
+        outputResult = capture.result(code)
+    } catch (failure: Throwable) {
+        thrown = failure
+        throw failure
+    } finally {
+        val acquired = process
+        if (acquired != null) {
+            withContext(NonCancellable) {
+                try {
+                    acquired.closeAndJoin()
+                } catch (failure: Exception) {
+                    recordCleanup(failure)
+                }
+            }
+        }
+        val activeFailure = thrown
+        if (activeFailure != null) {
+            cleanupFailure?.let { activeFailure.addSuppressedOnce(it) }
+        }
     }
-    val failure = cleanupFailure
+
     try {
         currentCoroutineContext().ensureActive()
     } catch (cancelled: CancellationException) {
-        if (failure != null && failure !== cancelled) cancelled.addSuppressed(failure)
+        cleanupFailure?.let { cancelled.addSuppressedOnce(it) }
+        if (timedOut) {
+            setupCancellation?.let { attachNonCancellationErrors(cancelled, it) }
+        }
         throw cancelled
     }
-    if (failure != null) {
-        runCatching { warn("Warning: one-shot process cleanup failed (${failure::class.simpleName ?: "Exception"})") }
+
+    val warned = mutableListOf<Throwable>()
+    fun warnCleanup(error: Throwable) {
+        if (warned.any { it === error }) return
+        warned.add(error)
+        if (error !is CancellationException) {
+            runCatching { warn("Warning: one-shot process cleanup failed (${error::class.simpleName ?: "Exception"})") }
+        }
+        for (suppressed in error.suppressedExceptions) warnCleanup(suppressed)
     }
-    return result
+    if (timedOut) {
+        setupCancellation?.let(::warnCleanup)
+    }
+    cleanupFailure?.let(::warnCleanup)
+    return outputResult
+}
+
+private fun attachNonCancellationErrors(
+    target: Throwable,
+    source: Throwable,
+    visited: MutableList<Throwable> = mutableListOf(),
+) {
+    if (visited.any { it === source }) return
+    visited.add(source)
+    if (source !is CancellationException) {
+        target.addSuppressedOnce(source)
+        return
+    }
+    for (suppressed in source.suppressedExceptions) {
+        attachNonCancellationErrors(target, suppressed, visited)
+    }
+}
+
+private fun Throwable.addSuppressedOnce(next: Throwable) {
+    if (next === this || containsSuppressed(next) || next.containsSuppressed(this)) return
+    addSuppressed(next)
+}
+
+private fun Throwable.containsSuppressed(target: Throwable): Boolean {
+    val visited = mutableListOf(this)
+    var index = 0
+    while (index < visited.size) {
+        val current = visited[index++]
+        for (child in current.suppressedExceptions) {
+            if (child === target) return true
+            if (visited.none { it === child }) visited.add(child)
+        }
+    }
+    return false
 }
 
 private class OneShotPrefix(private val limit: Int) {

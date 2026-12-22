@@ -166,7 +166,7 @@ internal suspend fun presentCliBrowserApproval(
         failure.cliDiagnostic(verificationUri).redactCliDiagnostic(listOf(userCode))
     }
     if (diagnostic != null) {
-        output("Could not open a browser here: $diagnostic\nOpen the address on any device and use the code above.")
+        output("Could not confirm opening a browser here: $diagnostic\nCheck your browser first; if it did not open, open the address on any device and use the code above.")
     }
 }
 

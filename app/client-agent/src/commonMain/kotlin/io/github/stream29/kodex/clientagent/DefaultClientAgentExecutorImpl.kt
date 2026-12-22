@@ -1,4 +1,5 @@
 @file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+@file:OptIn(io.github.stream29.kodex.utils.shellclient.ManagedShellSessionApi::class)
 
 package io.github.stream29.kodex.clientagent
 
@@ -17,6 +18,7 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
+import io.github.stream29.kodex.utils.shellclient.ManagedShellSession
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
 import io.github.stream29.kodex.utils.shellclient.ShellClient
@@ -279,7 +281,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         } catch (failure: Throwable) {
             if (!handedOff) {
                 withContext(NonCancellable) {
-                    process.stdout.releaseOutputBackpressure()
                     terminateAndAwaitProcess(process, context = "unhanded terminal ${operation.terminalId.value}")
                 }
             }
@@ -287,7 +288,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
         if (duplicate) {
             withContext(NonCancellable) {
-                process.stdout.releaseOutputBackpressure()
                 terminateAndAwaitProcess(process, context = "duplicate terminal ${operation.terminalId.value}")
             }
             throw ClientAgentToolException(
@@ -301,8 +301,15 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     private suspend fun watchManagedTerminal(managed: ManagedTerminal) {
         try {
-            managed.process.exitCode.await()
-            managed.process.scope.coroutineContext[Job]?.join()
+            val managedShell = managed.process as? ManagedShellSession
+            if (managedShell != null) {
+                managed.process.exitCode.join()
+                managed.process.scope.coroutineContext[Job]?.join()
+                managedShell.awaitRelease()
+            } else {
+                managed.process.exitCode.await()
+                managed.process.scope.coroutineContext[Job]?.join()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -435,10 +442,13 @@ public actual class DefaultClientAgentExecutor internal constructor(
         val isLeader: Boolean
         val reporterToCancel: Job?
         val closedOutcome = processMutex.withLock {
+            // Atomically claim POSIX termination before exposing killed/activeTermination or releasing ACK;
+            // no callbacks or suspension happen here. Subsequent close() still wakes streams and closes master.
+            val existing = managed.activeTermination
+            if (existing == null) (managed.process as? ManagedShellSession)?.requestTerminate()
             managed.killed = true
             managed.stdinClosed = true
             reporterToCancel = if (!fromReporter) managed.reporterJob else null
-            val existing = managed.activeTermination
             if (existing != null) {
                 attempt = existing
                 isLeader = false
@@ -456,7 +466,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
             }
         }
         if (closedOutcome != null) {
-            managed.process.stdout.releaseOutputBackpressure()
+            if (managed.process !is ManagedShellSession) managed.process.stdout.releaseOutputBackpressure()
             reporterToCancel?.cancel()
             return closedOutcome
         }
@@ -466,14 +476,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         if (isLeader) {
             ownerScope.launch(start = CoroutineStart.ATOMIC) {
                 val outcome = try {
-                    // Release output backpressure before terminating/awaiting process exit so
-                    // platform output readers can drain and complete exitCode without deadlocking.
-                    managed.process.stdout.releaseOutputBackpressure()
-                    terminateAndAwaitProcess(
-                        managed.process,
-                        context = "terminal ${managed.terminalId.value}",
-                        reportFailureToCaller = true,
-                    )
+                    awaitManagedTerminationSettlement(managed.process, context = "terminal ${managed.terminalId.value}")
                     TerminationOutcome.Confirmed
                 } catch (cancelled: CancellationException) {
                     TerminationOutcome.Unconfirmed(
@@ -490,7 +493,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                     processMutex.withLock {
                         if (outcome is TerminationOutcome.Confirmed) {
                             evictTerminalIfSameLocked(managed)
-                        } else if (managed.activeTermination === attempt) {
+                        } else if (managed.process !is ManagedShellSession && managed.activeTermination === attempt) {
                             managed.activeTermination = null
                         }
                     }
@@ -498,7 +501,13 @@ public actual class DefaultClientAgentExecutor internal constructor(
                 }
             }
         }
-        return attempt.await()
+        // Keep the single in-flight termination running across a 3s observation timeout so retries
+        // re-await the same attempt (never re-sending old signals) and late confirmation still evicts.
+        return withTimeoutOrNull(ProcessShutdownWaitMillis) {
+            attempt.await()
+        } ?: TerminationOutcome.Unconfirmed(
+            message = "Timed out waiting ${ProcessShutdownWaitMillis}ms for terminal ${managed.terminalId.value} to exit",
+        )
     }
 
     private fun evictTerminalIfSameLocked(managed: ManagedTerminal) {
@@ -522,17 +531,23 @@ public actual class DefaultClientAgentExecutor internal constructor(
         }
 
         val resolvedWorkdir = pathResolver.resolveWorkingDirectory(operation.workingDirectory)
-        val process = processClient.start(
-            ProcessCommand(
-                executable = operation.executable,
-                arguments = operation.arguments,
-                workingDirectory = resolvedWorkdir.physical,
-                environment = OneShotScrubbedEnv,
-            ),
+        return runOneShotCommand(
+            timeoutMillis = operation.timeoutMillis,
+            maxOutputBytes = operation.maxOutputBytes,
+            start = {
+                processClient.start(
+                    ProcessCommand(
+                        executable = operation.executable,
+                        arguments = operation.arguments,
+                        workingDirectory = resolvedWorkdir.physical,
+                        environment = OneShotScrubbedEnv,
+                    ),
+                )
+            },
+            warn = { message ->
+                if (oneShotWarning != null) oneShotWarning(message) else ExecutorLogger.warn { message }
+            },
         )
-        return process.captureOneShot(operation.timeoutMillis, operation.maxOutputBytes) { message ->
-            if (oneShotWarning != null) oneShotWarning(message) else ExecutorLogger.warn { message }
-        }
     }
 
     private suspend fun executeApplyPatch(
@@ -621,12 +636,40 @@ public actual class DefaultClientAgentExecutor internal constructor(
         throw IllegalStateException("Could not read exit code for $context", failure)
     }
 
+    private suspend fun awaitManagedTerminationSettlement(
+        process: ProcessSession,
+        context: String,
+    ) {
+        val managedShell = process as? ManagedShellSession
+        if (managedShell == null) process.stdout.releaseOutputBackpressure()
+        val closeFailure = try {
+            process.close()
+            null
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            IllegalStateException("Could not close $context", failure)
+        }
+        if (managedShell != null) {
+            process.exitCode.join()
+            process.scope.coroutineContext[Job]?.join()
+            managedShell.awaitRelease()
+        } else {
+            try {
+                readExitCode(process, context)
+            } finally {
+                process.scope.coroutineContext[Job]?.join()
+            }
+        }
+        if (closeFailure != null) throw closeFailure
+    }
+
     private suspend fun terminateAndAwaitProcess(
         process: ProcessSession,
         context: String = "shell process",
         reportFailureToCaller: Boolean = false,
     ): Int? {
-        process.stdout.releaseOutputBackpressure()
+        val managedShell = process as? ManagedShellSession
+        if (managedShell == null) process.stdout.releaseOutputBackpressure()
         val closeFailure = try {
             process.close()
             null
@@ -640,6 +683,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
                     readExitCode(process, context)
                 } finally {
                     process.scope.coroutineContext[Job]?.join()
+                    managedShell?.awaitRelease()
                 }
             } ?: error("Timed out waiting ${ProcessShutdownWaitMillis}ms for $context to exit")
         } catch (cancelled: CancellationException) {

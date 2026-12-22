@@ -286,7 +286,7 @@ public actual object ClientAgentConfigStore {
         config: ClientAgentConfig,
         clientToken: String,
         fileSystem: CoroutineFileSystem,
-    ) {
+    ): Path {
         val contents = encodeAuth(
             KodexAuthSnapshot(
                 backendUrl = config.backendUrl,
@@ -294,11 +294,14 @@ public actual object ClientAgentConfigStore {
                 daemon = config,
             ),
         )
-        withAuthTransaction(path, fileSystem, createParent = true) { target ->
-            // Enrollment explicitly supplies both credentials, but must not overwrite malformed YAML.
-            loadAuthFromFileSystem(target, fileSystem)
-            fileSystem.writePrivateStringAtomically(target, contents)
-        }
+        return checkNotNull(
+            withAuthTransaction(path, fileSystem, createParent = true) { target ->
+                // Enrollment explicitly supplies both credentials, but must not overwrite malformed YAML.
+                loadAuthFromFileSystem(target, fileSystem)
+                fileSystem.writePrivateStringAtomically(target, contents)
+                target
+            },
+        )
     }
 }
 

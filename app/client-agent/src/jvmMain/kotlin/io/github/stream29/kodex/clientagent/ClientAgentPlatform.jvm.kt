@@ -62,5 +62,3 @@ internal actual fun createPlatformClientAgentHttpClient(
 ): HttpClient = HttpClient(CIO) {
     block()
 }
-
-internal actual fun acpExecutableAccessError(path: String): String? = null

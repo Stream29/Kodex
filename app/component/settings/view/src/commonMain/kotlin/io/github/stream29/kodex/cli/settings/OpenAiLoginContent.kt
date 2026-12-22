@@ -63,7 +63,7 @@ public actual fun OpenAiLoginContent(
     suspend fun openAuthorization(attemptId: Long, url: String) {
         if (!viewModel.isActive(attemptId)) return
         val diagnostic = try {
-            if (currentOpenBrowser(url)) null else "The browser launcher did not accept the request."
+            if (currentOpenBrowser(url)) null else "Could not confirm whether the browser opened. Check your browser first before retrying."
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -112,7 +112,7 @@ public actual fun OpenAiLoginContent(
                             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 if (!viewModel.isActive(attemptId)) return@launch
                                 val feedback = try {
-                                    if (opener(verificationUrl)) null else "Could not open verification link. Use Copy link below."
+                                    if (opener(verificationUrl)) null else "Could not confirm whether the verification link opened. Check your browser first, or use Copy link below."
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
                                 } catch (failure: Exception) {
@@ -141,7 +141,7 @@ public actual fun OpenAiLoginContent(
                     UiActions { UiAction("Cancel", onClick = dismiss) }
                 }
                 is OpenAiLoginState.BrowserOpenFailed -> {
-                    UiText("Kodex could not open a browser.")
+                    UiText("Kodex could not confirm whether a browser opened. Check your browser before retrying.")
                     browserDiagnostic?.let { UiProse(it, UiTextRole.Error) }
                     val url = viewModel.manualAuthorizationUrl(current.attemptId)
                     if (url != null) {

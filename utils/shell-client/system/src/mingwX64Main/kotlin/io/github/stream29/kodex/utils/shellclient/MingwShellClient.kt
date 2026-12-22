@@ -31,6 +31,7 @@ import kotlinx.cinterop.value
 import kotlinx.cinterop.wcstr
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CompletableJob
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -38,9 +39,7 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -56,6 +55,7 @@ import platform.windows.FreeEnvironmentStringsW
 import platform.windows.GetEnvironmentStringsW
 import platform.windows.GetLastError
 import platform.windows.ResumeThread
+import kotlin.concurrent.Volatile
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.time.Duration.Companion.seconds
@@ -65,13 +65,21 @@ internal actual class PlatformShellClient actual constructor(
 ) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual suspend fun start(command: RawProcessCommand): ProcessSession =
-        acquireShellSession(WindowsPtyStart, pipe = !command.tty) { awaitHandoff ->
+    actual suspend fun start(
+        command: RawProcessCommand,
+        sessionParent: CoroutineScope,
+        scriptObservation: ShellScriptObservation?,
+    ): ProcessSession =
+        acquireShellSession(
+            dispatcher = nativeShellStartDispatcher,
+            pipe = !command.tty,
+            sessionParent = sessionParent,
+        ) { sessionScope, sessionJob, awaitHandoff ->
             requireOpen()
             if (command.tty) {
-                command.startWindowsPtyProcess(this@PlatformShellClient)
+                command.startWindowsPtyProcess(sessionScope, sessionJob, scriptObservation)
             } else {
-                startPipeProcess(processClient, command, awaitHandoff)
+                startPipeProcess(processClient, command, awaitHandoff, sessionScope, sessionJob, scriptObservation)
             }
         }
 
@@ -80,10 +88,13 @@ internal actual class PlatformShellClient actual constructor(
     }
 }
 
-internal val WindowsPtyStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Start")
 internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
-private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): StartedShellSession {
+private suspend fun RawProcessCommand.startWindowsPtyProcess(
+    sessionScope: CoroutineScope,
+    sessionJob: CompletableJob,
+    scriptObservation: ShellScriptObservation?,
+): StartedShellSession {
     val native = memScoped {
         val process = alloc<COpaquePointerVar>()
         val thread = alloc<COpaquePointerVar>()
@@ -123,24 +134,31 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
         if (ResumeThread(native.thread) == UInt.MAX_VALUE) {
             throw ProcessException("Failed to resume process: error ${GetLastError()}.")
         }
+        scriptObservation?.markMayStillRun()
         thread = null
         closeHandle(native.thread)
         return WindowsPtySession(
-            native.process,
-            jobHandle,
-            native.console,
-            exitWatch,
-            stdin,
-            stdout,
-            owner,
+            process = native.process,
+            job = jobHandle,
+            console = native.console,
+            watch = exitWatch,
+            input = stdin,
+            output = stdout,
+            sessionScope = sessionScope,
+            sessionJob = sessionJob,
             requireOutputAck = requireOutputAck,
+            scriptObservation = scriptObservation,
         )
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
-            val cleanup = ProcessCleanup(primary)
-            cleanup.attempt { input?.requestClose() }
-            cleanup.attempt { output?.requestClose() }
-            val terminated = cleanup.attempt {
+            val cleanup = if (scriptObservation != null && primary is CancellationException) {
+                ProcessCleanup()
+            } else {
+                ProcessCleanup(primary)
+            }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackRequestCloseInput") { input?.requestClose() }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackRequestCloseOutput") { output?.requestClose() }
+            val terminated = cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackTerminate") {
                 val watcher = watch
                 if (watcher != null) watcher.terminate()
                 else {
@@ -148,15 +166,40 @@ private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineSco
                     if (error != 0u) throw ProcessException("Failed to terminate pseudoterminal process tree: error $error.")
                 }
             }
-            cleanup.attempt { input?.close() ?: closeHandle(native.stdin) }
-            cleanup.attempt { output?.close() ?: closeHandle(native.output) }
-            cleanup.attempt { closeWindowsConsole(native.console) }
-            if (terminated) cleanup.attempt { watch?.awaitTerminated() }
-            if (cleanup.attempt { watch?.close() }) {
-                cleanup.attempt { closeHandle(job) }
-                cleanup.attempt { closeHandle(native.process) }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseInput") { input?.close() ?: closeHandle(native.stdin) }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseOutput") { output?.close() ?: closeHandle(native.output) }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseConsole") { closeWindowsConsole(native.console) }
+            if (terminated) {
+                cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackAwaitTerminated") {
+                    watch?.let { watcher ->
+                        watcher.awaitTerminated()
+                        scriptObservation?.confirmExited()
+                    }
+                }
             }
-            cleanup.attempt { closeHandle(thread) }
+            val watchClosed = cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackWatchClose") { watch?.close() }
+            watch?.let { watcher ->
+                if (scriptObservation?.mayStillRun == true) {
+                    val finalExit = runCatching { watcher.await() }
+                    if (finalExit.isSuccess) {
+                        scriptObservation.confirmExited()
+                    } else {
+                        finalExit.exceptionOrNull()?.let {
+                            scriptObservation.recordFailure("windowsPty.rollbackPostCloseExit", it)
+                        }
+                    }
+                }
+            }
+            if (watchClosed) {
+                cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseJob") { closeHandle(job) }
+                cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseProcess") { closeHandle(native.process) }
+            }
+            cleanup.attemptObserved(scriptObservation, "windowsPty.rollbackCloseThread") { closeHandle(thread) }
+            if (scriptObservation != null) {
+                cleanup.failure?.takeUnless { it === primary }?.let {
+                    scriptObservation.recordFailure("windowsPty.rollback", it)
+                }
+            }
         }
         throw primary
     }
@@ -178,11 +221,12 @@ private class WindowsPtySession(
     private val watch: NativeProcessExit,
     private val input: NativeProcessStream,
     private val output: NativeProcessStream,
-    owner: CoroutineScope,
+    sessionScope: CoroutineScope,
+    private val sessionJob: CompletableJob,
     requireOutputAck: Boolean = false,
+    private val scriptObservation: ShellScriptObservation? = null,
 ) : StartedShellSession {
-    private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
-    override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
+    override val scope = sessionScope
     override val stdout: StdoutBuffer
         field = MutableStdoutBuffer(scope, requireOutputAck = requireOutputAck)
     override val exitCode: Deferred<Int>
@@ -201,6 +245,9 @@ private class WindowsPtySession(
     )
 
     override val cleanup = ProcessCleanup()
+    @Volatile
+    override var releaseFailure: Throwable? = null
+        private set
     private var guardFailure: Throwable? = null
 
     // Still runs when the lifecycle coroutine is inside a non-cancellable,
@@ -238,6 +285,7 @@ private class WindowsPtySession(
         var cancellation: CancellationException? = null
         try {
             val code = watch.await()
+            scriptObservation?.confirmExited()
             stoppingInput.store(true)
             stdinWriter.abort(ProcessStdinClosedException())
             input.requestClose()
@@ -252,6 +300,7 @@ private class WindowsPtySession(
             @OptIn(kotlinx.coroutines.InternalCoroutinesApi::class)
             cancellation = if (sessionJob.isCancelled) sessionJob.getCancellationException() else failure
         } catch (failure: Throwable) {
+            scriptObservation?.recordFailure("windowsPty.lifecycle", failure)
             // The reader may have failed while closeConsole was blocked. Its
             // failure stays primary, but closeConsole will not be tried again.
             primaryFailure.compareAndExchange(null, failure)?.let { first ->
@@ -260,31 +309,61 @@ private class WindowsPtySession(
             }
         } finally {
             withContext(NonCancellable) {
-                cleanup.recordNonCancellation(primaryFailure.load())
+                val primary = primaryFailure.load()
+                cleanup.recordNonCancellation(primary)
                 val awaitTermination = if (result == null) {
-                    cleanup.attempt { abortPipes() }
-                    val terminated = cleanup.attempt { watch.terminate() }
-                    val cause = primaryFailure.load() ?: cancellation ?: cleanup.failure
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.abortPipes") { abortPipes() }
+                    val terminated = cleanup.attemptObserved(scriptObservation, "windowsPty.terminate") { watch.terminate() }
+                    val cause = primary ?: cancellation ?: cleanup.failure
                         ?: CancellationException("Process session is closed.")
-                    cleanup.attempt { stdinWriter.abort(cause) }
-                    cleanup.attempt { stdout.abort(cause) }
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.abortStdin") { stdinWriter.abort(cause) }
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.abortStdout") { stdout.abort(cause) }
                     terminated
                 } else {
                     false
                 }
-                cleanup.attempt { input.close() }
-                cleanup.attempt { output.close() }
-                cleanup.attempt { closeConsole() }
-                if (awaitTermination) cleanup.attempt { watch.awaitTerminated() }
-                if (cleanup.attempt { watch.close() }) {
-                    cleanup.attempt { closeHandle(job) }
-                    cleanup.attempt { closeHandle(process) }
+                cleanup.attemptObserved(scriptObservation, "windowsPty.closeInput") { input.close() }
+                cleanup.attemptObserved(scriptObservation, "windowsPty.closeOutput") { output.close() }
+                cleanup.attemptObserved(scriptObservation, "windowsPty.closeConsole") { closeConsole() }
+                if (awaitTermination) {
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.awaitTerminated") {
+                        watch.awaitTerminated()
+                        scriptObservation?.confirmExited()
+                    }
+                }
+                val watchClosed = cleanup.attemptObserved(scriptObservation, "windowsPty.watchClose") { watch.close() }
+                if (scriptObservation?.mayStillRun == true) {
+                    val finalExit = runCatching { watch.await() }
+                    if (finalExit.isSuccess) {
+                        scriptObservation.confirmExited()
+                    } else {
+                        finalExit.exceptionOrNull()?.let {
+                            scriptObservation.recordFailure("windowsPty.postCloseExit", it)
+                        }
+                    }
+                }
+                if (watchClosed) {
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.closeJob") { closeHandle(job) }
+                    cleanup.attemptObserved(scriptObservation, "windowsPty.closeProcess") { closeHandle(process) }
                 }
                 cancellationGuard.cancelAndJoin()
-                guardFailure?.let(cleanup::record)
-                val outcome = ProcessCleanup(primaryFailure.load() ?: cancellation)
-                cleanup.failure?.let(outcome::record)
-                val failure = outcome.failure
+                guardFailure?.let {
+                    scriptObservation?.recordFailure("windowsPty.cancellationGuardTerminate", it)
+                    cleanup.record(it)
+                }
+                val primaryOrCancellation = primary ?: cancellation
+                releaseFailure = cleanup.failure?.takeUnless { it === primaryOrCancellation }
+                val failure = if (scriptObservation != null && primary == null && cancellation != null) {
+                    cleanup.failure?.let { scriptObservation.recordFailure("windowsPty.release", it) }
+                    cancellation
+                } else {
+                    val outcome = ProcessCleanup(primaryOrCancellation)
+                    cleanup.failure?.let {
+                        scriptObservation?.recordFailure("windowsPty.release", it)
+                        outcome.record(it)
+                    }
+                    outcome.failure
+                }
                 if (failure != null) exitCode.completeExceptionally(failure)
                 else exitCode.complete(requireNotNull(result))
                 sessionJob.complete()
@@ -309,8 +388,12 @@ private class WindowsPtySession(
             try {
                 watch.terminate()
                 watch.awaitTerminated()
+                scriptObservation?.confirmExited()
             } catch (failure: Throwable) {
-                if (failure !is CancellationException) fail(failure)
+                if (failure !is CancellationException) {
+                    scriptObservation?.recordFailure("windowsPty.closeAwaitTerminated", failure)
+                    fail(failure)
+                }
             }
         }
     }

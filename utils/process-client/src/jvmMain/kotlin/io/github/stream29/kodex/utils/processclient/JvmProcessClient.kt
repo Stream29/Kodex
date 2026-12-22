@@ -34,7 +34,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 // Blocking pipes must not exhaust the default IO permits needed to terminate them.
-private val processIo = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessIO")
+internal val processIo = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ProcessIO")
 
 internal actual class PlatformProcessClient actual constructor(
     scope: CoroutineScope,
@@ -42,18 +42,20 @@ internal actual class PlatformProcessClient actual constructor(
     CoroutineScope by scope,
     ProcessClient {
 
-    actual override suspend fun start(command: ProcessCommand): ProcessSession =
-        this@PlatformProcessClient.acquireProcessSession(processIo) {
+    actual override suspend fun start(command: ProcessCommand): ProcessSession {
+        val observation = currentCoroutineContext()[ProcessStartObservation]
+        return this@PlatformProcessClient.acquireProcessSession(processIo, observation) {
             this@PlatformProcessClient.requireOpen()
-            command.startJvmProcess(this@PlatformProcessClient)
+            command.startJvmProcess(this@PlatformProcessClient, observation)
         }
+    }
 
     actual override fun close() {
         cancel()
     }
 }
 
-private suspend fun ProcessCommand.startJvmProcess(ownerScope: CoroutineScope): ProcessSession {
+internal fun ProcessCommand.toProcessBuilder(): ProcessBuilder {
     val builder = ProcessBuilder(
         buildList(arguments.size + 1) {
             add(executable)
@@ -67,30 +69,47 @@ private suspend fun ProcessCommand.startJvmProcess(ownerScope: CoroutineScope): 
     if (environment.isNotEmpty()) {
         builder.environment().putAll(environment)
     }
+    return builder
+}
+
+private suspend fun ProcessCommand.startJvmProcess(
+    ownerScope: CoroutineScope,
+    observation: ProcessStartObservation?,
+): ProcessSession {
+    val builder = toProcessBuilder()
     val process = try {
-        builder.start()
+        builder.start().also { observation?.markMayStillRun() }
     } catch (failure: Throwable) {
         throw ProcessException("Failed to start process with $executable.", failure)
     }
     return try {
-        JvmProcessSession(process, ownerScope)
+        JvmProcessSession(process, ownerScope, observation)
     } catch (failure: Throwable) {
         // The lifecycle is installed last. Until then the starter owns all pipes.
-        withContext(NonCancellable) {
-            val cleanup = ProcessCleanup(failure)
-            cleanup.attempt { terminateProcessTree(process) }
-            cleanup.attempt { process.outputStream.close() }
-            cleanup.attempt { process.inputStream.close() }
-            cleanup.attempt { process.errorStream.close() }
-            cleanup.attempt { awaitProcessExit(process) }
+        throw withContext(NonCancellable) {
+            val cleanup = ProcessCleanup()
+            val terminated = cleanup.attemptObserved(observation, "jvm.rollbackTerminate") { terminateProcessTree(process) }
+            cleanup.attemptObserved(observation, "jvm.rollbackCloseStdin") { process.outputStream.close() }
+            cleanup.attemptObserved(observation, "jvm.rollbackCloseStdout") { process.inputStream.close() }
+            cleanup.attemptObserved(observation, "jvm.rollbackCloseStderr") { process.errorStream.close() }
+            val exited = cleanup.attemptObserved(observation, "jvm.rollbackAwaitExit") {
+                awaitProcessExit(process)
+                observation?.confirmExited()
+            }
+            finalizeRollbackFailure(
+                primary = failure,
+                cleanupFailure = cleanup.failure,
+                unconfirmed = !terminated || !exited,
+                unconfirmedMessage = "JVM process termination or exit wait could not be confirmed.",
+            )
         }
-        throw failure
     }
 }
 
 private class JvmProcessSession(
     private val process: Process,
     ownerScope: CoroutineScope,
+    private val observation: ProcessStartObservation?,
 ) : ProcessSession {
     private val processStdin = JvmProcessOutputSink(process.outputStream)
     private val processStdout = JvmProcessInputSource(process.inputStream)
@@ -117,14 +136,14 @@ private class JvmProcessSession(
             if (failure !is CancellationException || lifecycleJob.isActive) cleanup.record(failure)
         } finally {
             withContext(NonCancellable) {
-                cleanup.attempt { close() }
+                cleanup.attemptObserved(observation, "jvm.closeRequest") { close() }
                 // A concurrent writer or closer may be waiting for the child to die.
-                cleanup.attempt { terminateProcessTree(process) }
-                cleanup.attempt { publishExit() }
-                cleanup.attempt { processStdin.close() }
-                cleanup.attempt { processStdout.close() }
-                cleanup.attempt { processStderr.close() }
-                cleanup.attempt { lifecycleJob.cancelChildren() }
+                cleanup.attemptObserved(observation, "jvm.terminate") { terminateProcessTree(process) }
+                cleanup.attemptObserved(observation, "jvm.publishExit") { publishExit() }
+                cleanup.attemptObserved(observation, "jvm.closeStdin") { processStdin.close() }
+                cleanup.attemptObserved(observation, "jvm.closeStdout") { processStdout.close() }
+                cleanup.attemptObserved(observation, "jvm.closeStderr") { processStderr.close() }
+                cleanup.attemptObserved(observation, "jvm.cancelChildren") { lifecycleJob.cancelChildren() }
                 releaseResult.complete(cleanup.result())
             }
         }
@@ -146,10 +165,13 @@ private class JvmProcessSession(
     private suspend fun publishExit() {
         if (exitCodeDeferred.isCompleted) return
         try {
-            exitCodeDeferred.complete(awaitProcessExit(process))
+            val code = awaitProcessExit(process)
+            observation?.confirmExited()
+            exitCodeDeferred.complete(code)
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Throwable) {
+            observation?.recordFailure("jvm.exitAwait", failure)
             exitCodeDeferred.completeExceptionally(failure)
         }
     }
@@ -415,7 +437,7 @@ private fun terminateProcessTree(process: Process) {
     }
 }
 
-private suspend fun awaitProcessExit(process: Process): Int =
+internal suspend fun awaitProcessExit(process: Process): Int =
     suspendCancellableCoroutine { continuation ->
         process.onExit().whenComplete { completed, error ->
             if (!continuation.isActive) return@whenComplete

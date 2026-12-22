@@ -109,5 +109,3 @@ internal actual fun createPlatformClientAgentHttpClient(
         call
     }
 }
-
-internal actual fun acpExecutableAccessError(path: String): String? = null

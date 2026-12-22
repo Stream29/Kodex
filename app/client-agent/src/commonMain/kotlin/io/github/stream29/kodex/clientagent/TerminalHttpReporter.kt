@@ -253,7 +253,8 @@ internal suspend fun runTerminalReportLoop(
                 }
 
                 TerminalReportOutcome.Gone -> {
-                    process.stdout.releaseOutputBackpressure()
+                    // Let onGone register POSIX termination before backpressure is released;
+                    // the finally block still releases backpressure when the loop returns.
                     onGone()
                     return SendPacketResult.Stop
                 }

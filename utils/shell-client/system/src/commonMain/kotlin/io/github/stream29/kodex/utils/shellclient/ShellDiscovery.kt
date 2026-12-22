@@ -1,15 +1,19 @@
 package io.github.stream29.kodex.utils.shellclient
 
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
+import io.github.stream29.kodex.utils.processclient.NativeProcessAdapterApi
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.processclient.ProcessException as RawProcessException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -17,6 +21,8 @@ import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.files.Path
 import kotlinx.io.readByteArray
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 internal expect val shellIoDispatcher: CoroutineDispatcher
 
@@ -31,6 +37,7 @@ public actual suspend fun resolveDefaultHostCommandShell(): ResolvedShellSpec =
         ).resolveDefaultCommandShell()
     }
 
+@OptIn(NativeProcessAdapterApi::class, ExperimentalAtomicApi::class)
 public actual suspend fun discoverHostShells(): HostShellDiscovery = coroutineScope {
     ProcessClient().use { client ->
         BuiltInShellProbe(shellHostPlatform, ::environmentVariable, ::executableRealPath) { argv ->
@@ -42,12 +49,17 @@ public actual suspend fun discoverHostShells(): HostShellDiscovery = coroutineSc
             try {
                 runCatching { process.stdin.close() }
                 coroutineScope {
+                    val stderrFailure = AtomicReference<Throwable?>(null)
                     val stderrDrain = launch {
                         val discard = Buffer()
-                        runCatching {
+                        try {
                             while (process.stderr.readAtMostTo(discard, ShellProbeChunkSize) >= 0L) {
                                 discard.clear()
                             }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Throwable) {
+                            stderrFailure.compareAndSet(null, failure)
                         }
                     }
                     try {
@@ -63,8 +75,18 @@ public actual suspend fun discoverHostShells(): HostShellDiscovery = coroutineSc
                             chunk.clear()
                         }
                         stderrDrain.join()
+                        val code = process.exitCode.await()
+                        if (stderrFailure.load() == null && process is NativeManagedProcessSession) {
+                            val callerJob = currentCoroutineContext()[Job]
+                            process.requestNaturalRelease { callerJob?.isActive != false }
+                            // Wait for natural sealing/reap before finally calls closeAndJoin() (which claims Terminate).
+                            process.awaitRelease().getOrThrow()
+                            process.checkDeliverable()?.let {
+                                throw it.reason ?: ProcessException("Shell probe terminated before release.")
+                            }
+                        }
                         ProbeResult(
-                            code = process.exitCode.await(),
+                            code = code,
                             stdout = output.readByteArray().decodeToString(),
                         )
                     } catch (failure: IOException) {

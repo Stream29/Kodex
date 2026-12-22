@@ -6,18 +6,12 @@ import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.toKString
-import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
 import kotlinx.io.files.Path
 import platform.posix.X_OK
 import platform.posix.access
 import platform.posix.free
 import platform.posix.mkdtemp
 import platform.posix.realpath
-
-internal actual val shellIoDispatcher: CoroutineDispatcher
-    get() = Dispatchers.IO
 
 internal actual fun executableRealPath(path: String): String? {
     if (access(path, X_OK) != 0 || !Path(path).isRegularFileForShellResolution()) return null

@@ -76,6 +76,15 @@ public expect class McpServiceImpl : McpService, CoroutineScope {
     override val clients: StateFlow<Map<String, McpClient>>
     override val authentication: StateFlow<Map<String, McpAuthenticationState>>
     override fun close()
+
+    /**
+     * Seals this service, stops settings reconciliation, retires all active and pending
+     * owners in parallel, closes any service-owned process client after retirements settle,
+     * and waits for completion.
+     *
+     * @throws Throwable the first saved release failure (with distinct later failures suppressed).
+     */
+    public suspend fun closeAndJoin()
 }
 
 /**

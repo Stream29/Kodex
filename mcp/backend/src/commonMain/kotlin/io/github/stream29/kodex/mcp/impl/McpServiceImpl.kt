@@ -4,6 +4,8 @@ package io.github.stream29.kodex.mcp.impl
 
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
+import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
@@ -14,6 +16,8 @@ import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.persistedAuthenticationState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
+import io.github.stream29.kodex.mcp.stdio.StdioAttemptState
+import io.github.stream29.kodex.mcp.stdio.mergeDistinctFailure
 import io.github.stream29.kodex.mcp.stdio.openMcpStdioTransport
 import io.github.stream29.kodex.mcp.streamablehttp.McpStreamableHttpClient
 import io.github.stream29.kodex.mcp.streamablehttp.openMcpStreamableHttpTransport
@@ -23,10 +27,15 @@ import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.ktor.client.HttpClient
 import io.modelcontextprotocol.kotlin.sdk.shared.Transport
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +47,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 
@@ -48,6 +59,7 @@ import kotlin.time.Clock
  * configurations whose identity changed. Connecting and failed clients remain
  * published so callers can observe and reconnect them.
  */
+@OptIn(ExperimentalAtomicApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
 public actual class McpServiceImpl internal constructor(
     private val scope: CoroutineScope,
     private val settings: StateFlow<McpSettings>,
@@ -64,8 +76,17 @@ public actual class McpServiceImpl internal constructor(
 
     private val transitionMutex: Mutex = Mutex()
     private var serviceState: McpServiceState = McpServiceState()
+    private var closing: Boolean = false
+    private var nextIntentId: Long = 0L
     private var lazyHttpClient: HttpClient? = null
     private var lazyProcessClient: ProcessClient? = null
+    private val activeStdioRetirements = mutableMapOf<String, StdioRetirement>()
+    private val unconfirmedStdioFailures = mutableMapOf<String, String>()
+    private val pendingStdioStarts = mutableMapOf<String, PendingStdioStart>()
+    private val allRetirements = mutableSetOf<Deferred<OwnerReleaseResult>>()
+    private val closeInitiated = AtomicBoolean(false)
+    private val closeRequested = CompletableDeferred<Unit>()
+    private val shutdownDone = CompletableDeferred<Result<Unit>>()
 
     actual override val clients: StateFlow<Map<String, McpClient>>
         field = MutableStateFlow(emptyMap())
@@ -73,26 +94,48 @@ public actual class McpServiceImpl internal constructor(
         field = MutableStateFlow(emptyMap())
 
     init {
-        launch(start = CoroutineStart.UNDISPATCHED) {
+        val settingsJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            settings
+                .map { snapshot -> snapshot.mcpServers }
+                .distinctUntilChanged()
+                .collect { reconcileSettings() }
+        }
+        launch(start = CoroutineStart.ATOMIC) {
             try {
-                settings
-                    .map { snapshot -> snapshot.mcpServers }
-                    .distinctUntilChanged()
-                    .collect { reconcileSettings() }
+                closeRequested.await()
             } finally {
-                releaseResources()
+                withContext(NonCancellable) {
+                    runCatching { settingsJob.cancelAndJoin() }
+                    val res = releaseResources()
+                    shutdownDone.complete(res)
+                }
+                // Errors are delivered to closeAndJoin(); avoid leaking them onto SupervisorJob.
                 this@McpServiceImpl.cancel()
             }
         }
     }
 
-    /** Cancels this service; its lifecycle coroutine then closes every client owner. */
+    /** Seals this service and initiates asynchronous shutdown of all owners and owned resources. */
     actual override fun close() {
-        cancel()
+        if (closeInitiated.compareAndSet(expectedValue = false, newValue = true)) {
+            closeRequested.complete(Unit)
+        }
+    }
+
+    /** Seals this service, awaits parallel retirement of all owners, closes owned clients, and rethrows release failures. */
+    public actual suspend fun closeAndJoin() {
+        close()
+        val result = shutdownDone.await()
+        scope.coroutineContext[Job]?.join()
+        result.getOrThrow()
     }
 
     private suspend fun reconcileSettings() {
-        val reconciliation = transitionMutex.withLock {
+        val toCancelPending = mutableListOf<Job>()
+        val toLaunchStdioWaiters = mutableListOf<StdioWaiterPlan>()
+
+        transitionMutex.withLock {
+            if (closing) return@withLock
             coroutineContext.ensureActive()
             val allConfigurations = settings.value.mcpServers
             val previousAll = serviceState.allConfigurations
@@ -114,7 +157,7 @@ public actual class McpServiceImpl internal constructor(
                 serviceState.owners.forEach { (name, owner) ->
                     configurations[name]?.let(owner::updateConfiguration)
                 }
-                return@withLock McpReconciliation()
+                return@withLock
             }
 
             val previousOwners = serviceState.owners
@@ -130,32 +173,82 @@ public actual class McpServiceImpl internal constructor(
                     ?.also { owner -> owner.updateConfiguration(configuration) }
                     ?.let { owner -> name to owner }
             }.toMap()
+
+            // Cancel unadmitted pending stdio waiters whose identity changed or was removed.
+            // Unadmitted attempts never overwrite the last admitted predecessor's retirement.
+            val pendingToRemove = pendingStdioStarts.filter { (name, pending) ->
+                runnableConfigurations[name]?.connectionIdentity() != pending.identity
+            }
+            for ((name, pending) in pendingToRemove) {
+                pendingStdioStarts.remove(name)
+                toCancelPending += pending.job
+            }
+
             val retiredOwners = previousOwners
                 .filter { (name, owner) -> retainedOwners[name] !== owner }
-                .values
-                .toList()
-            val createdOwners = runnableConfigurations
-                .filter { (name, _) -> name !in retainedOwners }
-                .mapValues { (name, configuration) -> createOwner(name, configuration) }
-            val nextOwners = runnableConfigurations.keys.associateWith { name ->
-                retainedOwners[name] ?: checkNotNull(createdOwners[name])
+            for ((name, owner) in retiredOwners) {
+                startRetirementLocked(name, owner)
             }
+
+            val nextOwners = mutableMapOf<String, McpClientOwner>()
+            nextOwners.putAll(retainedOwners)
             val currentClients = clients.value
-            val nextClients = configurations.mapValues { (name, configuration) ->
+            val nextClients = mutableMapOf<String, McpClient>()
+
+            for ((name, configuration) in configurations) {
                 if (!configuration.hasRunnableAuthentication()) {
-                    McpAuthenticationBlockedClient(
+                    nextClients[name] = McpAuthenticationBlockedClient(
                         serverName = name,
                         tools = currentClients[name]?.listTools().orEmpty(),
                     )
-                } else {
-                    val owner = checkNotNull(nextOwners[name])
-                    if (retainedOwners[name] === owner) {
-                        currentClients[name]
-                            ?.takeUnless { it is McpAuthenticationBlockedClient }
-                            ?: owner.client()
-                    } else {
-                        owner.client()
+                    continue
+                }
+                val retained = retainedOwners[name]
+                if (retained != null) {
+                    nextClients[name] = currentClients[name]
+                        ?.takeUnless { it is McpAuthenticationBlockedClient || it is McpStaticStateClient }
+                        ?: retained.client()
+                    continue
+                }
+                if (configuration is McpServerConfiguration.Stdio) {
+                    val identity = configuration.connectionIdentity()
+                    val existingPending = pendingStdioStarts[name]
+                    if (existingPending != null && existingPending.identity == identity) {
+                        nextClients[name] = currentClients[name]
+                            ?: McpStaticStateClient(
+                                serverName = name,
+                                initialState = McpClientState.Connecting,
+                                unavailableMessage = "MCP server $name is connecting and is not available.",
+                            )
+                        continue
                     }
+                    val blocked = unconfirmedStdioFailures[name]
+                    if (blocked != null) {
+                        nextClients[name] = McpStaticStateClient(
+                            serverName = name,
+                            initialState = McpClientState.Failed(McpClientFailureReason.Transport, blocked),
+                            unavailableMessage = "MCP server $name is not available: $blocked",
+                        )
+                        continue
+                    }
+                    val intentId = ++nextIntentId
+                    val placeholder = McpStaticStateClient(
+                        serverName = name,
+                        initialState = McpClientState.Connecting,
+                        unavailableMessage = "MCP server $name is connecting and is not available.",
+                    )
+                    nextClients[name] = placeholder
+                    val predecessor = activeStdioRetirements[name]
+                    val waiterJob = launch(start = CoroutineStart.LAZY) {
+                        awaitPredecessorAndStartStdio(name, intentId, identity, predecessor)
+                    }
+                    pendingStdioStarts[name] = PendingStdioStart(intentId, identity, waiterJob)
+                    toLaunchStdioWaiters += StdioWaiterPlan(waiterJob)
+                } else {
+                    val owner = createOwner(name, configuration, isStdio = false)
+                    owner.startInitialConnect()
+                    nextOwners[name] = owner
+                    nextClients[name] = owner.client()
                 }
             }
 
@@ -165,17 +258,90 @@ public actual class McpServiceImpl internal constructor(
                 owners = nextOwners,
             )
             clients.value = nextClients
-            McpReconciliation(
-                createdOwners = createdOwners.values.toList(),
-                retiredOwners = retiredOwners,
-            )
         }
 
-        withContext(NonCancellable) {
-            reconciliation.retiredOwners.forEach { owner -> owner.close() }
+        toCancelPending.forEach { it.cancel() }
+        toLaunchStdioWaiters.forEach { it.job.start() }
+    }
+
+    private fun startRetirementLocked(name: String, owner: McpClientOwner): Deferred<OwnerReleaseResult> {
+        val settled = CompletableDeferred<OwnerReleaseResult>()
+        val isStdio = owner.configuration is McpServerConfiguration.Stdio
+        val retirement = if (isStdio) StdioRetirement(settled) else null
+        if (retirement != null) {
+            activeStdioRetirements[name] = retirement
         }
-        reconciliation.createdOwners.forEach { owner ->
-            launch { owner.reconnect() }
+        allRetirements += settled
+        launch(start = CoroutineStart.ATOMIC) {
+            val result = withContext(NonCancellable) {
+                runCatching { owner.closeAndAwaitRelease() }.getOrElse { error ->
+                    OwnerReleaseResult(
+                        confirmed = !isStdio,
+                        failure = error,
+                        diagnostic = owner.diagnostic(error),
+                    )
+                }
+            }
+            if (retirement != null) {
+                withContext(NonCancellable) {
+                    transitionMutex.withLock {
+                        if (!result.confirmed && name !in unconfirmedStdioFailures) {
+                            val secrets = (owner.configuration as McpServerConfiguration.Stdio).let {
+                                it.diagnosticSecrets()
+                            }
+                            val rawMessage = result.diagnostic?.takeIf(String::isNotBlank)
+                                ?: result.failure?.let(owner::diagnostic)
+                                ?: "Previous stdio MCP process release could not be confirmed."
+                            unconfirmedStdioFailures[name] = redactMcpDiagnostic(rawMessage, secrets)
+                        }
+                        if (activeStdioRetirements[name] === retirement) {
+                            activeStdioRetirements.remove(name)
+                        }
+                    }
+                }
+            }
+            settled.complete(result)
+            withContext(NonCancellable) {
+                transitionMutex.withLock {
+                    if (!closing) allRetirements.remove(settled)
+                }
+            }
+        }
+        return settled
+    }
+
+    private suspend fun awaitPredecessorAndStartStdio(
+        name: String,
+        intentId: Long,
+        identity: McpConnectionIdentity,
+        predecessor: StdioRetirement?,
+    ) {
+        if (predecessor != null) {
+            predecessor.settled.await()
+        }
+        transitionMutex.withLock {
+            val pending = pendingStdioStarts[name]
+            if (closing || pending == null || pending.intentId != intentId) return@withLock
+            pendingStdioStarts.remove(name)
+            val blocked = unconfirmedStdioFailures[name]
+            if (blocked != null) {
+                clients.value = clients.value + (
+                    name to McpStaticStateClient(
+                        serverName = name,
+                        initialState = McpClientState.Failed(McpClientFailureReason.Transport, blocked),
+                        unavailableMessage = "MCP server $name is not available: $blocked",
+                    )
+                )
+                return@withLock
+            }
+            val configuration = settings.value.mcpServers[name]
+                ?.takeIf { it.enabled && it.connectionIdentity() == identity }
+                ?: return@withLock
+            val owner = createOwner(name, configuration, isStdio = true)
+            // Register automatic initial connect BEFORE publishing client so manual reconnect coalesces.
+            owner.startInitialConnect()
+            serviceState = serviceState.copy(owners = serviceState.owners + (name to owner))
+            clients.value = clients.value + (name to owner.client())
         }
     }
 
@@ -188,6 +354,7 @@ public actual class McpServiceImpl internal constructor(
     private fun createOwner(
         name: String,
         configuration: McpServerConfiguration,
+        isStdio: Boolean,
     ): McpClientOwner {
         val authorizationMutex = Mutex()
         val serverHttpClient = if (configuration is McpServerConfiguration.StreamableHttp) {
@@ -208,8 +375,9 @@ public actual class McpServiceImpl internal constructor(
             scope = this,
             serverName = name,
             initialConfiguration = configuration,
-            openTransport = { configurationProvider ->
-                configurationProvider().openTransport(serverHttpClient, serverProcessClient)
+            isStdio = isStdio,
+            openTransport = { attemptState, configurationProvider ->
+                configurationProvider().openTransport(serverHttpClient, serverProcessClient, attemptState)
             },
             publishCatalog = ::publishCatalog,
             release = { serverHttpClient?.close() },
@@ -219,13 +387,18 @@ public actual class McpServiceImpl internal constructor(
     private suspend fun McpServerConfiguration.openTransport(
         serverHttpClient: HttpClient?,
         serverProcessClient: ProcessClient?,
+        attemptState: StdioAttemptState,
     ): Transport =
         when (this) {
             is McpServerConfiguration.StreamableHttp ->
                 requireNotNull(serverHttpClient).openMcpStreamableHttpTransport(this)
 
             is McpServerConfiguration.Stdio ->
-                requireNotNull(serverProcessClient).openMcpStdioTransport(this, stdioWorkingDirectoryOverride)
+                requireNotNull(serverProcessClient).openMcpStdioTransport(
+                    this,
+                    stdioWorkingDirectoryOverride,
+                    attemptState,
+                )
         }
 
     private suspend fun authorizationToken(
@@ -292,7 +465,7 @@ public actual class McpServiceImpl internal constructor(
                 },
             )
             token
-        } catch (cancellation: kotlinx.coroutines.CancellationException) {
+        } catch (cancellation: CancellationException) {
             updateAuthentication(serverName, McpAuthenticationState.Authorized)
             throw cancellation
         } catch (failure: Throwable) {
@@ -319,28 +492,63 @@ public actual class McpServiceImpl internal constructor(
     private suspend fun publishCatalog(
         owner: McpClientOwner,
         catalog: McpClientCatalog,
+        onPublished: () -> Unit,
     ): Boolean =
         transitionMutex.withLock {
-            if (serviceState.owners[owner.serverName] !== owner) return@withLock false
-            owner.publishIfCurrent(catalog) {
-                clients.value = clients.value + (owner.serverName to owner.client(catalog))
-            }
+            if (closing || serviceState.owners[owner.serverName] !== owner) return@withLock false
+            owner.publishIfCurrent(
+                catalog = catalog,
+                publish = {
+                    clients.value = clients.value + (owner.serverName to owner.client(catalog))
+                },
+                onPublished = onPublished,
+            )
         }
 
-    private suspend fun releaseResources() {
-        withContext(NonCancellable) {
-            val (owners, ownedProcessClient) = transitionMutex.withLock {
-                val currentOwners = serviceState.owners.values.toList()
-                val processClientToClose = if (ownsProcessClient) lazyProcessClient else null
-                lazyProcessClient = null
-                serviceState = McpServiceState()
-                clients.value = emptyMap()
-                authentication.value = emptyMap()
-                currentOwners to processClientToClose
+    private suspend fun releaseResources(): Result<Unit> = withContext(NonCancellable) {
+        val (pendingJobs, retirements, ownedProcessClient) = transitionMutex.withLock {
+            closing = true
+            val pending = pendingStdioStarts.values.map { it.job }
+            pendingStdioStarts.clear()
+            for ((name, owner) in serviceState.owners) {
+                startRetirementLocked(name, owner)
             }
-            owners.forEach { owner -> owner.close() }
-            ownedProcessClient?.close()
+            val tracked = allRetirements.toList()
+            val processClientToClose = if (ownsProcessClient) lazyProcessClient else null
+            lazyProcessClient = null
+            serviceState = McpServiceState()
+            clients.value = emptyMap()
+            authentication.value = emptyMap()
+            Triple(pending, tracked, processClientToClose)
         }
+        var combinedFailure: Throwable? = null
+        pendingJobs.forEach { it.cancel() }
+        for (job in pendingJobs) {
+            job.join()
+        }
+        val finalRetirements = transitionMutex.withLock {
+            (retirements + allRetirements).distinct()
+        }
+        for (retirement in finalRetirements) {
+            val outcome = runCatching { retirement.await() }.getOrElse { error ->
+                OwnerReleaseResult(confirmed = false, failure = error)
+            }
+            if (!outcome.confirmed) {
+                combinedFailure = mergeDistinctFailure(
+                    combinedFailure,
+                    outcome.failure ?: IllegalStateException(
+                        outcome.diagnostic ?: "Stdio MCP release could not be confirmed.",
+                    ),
+                )
+            }
+        }
+        transitionMutex.withLock {
+            allRetirements.clear()
+            activeStdioRetirements.clear()
+        }
+        val closeClientErr = runCatching { ownedProcessClient?.close() }.exceptionOrNull()
+        combinedFailure = mergeDistinctFailure(combinedFailure, closeClientErr)
+        if (combinedFailure != null) Result.failure(combinedFailure) else Result.success(Unit)
     }
 }
 
@@ -391,9 +599,18 @@ private data class McpServiceState(
     val owners: Map<String, McpClientOwner> = emptyMap(),
 )
 
-private data class McpReconciliation(
-    val createdOwners: List<McpClientOwner> = emptyList(),
-    val retiredOwners: List<McpClientOwner> = emptyList(),
+private class StdioRetirement(
+    val settled: Deferred<OwnerReleaseResult>,
+)
+
+private class PendingStdioStart(
+    val intentId: Long,
+    val identity: McpConnectionIdentity,
+    val job: Job,
+)
+
+private class StdioWaiterPlan(
+    val job: Job,
 )
 
 private sealed interface McpConnectionIdentity {

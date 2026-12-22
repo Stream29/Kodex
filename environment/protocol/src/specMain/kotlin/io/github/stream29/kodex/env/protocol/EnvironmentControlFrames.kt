@@ -555,7 +555,11 @@ public sealed interface EnvironmentOperationResult {
         public val existed: Boolean,
     ) : EnvironmentOperationResult
 
-    /** A started launcher accepted the file; the destination application may not have loaded it. */
+    /**
+     * `started == true` only confirms that the launcher accepted the file, not that the destination
+     * application loaded it. `started == false` does not prove that nothing was opened or that no
+     * side effect occurred; check the target before retrying.
+     */
     @Serializable
     @SerialName("local_file_opened")
     public data class LocalFileOpened(

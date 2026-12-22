@@ -43,7 +43,8 @@ public data class ProcessCommand(
  * caller's dispatcher. Streams remain owned by this session and its client:
  * closing/cancelling the client invalidates its sessions and streams.
  * Stream failures are platform-specific I/O failures, not uniformly
- * [ProcessException]. [exitCode] publishes the final observed process status.
+ * [ProcessException]. [exitCode] publishes the final observed root process status
+ * and is never replaced by a post-exit grace timeout or cleanup error.
  */
 public interface ProcessSession : AutoCloseable {
     public val stdin: CoroutineRawSink
@@ -63,12 +64,54 @@ public class ProcessException(
 ) : IllegalStateException(message, cause)
 
 /**
+ * Marker attached to a failure or cancellation from [ProcessClient.start] when an
+ * acquired resource could not be confirmed released during startup rollback.
+ *
+ * Callers must check for this type in the exception graph instead of parsing messages
+ * or treating every suppressed exception as an unconfirmed rollback.
+ */
+public class ProcessRollbackUnconfirmed(
+    message: String = "Acquired process resources could not be confirmed released.",
+) : IllegalStateException(message)
+
+/**
  * Stateful owner for direct child processes using ordinary byte pipes.
  *
  * Scope factories create an independently cancellable child of the supplied
  * scope. Closing/cancelling a client terminates all sessions it still owns.
  */
 public interface ProcessClient : CoroutineScope, AutoCloseable {
+    /**
+     * Starts [command] directly without inserting a shell.
+     *
+     * Reportable startup failures (such as a missing or non-executable command, non-regular file,
+     * invalid working directory, or pipe/process setup or startup-handshake failure) fail [start]
+     * without returning a session. Cancellation before session delivery propagates as
+     * [kotlinx.coroutines.CancellationException] after rolling back any spawned child. Once a
+     * session is delivered, a real child process exiting with any status (including `127`) is
+     * reported through [ProcessSession.exitCode], not inferred as a startup failure.
+     *
+     * On POSIX native targets, non-PTY children call `setsid()` before executing the target
+     * program so the child runs in its own session without inheriting the host's controlling
+     * terminal (which can affect `/dev/tty` and job control). After the reactor first confirms
+     * the root process exited, a still-undecided managed session may wait up to 120 seconds
+     * before sealing a post-exit timeout, requesting termination of the original group, and
+     * performing the sole final reap. Natural handoff before that deadline seals without
+     * signalling the group; root exit status, business result, and release confirmation remain
+     * separate. Startup diagnostics include command, working directory, and available OS error
+     * details (without arguments or environment values); other platforms do not necessarily
+     * report POSIX errno values.
+     *
+     * Throwing without [ProcessRollbackUnconfirmed] attached means either no resource
+     * was acquired or every acquired resource was confirmed released during rollback.
+     * If any acquired resource could not be confirmed released (including when startup
+     * or handoff is cancelled), [ProcessRollbackUnconfirmed] is attached while any real
+     * cleanup exceptions remain suppressed as thrown. Custom or injected implementations
+     * must uphold this same contract.
+     *
+     * @throws ProcessException when the client is closed or process creation fails.
+     * @throws kotlinx.coroutines.CancellationException when startup or handoff is cancelled.
+     */
     public suspend fun start(command: ProcessCommand): ProcessSession
 
     /** Cancels this owner and requests termination of all owned sessions. */

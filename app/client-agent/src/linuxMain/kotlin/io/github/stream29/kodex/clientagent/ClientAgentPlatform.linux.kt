@@ -13,13 +13,9 @@ import kotlinx.cinterop.staticCFunction
 import kotlinx.cinterop.toKString
 import platform.posix.SIGINT
 import platform.posix.SIGTERM
-import platform.posix.X_OK
-import platform.posix.access
-import platform.posix.errno
 import platform.posix.gethostname
 import platform.posix.readlink
 import platform.posix.signal
-import platform.posix.strerror
 import kotlin.concurrent.atomics.AtomicInt
 
 private val linuxShutdownRequested: AtomicInt = AtomicInt(0)
@@ -67,9 +63,3 @@ internal actual fun isDaemonShutdownSignalRequested(): Boolean = linuxShutdownRe
 internal actual fun createPlatformClientAgentHttpClient(
     block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
 ): io.ktor.client.HttpClient = createPlatformHttpClient(block)
-
-internal actual fun acpExecutableAccessError(path: String): String? {
-    if (access(path, X_OK) == 0) return null
-    val code = errno
-    return "errno $code: ${strerror(code)?.toKString() ?: "executable access failed"}"
-}

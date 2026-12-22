@@ -8,6 +8,9 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.mcp.stdio.ProcessOwnedTransport
+import io.github.stream29.kodex.mcp.stdio.StdioAttemptState
+import io.github.stream29.kodex.mcp.stdio.StdioCloseResult
+import io.github.stream29.kodex.mcp.stdio.mergeDistinctFailure
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.utils.coroutines.runCatchingCancellable
 import io.github.stream29.kodex.utils.logging.global
@@ -26,11 +29,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -64,6 +69,7 @@ internal class McpClientImpl(
 ) : McpClient {
     override val serverName: String = owner.serverName
     override val state: StateFlow<McpClientState> = owner.state
+    private val sourceClient: Client? = catalog.sourceClient
 
     internal fun diagnostic(cause: Throwable): String = owner.diagnostic(cause)
 
@@ -84,10 +90,10 @@ internal class McpClientImpl(
 
     internal suspend fun <Value> call(
         block: suspend (Client) -> Value,
-    ): McpClientCallResult<Value> = owner.call(block)
+    ): McpClientCallResult<Value> = owner.call(sourceClient, block)
 }
 
-/** Logical enabled client retained while browser authentication is required. */
+/** Logical enabled client retained while browser authentication is required or start is gated. */
 internal class McpAuthenticationBlockedClient(
     override val serverName: String,
     tools: List<McpTool>,
@@ -107,19 +113,50 @@ internal class McpAuthenticationBlockedClient(
     override suspend fun reconnect(): Unit = Unit
 }
 
-@OptIn(ExperimentalAtomicApi::class)
+internal class McpStaticStateClient(
+    override val serverName: String,
+    initialState: McpClientState,
+    private val unavailableMessage: String,
+    tools: List<McpTool> = emptyList(),
+) : McpClient {
+    override val state: StateFlow<McpClientState> = MutableStateFlow(initialState).asStateFlow()
+
+    private val retainedTools: List<McpTool> = tools.map { tool ->
+        object : McpTool by tool {
+            override suspend fun call(arguments: JsonObject): CallToolResult =
+                failureResult(unavailableMessage)
+        }
+    }
+
+    override fun listTools(): List<McpTool> = retainedTools
+
+    override suspend fun reconnect(): Unit = Unit
+}
+
+internal data class OwnerReleaseResult(
+    val confirmed: Boolean,
+    val failure: Throwable? = null,
+    val diagnostic: String? = null,
+)
+
+@OptIn(ExperimentalAtomicApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
 internal class McpClientOwner(
     private val scope: CoroutineScope,
     val serverName: String,
     initialConfiguration: McpServerConfiguration,
-    private val openTransport: suspend (() -> McpServerConfiguration) -> Transport,
-    private val publishCatalog: suspend (McpClientOwner, McpClientCatalog) -> Boolean,
+    private val isStdio: Boolean,
+    private val openTransport: suspend (StdioAttemptState, () -> McpServerConfiguration) -> Transport,
+    private val publishCatalog: suspend (McpClientOwner, McpClientCatalog, onPublished: () -> Unit) -> Boolean,
     private val release: () -> Unit = {},
 ) {
     private val lifecycleMutex = Mutex()
     private val reconnectMutex = Mutex()
     private val snapshot = AtomicReference(OwnerSnapshot())
-    private var activeConnectJob: Job? = null
+    private var activeConnect: ConnectExecution? = null
+    private val trackedCloses = mutableSetOf<Deferred<OwnerReleaseResult>>()
+    private var unconfirmedStdioReason: String? = null
+    private val closeResult = CompletableDeferred<OwnerReleaseResult>()
+    private val closeStarted = AtomicBoolean(false)
     private val refreshTrigger = Channel<Client>(capacity = Channel.CONFLATED)
     private val refreshWorkerStarted = AtomicBoolean(false)
     private val mutableState = MutableStateFlow<McpClientState>(McpClientState.Connecting)
@@ -143,103 +180,138 @@ internal class McpClientOwner(
         mutableState.value = next.state
     }
 
-    /** Serializes publication against generation replacement and closure under the lifecycle mutex. */
-    suspend fun publishIfCurrent(catalog: McpClientCatalog, publish: () -> Unit): Boolean =
-        lifecycleMutex.withLock {
-            val current = snapshot.load()
-            val active = current.connection
-            if (active == null || active.client !== catalog.sourceClient || current.state == McpClientState.Closed) {
-                return@withLock false
-            }
-            publish()
-            true
+    /**
+     * Serializes catalog and Healthy publication against replacement and closure under lifecycleMutex.
+     */
+    suspend fun publishIfCurrent(
+        catalog: McpClientCatalog,
+        publish: () -> Unit,
+        onPublished: () -> Unit = {},
+    ): Boolean = lifecycleMutex.withLock {
+        val current = snapshot.load()
+        val active = current.connection
+        if (active == null ||
+            active.client !== catalog.sourceClient ||
+            current.state == McpClientState.Closed ||
+            active.transportClosed.value
+        ) {
+            return@withLock false
         }
+        publish()
+        onPublished()
+        true
+    }
+
+    /**
+     * Registers and starts the automatic initial connection attempt inside this owner.
+     * Callers publish the client only after this registration so concurrent reconnect()
+     * joins the same attempt rather than queuing a second start.
+     */
+    suspend fun startInitialConnect() {
+        val execution = lifecycleMutex.withLock {
+            val current = snapshot.load()
+            if (current.state == McpClientState.Closed || activeConnect != null) return@withLock null
+            val nextGen = current.generation + 1L
+            val created = createConnectExecutionLocked(
+                generation = nextGen,
+                previousConnection = current.connection,
+                isAutomatic = true,
+            )
+            updateSnapshotLocked(OwnerSnapshot(nextGen, McpClientState.Connecting, connection = null))
+            created
+        } ?: return
+        execution.job.start()
+    }
 
     suspend fun reconnect() {
+        val existing = lifecycleMutex.withLock {
+            val current = snapshot.load()
+            if (current.state == McpClientState.Closed) return
+            activeConnect
+        }
+        if (existing != null) {
+            // Joining an in-flight automatic or manual attempt never cancels it on waiter cancel.
+            existing.done.await()
+            return
+        }
+
         reconnectMutex.withLock reconnect@{
-            val (reconnectGeneration, previousClient) = lifecycleMutex.withLock {
+            val (execution, isInitiator) = lifecycleMutex.withLock {
                 val current = snapshot.load()
                 if (current.state == McpClientState.Closed) return@reconnect
-                val nextGen = current.generation + 1L
-                updateSnapshotLocked(OwnerSnapshot(nextGen, McpClientState.Connecting, connection = null))
-                nextGen to current.connection?.client
+                val inFlight = activeConnect
+                if (inFlight != null) {
+                    inFlight to false
+                } else {
+                    val blockedReason = unconfirmedStdioReason
+                    if (isStdio && blockedReason != null) {
+                        updateSnapshotLocked(
+                            current.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, blockedReason)),
+                        )
+                        return@reconnect
+                    }
+                    val nextGen = current.generation + 1L
+                    val created = createConnectExecutionLocked(
+                        generation = nextGen,
+                        previousConnection = current.connection,
+                        isAutomatic = false,
+                    )
+                    updateSnapshotLocked(OwnerSnapshot(nextGen, McpClientState.Connecting, connection = null))
+                    created to true
+                }
             }
-            previousClient?.closeSafely()
-
-            val attempt = runConnectCancellable(reconnectGeneration) ?: return@reconnect
-
-            when (attempt) {
-                is ConnectionAttempt.Failed -> {
-                    logger.warn {
-                        "Failed to prepare MCP server $serverName: ${attempt.reason}. ${attempt.diagnostic}"
-                    }
-                    lifecycleMutex.withLock {
-                        val current = snapshot.load()
-                        if (current.generation == reconnectGeneration && current.state == McpClientState.Connecting) {
-                            updateSnapshotLocked(
-                                current.copy(state = McpClientState.Failed(attempt.reason, attempt.diagnostic)),
-                            )
-                        }
-                    }
+            if (isInitiator) {
+                execution.job.start()
+                try {
+                    execution.done.await()
+                } catch (cancelled: CancellationException) {
+                    execution.job.cancel(cancelled)
+                    withContext(NonCancellable) { execution.done.join() }
+                    throw cancelled
                 }
-
-                is ConnectionAttempt.Succeeded -> {
-                    val active = ActiveConnection(attempt.client, attempt.transport)
-                    val installed = lifecycleMutex.withLock {
-                        val current = snapshot.load()
-                        if (current.state == McpClientState.Closed || current.generation != reconnectGeneration) {
-                            false
-                        } else {
-                            updateSnapshotLocked(current.copy(state = McpClientState.Connecting, connection = active))
-                            true
-                        }
-                    }
-                    if (!installed) {
-                        attempt.client.closeSafely()
-                        return@reconnect
-                    }
-                    if (attempt.transportClosed.value) {
-                        val detail = attempt.transport.failureDiagnostic(attempt.transportError.value)
-                        val staleToClose = lifecycleMutex.withLock {
-                            val current = snapshot.load()
-                            if (current.connection === active) {
-                                updateSnapshotLocked(
-                                    current.copy(
-                                        state = McpClientState.Failed(McpClientFailureReason.ConnectionLost, detail),
-                                        connection = null,
-                                    ),
-                                )
-                                active.client
-                            } else {
-                                null
-                            }
-                        }
-                        staleToClose?.closeSafely()
-                        return@reconnect
-                    }
-                    withContext(NonCancellable) {
-                        if (!publishCatalog(this@McpClientOwner, attempt.catalog)) {
-                            close()
-                            return@withContext
-                        }
-                        lifecycleMutex.withLock {
-                            val current = snapshot.load()
-                            if (current.connection === active && current.state == McpClientState.Connecting) {
-                                updateSnapshotLocked(current.copy(state = McpClientState.Healthy))
-                            }
-                        }
-                    }
-                }
+            } else {
+                execution.done.await()
             }
         }
     }
 
+    private fun createConnectExecutionLocked(
+        generation: Long,
+        previousConnection: ActiveConnection?,
+        isAutomatic: Boolean,
+    ): ConnectExecution {
+        val done = CompletableDeferred<Unit>()
+        val previousClose = previousConnection?.let { beginCloseConnectionLocked(it) }
+        lateinit var execution: ConnectExecution
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                runAttempt(generation, previousClose)
+            } finally {
+                withContext(NonCancellable) {
+                    lifecycleMutex.withLock {
+                        if (activeConnect === execution) activeConnect = null
+                    }
+                    done.complete(Unit)
+                }
+            }
+        }
+        execution = ConnectExecution(generation, job, done, isAutomatic)
+        activeConnect = execution
+        return execution
+    }
+
     suspend fun <Value> call(
+        expectedClient: Client?,
         block: suspend (Client) -> Value,
     ): McpClientCallResult<Value> {
         val current = snapshot.load()
         val connection = current.connection
-        if (current.state != McpClientState.Healthy || connection == null) {
+        if (current.state != McpClientState.Healthy ||
+            connection == null ||
+            expectedClient == null ||
+            connection.client !== expectedClient ||
+            connection.transportClosed.value
+        ) {
             return McpClientCallResult.Unavailable(current.state)
         }
         return runCatchingCancellable { block(connection.client) }.fold(
@@ -255,72 +327,150 @@ internal class McpClientOwner(
     }
 
     suspend fun close() {
-        val (client, connectJob) = lifecycleMutex.withLock {
-            val current = snapshot.load()
-            if (current.state == McpClientState.Closed) return
-            updateSnapshotLocked(OwnerSnapshot(current.generation + 1L, McpClientState.Closed, connection = null))
-            refreshTrigger.close()
-            val job = activeConnectJob
-            activeConnectJob = null
-            current.connection?.client to job
-        }
-        withContext(NonCancellable) {
-            try {
-                connectJob?.cancel()
-                client?.closeSafely()
-            } finally {
-                release()
+        closeAndAwaitRelease()
+    }
+
+    suspend fun closeAndAwaitRelease(): OwnerReleaseResult {
+        if (closeStarted.compareAndSet(expectedValue = false, newValue = true)) {
+            val (connectExec, pendingCloses) = lifecycleMutex.withLock {
+                val current = snapshot.load()
+                updateSnapshotLocked(OwnerSnapshot(current.generation + 1L, McpClientState.Closed, connection = null))
+                refreshTrigger.close()
+                current.connection?.let(::beginCloseConnectionLocked)
+                val exec = activeConnect
+                activeConnect = null
+                exec to trackedCloses.toList()
             }
-            connectJob?.join()
+            val result = withContext(NonCancellable) {
+                var unconfirmed = false
+                var unconfirmedDiag: String? = null
+                var combinedFailure: Throwable? = null
+                try {
+                    connectExec?.job?.cancel()
+                    connectExec?.done?.join()
+                    val allCloses = lifecycleMutex.withLock {
+                        (pendingCloses + trackedCloses).distinct()
+                    }
+                    for (closeJob in allCloses) {
+                        val rel = runCatching { closeJob.await() }.getOrElse { error ->
+                            OwnerReleaseResult(
+                                confirmed = !isStdio,
+                                failure = error,
+                                diagnostic = diagnostic(error),
+                            )
+                        }
+                        if (isStdio && !rel.confirmed) {
+                            unconfirmed = true
+                            if (unconfirmedDiag == null) unconfirmedDiag = rel.diagnostic
+                        }
+                        combinedFailure = mergeDistinctFailure(combinedFailure, rel.failure)
+                    }
+                    val blockedReason = lifecycleMutex.withLock { unconfirmedStdioReason }
+                    if (isStdio && blockedReason != null) {
+                        unconfirmed = true
+                        if (unconfirmedDiag == null) unconfirmedDiag = blockedReason
+                    }
+                } finally {
+                    val releaseErr = runCatching { release() }.exceptionOrNull()
+                    if (releaseErr != null) {
+                        combinedFailure = mergeDistinctFailure(combinedFailure, releaseErr)
+                    }
+                }
+                OwnerReleaseResult(
+                    confirmed = !isStdio || !unconfirmed,
+                    failure = if (unconfirmed) {
+                        combinedFailure ?: IllegalStateException(
+                            unconfirmedDiag ?: "Stdio MCP server '$serverName' release could not be confirmed.",
+                        )
+                    } else {
+                        null
+                    },
+                    diagnostic = unconfirmedDiag,
+                )
+            }
+            closeResult.complete(result)
         }
+        return closeResult.await()
+    }
+
+    private fun beginCloseConnectionLocked(active: ActiveConnection): Deferred<OwnerReleaseResult> {
+        active.closeDeferred.load()?.let { return it }
+        val deferred = CompletableDeferred<OwnerReleaseResult>()
+        if (!active.closeDeferred.compareAndSet(null, deferred)) {
+            return checkNotNull(active.closeDeferred.load())
+        }
+        trackedCloses += deferred
+        scope.launch(start = CoroutineStart.ATOMIC) {
+            val outcome = withContext(NonCancellable) {
+                val sdkErr = runCatching { active.client.close() }.exceptionOrNull()
+                val transportResult: StdioCloseResult? = when (val transport = active.transport) {
+                    is ProcessOwnedTransport -> transport.closeAndAwaitResult()
+                    else -> {
+                        val tErr = runCatching { transport.close() }.exceptionOrNull()
+                        if (tErr == null) null else StdioCloseResult(
+                            diagnostic = diagnostic(tErr),
+                            releaseConfirmed = true,
+                            cleanupFailure = tErr,
+                        )
+                    }
+                }
+                val confirmed = !isStdio || (transportResult?.releaseConfirmed == true)
+                val combinedFailure = mergeDistinctFailure(transportResult?.cleanupFailure, sdkErr)
+                if (isStdio && !confirmed) {
+                    val reason = transportResult?.diagnostic?.takeIf(String::isNotBlank)
+                        ?: combinedFailure?.let(::diagnostic)
+                        ?: "Previous stdio MCP process release could not be confirmed."
+                    lifecycleMutex.withLock {
+                        if (unconfirmedStdioReason == null) unconfirmedStdioReason = reason
+                    }
+                }
+                OwnerReleaseResult(
+                    confirmed = confirmed,
+                    failure = if (!confirmed) combinedFailure else null,
+                    diagnostic = transportResult?.diagnostic,
+                )
+            }
+            deferred.complete(outcome)
+            withContext(NonCancellable) {
+                lifecycleMutex.withLock { trackedCloses.remove(deferred) }
+            }
+        }
+        return deferred
     }
 
     private suspend fun markConnectionLost(connection: ActiveConnection, failure: Throwable): McpClientState {
-        val failed = McpClientState.Failed(
-            McpClientFailureReason.ConnectionLost,
-            connection.transport.failureDiagnostic(failure),
-        )
-        return lifecycleMutex.withLock {
+        val initialDetail = diagnostic(failure)
+        val failed = McpClientState.Failed(McpClientFailureReason.ConnectionLost, initialDetail)
+        val closeJob = lifecycleMutex.withLock {
             val latest = snapshot.load()
-            if (latest.connection === connection && latest.state == McpClientState.Healthy) {
-                updateSnapshotLocked(latest.copy(state = failed))
-                failed
-            } else {
-                latest.state
-            }
-        }
-    }
-
-    private suspend fun runConnectCancellable(generation: Long): ConnectionAttempt? {
-        val connectJob = scope.async(start = CoroutineStart.LAZY) { openConnection() }
-        val admitted = lifecycleMutex.withLock {
-            val current = snapshot.load()
-            if (current.state == McpClientState.Closed || current.generation != generation) {
-                false
-            } else {
-                activeConnectJob = connectJob
-                true
-            }
-        }
-        if (!admitted) {
-            connectJob.cancel()
-            return null
-        }
-        connectJob.start()
-        return try {
-            connectJob.await()
-        } catch (cancelled: CancellationException) {
-            connectJob.cancel(cancelled)
-            withContext(NonCancellable) { connectJob.join() }
-            if (snapshot.load().state == McpClientState.Closed && currentCoroutineContext().isActive) null
-            else throw cancelled
-        } finally {
-            withContext(NonCancellable) {
-                lifecycleMutex.withLock {
-                    if (activeConnectJob === connectJob) activeConnectJob = null
+            if (latest.connection === connection) {
+                val nextState = if (latest.state is McpClientState.Failed) latest.state else failed
+                updateSnapshotLocked(latest.copy(state = nextState, connection = null))
+                val close = beginCloseConnectionLocked(connection)
+                scope.launch(start = CoroutineStart.ATOMIC) {
+                    val rel = close.await()
+                    val fullDetail = listOfNotNull(
+                        initialDetail,
+                        rel.diagnostic,
+                    ).distinct().joinToString("\n")
+                    lifecycleMutex.withLock {
+                        val current = snapshot.load()
+                        if (current.generation == latest.generation &&
+                            current.state is McpClientState.Failed &&
+                            current.state.reason == McpClientFailureReason.ConnectionLost
+                        ) {
+                            updateSnapshotLocked(
+                                current.copy(state = McpClientState.Failed(McpClientFailureReason.ConnectionLost, fullDetail)),
+                            )
+                        }
+                    }
                 }
+                nextState to close
+            } else {
+                latest.state to null
             }
         }
+        return closeJob.first
     }
 
     private fun scheduleToolCatalogRefresh(client: Client) {
@@ -339,7 +489,12 @@ internal class McpClientOwner(
         reconnectMutex.withLock {
             val current = snapshot.load()
             val connection = current.connection
-            if (current.state != McpClientState.Healthy || connection?.client !== client) return@withLock
+            if (current.state != McpClientState.Healthy ||
+                connection?.client !== client ||
+                connection.transportClosed.value
+            ) {
+                return@withLock
+            }
             val refreshed = runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
                 .onFailure { failure ->
                     if (failure.isConnectionLoss()) markConnectionLost(connection, failure)
@@ -351,122 +506,309 @@ internal class McpClientOwner(
                 ?: return@withLock
 
             withContext(NonCancellable) {
-                publishCatalog(this@McpClientOwner, refreshed)
+                publishCatalog(this@McpClientOwner, refreshed) {}
             }
         }
     }
 
-    private suspend fun openConnection(): ConnectionAttempt {
-        val transport = runCatchingCancellable {
-            openTransport { mutableConfiguration.value }
-        }
-            .getOrElse { failure ->
-                val command = (configuration as? McpServerConfiguration.Stdio)
-                    ?.let { "\nCommand: " + redactMcpDiagnostic(it.command, it.diagnosticSecrets()) }.orEmpty()
-                return ConnectionAttempt.Failed(McpClientFailureReason.Transport, diagnostic(failure) + command)
+    private suspend fun runAttempt(
+        generation: Long,
+        previousClose: Deferred<OwnerReleaseResult>?,
+    ) {
+        if (previousClose != null) {
+            val prevRelease = withContext(NonCancellable) { previousClose.await() }
+            if (isStdio && !prevRelease.confirmed) {
+                val reason = prevRelease.diagnostic?.takeIf(String::isNotBlank)
+                    ?: prevRelease.failure?.let(::diagnostic)
+                    ?: "Previous stdio MCP process release could not be confirmed."
+                recordUnconfirmedAndFail(generation, reason)
+                return
             }
+        }
+
+        lifecycleMutex.withLock {
+            val current = snapshot.load()
+            if (current.state == McpClientState.Closed || current.generation != generation) return
+            val blocked = unconfirmedStdioReason
+            if (isStdio && blocked != null) {
+                updateSnapshotLocked(
+                    current.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, blocked)),
+                )
+                return
+            }
+        }
+        currentCoroutineContext().ensureActive()
+
+        val attemptState = StdioAttemptState()
+        val transport = try {
+            openTransport(attemptState) { mutableConfiguration.value }
+        } catch (cancelled: CancellationException) {
+            val release = withContext(NonCancellable) { attemptState.awaitRelease() }
+            if (isStdio && release != null && !release.releaseConfirmed) {
+                val reason = release.diagnostic
+                recordUnconfirmedAndFail(generation, reason)
+            } else {
+                publishFailureIfCurrent(
+                    generation,
+                    McpClientFailureReason.Transport,
+                    "Connection attempt cancelled." + (release?.diagnostic?.let { "\n$it" }.orEmpty()),
+                )
+            }
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (failure is Error) throw failure
+            val release = withContext(NonCancellable) { attemptState.awaitRelease() }
+            val command = (configuration as? McpServerConfiguration.Stdio)
+                ?.let { "\nCommand: " + redactMcpDiagnostic(it.command, it.diagnosticSecrets()) }.orEmpty()
+            val merged = mergeDistinctFailure(failure, release?.cleanupFailure) ?: failure
+            val detail = listOfNotNull(
+                diagnostic(merged) + command,
+                release?.diagnostic,
+            ).distinct().joinToString("\n")
+            if (isStdio && release != null && !release.releaseConfirmed) {
+                recordUnconfirmedAndFail(generation, detail)
+            } else {
+                publishFailureIfCurrent(generation, McpClientFailureReason.Transport, detail)
+            }
+            return
+        }
+
         val client = Client(Implementation(name = "kodex", version = GeneratedKodexApplicationVersion))
+        val transportClosed = MutableStateFlow(false)
+        val transportError = MutableStateFlow<Throwable?>(null)
+        val active = ActiveConnection(client, transport, transportClosed, transportError)
         client.setNotificationHandler<ToolListChangedNotification>(Method.Defined.NotificationsToolsListChanged) {
             scheduleToolCatalogRefresh(client)
             CompletableDeferred(Unit)
         }
-        val transportClosed = MutableStateFlow(false)
-        val transportError = MutableStateFlow<Throwable?>(null)
         transport.onError { transportError.value = it }
         transport.onClose {
             transportClosed.value = true
-            connectionClosed(client, transport, transportError.value)
+            connectionClosed(generation, active, transportError.value)
         }
 
+        var installed = false
+        var published = false
         try {
+            currentCoroutineContext().ensureActive()
             val initialized = runCatchingCancellable { client.connect(transport) }
             initialized.exceptionOrNull()?.let { failure ->
-                client.closeSafely()
-                return ConnectionAttempt.Failed(
-                    McpClientFailureReason.Initialization,
-                    transport.failureDiagnostic(failure, transportError.value),
-                )
+                val rel = closeActiveAndWait(active)
+                val detail = formatAttemptFailure(failure, transportError.value, rel)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, detail)
+                } else {
+                    publishFailureIfCurrent(generation, McpClientFailureReason.Initialization, detail)
+                }
+                return
             }
 
             val catalog = runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
                 .getOrElse { failure ->
-                    client.closeSafely()
-                    return ConnectionAttempt.Failed(
-                        McpClientFailureReason.ToolCatalog,
-                        transport.failureDiagnostic(failure, transportError.value),
+                    val rel = closeActiveAndWait(active)
+                    val detail = formatAttemptFailure(failure, transportError.value, rel)
+                    if (isStdio && !rel.confirmed) {
+                        recordUnconfirmedAndFail(generation, detail)
+                    } else {
+                        publishFailureIfCurrent(generation, McpClientFailureReason.ToolCatalog, detail)
+                    }
+                    return
+                }
+
+            if (transportClosed.value) {
+                val rel = closeActiveAndWait(active)
+                val detail = formatAttemptFailure(transportError.value, null, rel)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, detail)
+                } else {
+                    publishFailureIfCurrent(generation, McpClientFailureReason.ConnectionLost, detail)
+                }
+                return
+            }
+
+            currentCoroutineContext().ensureActive()
+            installed = lifecycleMutex.withLock {
+                val current = snapshot.load()
+                if (current.state == McpClientState.Closed ||
+                    current.generation != generation ||
+                    transportClosed.value
+                ) {
+                    false
+                } else {
+                    updateSnapshotLocked(current.copy(state = McpClientState.Connecting, connection = active))
+                    true
+                }
+            }
+            if (!installed) {
+                val rel = closeActiveAndWait(active)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, formatAttemptFailure(transportError.value, null, rel))
+                } else if (transportClosed.value) {
+                    publishFailureIfCurrent(
+                        generation,
+                        McpClientFailureReason.ConnectionLost,
+                        formatAttemptFailure(transportError.value, null, rel),
                     )
                 }
-            if (transportClosed.value) {
-                client.closeSafely()
-                return ConnectionAttempt.Failed(
-                    reason = McpClientFailureReason.ConnectionLost,
-                    diagnostic = transport.failureDiagnostic(transportError.value),
-                )
+                return
             }
-            return ConnectionAttempt.Succeeded(
-                client = client,
-                catalog = catalog,
-                transport = transport,
-                transportClosed = transportClosed,
-                transportError = transportError,
-            )
-        } catch (cancellation: CancellationException) {
-            client.closeSafely()
-            throw cancellation
+
+            currentCoroutineContext().ensureActive()
+            published = publishCatalog(this@McpClientOwner, catalog) {
+                val current = snapshot.load()
+                if (current.connection === active && current.state == McpClientState.Connecting) {
+                    updateSnapshotLocked(current.copy(state = McpClientState.Healthy))
+                }
+            }
+            if (!published) {
+                val rel = closeActiveAndWait(active)
+                val detail = formatAttemptFailure(transportError.value, null, rel)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, detail)
+                } else {
+                    publishFailureIfCurrent(generation, McpClientFailureReason.ConnectionLost, detail)
+                }
+            }
+        } catch (cancelled: CancellationException) {
+            if (!published) {
+                val rel = closeActiveAndWait(active)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, formatAttemptFailure(cancelled, transportError.value, rel))
+                } else {
+                    publishFailureIfCurrent(
+                        generation,
+                        McpClientFailureReason.Transport,
+                        formatAttemptFailure(cancelled, transportError.value, rel),
+                    )
+                }
+            }
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (!published) {
+                val rel = closeActiveAndWait(active)
+                if (isStdio && !rel.confirmed) {
+                    recordUnconfirmedAndFail(generation, formatAttemptFailure(failure, transportError.value, rel))
+                } else {
+                    publishFailureIfCurrent(
+                        generation,
+                        McpClientFailureReason.Transport,
+                        formatAttemptFailure(failure, transportError.value, rel),
+                    )
+                }
+            }
+            if (failure is Error) throw failure
         }
     }
 
-    private suspend fun Transport.failureDiagnostic(failure: Throwable?, transportError: Throwable? = null): String =
-        listOfNotNull(
-            failure?.let(::diagnostic),
-            transportError?.takeUnless { it === failure || it === failure?.cause }?.let(::diagnostic),
-            (this as? ProcessOwnedTransport)?.closeDiagnostic(),
-        ).distinct().joinToString("\n").ifBlank { "The MCP transport closed." }
-
-    private fun connectionClosed(client: Client, transport: Transport, error: Throwable?) {
-        scope.launch {
-            val detached = lifecycleMutex.withLock {
+    private suspend fun closeActiveAndWait(active: ActiveConnection): OwnerReleaseResult =
+        withContext(NonCancellable) {
+            val closeJob = lifecycleMutex.withLock {
                 val current = snapshot.load()
-                if (current.connection?.client !== client) return@withLock null
-                // A failed in-flight call may have published a richer diagnostic already.
-                if (current.state is McpClientState.Failed) {
+                if (current.connection === active) {
                     updateSnapshotLocked(current.copy(connection = null))
-                    return@withLock null
                 }
-                current.connection
-            } ?: return@launch
-            val detail = transport.failureDiagnostic(error)
+                beginCloseConnectionLocked(active)
+            }
+            closeJob.await()
+        }
+
+    private suspend fun recordUnconfirmedAndFail(generation: Long, reason: String) {
+        withContext(NonCancellable) {
+            lifecycleMutex.withLock {
+                if (unconfirmedStdioReason == null) unconfirmedStdioReason = reason
+                val current = snapshot.load()
+                if (current.generation == generation && current.state != McpClientState.Closed) {
+                    updateSnapshotLocked(
+                        current.copy(
+                            state = McpClientState.Failed(McpClientFailureReason.Transport, reason),
+                            connection = null,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun publishFailureIfCurrent(
+        generation: Long,
+        reason: McpClientFailureReason,
+        detail: String,
+    ) {
+        withContext(NonCancellable) {
             lifecycleMutex.withLock {
                 val current = snapshot.load()
-                if (current.connection !== detached) return@withLock
-                if (current.state is McpClientState.Failed) {
-                    updateSnapshotLocked(current.copy(connection = null))
-                    return@withLock
+                if (current.generation == generation && current.state == McpClientState.Connecting) {
+                    logger.warn { "Failed to prepare MCP server $serverName: $reason. $detail" }
+                    updateSnapshotLocked(
+                        current.copy(state = McpClientState.Failed(reason, detail), connection = null),
+                    )
                 }
-                updateSnapshotLocked(
-                    current.copy(
-                        state = McpClientState.Failed(McpClientFailureReason.ConnectionLost, detail),
-                        connection = null,
-                    ),
-                )
-                logger.warn { "MCP server $serverName disconnected: $detail" }
             }
         }
     }
 
-    private suspend fun Client.closeSafely() {
-        withContext(NonCancellable) {
-            runCatching { close() }
-                .onFailure { failure ->
-                    logger.warn { "Failed to close MCP server $serverName: ${diagnostic(failure)}" }
+    private fun formatAttemptFailure(
+        failure: Throwable?,
+        transportError: Throwable?,
+        release: OwnerReleaseResult,
+    ): String {
+        val merged = mergeDistinctFailure(failure, release.failure)
+        return listOfNotNull(
+            merged?.let(::diagnostic),
+            transportError?.takeUnless { it === failure || it === failure?.cause }?.let(::diagnostic),
+            release.diagnostic,
+        ).distinct().joinToString("\n").ifBlank { "The MCP transport closed." }
+    }
+
+    private fun connectionClosed(generation: Long, active: ActiveConnection, error: Throwable?) {
+        scope.launch(start = CoroutineStart.ATOMIC) {
+            val shouldClose = lifecycleMutex.withLock {
+                val current = snapshot.load()
+                if (current.generation != generation || current.connection !== active) return@withLock null
+                // Revoke dispatch eligibility immediately while retaining the published catalog.
+                val nextState = if (current.state is McpClientState.Failed) {
+                    current.state
+                } else {
+                    McpClientState.Failed(
+                        McpClientFailureReason.ConnectionLost,
+                        error?.let(::diagnostic) ?: "The MCP transport closed.",
+                    )
                 }
+                updateSnapshotLocked(current.copy(state = nextState, connection = null))
+                beginCloseConnectionLocked(active)
+            } ?: return@launch
+            val rel = withContext(NonCancellable) { shouldClose.await() }
+            val detail = formatAttemptFailure(error, null, rel)
+            lifecycleMutex.withLock {
+                val current = snapshot.load()
+                if (current.generation == generation &&
+                    current.state is McpClientState.Failed &&
+                    current.state.reason == McpClientFailureReason.ConnectionLost
+                ) {
+                    updateSnapshotLocked(
+                        current.copy(state = McpClientState.Failed(McpClientFailureReason.ConnectionLost, detail)),
+                    )
+                    logger.warn { "MCP server $serverName disconnected: $detail" }
+                }
+            }
         }
     }
 }
 
+@OptIn(ExperimentalAtomicApi::class)
 private class ActiveConnection(
     val client: Client,
     val transport: Transport,
+    val transportClosed: MutableStateFlow<Boolean>,
+    val transportError: MutableStateFlow<Throwable?>,
+    val closeDeferred: AtomicReference<Deferred<OwnerReleaseResult>?> = AtomicReference(null),
+)
+
+private class ConnectExecution(
+    val generation: Long,
+    val job: Job,
+    val done: CompletableDeferred<Unit>,
+    val isAutomatic: Boolean,
 )
 
 private data class OwnerSnapshot(
@@ -479,21 +821,6 @@ private fun validateCatalog(catalog: McpClientCatalog) {
     val names = catalog.tools.map { tool -> tool.name.trim() }
     require(names.none(String::isEmpty)) { "An MCP tool name must not be blank." }
     require(names.distinct().size == names.size) { "MCP tool names must be unique." }
-}
-
-private sealed interface ConnectionAttempt {
-    data class Succeeded(
-        val client: Client,
-        val catalog: McpClientCatalog,
-        val transport: Transport,
-        val transportClosed: StateFlow<Boolean>,
-        val transportError: StateFlow<Throwable?>,
-    ) : ConnectionAttempt
-
-    data class Failed(
-        val reason: McpClientFailureReason,
-        val diagnostic: String,
-    ) : ConnectionAttempt
 }
 
 private suspend fun Client.readCatalog(): McpClientCatalog =

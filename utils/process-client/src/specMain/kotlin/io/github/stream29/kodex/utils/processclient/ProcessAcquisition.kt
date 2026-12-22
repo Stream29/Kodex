@@ -26,6 +26,10 @@ public expect suspend fun <S : Any> CoroutineScope.acquireProcessAdapterSession(
     rollback: suspend ProcessCleanup.(S) -> Unit,
 ): S
 
+/** Returns the current acquisition delivery confirmation job, if running inside [acquireProcessAdapterSession]. */
+@NativeProcessAdapterApi
+public expect suspend fun currentDeliveryAckJob(): kotlinx.coroutines.Job?
+
 /** Single-writer failure accumulator for one process cleanup, optionally seeded with [primary]. */
 @NativeProcessAdapterApi
 public expect class ProcessCleanup(primary: Throwable? = null) {

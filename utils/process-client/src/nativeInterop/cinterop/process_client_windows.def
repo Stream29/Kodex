@@ -81,6 +81,23 @@ static inline void kodex_unlock_process_watch(void) {
     ReleaseSRWLockExclusive(&kodex_process_watch_lock);
 }
 
+static inline DWORD kodex_open_windows_nul(BOOL for_write, HANDLE *handle_out) {
+    SECURITY_ATTRIBUTES security = { sizeof(SECURITY_ATTRIBUTES), NULL, TRUE };
+    *handle_out = NULL;
+    HANDLE handle = CreateFileW(
+        L"NUL",
+        for_write ? GENERIC_WRITE : GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (handle == INVALID_HANDLE_VALUE) return GetLastError();
+    *handle_out = handle;
+    return ERROR_SUCCESS;
+}
+
 static inline int kodex_spawn_windows_process(
     HANDLE *process_out,
     HANDLE *thread_out,
@@ -95,7 +112,11 @@ static inline int kodex_spawn_windows_process(
     LPPROC_THREAD_ATTRIBUTE_LIST attributes = NULL;
     STARTUPINFOEXW startup;
     PROCESS_INFORMATION process;
-    HANDLE inherited[3] = { stdin_read, stdout_write, stderr_write };
+    HANDLE inherited[3];
+    DWORD inherited_count = 0;
+    inherited[inherited_count++] = stdin_read;
+    if (stdout_write != stdin_read) inherited[inherited_count++] = stdout_write;
+    if (stderr_write != stdin_read && stderr_write != stdout_write) inherited[inherited_count++] = stderr_write;
     DWORD error = ERROR_GEN_FAILURE;
     BOOL initialized = FALSE;
 
@@ -118,7 +139,7 @@ static inline int kodex_spawn_windows_process(
     }
     initialized = TRUE;
     if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        inherited, sizeof(inherited), NULL, NULL)) {
+        inherited, inherited_count * sizeof(HANDLE), NULL, NULL)) {
         error = GetLastError();
         goto finish;
     }

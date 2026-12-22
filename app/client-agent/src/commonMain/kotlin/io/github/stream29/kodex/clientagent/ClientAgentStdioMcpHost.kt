@@ -13,15 +13,18 @@ import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
+import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.processclient.ProcessClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -32,14 +35,26 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.JsonObject
+import kotlin.concurrent.atomics.AtomicBoolean
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private val StdioMcpHostLogger = KotlinLogging.logger {}
 
+/** Admitted snapshot captured right after DispatchCall tryAdmit and before callsScope scheduling. */
+internal interface AdmittedMcpCall<out Result> {
+    suspend fun execute(): Result
+    fun abortIfUnused()
+}
+
 /** Persists hosted stdio MCP servers across WebSocket reconnects for the daemon's lifetime. */
+@OptIn(ExperimentalAtomicApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
 internal class ClientAgentStdioMcpHost(
     daemonScope: CoroutineScope,
     private val environmentId: EnvironmentId,
@@ -47,29 +62,37 @@ internal class ClientAgentStdioMcpHost(
     private val processClientFactory: (CoroutineScope) -> ProcessClient = { it.ProcessClient() },
 ) {
     private val hostScope = daemonScope.supervisorChildScope()
-    private val sharedProcessClient = lazy { processClientFactory(hostScope) }
-    private val activeSession = MutableStateFlow<SessionBinding?>(null)
-    private val applied = MutableStateFlow<AppliedConfig?>(null)
+    private val sharedProcessClient = lazy {
+        if (hostState.value.sealed) {
+            throw CancellationException("Stdio MCP host is shutting down.")
+        }
+        processClientFactory(hostScope)
+    }
+    private val hostState = MutableStateFlow(HostState())
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val catalogSequence = MutableStateFlow(0L)
     private var nextSyncNonce: Long = 0L
+    private var nextIntentId: Long = 0L
 
     init {
         hostScope.launch {
             var lastSentSyncNonce = -1L
             var lastPush: EnvironmentControlFrame.McpStdioStatePush? = null
             for (ignored in changes) {
-                val session = activeSession.value ?: continue
-                val config = applied.value ?: continue
-                if (config.session !== session) continue
+                val snapshot = hostState.value
+                val session = snapshot.session ?: continue
+                val config = snapshot.applied ?: continue
+                if (config.session !== session || snapshot.sealed) continue
                 val push = EnvironmentControlFrame.McpStdioStatePush(
                     generation = session.generation,
                     revision = config.revision,
                     servers = config.servers.mapValues { (_, server) -> server.state.value },
                 )
+                val latest = hostState.value
                 if ((lastSentSyncNonce != config.syncNonce || push != lastPush) &&
-                    activeSession.value === session &&
-                    applied.value === config
+                    !latest.sealed &&
+                    latest.session === session &&
+                    latest.applied === config
                 ) {
                     try {
                         session.sendState(push)
@@ -86,97 +109,304 @@ internal class ClientAgentStdioMcpHost(
         }
     }
 
-    /** Binds the currently welcomed WebSocket session to receive state pushes. */
+    /** Binds the currently welcomed WebSocket session to receive state pushes unless already sealed. */
     fun attachSession(
         generation: ConnectionGeneration,
         sendState: suspend (EnvironmentControlFrame.McpStdioStatePush) -> Unit,
     ) {
-        activeSession.value = SessionBinding(generation, sendState)
+        val binding = SessionBinding(generation, sendState)
+        hostState.update { state ->
+            if (state.sealed) state else state.copy(session = binding)
+        }
     }
 
     /** Detaches a closing WebSocket session without stopping already-hosted stdio servers. */
     fun detachSession(generation: ConnectionGeneration) {
-        val current = activeSession.value ?: return
-        if (current.generation == generation) {
-            activeSession.value = null
+        hostState.update { state ->
+            if (state.session?.generation == generation) state.copy(session = null) else state
         }
     }
 
     /** Called by the active session's single frame reader, never by jobs handling concurrent dispatches. */
     fun apply(frame: EnvironmentControlFrame.McpStdioConfigSync) {
-        val session = activeSession.value ?: return
-        if (frame.generation != session.generation) return
-        val previous = applied.value
-        // The backend can reuse a generation after restarting; revisions belong to this binding.
-        if (previous != null && previous.session === session && frame.revision < previous.revision) return
+        val toRetire = mutableListOf<HostedServer>()
+        val toStart = mutableListOf<HostedServer>()
+        var changed = false
+        hostState.update { state ->
+            toRetire.clear()
+            toStart.clear()
+            changed = false
+            val session = state.session
+            if (state.sealed || session == null || frame.generation != session.generation) return@update state
+            val previous = state.applied
+            // The backend can reuse a generation after restarting; revisions belong to this binding.
+            if (previous != null && previous.session === session && frame.revision < previous.revision) {
+                return@update state
+            }
 
-        val previousServers = previous?.servers.orEmpty()
-        for ((name, server) in previousServers) {
-            if (frame.servers[name] != server.spec) server.scope.cancel()
+            val previousServers = previous?.servers.orEmpty()
+            val nextGates = state.nameGates.toMutableMap()
+            val nextRetirements = state.retirements.toMutableList()
+            for ((name, oldServer) in previousServers) {
+                if (frame.servers[name] != oldServer.spec) {
+                    toRetire += oldServer
+                    val gate = nextGates[name] ?: NameGate()
+                    // Only an admitted predecessor becomes the release gate for future namesakes.
+                    val lastRetirement = if (oldServer.admittedInState) {
+                        nextRetirements += oldServer.retirementResult
+                        oldServer.retirementResult
+                    } else {
+                        gate.lastRetirement
+                    }
+                    nextGates[name] = gate.copy(
+                        intentId = if (gate.intentId == oldServer.intentId) gate.intentId + 1L else gate.intentId,
+                        admittedServer = if (gate.admittedServer === oldServer) null else gate.admittedServer,
+                        lastRetirement = lastRetirement,
+                    )
+                }
+            }
+            val nextServers = mutableMapOf<String, HostedServer>()
+            for ((name, spec) in frame.servers) {
+                val retained = previousServers[name]?.takeIf { it.spec == spec }
+                if (retained != null) {
+                    nextServers[name] = retained
+                } else {
+                    val intentId = ++nextIntentId
+                    val gate = nextGates[name] ?: NameGate()
+                    val server = HostedServer(
+                        name = name,
+                        spec = spec,
+                        intentId = intentId,
+                        predecessor = gate.lastRetirement,
+                        initialUnconfirmed = gate.unconfirmedFailure,
+                    )
+                    nextGates[name] = gate.copy(intentId = intentId, admittedServer = null)
+                    nextServers[name] = server
+                    toStart += server
+                }
+            }
+            changed = true
+            state.copy(
+                applied = AppliedConfig(session, frame.revision, ++nextSyncNonce, nextServers),
+                nameGates = nextGates,
+                retirements = nextRetirements,
+            )
         }
-        val servers = frame.servers.mapValues { (name, spec) ->
-            previousServers[name]?.takeIf { it.spec == spec } ?: HostedServer(name, spec)
-        }
-        applied.value = AppliedConfig(session, frame.revision, ++nextSyncNonce, servers)
-        changes.trySend(Unit)
+        toRetire.forEach { it.beginRetirement() }
+        toStart.forEach { it.start() }
+        if (changed) changes.trySend(Unit)
     }
 
-    /** Releases all hosted stdio servers immediately without awaiting subprocess shutdown. */
+    /**
+     * Seals the host non-blockingly and initiates parallel retirement of all active slots
+     * without closing the shared process client or cancelling `hostScope` before retirements finish.
+     */
     fun releaseConfigurationNow() {
-        activeSession.value = null
-        applied.value = null
+        val toRetire = mutableListOf<HostedServer>()
+        hostState.update { state ->
+            toRetire.clear()
+            val servers = state.applied?.servers?.values.orEmpty()
+            toRetire.addAll(servers)
+            val nextRetirements = state.retirements.toMutableList()
+            for (server in servers) {
+                if (server.admittedInState) nextRetirements += server.retirementResult
+            }
+            state.copy(
+                sealed = true,
+                session = null,
+                applied = null,
+                retirements = nextRetirements.distinct(),
+            )
+        }
         changes.close()
-        if (sharedProcessClient.isInitialized()) sharedProcessClient.value.close()
-        hostScope.cancel()
+        toRetire.forEach { it.beginRetirement() }
     }
 
-    /** Stops and joins all hosted stdio servers when the daemon shuts down or hits terminal rejection. */
+    /** Stops and joins all hosted stdio slots and retirements before closing the shared process client. */
     suspend fun releaseConfigurationAndJoin() {
         withContext(NonCancellable) {
             releaseConfigurationNow()
+            while (true) {
+                val pending = hostState.value.retirements
+                if (pending.isEmpty()) break
+                for (retirement in pending) {
+                    runCatching { retirement.await() }
+                }
+                hostState.update { state ->
+                    state.copy(retirements = state.retirements.filterNot { it in pending })
+                }
+            }
+            if (sharedProcessClient.isInitialized()) {
+                runCatching { sharedProcessClient.value.close() }
+            }
+            hostScope.cancel()
             hostScope.coroutineContext[Job]?.join()
         }
     }
 
-    suspend fun callTool(
+    /** Synchronously captures binding, concrete slot, client, and tool before callsScope scheduling. */
+    fun admitToolCall(
         operation: EnvironmentOperation.McpCallTool,
-    ): EnvironmentOperationResult.McpCallToolOutput = withClient(operation.serverName) { client ->
-        val state = client.state.value
-        check(state == McpClientState.Healthy) {
-            "Stdio MCP server '${operation.serverName}' is not healthy ($state)."
+    ): AdmittedMcpCall<EnvironmentOperationResult.McpCallToolOutput> {
+        val snapshot = hostState.value
+        val session = snapshot.session
+        if (snapshot.sealed || session == null) {
+            return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+        }
+        val config = snapshot.applied?.takeIf { it.session === session }
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+        val server = config.servers[operation.serverName]
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+        val slotState = server.state.value.state
+        if (slotState != McpClientState.Healthy) {
+            return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not healthy ($slotState).")
+        }
+        val client = server.service.value?.clients?.value?.get(operation.serverName)
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not available ($slotState).")
+        val clientState = client.state.value
+        if (clientState != McpClientState.Healthy) {
+            return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not healthy ($clientState).")
         }
         val tool = client.listTools().firstOrNull { it.toolName == operation.toolName }
-            ?: throw IllegalArgumentException(
-                "Stdio MCP server '${operation.serverName}' has no tool '${operation.toolName}'.",
-            )
-        // Keep the call suspending: CancelCall cancels this request and the MCP SDK sends
-        // notifications/cancelled to the stdio server.
-        EnvironmentOperationResult.McpCallToolOutput(tool.call(operation.arguments))
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' has no tool '${operation.toolName}'.")
+        return AdmittedToolCall(session, server, tool, operation.arguments)
     }
 
-    suspend fun reconnect(
+    /** Synchronously captures binding, concrete slot, and coalesced attempt before callsScope scheduling. */
+    fun admitReconnect(
         operation: EnvironmentOperation.McpReconnect,
-    ): EnvironmentOperationResult.McpReconnectOutput {
-        withClient(operation.serverName) { it.reconnect() }
-        return EnvironmentOperationResult.McpReconnectOutput
+    ): AdmittedMcpCall<EnvironmentOperationResult.McpReconnectOutput> {
+        val snapshot = hostState.value
+        val session = snapshot.session
+        if (snapshot.sealed || session == null) {
+            return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+        }
+        val config = snapshot.applied?.takeIf { it.session === session }
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+        val server = config.servers[operation.serverName]
+            ?: return RejectedMcpCall("Stdio MCP server '${operation.serverName}' is not configured in this session.")
+
+        server.activeReconnect.load()?.let { inFlight ->
+            return AdmittedReconnectWait(session, server, inFlight)
+        }
+        if (!server.initialAttempt.isCompleted) {
+            return AdmittedReconnectWait(session, server, server.initialAttempt)
+        }
+        while (true) {
+            val existing = server.activeReconnect.load()
+            if (existing != null) return AdmittedReconnectWait(session, server, existing)
+            val created = CompletableDeferred<Result<Unit>>()
+            if (server.activeReconnect.compareAndSet(null, created)) {
+                return AdmittedReconnectInitiator(session, server, created)
+            }
+        }
     }
 
-    suspend fun <T> withClient(name: String, block: suspend (McpClient) -> T): T {
-        val session = activeSession.value
-        val config = applied.value
-        val server = if (session != null && config != null && config.session === session) {
-            config.servers[name]
-        } else {
-            null
-        } ?: throw IllegalArgumentException("Stdio MCP server '$name' is not configured in this session.")
+    private fun isSlotCurrent(session: SessionBinding, server: HostedServer): Boolean {
+        val latest = hostState.value
+        return !latest.sealed &&
+            latest.session === session &&
+            latest.applied?.session === session &&
+            latest.applied.servers[server.name] === server
+    }
 
-        // The request belongs to both lifetimes: CancelCall cancels/joins it below, and replacing
-        // or disconnecting the server cancels it through the server scope before transport cleanup.
-        val request = server.scope.async {
-            val client = server.service.value?.clients?.value?.get(name)
-                ?: error("Stdio MCP server '$name' is not available (${server.state.value.state}).")
-            block(client)
+    private fun recordUnconfirmedFailure(name: String, diagnostic: String) {
+        hostState.update { state ->
+            val gate = state.nameGates[name] ?: NameGate()
+            if (gate.unconfirmedFailure != null) state
+            else state.copy(nameGates = state.nameGates + (name to gate.copy(unconfirmedFailure = diagnostic)))
         }
+    }
+
+    private fun clearRetirementIfSame(name: String, retirement: Deferred<Throwable?>) {
+        hostState.update { state ->
+            val gate = state.nameGates[name] ?: return@update state
+            if (gate.lastRetirement !== retirement) return@update state
+            state.copy(nameGates = state.nameGates + (name to gate.copy(lastRetirement = null)))
+        }
+    }
+
+    private inner class AdmittedToolCall(
+        private val session: SessionBinding,
+        private val server: HostedServer,
+        private val tool: McpTool,
+        private val arguments: JsonObject,
+    ) : AdmittedMcpCall<EnvironmentOperationResult.McpCallToolOutput> {
+        override suspend fun execute(): EnvironmentOperationResult.McpCallToolOutput {
+            check(isSlotCurrent(session, server)) {
+                "Stdio MCP server '${server.name}' slot is no longer active in this session."
+            }
+            val request = server.scope.async {
+                check(isSlotCurrent(session, server)) {
+                    "Stdio MCP server '${server.name}' slot is no longer active in this session."
+                }
+                EnvironmentOperationResult.McpCallToolOutput(tool.call(arguments))
+            }
+            return awaitSlotRequest(server.name, request)
+        }
+
+        override fun abortIfUnused() = Unit
+    }
+
+    private inner class AdmittedReconnectWait(
+        private val session: SessionBinding,
+        private val server: HostedServer,
+        private val attempt: Deferred<Result<Unit>>,
+    ) : AdmittedMcpCall<EnvironmentOperationResult.McpReconnectOutput> {
+        override suspend fun execute(): EnvironmentOperationResult.McpReconnectOutput {
+            check(isSlotCurrent(session, server)) {
+                "Stdio MCP server '${server.name}' slot is no longer active in this session."
+            }
+            attempt.await().getOrThrow()
+            return EnvironmentOperationResult.McpReconnectOutput
+        }
+
+        override fun abortIfUnused() = Unit
+    }
+
+    private inner class AdmittedReconnectInitiator(
+        private val session: SessionBinding,
+        private val server: HostedServer,
+        private val attempt: CompletableDeferred<Result<Unit>>,
+    ) : AdmittedMcpCall<EnvironmentOperationResult.McpReconnectOutput> {
+        private val started = AtomicBoolean(false)
+
+        override suspend fun execute(): EnvironmentOperationResult.McpReconnectOutput {
+            started.store(true)
+            try {
+                check(isSlotCurrent(session, server)) {
+                    "Stdio MCP server '${server.name}' slot is no longer active in this session."
+                }
+                val request = server.scope.async {
+                    val client = server.service.value?.clients?.value?.get(server.name)
+                        ?: error("Stdio MCP server '${server.name}' is not available (${server.state.value.state}).")
+                    client.reconnect()
+                }
+                awaitSlotRequest(server.name, request)
+                attempt.complete(Result.success(Unit))
+                return EnvironmentOperationResult.McpReconnectOutput
+            } catch (failure: Throwable) {
+                attempt.complete(Result.failure(failure))
+                throw failure
+            } finally {
+                withContext(NonCancellable) {
+                    if (!attempt.isCompleted) {
+                        attempt.complete(Result.failure(CancellationException("Reconnect interrupted.")))
+                    }
+                    server.activeReconnect.compareAndSet(attempt, null)
+                }
+            }
+        }
+
+        override fun abortIfUnused() {
+            if (!started.load()) {
+                attempt.complete(Result.failure(CancellationException("Reconnect dispatch aborted.")))
+                server.activeReconnect.compareAndSet(attempt, null)
+            }
+        }
+    }
+
+    private suspend fun <T> awaitSlotRequest(name: String, request: Deferred<T>): T {
         try {
             return request.await()
         } catch (cancelled: CancellationException) {
@@ -184,8 +414,16 @@ internal class ClientAgentStdioMcpHost(
             currentCoroutineContext().ensureActive()
             error("Stdio MCP request for '$name' was interrupted; the outcome may be unknown.")
         } finally {
-            withContext(NonCancellable) { request.cancelAndJoin() }
+            withContext(NonCancellable) {
+                request.cancel()
+                request.join()
+            }
         }
+    }
+
+    private class RejectedMcpCall(private val message: String) : AdmittedMcpCall<Nothing> {
+        override suspend fun execute(): Nothing = error(message)
+        override fun abortIfUnused() = Unit
     }
 
     private class SessionBinding(
@@ -200,35 +438,105 @@ internal class ClientAgentStdioMcpHost(
         val servers: Map<String, HostedServer>,
     )
 
-    private inner class HostedServer(name: String, val spec: StdioMcpSpec) {
+    private data class NameGate(
+        val intentId: Long = 0L,
+        val admittedServer: HostedServer? = null,
+        val lastRetirement: Deferred<Throwable?>? = null,
+        val unconfirmedFailure: String? = null,
+    )
+
+    private data class HostState(
+        val sealed: Boolean = false,
+        val session: SessionBinding? = null,
+        val applied: AppliedConfig? = null,
+        val nameGates: Map<String, NameGate> = emptyMap(),
+        val retirements: List<Deferred<Throwable?>> = emptyList(),
+    )
+
+    private inner class HostedServer(
+        val name: String,
+        val spec: StdioMcpSpec,
+        val intentId: Long,
+        private val predecessor: Deferred<Throwable?>?,
+        private val initialUnconfirmed: String?,
+    ) {
         // Independent, immutable-identity service slots prevent slow initialization from
         // blocking other servers and prevent older clients from being reported under a replacement.
         val scope = hostScope.supervisorChildScope()
         val state = MutableStateFlow(RemoteStdioMcpState(McpClientState.Connecting, 0, emptyList()))
-        val service = MutableStateFlow<McpService?>(null)
+        val service = MutableStateFlow<McpServiceImpl?>(null)
+        val initialAttempt = CompletableDeferred<Result<Unit>>()
+        val activeReconnect = AtomicReference<CompletableDeferred<Result<Unit>>?>(null)
+        val retirementResult = CompletableDeferred<Throwable?>()
+        private val retirementStarted = AtomicBoolean(false)
+        private val localReleaseFailure = AtomicReference<Throwable?>(null)
+        private var lifecycleJob: Job? = null
 
-        init {
-            scope.launch {
-                val configuration = try {
-                    require(name.isNotBlank()) { "MCP server name must not be blank." }
-                    McpServerConfiguration.Stdio(
-                        command = spec.command,
-                        environmentId = environmentId.value,
-                    )
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    reportFailure(name, failure)
-                    return@launch
-                }
-                val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
+        @kotlin.concurrent.Volatile
+        var admittedInState: Boolean = false
+
+        fun start() {
+            lifecycleJob = scope.launch(start = CoroutineStart.ATOMIC) {
+                var localService: McpServiceImpl? = null
+                val secrets = mcpCommandDiagnosticSecrets(spec.command)
                 try {
+                    if (initialUnconfirmed != null) {
+                        reportUnconfirmed(initialUnconfirmed)
+                        return@launch
+                    }
+                    if (predecessor != null) {
+                        val prevFailure = predecessor.await()
+                        if (prevFailure != null) {
+                            val detail = "Previous stdio MCP server '$name' release could not be confirmed: " +
+                                formatMcpDiagnostic(prevFailure, secrets)
+                            recordUnconfirmedFailure(name, detail)
+                            reportUnconfirmed(detail)
+                            return@launch
+                        }
+                    }
+
+                    val configuration = try {
+                        require(name.isNotBlank()) { "MCP server name must not be blank." }
+                        McpServerConfiguration.Stdio(
+                            command = spec.command,
+                            environmentId = environmentId.value,
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        reportFailure(failure)
+                        return@launch
+                    }
+
+                    var admitted = false
+                    hostState.update { snapshot ->
+                        admitted = false
+                        val gate = snapshot.nameGates[name] ?: NameGate()
+                        if (snapshot.sealed || gate.intentId != intentId || gate.unconfirmedFailure != null) {
+                            snapshot
+                        } else {
+                            admitted = true
+                            admittedInState = true
+                            snapshot.copy(
+                                nameGates = snapshot.nameGates + (name to gate.copy(admittedServer = this@HostedServer)),
+                            )
+                        }
+                    }
+                    if (!admitted) {
+                        val unconfirmed = hostState.value.nameGates[name]?.unconfirmedFailure
+                        if (unconfirmed != null) reportUnconfirmed(unconfirmed)
+                        else initialAttempt.complete(Result.failure(CancellationException("MCP server '$name' superseded.")))
+                        return@launch
+                    }
+
+                    val settings = MutableStateFlow<McpSettings>(SessionMcpSettings(mapOf(name to configuration)))
                     val mcp = scope.McpServiceImpl(
                         settings = settings,
                         stdioWorkingDirectoryOverride = userHome,
                         httpClientFactory = { error("Client-agent stdio MCP host must not instantiate HttpClient.") },
                         processClientFactory = { sharedProcessClient.value },
                     )
+                    localService = mcp
                     service.value = mcp
                     var catalogClient: McpClient? = null
                     mcp.clients.collectLatest { clients ->
@@ -240,41 +548,101 @@ internal class ClientAgentStdioMcpHost(
                             val previous = state.value
                             if (health == McpClientState.Healthy && catalogClient !== client) {
                                 catalogClient = client
-                                publish(RemoteStdioMcpState(
-                                    state = health,
-                                    catalogGeneration = catalogSequence.updateAndGet { it + 1 },
-                                    tools = client.listTools().map { tool ->
-                                        McpCatalogTool(
-                                            serverName = tool.serverName,
-                                            serverInstructions = tool.serverInstructions,
-                                            toolName = tool.toolName,
-                                            description = tool.description,
-                                            inputSchema = tool.inputSchema,
-                                            outputSchema = tool.outputSchema,
-                                        )
-                                    },
-                                ))
+                                publish(
+                                    RemoteStdioMcpState(
+                                        state = health,
+                                        catalogGeneration = catalogSequence.updateAndGet { it + 1 },
+                                        tools = client.listTools().map { tool ->
+                                            McpCatalogTool(
+                                                serverName = tool.serverName,
+                                                serverInstructions = tool.serverInstructions,
+                                                toolName = tool.toolName,
+                                                description = tool.description,
+                                                inputSchema = tool.inputSchema,
+                                                outputSchema = tool.outputSchema,
+                                            )
+                                        },
+                                    ),
+                                )
+                                initialAttempt.complete(Result.success(Unit))
                             } else {
                                 publish(previous.copy(state = health))
+                                if (health is McpClientState.Failed) {
+                                    initialAttempt.complete(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                health.diagnostic ?: "MCP server '$name' failed (${health.reason}).",
+                                            ),
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
-                    reportFailure(name, failure)
+                    reportFailure(failure)
                 } finally {
-                    service.value = null
-                    settings.value = SessionMcpSettings(emptyMap())
+                    withContext(NonCancellable) {
+                        service.value = null
+                        val owned = localService
+                        if (owned != null) {
+                            val releaseError = runCatching { owned.closeAndJoin() }.exceptionOrNull()
+                            if (releaseError != null) {
+                                localReleaseFailure.store(releaseError)
+                                val detail = "Failed releasing MCP server '$name': " +
+                                    formatMcpDiagnostic(releaseError, secrets)
+                                recordUnconfirmedFailure(name, detail)
+                                reportUnconfirmed(detail)
+                            }
+                        }
+                        if (!initialAttempt.isCompleted) {
+                            initialAttempt.complete(
+                                Result.failure(CancellationException("MCP server '$name' stopped before connecting.")),
+                            )
+                        }
+                    }
                 }
             }
         }
 
-        private fun reportFailure(name: String, failure: Exception) {
+        fun beginRetirement() {
+            if (!retirementStarted.compareAndSet(expectedValue = false, newValue = true)) return
+            hostState.update { state ->
+                if (!admittedInState || retirementResult in state.retirements) state
+                else state.copy(retirements = state.retirements + retirementResult)
+            }
+            hostScope.launch(start = CoroutineStart.ATOMIC) {
+                withContext(NonCancellable) {
+                    scope.cancel()
+                    lifecycleJob?.join()
+                    scope.coroutineContext[Job]?.join()
+                    val releaseErr = localReleaseFailure.load()
+                    if (releaseErr == null) {
+                        clearRetirementIfSame(name, retirementResult)
+                    }
+                    retirementResult.complete(releaseErr)
+                    hostState.update { state ->
+                        if (state.sealed) state
+                        else state.copy(retirements = state.retirements.filterNot { it === retirementResult })
+                    }
+                }
+            }
+        }
+
+        private fun reportUnconfirmed(detail: String) {
+            StdioMcpHostLogger.warn { detail }
+            publish(state.value.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, detail)))
+            initialAttempt.complete(Result.failure(IllegalStateException(detail)))
+        }
+
+        private fun reportFailure(failure: Exception) {
             val detail = "Failed hosting MCP server '$name' ($spec): " +
                 formatMcpDiagnostic(failure, mcpCommandDiagnosticSecrets(spec.command))
             StdioMcpHostLogger.warn { detail }
             publish(state.value.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, detail)))
+            initialAttempt.complete(Result.failure(IllegalStateException(detail, failure)))
         }
 
         private fun publish(status: RemoteStdioMcpState) {
