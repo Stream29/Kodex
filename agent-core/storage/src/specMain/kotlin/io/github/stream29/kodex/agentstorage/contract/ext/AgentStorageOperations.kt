@@ -40,6 +40,15 @@ public expect suspend fun KodexAgentStorage.activeAcpContinuationWithIndex(
     frontier: MainTrackFrontier,
 ): IndexedContinuation<Continuation.Acp>?
 
+/**
+ * Resolves the active ACP continuation skipping any in-place compaction copies whose commit group
+ * also contains a [CompactionPoint], returning the original dispatch `C` or handover `H` position.
+ */
+public expect suspend fun KodexAgentStorage.latestNonCompactionAcpContinuationWithIndex(
+    settings: KodexAgentSettings,
+    frontier: MainTrackFrontier,
+): IndexedContinuation<Continuation.Acp>?
+
 public expect suspend fun KodexAgentStorage.modelWindowAt(
     index: Long,
     expectedRevertClock: RevertClock,

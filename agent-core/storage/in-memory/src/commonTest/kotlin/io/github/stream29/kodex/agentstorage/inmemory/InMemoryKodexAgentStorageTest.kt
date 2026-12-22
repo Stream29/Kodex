@@ -475,27 +475,67 @@ val inMemoryKodexAgentStorageTest by testSuite {
             f.revertClock,
         )
 
-        // ACP native AskUser also excludes parked Stop until answered.
+        // ACP native AskUser also excludes parked Stop until answered; open a turn, fence creation to C,
+        // and hand over non-empty H before stopping so turn sealing keeps the pending native ask.
+        val (_, fAcp) = db.beginTurn()
+        val acpCwd = AgentCwd("test-env", ".")
+        val acpSettings = KodexAgentSettings(
+            cwd = acpCwd,
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "test-acp-client")),
+        )
+        val acpSource = AskUserSource.AcpNative("ext-session-1", "acp-call-1")
+        val acpCursor = Continuation.Acp(
+            clientConfigId = "test-acp-client",
+            cwd = acpCwd,
+            externalSessionId = acpSource.externalSessionId,
+            lastDispatchedCommitIndex = fAcp.mainTrackIndex,
+            waitingForAskIds = emptySet(),
+        )
+        val acpCursorIndex = db.commitIfAt(
+            fAcp.revertClock,
+            fAcp.turnClock,
+            fAcp.mainTrackIndex,
+            listOf(acpSettings, acpCursor),
+            timestamp(13),
+        )
+        val acpFence = AcpNativeAskDispatchFence(
+            revertClock = fAcp.revertClock,
+            turnClock = fAcp.turnClock,
+            cursorCommitIndex = acpCursorIndex,
+            cursorPartIndex = 1,
+            externalSessionId = acpSource.externalSessionId,
+            expectedLeaseId = null,
+        )
         val acpAsk = db.createAskUser(
             askArgs,
             timestamp(13),
             AskUserDeliveryMode.SteerTurn,
-            f.revertClock,
-            AskUserSource.AcpNative("ext-session-1", "acp-call-1"),
+            fAcp.revertClock,
+            acpSource,
+            acpFence,
         ).entry
-        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        db.commitIfAt(
+            fAcp.revertClock,
+            fAcp.turnClock,
+            acpCursorIndex,
+            listOf(acpCursor.copy(waitingForAskIds = setOf(acpAsk.askId))),
+            timestamp(13),
+        )
+        assertTrue(db.stopTurn(fAcp.turnClock))
+        assertEquals(listOf(acpAsk), db.getAskUsersAt(db.latestIndex()).filter(AskUserEntry::isPending))
+        assertNull(db.settleParkedAwaitStopIfAt(fAcp.revertClock, pendingIdx, fAcp.turnClock))
         db.answerAskUser(
             acpAsk.askId,
             RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("ok")))),
             timestamp(14),
-            f.revertClock,
+            fAcp.revertClock,
         )
 
         // Exact match settles atomically without advancing turnClock, flushing non-duplicate deferred ProgressNotes
         // strictly between Snapshot.PendingTools(emptyList()) and TurnAborted + Completed.Failure.
         val alreadyNoteIdx = db.appendProgressNoteIfAt(
-            f.revertClock,
-            f.turnClock,
+            fAcp.revertClock,
+            fAcp.turnClock,
             "already-persisted",
             "control:dup-note",
             timestamp(14),
@@ -503,9 +543,9 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertTrue(alreadyNoteIdx > pendingIdx)
         val settledIdx = assertNotNull(
             db.settleParkedAwaitStopIfAt(
-                f.revertClock,
+                fAcp.revertClock,
                 pendingIdx,
-                f.turnClock,
+                fAcp.turnClock,
                 deferredProgressNotes = listOf(
                     DeferredProgressNote("already-persisted", "control:dup-note"),
                     DeferredProgressNote("deferred-1", "control:pn-1"),
@@ -513,8 +553,8 @@ val inMemoryKodexAgentStorageTest by testSuite {
                 ),
             ),
         )
-        assertEquals(f.turnClock, db.currentMainTrackFrontier().turnClock)
-        assertEquals(f.turnClock, db.currentTurnStop().turnClock)
+        assertEquals(fAcp.turnClock, db.currentMainTrackFrontier().turnClock)
+        assertEquals(fAcp.turnClock, db.currentTurnStop().turnClock)
         assertEquals(emptyList(), db.getPendingToolsAtOrNull(settledIdx))
         val commits = db.getCommitExact(settledIdx).map { it.commit }
         val failedAwait = assertIs<StableAwait>(commits.single { it is StableAwait })
@@ -539,7 +579,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         )
 
         // Re-settling after completion returns null.
-        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock))
+        assertNull(db.settleParkedAwaitStopIfAt(fAcp.revertClock, pendingIdx, fAcp.turnClock))
 
         // Mixed ToolPending (ordinary tool + await) is rejected.
         val (_, f2) = db.beginTurn()

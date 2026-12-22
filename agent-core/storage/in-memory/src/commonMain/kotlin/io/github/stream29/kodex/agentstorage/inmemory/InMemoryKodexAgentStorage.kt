@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -178,6 +179,78 @@ private class InMemoryTimeline(
     inline fun <reified T : AgentCommit> latestRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group -> group.records.lastOrNull { it.commit is T } }
 
+    fun latestActiveAcpContinuation(): IndexedContinuation<Continuation.Acp>? {
+        val row = latestRecord<Continuation>() ?: return null
+        val checkpoint = latestRecord<CompactionPoint>()
+        val cursor = row.activeContinuationAfter(checkpoint?.position) as? Continuation.Acp ?: return null
+        return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
+    }
+
+    fun resolveNonCompactionAcpOrigin(
+        active: IndexedContinuation<Continuation.Acp>,
+    ): IndexedContinuation<Continuation.Acp>? {
+        var candidate = active
+        while (true) {
+            val pos = positionAtOrAfter(candidate.commitIndex)
+            val hasCompactionInGroup = pos in groups.indices &&
+                groups[pos].index == candidate.commitIndex &&
+                groups[pos].records.any { it.commit is CompactionPoint }
+            if (!hasCompactionInGroup) return candidate
+            if (candidate.commitIndex <= 1L) return null
+            val upper = candidate.commitIndex - 1L
+            val end = positionAtOrAfter(upper + 1L)
+            var prevRow: IndexedAgentCommit? = null
+            var prevCp: IndexedAgentCommit? = null
+            for (i in end - 1 downTo 0) {
+                val records = groups[i].records
+                if (prevCp == null) {
+                    prevCp = records.lastOrNull { it.commit is CompactionPoint }
+                }
+                if (prevRow == null) {
+                    prevRow = records.lastOrNull { it.commit is Continuation }
+                }
+                if (prevRow != null) break
+            }
+            val foundRow = prevRow ?: return null
+            val prevCursor = foundRow.activeContinuationAfter(prevCp?.position) as? Continuation.Acp ?: return null
+            if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
+                prevCursor.clientConfigId != active.cursor.clientConfigId ||
+                prevCursor.cwd != active.cursor.cwd ||
+                prevCursor.waitingForAskIds != active.cursor.waitingForAskIds
+            ) {
+                return null
+            }
+            candidate = IndexedContinuation(foundRow.commitIndex, foundRow.partIndex, prevCursor)
+        }
+    }
+
+    fun askUsersAt(throughIndex: Long): List<AskUserEntry> {
+        val end = if (throughIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(throughIndex + 1L)
+        for (i in end - 1 downTo 0) {
+            val snapshot = groups[i].records.asReversed().firstNotNullOfOrNull { it.commit as? AskUserSnapshot }
+            if (snapshot != null) return snapshot.entries
+        }
+        return emptyList()
+    }
+
+    fun settleCurrentTurnLocked(turnClock: TurnClock, timestamp: Instant = Clock.System.now()): Boolean {
+        if (turnClock.value <= 0L || turn != turnClock || lastStopped == turn) return false
+        lastStopped = turn
+        val active = latestActiveAcpContinuation()
+        if (active != null && active.cursor.waitingForAskIds == emptySet<AskId>()) {
+            val origin = resolveNonCompactionAcpOrigin(active)
+            if (origin != null && origin.cursor.waitingForAskIds == emptySet<AskId>()) {
+                val baselineIds = askUsersAt(origin.commitIndex).mapTo(HashSet()) { it.askId }
+                val latestEntries = askUsersAt(Long.MAX_VALUE)
+                val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
+                if (filtered != null) {
+                    append(listOf(AskUserSnapshot(filtered)), timestamp)
+                }
+            }
+        }
+        return true
+    }
+
     fun latestSettings(): KodexAgentSettings? = latestRecord<KodexAgentSettings>()?.commit as? KodexAgentSettings
 
     fun latestPendingCommit(): IndexedAgentCommit? = latestRecord<Snapshot.PendingTools>()
@@ -292,12 +365,12 @@ private class InMemoryTimeline(
         val retainedAsks = retained.firstNotNullOfOrNull { group ->
             group.records.asReversed().firstNotNullOfOrNull { it.commit as? AskUserSnapshot }?.entries
         }.orEmpty()
-        val keptAsks = retainedAsks.filterNot { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
+        val keptAsks = filterRetainedAsksOnRevert(retainedAsks) ?: retainedAsks
         val cursor = retained.firstNotNullOfOrNull { group ->
             group.records.lastOrNull { it.commit is Continuation || it.commit is CompactionPoint }?.commit
         }
         val commits = buildList<AgentCommit> {
-            if (keptAsks.size != retainedAsks.size) add(AskUserSnapshot(keptAsks))
+            if (keptAsks !== retainedAsks) add(AskUserSnapshot(keptAsks))
             if (cursor is Continuation && cursor !is Continuation.Invalid) {
                 add(Continuation.Invalid("revert", (cursor as? Continuation.Acp)?.lastDispatchedCommitIndex?.coerceAtMost(commitIndex)))
             }
@@ -382,18 +455,14 @@ public actual class InMemoryKodexAgentStorage private constructor(
         }
         check(turn.value < Long.MAX_VALUE) { "GENERATION_EXHAUSTED: Agent storage turn clock is exhausted." }
         verifyLease?.invoke()
+        settleCurrentTurnLocked(turn)
         lastStopped = turn
         turn = TurnClock(turn.value + 1L)
         head() to frontier()
     }
 
     public actual override suspend fun stopTurn(turnClock: TurnClock): Boolean = access {
-        if (turn == turnClock && lastStopped != turn) {
-            lastStopped = turn
-            true
-        } else {
-            false
-        }
+        settleCurrentTurnLocked(turnClock)
     }
 
     public actual suspend fun getWorkspace(): AgentCwd = getExecutionBinding().first
@@ -647,7 +716,14 @@ public actual class InMemoryKodexAgentStorage private constructor(
         } else {
             commits
         }
-        appendNotifying(effectiveCommits, timestamp, explicitSourceEventIds = sourceEventIds)
+        val finalCommits = if (effectiveCommits.mayAffectAcpNativeAsks()) {
+            val effect = classifyAcpNativeAskBatchEffect(latestActiveAcpContinuation()?.cursor, effectiveCommits)
+            if (effect == AcpNativeAskBatchEffect.None) effectiveCommits
+            else applyAcpNativeAskBatchEffect(effectiveCommits, effect, askUsers())
+        } else {
+            effectiveCommits
+        }
+        appendNotifying(finalCommits, timestamp, explicitSourceEventIds = sourceEventIds)
     }
 
     public actual override suspend fun addPendingIfAt(
@@ -813,6 +889,43 @@ public actual class InMemoryKodexAgentStorage private constructor(
         }
     }
 
+    private fun InMemoryTimeline.requireOpenAcpDispatchFence(fence: AcpNativeAskDispatchFence) {
+        requireFrontier(
+            fence.revertClock,
+            fence.turnClock,
+            mainTrackIndex = null,
+            expectedLeaseId = fence.expectedLeaseId,
+        )
+        if (turn.value <= 0L || lastStopped == turn) {
+            throw MainTrackFrontierMismatchException(
+                fence.turnClock,
+                expectedMainTrackIndex = null,
+                actual = frontier(),
+                stopped = turn.value > 0L && lastStopped == turn,
+            )
+        }
+    }
+
+    private fun InMemoryTimeline.insertAskUserLocked(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource?,
+    ): AskUserCreation {
+        val currentEpoch = RevertClock(nonce.value)
+        val entries = askUsers()
+        if (source != null) {
+            entries.firstOrNull { it.source == source }?.let {
+                return AskUserCreation(it, created = false, revertClock = currentEpoch)
+            }
+        }
+        requireValidRequestUserInputArgs(questions)
+        check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
+        val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
+        append(listOf(AskUserSnapshot(entries + entry)), timestamp)
+        return AskUserCreation(entry, created = true, revertClock = currentEpoch)
+    }
+
     public actual override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -821,18 +934,71 @@ public actual class InMemoryKodexAgentStorage private constructor(
         source: AskUserSource?,
     ): AskUserCreation = access {
         requireRevertClock(expectedRevertClock)
-        val currentEpoch = RevertClock(nonce.value)
-        val entries = askUsers()
-        if (source != null) {
-            entries.firstOrNull { it.source == source }?.let {
-                return@access AskUserCreation(it, created = false, revertClock = currentEpoch)
-            }
+        require(source !is AskUserSource.AcpNative) {
+            "ACP native ask creation requires an AcpNativeAskDispatchFence."
         }
-        requireValidRequestUserInputArgs(questions)
-        check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
-        val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
-        append(listOf(AskUserSnapshot(entries + entry)), timestamp)
-        AskUserCreation(entry, created = true, revertClock = currentEpoch)
+        insertAskUserLocked(questions, timestamp, deliveryMode, source)
+    }
+
+    public actual override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource.AcpNative,
+        acpDispatchFence: AcpNativeAskDispatchFence,
+    ): AskUserCreation {
+        require(source.externalSessionId == acpDispatchFence.externalSessionId) {
+            "ACP native ask source externalSessionId '${source.externalSessionId}' does not match dispatch fence '${acpDispatchFence.externalSessionId}'."
+        }
+        return access {
+            requireRevertClock(expectedRevertClock)
+            requireOpenAcpDispatchFence(acpDispatchFence)
+            val active = latestActiveAcpContinuation()
+            val origin = active?.let(::resolveNonCompactionAcpOrigin)
+            if (active == null ||
+                origin == null ||
+                active.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
+                active.cursor.waitingForAskIds != emptySet<AskId>() ||
+                origin.commitIndex != acpDispatchFence.cursorCommitIndex ||
+                origin.partIndex != acpDispatchFence.cursorPartIndex ||
+                origin.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
+                origin.cursor.waitingForAskIds != emptySet<AskId>()
+            ) {
+                throw AcpNativeAskFenceMismatchException(
+                    "ACP dispatch cursor (${acpDispatchFence.cursorCommitIndex}, ${acpDispatchFence.cursorPartIndex}, '${acpDispatchFence.externalSessionId}') is no longer active.",
+                )
+            }
+            insertAskUserLocked(questions, timestamp, deliveryMode, source)
+        }
+    }
+
+    public actual override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+        fence: AcpNativeAskDispatchFence,
+        timestamp: Instant,
+    ): AcpNativeAskCleanupOutcome = access {
+        requireOpenAcpDispatchFence(fence)
+        val active = latestActiveAcpContinuation()
+        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
+            return@access AcpNativeAskCleanupOutcome.CursorInvalidated
+        }
+        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
+            return@access AcpNativeAskCleanupOutcome.HandoverRetained
+        }
+        val origin = resolveNonCompactionAcpOrigin(active)
+            ?: return@access AcpNativeAskCleanupOutcome.CursorInvalidated
+        if (origin.commitIndex != fence.cursorCommitIndex ||
+            origin.partIndex != fence.cursorPartIndex ||
+            origin.cursor.waitingForAskIds != emptySet<AskId>()
+        ) {
+            return@access AcpNativeAskCleanupOutcome.CursorInvalidated
+        }
+        val baselineIds = askUsersAt(fence.cursorCommitIndex).mapTo(HashSet()) { it.askId }
+        val latestEntries = askUsers()
+        val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId, baselineIds)
+            ?: return@access AcpNativeAskCleanupOutcome.NoDiff
+        append(listOf(AskUserSnapshot(filtered)), timestamp)
+        AcpNativeAskCleanupOutcome.Withdrawn
     }
 
     public actual override suspend fun answerAskUser(

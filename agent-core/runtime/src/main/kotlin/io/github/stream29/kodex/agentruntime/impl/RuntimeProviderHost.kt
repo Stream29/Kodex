@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
@@ -35,6 +36,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.hasImmediateOutcome
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.BuiltinAwaitBatchSettlementResult
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
@@ -911,22 +914,74 @@ internal class RuntimeProviderHost(
         deliveryMode: AskUserDeliveryMode,
         source: AskUserSource?,
     ) = writes.withLock {
+        require(source == null) {
+            "ACP native ask creation requires an expectedAcpCursor."
+        }
+        val current = ownedFrontier()
+        val entry = mutableStorage.createAskUser(questions, clock.now(), deliveryMode, current.revertClock)
+        publishCreatedAskUser(current.revertClock, entry)
+        entry
+    }
+
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource.AcpNative,
+        expectedAcpCursor: HistoryPosition,
+    ) = writes.withLock {
         val current = ownedFrontier()
         val timestamp = clock.now()
-        val entry = if (source == null) {
-            mutableStorage.createAskUser(questions, timestamp, deliveryMode, current.revertClock)
-        } else {
-            val creation = mutableStorage.createAskUser(questions, timestamp, deliveryMode, current.revertClock, source)
-            if (!creation.created) return@withLock creation.entry
-            creation.entry
-        }
+        val fence = AcpNativeAskDispatchFence(
+            revertClock = current.revertClock,
+            turnClock = turnClock,
+            cursorCommitIndex = expectedAcpCursor.commitIndex,
+            cursorPartIndex = expectedAcpCursor.partIndex,
+            externalSessionId = source.externalSessionId,
+            expectedLeaseId = leaseId.value,
+        )
+        val creation = mutableStorage.createAskUser(
+            questions,
+            timestamp,
+            deliveryMode,
+            current.revertClock,
+            source,
+            acpDispatchFence = fence,
+        )
+        if (!creation.created) return@withLock creation.entry
+        publishCreatedAskUser(current.revertClock, creation.entry)
+        creation.entry
+    }
+
+    private suspend fun publishCreatedAskUser(
+        revertClock: RevertClock,
+        entry: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry,
+    ) {
         notifyLocalWrite()
         if (!isSubagent && entry.isPending) {
             notifyCallbacks("ask user notification") {
-                onAskUserCreated(agentId, leaseId, current.revertClock, entry.askId)
+                onAskUserCreated(agentId, leaseId, revertClock, entry.askId)
             }
         }
-        entry
+    }
+
+    override suspend fun withdrawPendingAcpNativeAsksSinceCursor(
+        cursorPosition: HistoryPosition,
+        externalSessionId: String,
+    ): AcpNativeAskCleanupOutcome = writes.withLock {
+        val current = ownedFrontier()
+        val fence = AcpNativeAskDispatchFence(
+            revertClock = current.revertClock,
+            turnClock = turnClock,
+            cursorCommitIndex = cursorPosition.commitIndex,
+            cursorPartIndex = cursorPosition.partIndex,
+            externalSessionId = externalSessionId,
+            expectedLeaseId = leaseId.value,
+        )
+        mutableStorage.withdrawPendingAcpNativeAsksIfAtCursor(fence, clock.now()).also { outcome ->
+            if (outcome == AcpNativeAskCleanupOutcome.Withdrawn) {
+                notifyLocalWrite()
+            }
+        }
     }
 
     private inline fun notifyCallbacks(action: String, block: TurnNotificationCallbacks.() -> Unit) {

@@ -1,8 +1,23 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.openai.OpenAiModelId
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+
+/** Shared `Continuation.Invalid.reason` written when `switchLlm` leaves an active continuation without reuse. */
+public const val SwitchLlmInvalidationReason: String = "switch_llm"
+
+/** Shared `Continuation.Invalid.reason` written when dirty cancellation fences an ACP cursor. */
+public const val CancelUnfencedInvalidationReason: String = "cancel_unfenced"
+
+/** Shared `Continuation.Invalid.reason` written when a fresh online bridge confirms an ACP session is missing. */
+public const val ExternalSessionMissingInvalidationReason: String = "external_session_missing"
+
+/** Shared `Continuation.Invalid.reason` written when summary compaction drops an ACP cursor. */
+public const val CompactionSummaryInvalidationReason: String = "compaction_summary"
 
 /** Only the last continuation strictly after the last compaction can be reused. */
 @Serializable
@@ -53,6 +68,14 @@ public sealed interface Continuation : AgentCommit {
          * when no prompt has been dispatched.
          */
         public val lastDispatchedCommitIndex: Long? = null,
+        /**
+         * Per-request wait set: `null` for legacy cursors (fall back to whole-session matching),
+         * empty set on dispatch `C` before handover, or the exact observed [AskId]s this request
+         * parked waiting on at handover `H`.
+         */
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val waitingForAskIds: Set<AskId>? = null,
     ) : Continuation {
         init {
             require(clientConfigId.isNotBlank()) { "ACP continuation clientConfigId must not be blank." }

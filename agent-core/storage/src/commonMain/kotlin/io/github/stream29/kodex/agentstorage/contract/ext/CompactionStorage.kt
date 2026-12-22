@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionSummaryInvalidationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -32,7 +33,7 @@ public actual suspend fun MutableKodexAgentStorage.appendCompaction(
             Resume(),
             nextSettings,
             continuation ?: Continuation.Invalid(
-                reason = if (output is CompactionPoint.Summary) "compaction_summary" else "compaction",
+                reason = if (output is CompactionPoint.Summary) CompactionSummaryInvalidationReason else "compaction",
             ),
         ),
         timestamp,

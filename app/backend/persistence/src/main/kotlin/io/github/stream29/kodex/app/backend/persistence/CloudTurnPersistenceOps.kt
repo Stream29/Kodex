@@ -11,12 +11,13 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.agentState
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
-import io.github.stream29.kodex.agentstorage.postgres.settleAgentStop
+import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -122,10 +123,22 @@ public suspend fun sealAndInspectPostgresAgentSnapshot(
     database: PostgresDatabase,
     entry: WatchdogEntry,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
+    onTurnSettled: (suspend (AgentId, AgentTurnSettlement) -> Unit)? = null,
 ): TurnAgentSnapshot? {
     val clock = entry.expiredTurn?.turnClock
     if (clock != null && clock.value > 0L) {
-        withContext(dispatcher) { database.settleAgentStop(entry.agentId, clock) }
+        val settlement = withContext(dispatcher) { database.settleAgentStopWithHead(entry.agentId, clock) }
+        if (settlement.withdrawnAcpNativeAsks && settlement.updatedHead != null && onTurnSettled != null) {
+            try {
+                onTurnSettled(entry.agentId, settlement)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                turnPersistenceLogger.warn(failure) {
+                    "Failed to publish ACP ask withdrawal after Watchdog turn settlement for agent=${entry.agentId.value}."
+                }
+            }
+        }
     }
     return inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher)
 }

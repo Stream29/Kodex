@@ -41,7 +41,6 @@ import io.github.stream29.kodex.agentstate.contract.canPark
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome
-import io.github.stream29.kodex.agentstate.contract.hasPendingAcpNativeAsk
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -386,10 +385,14 @@ private class ComposedRuntime(
                 if (live?.leaseId == leaseId && live.phase is TurnPhase.Cancelling) throw TurnStopRequested()
                 throw TurnOwnershipLost()
             }
-            val (_, frontier) = storage.beginTurn(expectedTurnClock = previous) {
+            val preBeginHead = if (storage !is DynamicEventAgentStorage) storage.currentHead() else null
+            val (beginHead, frontier) = storage.beginTurn(expectedTurnClock = previous) {
                 // PG's short row-locked callback must not outlive the Redis request budget.
                 val live = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
                 if (live?.leaseId != leaseId || live.turnClock != proposed) throw TurnOwnershipLost()
+            }
+            if (preBeginHead != null && beginHead != preBeginHead) {
+                republishRecoveredHead()
             }
             release.boundTurnClock = frontier.turnClock
             release.boundInitialFrontier = frontier
@@ -563,11 +566,31 @@ private class ComposedRuntime(
                                                     frontier.revertClock == initialFrontier.revertClock &&
                                                         frontier.mainTrackIndex > initialFrontier.mainTrackIndex
                                                 } == true
-                                            if (alreadyCommittedTerminal) {
+                                            val handoverParked = !alreadyCommittedTerminal &&
+                                                release.boundInitialFrontier?.let { initialFrontier ->
+                                                    frontier.revertClock == initialFrontier.revertClock &&
+                                                        frontier.mainTrackIndex > initialFrontier.mainTrackIndex &&
+                                                        storage.getSettingsAtOrNull(frontier.mainTrackIndex)?.let { settings ->
+                                                            storage.isAcpNativeAskHandoverParked(
+                                                                frontier = frontier,
+                                                                settings = settings,
+                                                                afterMainTrackIndex = initialFrontier.mainTrackIndex,
+                                                            )
+                                                        } == true
+                                                } == true
+                                            if (alreadyCommittedTerminal || handoverParked) {
                                                 turnCommittedTerminal = true
-                                                logger.warn(terminalFailure) {
-                                                    "Turn $leaseId for agent $agentId already committed terminal state " +
-                                                        "$stateAtEnd at frontier $frontier; skipping Completed.Failure overwrite."
+                                                if (handoverParked) {
+                                                    release.parked = true
+                                                    logger.warn(terminalFailure) {
+                                                        "Turn $leaseId for agent $agentId already handed over to an active ACP native ask " +
+                                                            "at frontier $frontier; skipping Completed.Failure overwrite."
+                                                    }
+                                                } else {
+                                                    logger.warn(terminalFailure) {
+                                                        "Turn $leaseId for agent $agentId already committed terminal state " +
+                                                            "$stateAtEnd at frontier $frontier; skipping Completed.Failure overwrite."
+                                                    }
                                                 }
                                                 republishRecoveredHead()
                                                 settledOwnError = stateAtEnd is AgentState.Completed.Failure
@@ -718,7 +741,10 @@ private class ComposedRuntime(
     private suspend fun closePgTurnBestEffort(turnClock: TurnClock?, leaseId: TurnLeaseId) {
         if (turnClock == null) return
         try {
-            storage.stopTurn(turnClock)
+            val stopped = storage.stopTurn(turnClock)
+            if (stopped && storage !is DynamicEventAgentStorage) {
+                store.publishHead(agentId, storage.currentHead())
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -892,7 +918,7 @@ private class ComposedRuntime(
                 sourceEventIds[size] = "control:${note.commandId}"
                 add(IndexEvent.NoSteer.ProgressNote(note.message))
             }
-            if (active != null) add(Continuation.Invalid("cancel_unfenced", frontier.mainTrackIndex))
+            if (active != null) add(Continuation.Invalid(CancelUnfencedInvalidationReason, frontier.mainTrackIndex))
             if (abortReason != null) add(IndexEvent.Steer.TurnAborted(abortReason, message))
             else add(IndexEvent.NoSteer.FailureNotice(message))
             sourceEventIds[size] = frontier.failureReceipt
@@ -1438,7 +1464,10 @@ private class ComposedRuntime(
                             if (frontier.mainTrackIndex == 0L) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                             if (stillNeedsResume(command, frontier) &&
                                 (command.interruptedAtIndex == null || !phase.canPark) &&
-                                (command.interruptedAtIndex == null || !storage.hasPendingAcpNativeAsk(frontier.revertClock)) &&
+                                (command.interruptedAtIndex == null || !storage.hasActiveAcpNativeAskWait(
+                                    frontier,
+                                    storage.getSettingsAt(frontier.mainTrackIndex),
+                                )) &&
                                 phase !is AgentState.AwaitPending
                             ) {
                                 val ready = host.currentFrontier()
@@ -1751,8 +1780,9 @@ private class ComposedRuntime(
 
                 if (phase.canRequestLlm) {
                     val settings = storage.getSettingsAt(frontier.mainTrackIndex)
-                    val resume = position.stateCommit?.commit as? Resume
-                    val explicitResume = resume != null && resume.reason != ResumeReason.Recovery
+                    val resumeEval = storage.evaluateResumeForAcp(frontier, settings, position.stateCommit)
+                    val unconsumedResume = resumeEval.unconsumedResume
+                    val explicitResume = resumeEval.explicitResume
                     if (storage.shouldParkForAcpNativeAsk(frontier, settings, beforeInputs, explicitResume)) {
                         val parkSnapshot = controls.refresh()
                         if (selectRunnable(phase, position.pending, parkSnapshot, frontier.revertClock) == null &&
@@ -1768,13 +1798,18 @@ private class ComposedRuntime(
                     if (selectRunnable(phase, position.pending, refreshed, frontier.revertClock) != null) continue
                     if (host.currentFrontier() != frontier) continue
                     val active = provider(frontier)
+                    val resolvedObligation = when {
+                        obligation == ContinuationObligation.InterruptedWork -> ContinuationObligation.InterruptedWork
+                        storage.hasUnfinishedAcpDispatch(frontier, settings) -> ContinuationObligation.InterruptedWork
+                        phase == AgentState.ToolCompleted && obligation == ContinuationObligation.None ->
+                            ContinuationObligation.SettledWork
+                        else -> obligation
+                    }
                     val turn = ProviderTurn(
-                        resumeReason = resume?.reason,
+                        resumeReason = unconsumedResume?.reason,
                         beforeInputsIndex = beforeInputs,
-                        continuationObligation = if (phase == AgentState.ToolCompleted &&
-                            obligation == ContinuationObligation.None
-                        ) ContinuationObligation.SettledWork else obligation,
-                        resumeRequested = phase == AgentState.Resuming,
+                        continuationObligation = resolvedObligation,
+                        resumeRequested = unconsumedResume != null,
                         controlsVersion = refreshed.version,
                     )
                     host.phase(TurnPhase.RequestLlm())
@@ -1856,9 +1891,14 @@ private class ComposedRuntime(
         }
 
         // Only the current execution position can authorize a resume, never an older request.
-        private suspend fun resumeAt(frontier: MainTrackFrontier): Resume? =
-            storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex)
-                .takeIf { it.state == AgentState.Resuming }?.stateCommit?.commit as? Resume
+        private suspend fun resumeAt(frontier: MainTrackFrontier): Resume? {
+            val stateCommit = storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex)
+                .takeIf { it.state == AgentState.Resuming }?.stateCommit ?: return null
+            val resume = stateCommit.commit as? Resume ?: return null
+            val settings = storage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return resume
+            if (storage.isResumeConsumedByAcpHandover(settings, frontier, stateCommit.position)) return null
+            return resume
+        }
 
         private fun mergeResumeReason(current: ResumeReason?, incoming: ResumeReason): ResumeReason = when {
             current == ResumeReason.Handoff || incoming == ResumeReason.Handoff ->

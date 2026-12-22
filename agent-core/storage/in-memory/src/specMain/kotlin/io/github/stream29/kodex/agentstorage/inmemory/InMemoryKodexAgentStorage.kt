@@ -15,6 +15,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskDispatchFence
 import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPage
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
@@ -185,6 +187,22 @@ public expect class InMemoryKodexAgentStorage(
         expectedRevertClock: RevertClock?,
         source: AskUserSource?,
     ): AskUserCreation
+
+    /** Inherits the fenced admission contract of [MutableKodexAgentStorage.createAskUser]. */
+    override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource.AcpNative,
+        acpDispatchFence: AcpNativeAskDispatchFence,
+    ): AskUserCreation
+
+    /** Inherits the narrow C-diff withdrawal contract of [MutableKodexAgentStorage.withdrawPendingAcpNativeAsksIfAtCursor]. */
+    override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+        fence: AcpNativeAskDispatchFence,
+        timestamp: Instant,
+    ): AcpNativeAskCleanupOutcome
 
     /** Inherits the first-answer contract of [MutableKodexAgentStorage.answerAskUser]. */
     override suspend fun answerAskUser(

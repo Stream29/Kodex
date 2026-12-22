@@ -518,8 +518,9 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     ): AskUserEntry = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source = null).entry
 
     /**
-     * Checks [expectedRevertClock] first, then returns the existing entry for a matching non-null
-     * [source] without validating the replayed form.
+     * Checks [expectedRevertClock] first, rejects [AskUserSource.AcpNative] (which requires the
+     * fenced overload below), then returns the existing entry for a matching non-null [source]
+     * without validating the replayed form.
      *
      * @throws InvalidAskUserException if a new form is invalid. No ID or snapshot is allocated.
      */
@@ -530,6 +531,34 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedRevertClock: RevertClock?,
         source: AskUserSource?,
     ): AskUserCreation
+
+    /**
+     * Creates an [AskUserSource.AcpNative] entry fenced to [acpDispatchFence]. Requires
+     * `source.externalSessionId == acpDispatchFence.externalSessionId` and verifies epoch, open
+     * turn, and active non-compaction ACP cursor `(C, E)` with `waitingForAskIds == emptySet()`
+     * under the write lock before source deduplication, form validation, or ID allocation.
+     *
+     * @throws AcpNativeAskFenceMismatchException if the epoch/turn remain valid but the active ACP
+     *   cursor no longer matches [acpDispatchFence].
+     */
+    public suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource.AcpNative,
+        acpDispatchFence: AcpNativeAskDispatchFence,
+    ): AskUserCreation = error("Fenced ACP native ask creation is not supported by this storage.")
+
+    /**
+     * Narrowly withdraws pending `SteerTurn` `AcpNative` asks present in the latest snapshot but
+     * absent from the snapshot at [fence.cursorCommitIndex], after verifying epoch, open turn, and
+     * that the active ACP cursor still matches [fence] with `waitingForAskIds == emptySet()`.
+     */
+    public suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+        fence: AcpNativeAskDispatchFence,
+        timestamp: Instant = Clock.System.now(),
+    ): AcpNativeAskCleanupOutcome = error("ACP native ask cursor withdrawal is not supported by this storage.")
 
     /**
      * Checks [expectedRevertClock], existence and pending status in that order under the write lock.

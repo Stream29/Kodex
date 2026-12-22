@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SwitchLlmInvalidationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
 
 private fun AgentCommit.expandForLocalFallback(): List<AgentCommit> = when (this) {
@@ -114,7 +115,7 @@ public actual fun SwitchCodec.switchCommits(
             if (active != null) {
                 add(
                     Continuation.Invalid(
-                        reason = "switch_llm",
+                        reason = SwitchLlmInvalidationReason,
                         historyUpperBound = (active as? Continuation.Acp)?.lastDispatchedCommitIndex,
                     ),
                 )

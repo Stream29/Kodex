@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTi
 import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -608,7 +609,15 @@ internal class CloudBackendAssembly(
                     terminalBridgeJob = environmentTerminalStore.startLeaseReaper(backgroundScope, terminalEvents) { env, ref ->
                         activeHub.dispatchTerminalKill(env, ref)
                     }
-                    unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(backgroundScope, database, turnStore)
+                    val onTurnSettled: suspend (AgentId, AgentTurnSettlement) -> Unit = { agentId, settlement ->
+                        settlement.updatedHead?.let { head -> persistence.notifyTurnAskWithdrawn(agentId, head) }
+                    }
+                    unclosedTurnScannerJob = startUnclosedTurnFallbackScanner(
+                        backgroundScope,
+                        database,
+                        turnStore,
+                        onTurnSettled = onTurnSettled,
+                    )
                     val activeTurnWatchdog = run {
                         val workerScope = supervisorChildScope().also { turnWorkerScope = it }
                         // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
@@ -617,7 +626,7 @@ internal class CloudBackendAssembly(
                                 (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
                         )
                             .also { turnExecutionScope = it }
-                        startCloudTurnWorkers(workerScope, turnScope, repository, activeWakeupWorkerRef)
+                        startCloudTurnWorkers(workerScope, turnScope, repository, activeWakeupWorkerRef, onTurnSettled)
                     }
                     CloudBackendHandle(boundPort, config.tls != null, activeHub.channel.backendInstanceId,
                         activeHub, activeTurnWatchdog, effectiveRegistry)
@@ -672,6 +681,7 @@ internal class CloudBackendAssembly(
         turnScope: CoroutineScope,
         repository: KodexSessionRepository,
         activeWorker: AtomicReference<TurnWakeupWorker?>,
+        onTurnSettled: suspend (AgentId, AgentTurnSettlement) -> Unit,
     ): TurnWatchdog {
         fun launchWorker(name: String, component: String, work: suspend () -> Unit) {
             workerScope.launch(CoroutineName(name)) {
@@ -684,7 +694,10 @@ internal class CloudBackendAssembly(
                 }
             }
         }
-        val watchdog = TurnWatchdog(turnStore = turnStore, inspectEntry = { sealAndInspectPostgresAgentSnapshot(database, it) })
+        val watchdog = TurnWatchdog(
+            turnStore = turnStore,
+            inspectEntry = { sealAndInspectPostgresAgentSnapshot(database, it, onTurnSettled = onTurnSettled) },
+        )
         if (enableTurnWakeupWorker) {
             val worker = TurnWakeupWorker(source = turnWakeupSource, prefetch = config.turnWakeupPrefetch) { agentId ->
                 handleCloudTurnWakeup(agentId = agentId, turnStore = turnStore, sessionRepository = repository, turnScope = turnScope)

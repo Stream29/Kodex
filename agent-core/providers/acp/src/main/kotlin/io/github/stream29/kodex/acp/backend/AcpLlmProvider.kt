@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
-import io.github.stream29.kodex.agentstate.contract.hasPendingAcpNativeAsk
+import io.github.stream29.kodex.agentstate.contract.findPendingAcpNativeAskIds
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
@@ -47,6 +47,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskFenceMismatchException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -54,7 +55,9 @@ import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchExcep
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.filterPendingAcpNativeAsks
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.ext.latestNonCompactionAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
@@ -113,7 +116,7 @@ import kotlin.uuid.Uuid
 private val AcpProviderLogger = KotlinLogging.logger {}
 private val ActiveToolStatuses = setOf("pending", "in_progress", "running")
 private val NativeAskStatuses = setOf("pending", "in_progress")
-private const val ExternalMissing = "external_session_missing"
+private const val ExternalMissing = ExternalSessionMissingInvalidationReason
 private val AgyColdAttachTotalBudget: Duration = 45.seconds
 private val AgyColdAttachAttemptTimeout: Duration = 20.seconds
 private val AgyColdAttachRetryBackoff: Duration = 100.milliseconds
@@ -678,6 +681,7 @@ public class AcpLlmProvider internal constructor(
                         cwd = settings.cwd,
                         externalSessionId = attached.externalSessionId,
                         lastDispatchedCommitIndex = nextWatermark,
+                        waitingForAskIds = emptySet(),
                     )
                     val continuation = cursor
                     val prefixPlan = handle.planPromptPrefix(attachedIdentity, runtimeStateDelta)
@@ -731,7 +735,7 @@ public class AcpLlmProvider internal constructor(
                                 else listOf(AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)),
                             )
                         }
-                        // Planned quarantine/pre-send retirement preserves SteerTurn asks.
+                        // Pre-send retirement preserves handed-over asks; dirty quarantine withdraws E's unanswered native asks.
                         val alert = executionResult.transientAlert ?: break
 
                         host.requireActiveTurn()
@@ -823,11 +827,14 @@ public class AcpLlmProvider internal constructor(
 
         private val cursor = continuation
         private val outputWriteMutex = Mutex()
+        @Volatile private var quarantineStarted = false
         @Volatile private var cursorQuarantined = false
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
         private var persistedAskIdsByCallId: Map<String, AskId>? = null
         private val observedNativeAskIds = mutableSetOf<AskId>()
+        private var attemptedNativeAsk = false
+        private var handoverConfirmed = false
         private val text = StringBuilder()
         private var part: Part? = null
         private var pendingAlert: PendingAlert? = null
@@ -836,7 +843,7 @@ public class AcpLlmProvider internal constructor(
         private var hasExecutionUpdate = false
         private var realProgressObservedInNormalPhase = false
         private var progressResetPersisted = false
-        private var committedCursor: AcpCommittedCursorCoordinate? = null
+        @Volatile private var committedCursor: AcpCommittedCursorCoordinate? = null
         private var cursorCommitBeforeFrontier: MainTrackFrontier? = null
 
         private fun requireResumeAttachment() {
@@ -848,10 +855,14 @@ public class AcpLlmProvider internal constructor(
         }
 
         private suspend fun durablyQuarantine() {
+            quarantineStarted = true
             outputWriteMutex.withLock {
                 if (cursorQuarantined) return
-                cursorQuarantined = true
-                val invalidated = host.invalidateAcpContinuationIfCurrent(cursor.externalSessionId, "cancel_unfenced", previousWatermark)
+                val invalidated = host.invalidateAcpContinuationIfCurrent(
+                    cursor.externalSessionId,
+                    CancelUnfencedInvalidationReason,
+                    previousWatermark,
+                )
                 if (!invalidated) {
                     val frontier = host.currentFrontier()
                     val settings = host.storage.acpSettingsAt(frontier)
@@ -861,10 +872,27 @@ public class AcpLlmProvider internal constructor(
                         "ACP continuation '${cursor.externalSessionId}' remained active after invalidation returned false."
                     }
                 }
+                cursorQuarantined = true
             }
         }
 
         suspend fun execute(parts: List<AcpPromptPart>): PromptExecutionOutcome {
+            // Settle the request before returning control to either retry loop. Cancellation and
+            // lost ownership leave the same diff to the durable turn seal, never a new lease.
+            var primary: Exception? = null
+            try {
+                return executePrompt(parts)
+            } catch (failure: Exception) {
+                primary = failure
+                throw failure
+            } finally {
+                if (attemptedNativeAsk && !handoverConfirmed && primary?.lostTurnOwnership() != true) {
+                    reconcileNonHandoverNativeAskCleanup(checkNotNull(committedCursor), primary)
+                }
+            }
+        }
+
+        private suspend fun executePrompt(parts: List<AcpPromptPart>): PromptExecutionOutcome {
             var sendEntered = false
 
             // Phase 1: run the prompt RPC and drain every pre-cutoff update in wire order.
@@ -1018,6 +1046,7 @@ public class AcpLlmProvider internal constructor(
                             }
                         }
                         var urgentPlannedClose = false
+                        var finishFailure: Exception? = null
                         val finishOutcome = try {
                             finishPrompt(
                                 result = promptOutcome.result,
@@ -1029,14 +1058,29 @@ public class AcpLlmProvider internal constructor(
                                 currentCoroutineContext().ensureActive()
                                 if (cooperativeCancelled) host.requireActiveTurn()
                             }
+                        } catch (failure: Exception) {
+                            finishFailure = failure
+                            throw failure
                         } finally {
                             if (needsDirtyQuarantine || urgentPlannedClose) {
                                 withContext(NonCancellable) {
-                                    handle.closeAttachmentIfMatches(
-                                        expectedIdentity = attachedIdentity,
-                                        planned = true,
-                                        urgent = urgentPlannedClose,
-                                    )
+                                    try {
+                                        handle.closeAttachmentIfMatches(
+                                            expectedIdentity = attachedIdentity,
+                                            planned = true,
+                                            urgent = urgentPlannedClose,
+                                        )
+                                    } catch (closeFailure: Exception) {
+                                        if (finishFailure != null) {
+                                            finishFailure.addSuppressedIfSafe(closeFailure)
+                                        } else if (handoverConfirmed && !closeFailure.lostTurnOwnership()) {
+                                            AcpProviderLogger.warn(closeFailure) {
+                                                "ACP bridge close failed after confirmed native ask handover for agent=${agentId.value}."
+                                            }
+                                        } else {
+                                            throw closeFailure
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1145,12 +1189,13 @@ public class AcpLlmProvider internal constructor(
                     }
                 }
                 ownershipLoss?.let { throw it }
-                when (decision) {
+                val primaryMissing = when (decision) {
                     is AcpBoundedRecoveryDecision.Recover ->
-                        throw RecoverableTurnInterruptionException(decision.reason, failure)
+                        RecoverableTurnInterruptionException(decision.reason, failure)
                     is AcpBoundedRecoveryDecision.Exhausted ->
-                        throw IllegalStateException(decision.reason, failure)
+                        IllegalStateException(decision.reason, failure)
                 }
+                throw primaryMissing
             }
 
             val notAttempted = !sendEntered || failure is AcpPromptNotAttemptedException
@@ -1205,6 +1250,70 @@ public class AcpLlmProvider internal constructor(
             throw failure
         }
 
+        private suspend fun reconcileNonHandoverNativeAskCleanup(
+            cursorCoord: AcpCommittedCursorCoordinate,
+            primaryError: Exception?,
+        ) {
+            val cursorPos = HistoryPosition(cursorCoord.commitIndex, cursorCoord.partIndex)
+            try {
+                host.withdrawPendingAcpNativeAsksSinceCursor(cursorPos, cursor.externalSessionId)
+            } catch (writeError: Exception) {
+                if (writeError.lostTurnOwnership()) {
+                    if (primaryError != null) writeError.addSuppressedIfSafe(primaryError)
+                    throw writeError
+                }
+                try {
+                    // Never replay a write on an unreadable frontier. Only a positive observation
+                    // of the original dispatch and an outstanding diff permits one fenced retry.
+                    if (hasUnwithdrawnNativeAsks(cursorCoord)) {
+                        host.withdrawPendingAcpNativeAsksSinceCursor(cursorPos, cursor.externalSessionId)
+                    }
+                } catch (confirmationError: Exception) {
+                    if (confirmationError.lostTurnOwnership()) {
+                        if (primaryError != null) confirmationError.addSuppressedIfSafe(primaryError)
+                        confirmationError.addSuppressedIfSafe(writeError)
+                        throw confirmationError
+                    }
+                    throw RecoverableTurnInterruptionException(
+                        "Could not confirm ACP native ask withdrawal at $cursorPos.",
+                        primaryError ?: writeError,
+                    ).apply {
+                        if (primaryError != null) addSuppressedIfSafe(writeError)
+                        addSuppressedIfSafe(confirmationError)
+                    }
+                }
+            }
+        }
+
+        private suspend fun hasUnwithdrawnNativeAsks(cursorCoord: AcpCommittedCursorCoordinate): Boolean {
+            val frontier = host.currentFrontier()
+            val settings = host.storage.acpSettingsAt(frontier)
+            val active = host.storage.latestNonCompactionAcpContinuationWithIndex(settings, frontier) ?: return false
+            if (active.commitIndex != cursorCoord.commitIndex ||
+                active.partIndex != cursorCoord.partIndex ||
+                active.cursor != cursor
+            ) return false
+            val baseline = host.storage.getLastCommitsIn(
+                1L..cursorCoord.commitIndex,
+                setOf(CommitType.SnapshotAskUser),
+                1,
+                frontier.revertClock,
+            ).lastOrNull()?.commit as? AskUserSnapshot
+            val latest = host.storage.getLastCommitsIn(
+                1L..Long.MAX_VALUE,
+                setOf(CommitType.SnapshotAskUser),
+                1,
+                frontier.revertClock,
+            ).lastOrNull()?.commit as? AskUserSnapshot
+            val baselineIds = baseline?.entries.orEmpty().mapTo(HashSet()) { it.askId }
+            val diff = filterPendingAcpNativeAsks(
+                latest?.entries.orEmpty(),
+                cursor.externalSessionId,
+                baselineIds,
+            )
+            return diff != null
+        }
+
         private suspend fun resolveCommittedCursorForRollback(): AcpCommittedCursorCoordinate? {
             committedCursor?.let { return it }
             val before = cursorCommitBeforeFrontier ?: return null
@@ -1215,13 +1324,16 @@ public class AcpLlmProvider internal constructor(
             ) {
                 return null
             }
-            val settings = host.storage.acpSettingsAt(currentFrontier)
-            val active = host.storage.activeAcpContinuationWithIndex(settings, currentFrontier) ?: return null
-            return if (active.commitIndex == before.mainTrackIndex + 1 &&
-                active.partIndex == 0 &&
-                active.cursor == cursor
-            ) {
-                AcpCommittedCursorCoordinate(active.commitIndex, active.partIndex, active.cursor).also {
+            // Allow intervening snapshots/notes, but never infer dispatch from a partial view
+            // of the main track (e.g. a matching cursor adjacent to a Resume or a Steer).
+            val only = host.storage.getLastCommitsIn(
+                (before.mainTrackIndex + 1)..currentFrontier.mainTrackIndex,
+                CommitType.DisplayStreamInvalidatingTypes,
+                limit = 2,
+                expectedRevertClock = currentFrontier.revertClock,
+            ).singleOrNull() ?: return null
+            return if (only.partIndex == 0 && only.commit == cursor) {
+                AcpCommittedCursorCoordinate(only.commitIndex, only.partIndex, cursor).also {
                     committedCursor = it
                 }
             } else {
@@ -1245,7 +1357,7 @@ public class AcpLlmProvider internal constructor(
                         AcpWatermarkRollbackInput(
                             disposition = disposition,
                             hasExecutionUpdate = hasExecutionUpdate,
-                            cursorQuarantined = cursorQuarantined,
+                            cursorQuarantined = quarantineStarted,
                             committedCursor = expectedCommitted,
                             currentActiveCursor = currentActive,
                             rollbackTargetWatermark = rollbackTargetWatermark,
@@ -1376,12 +1488,16 @@ public class AcpLlmProvider internal constructor(
                 else -> null
             }
             pendingAlert = null
-            val awaitingNativeAsk = observedNativeAskIds.isNotEmpty() &&
-                host.storage.hasPendingAcpNativeAsk(
+            val pendingObservedAskIds = if (!quarantineStarted && !cursorQuarantined && observedNativeAskIds.isNotEmpty()) {
+                host.storage.findPendingAcpNativeAskIds(
                     expectedRevertClock = host.currentFrontier().revertClock,
                     externalSessionId = cursor.externalSessionId,
                     askIds = observedNativeAskIds,
                 )
+            } else {
+                emptySet()
+            }
+            val awaitingNativeAsk = pendingObservedAskIds.isNotEmpty()
             val decision = classifyAcpPromptTermination(
                 AcpPromptTerminationInput(
                     stopReason = stopReason,
@@ -1397,6 +1513,8 @@ public class AcpLlmProvider internal constructor(
             )
             val usage = latestUsage ?: result.usage
             val isCompleteFinal = decision is AcpPromptTerminationDecision.CompleteFinal
+            val isHandover = decision is AcpPromptTerminationDecision.AwaitingNativeAsk
+            val handoverCursor = if (isHandover) cursor.copy(waitingForAskIds = pendingObservedAskIds) else null
             val recoveryDecision = if (decision is AcpPromptTerminationDecision.RecoverableInterruption) {
                 onBoundedRecovery()
                 decideAcpBoundedRecovery(
@@ -1410,9 +1528,10 @@ public class AcpLlmProvider internal constructor(
             flush(
                 finalMessage = isCompleteFinal,
                 discardBlankMessage = !isCompleteFinal && part == Part.Message && !hasFinalText,
-                trailing = listOfNotNull(meta, retryCommit),
+                trailing = listOfNotNull(handoverCursor, meta, retryCommit),
                 patchSettings = observedConfigPatch(),
                 duringNormalPhase = false,
+                isHandover = isHandover,
             )
             return when (decision) {
                 AcpPromptTerminationDecision.CompleteFinal -> FinishPromptOutcome.Completed
@@ -1478,6 +1597,7 @@ public class AcpLlmProvider internal constructor(
             publishEnd: Boolean = true,
             patchSettings: SettingsPatch? = null,
             duringNormalPhase: Boolean = true,
+            isHandover: Boolean = false,
         ) {
             val endingPart = part
             if (isAgy && !finalMessage) {
@@ -1516,14 +1636,27 @@ public class AcpLlmProvider internal constructor(
                 StableRetry(0, AcpRecoveryRealProgressMessage, recoveryScope)
             } else null
             val batch = listOfNotNull(output) + trailing + listOfNotNull(progressReset)
-            if (batch.isNotEmpty() || patchSettings != null) commitOutputReconciled(batch, patchSettings)
+            if (batch.isNotEmpty() || patchSettings != null) commitOutputReconciled(batch, patchSettings, isHandover = isHandover)
+            if (isHandover) handoverConfirmed = true
             if (isNormalTextProgress) {
                 realProgressObservedInNormalPhase = true
                 if (progressReset != null) progressResetPersisted = true
             }
             part = null
             text.clear()
-            if (endingPart != null && publishEnd) sink.emit(AgentStreamEvent.PartEnded)
+            if (endingPart != null && publishEnd) {
+                try {
+                    sink.emit(AgentStreamEvent.PartEnded)
+                } catch (emitFailure: Exception) {
+                    if (isHandover && !emitFailure.lostTurnOwnership()) {
+                        AcpProviderLogger.warn(emitFailure) {
+                            "Failed to emit PartEnded after confirmed ACP native ask handover for agent=${agentId.value}."
+                        }
+                    } else {
+                        throw emitFailure
+                    }
+                }
+            }
         }
 
         private suspend fun isCommittedBatchAlreadyDurable(
@@ -1558,21 +1691,36 @@ public class AcpLlmProvider internal constructor(
         private suspend fun commitOutputReconciled(
             batch: List<AgentCommit>,
             patchSettings: SettingsPatch? = null,
+            isHandover: Boolean = false,
         ) {
             outputWriteMutex.withLock {
+                if (isHandover && (quarantineStarted || cursorQuarantined)) {
+                    throw RecoverableTurnInterruptionException(
+                        "ACP dispatch was quarantined before the native ask handover.",
+                    )
+                }
                 if (batch.isEmpty() && patchSettings == null) return
                 val beforeFrontier = host.currentFrontier()
                 val beforeHead = host.storage.currentHead()
                 try {
                     host.append(batch, patchSettings)
                 } catch (writeFailure: Exception) {
-                    if (writeFailure is CancellationException || writeFailure.isWriteFenceLoss()) {
+                    if (writeFailure.lostTurnOwnership() || (!isHandover && writeFailure.isWriteFenceLoss())) {
                         throw writeFailure
                     }
                     val alreadyDurable = try {
                         isCommittedBatchAlreadyDurable(beforeFrontier, beforeHead, batch)
                     } catch (reReadFailure: Exception) {
-                        if (reReadFailure is CancellationException) throw reReadFailure
+                        if (reReadFailure.lostTurnOwnership()) {
+                            reReadFailure.addSuppressedIfSafe(writeFailure)
+                            throw reReadFailure
+                        }
+                        if (isHandover) {
+                            throw RecoverableTurnInterruptionException(
+                                "Could not confirm ACP native ask handover after a write error.",
+                                writeFailure,
+                            ).apply { addSuppressedIfSafe(reReadFailure) }
+                        }
                         writeFailure.addSuppressedIfSafe(reReadFailure)
                         false
                     }
@@ -1660,9 +1808,10 @@ public class AcpLlmProvider internal constructor(
         private suspend fun applyUpdate(update: AcpV1SessionUpdate) {
             // Retain wire IDs and form text until admission, even if the tool name arrives later.
             if (update.updateType == "tool_call" || update.updateType == "tool_call_update") {
+                if (quarantineStarted || cursorQuarantined) return
                 val callId = update.updateObject.stringField("toolCallId") ?: return
                 hasExecutionUpdate = true
-                applyToolUpdate(callId, update.updateObject)
+                applyToolUpdate(update.updateType, callId, update.updateObject)
                 return
             }
             val obj = update.updateObject.withoutNul()
@@ -1689,7 +1838,8 @@ public class AcpLlmProvider internal constructor(
             }
         }
 
-        private suspend fun applyToolUpdate(callId: String, deltaObj: JsonObject) {
+        private suspend fun applyToolUpdate(updateType: String, callId: String, deltaObj: JsonObject) {
+            if (quarantineStarted || cursorQuarantined) return
             if (callId in settledToolCalls) return
             // Late tool_call_update frames may carry only the ID, even after reconnecting.
             val persistedAsks = persistedAskIdsByCallId ?: buildMap<String, AskId> {
@@ -1701,19 +1851,20 @@ public class AcpLlmProvider internal constructor(
                 }
             }.also { persistedAskIdsByCallId = it }
             val persistedAskId = persistedAsks[callId]
-            if (persistedAskId != null) {
-                observedNativeAskIds.add(persistedAskId)
-                settledToolCalls.add(callId)
-                return
-            }
             val call = toolCalls[callId]
             val merged = JsonObject(call?.payload.orEmpty() + deltaObj)
-            val status = merged.stringField("status")?.withoutNul() ?: "pending"
-            val previous = call?.pending
-            flush(finalMessage = false, duringNormalPhase = true)
-            if (merged.stringField("name")?.withoutNul() == "ask_question") {
-                // A corrected rawInput must beat stale args; a status-only update must not erase a rejection.
-                val parsed = when (val delta = deltaObj.parseNativeAsk()) {
+            val explicitStatus = merged.stringField("status")?.withoutNul()
+            val startedAsRequest = (call?.startedAsRequest == true) ||
+                (updateType == "tool_call" && (explicitStatus == null || explicitStatus in NativeAskStatuses))
+            val effectiveAskStatus = when {
+                explicitStatus != null -> explicitStatus
+                startedAsRequest -> call?.effectiveStatus ?: "pending"
+                else -> null
+            }
+            val isNativeAsk = merged.stringField("name")?.withoutNul() == "ask_question"
+            // A corrected rawInput beats stale args; a status-only delta preserves a rejection.
+            val parsed = if (isNativeAsk) {
+                when (val delta = deltaObj.parseNativeAsk()) {
                     NativeAskParseResult.Incomplete -> when {
                         call == null -> delta
                         call.invalidAskReason != null -> NativeAskParseResult.Invalid(call.invalidAskReason)
@@ -1721,24 +1872,86 @@ public class AcpLlmProvider internal constructor(
                     }
                     else -> delta
                 }
+            } else null
+            if (persistedAskId != null) {
+                if (effectiveAskStatus == "completed" || effectiveAskStatus == "failed") {
+                    toolCalls.remove(callId)
+                    return
+                }
+                if (deltaObj.keys.all { it == "toolCallId" }) return
+                if (parsed is NativeAskParseResult.Valid && effectiveAskStatus in NativeAskStatuses) {
+                    if (quarantineStarted) return
+                    observedNativeAskIds.add(persistedAskId)
+                    toolCalls.remove(callId)
+                    settledToolCalls.add(callId)
+                } else {
+                    toolCalls[callId] = ToolCall(
+                        payload = merged,
+                        pending = null,
+                        invalidAskReason = (parsed as? NativeAskParseResult.Invalid)?.reason,
+                        startedAsRequest = startedAsRequest,
+                        effectiveStatus = effectiveAskStatus,
+                        isPersistedAsk = true,
+                    )
+                }
+                return
+            }
+            val status = explicitStatus ?: "pending"
+            val previous = call?.pending
+            flush(finalMessage = false, duringNormalPhase = true)
+            if (quarantineStarted) return
+            if (parsed != null) {
                 if (parsed is NativeAskParseResult.Invalid) {
                     if (status == "completed" || status == "failed") {
                         val failed = failedNativeAsk(callId, previous, parsed.reason)
                         finishToolCall(callId, previous, failed, countsAsRealProgress = false)
                         lastInvalidNativeAskReason = parsed.reason
                     } else {
-                        toolCalls[callId] = ToolCall(merged, previous, invalidAskReason = parsed.reason)
+                        toolCalls[callId] = ToolCall(
+                            merged,
+                            previous,
+                            invalidAskReason = parsed.reason,
+                            startedAsRequest = startedAsRequest,
+                            effectiveStatus = effectiveAskStatus,
+                        )
                     }
                     return
                 }
                 if (status in NativeAskStatuses) {
                     if (parsed is NativeAskParseResult.Incomplete) {
-                        toolCalls[callId] = ToolCall(merged, previous)
-                    } else if (parsed is NativeAskParseResult.Valid) {
-                        host.requireActiveTurn()
-                        val created = host.createAskUser(
-                            parsed.args, AskUserDeliveryMode.SteerTurn, AskUserSource.AcpNative(cursor.externalSessionId, callId),
+                        toolCalls[callId] = ToolCall(
+                            merged,
+                            previous,
+                            startedAsRequest = startedAsRequest,
+                            effectiveStatus = effectiveAskStatus,
                         )
+                    } else if (parsed is NativeAskParseResult.Valid) {
+                        val dispatch = committedCursor ?: return
+                        val created = try {
+                            outputWriteMutex.withLock {
+                                if (quarantineStarted) return
+                                host.requireActiveTurn()
+                                if (quarantineStarted) return
+                                attemptedNativeAsk = true
+                                host.createAskUser(
+                                    parsed.args,
+                                    AskUserDeliveryMode.SteerTurn,
+                                    AskUserSource.AcpNative(cursor.externalSessionId, callId),
+                                    expectedAcpCursor = HistoryPosition(dispatch.commitIndex, dispatch.partIndex),
+                                )
+                            }
+                        } catch (mismatch: AcpNativeAskFenceMismatchException) {
+                            AcpProviderLogger.warn(mismatch) {
+                                "Dropping late ACP native ask_question frame after dispatch cursor invalidation/quarantine: " +
+                                    "agentId=${agentId.value}, externalSessionId=${cursor.externalSessionId}, callId=$callId"
+                            }
+                            // A prior frame may already own a durable pending tool. Keep its
+                            // cleanup handle, not the late frame's arguments or error.
+                            if (previous == null) toolCalls.remove(callId)
+                            else toolCalls[callId] = call.copy(invalidAskReason = null)
+                            return
+                        }
+                        if (quarantineStarted) return
                         observedNativeAskIds.add(created.askId)
                         lastInvalidNativeAskReason = null
                         finishToolCall(callId, previous, null, countsAsRealProgress = false)
@@ -1809,6 +2022,10 @@ public class AcpLlmProvider internal constructor(
             val calls = toolCalls.entries.iterator()
             while (calls.hasNext()) {
                 val (callId, call) = calls.next()
+                if (call.isPersistedAsk) {
+                    calls.remove()
+                    continue
+                }
                 val pending = call.pending
                 val reason = call.invalidAskReason
                 if (pending == null && reason == null) continue
@@ -1875,6 +2092,9 @@ public class AcpLlmProvider internal constructor(
         val payload: JsonObject,
         val pending: PendingRecord?,
         val invalidAskReason: String? = null,
+        val startedAsRequest: Boolean = false,
+        val effectiveStatus: String? = null,
+        val isPersistedAsk: Boolean = false,
     )
 
     private enum class Part { Message, Reasoning }
@@ -1923,7 +2143,7 @@ public class AcpLlmProvider internal constructor(
             suspend fun commitCheckpoint(
                 cursor: Continuation.Acp?,
                 usage: AcpContextUsage? = null,
-                invalidationReason: String = "compaction_summary",
+                invalidationReason: String = CompactionSummaryInvalidationReason,
             ): Long =
                 host.storage.commitRetainedView(listOfNotNull(
                     checkpoint, nextSettings, usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) },
@@ -2395,6 +2615,11 @@ private fun Throwable.isWriteFenceLoss(): Boolean =
         this is TurnCancellingException ||
         isProviderWriteOwnershipLost()
 
+// A transport interruption prevents terminal settlement but does not itself revoke the lease.
+private fun Throwable.lostTurnOwnership(): Boolean =
+    this is TurnInvalidException || this is TurnCancellingException ||
+        (this !is RecoverableTurnInterruptionException && isProviderWriteOwnershipLost())
+
 internal fun buildBusinessParts(
     inboundParts: List<AcpPromptPart>,
     turn: ProviderTurn,
@@ -2580,7 +2805,6 @@ private fun parseNativeQuestions(questions: JsonElement): NativeAskParseResult {
             id = obj.stringField("id")?.takeIf { it.isNotBlank() } ?: "question-${index + 1}",
             header = obj.stringField("header").orEmpty(),
             question = question,
-            isOther = true,
             isSecret = obj.booleanField("isSecret") || obj.booleanField("is_secret"),
             options = options,
             isMultiSelect = obj.booleanField("isMultiSelect") || obj.booleanField("is_multi_select"),

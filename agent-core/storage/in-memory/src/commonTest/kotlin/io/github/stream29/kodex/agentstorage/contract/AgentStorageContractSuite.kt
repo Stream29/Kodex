@@ -25,7 +25,7 @@ internal interface StorageContractFixture {
 private fun contractSettings(): KodexAgentSettings =
     KodexAgentSettings(
         cwd = AgentCwd("test-env", "."),
-        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("initial-model"))),
+        runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp(clientConfigId = "test-acp-client")),
     )
 private fun contractPending(callId: String): PendingReadMedia =
     PendingReadMedia(callId = callId, arguments = ReadMediaToolArguments(path = "/work/$callId.png"))
@@ -87,10 +87,34 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         val fixture = fixtureFactory().invoke()
         try {
             val db = fixture.primary
-            db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
+            val settings = contractSettings()
+            db.commitInitial(RevertClock(0), listOf(settings), Clock.System.now())
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
-            val (_, f) = db.beginTurn()
+            val (_, turnFrontier) = db.beginTurn()
             val sourceA = AskUserSource.AcpNative("contract-session", "ask-a")
+            val cursorIndex = db.commitIfAt(
+                turnFrontier.revertClock,
+                turnFrontier.turnClock,
+                turnFrontier.mainTrackIndex,
+                listOf(
+                    Continuation.Acp(
+                        clientConfigId = "test-acp-client",
+                        cwd = settings.cwd,
+                        externalSessionId = sourceA.externalSessionId,
+                        lastDispatchedCommitIndex = turnFrontier.mainTrackIndex,
+                        waitingForAskIds = emptySet(),
+                    ),
+                ),
+            )
+            val f = turnFrontier.copy(mainTrackIndex = cursorIndex)
+            val fenceA = AcpNativeAskDispatchFence(
+                revertClock = f.revertClock,
+                turnClock = f.turnClock,
+                cursorCommitIndex = cursorIndex,
+                cursorPartIndex = 0,
+                externalSessionId = sourceA.externalSessionId,
+                expectedLeaseId = null,
+            )
             val invalidForm = RequestUserInputArgs(emptyList())
             val beforeCreate = db.currentHead()
             assertFailsWith<InvalidAskUserException> { db.createAskUser(invalidForm) }
@@ -101,12 +125,13 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                 AskUserDeliveryMode.SteerTurn,
                 expectedRevertClock = null,
                 source = sourceA,
+                acpDispatchFence = fenceA,
             )
             assertTrue(createdA.created)
             assertEquals(f.revertClock, createdA.revertClock)
             val a = createdA.entry
             assertEquals(1L, a.askId.value)
-            val replay = db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA)
+            val replay = db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA, fenceA)
             assertFalse(replay.created)
             assertEquals(a, replay.entry)
             val b = db.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
@@ -131,23 +156,23 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(f, db.currentMainTrackFrontier())
             val head = db.revertTo(f.revertClock, f.turnClock, cut, resume = false)
             assertNotEquals(f.revertClock, head.revertClock)
-            assertEquals(listOf(a), db.getAskUsersAt(head.headIndex))
+            assertEquals(emptyList(), db.getAskUsersAt(head.headIndex))
             assertFailsWith<RevertClockMismatchException> {
-                db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA)
+                db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA, fenceA)
             }
             assertFailsWith<RevertClockMismatchException> {
                 db.answerAskUser(b.askId, invalidAnswer, expectedRevertClock = f.revertClock)
             }
-            val replayedA = db.createAskUser(
-                questions,
-                Clock.System.now(),
-                AskUserDeliveryMode.SteerTurn,
-                expectedRevertClock = null,
-                source = sourceA,
-            )
-            assertFalse(replayedA.created)
-            assertEquals(a, replayedA.entry)
-            assertEquals(head.revertClock, replayedA.revertClock)
+            assertFailsWith<RevertClockMismatchException> {
+                db.createAskUser(
+                    questions,
+                    Clock.System.now(),
+                    AskUserDeliveryMode.SteerTurn,
+                    expectedRevertClock = null,
+                    source = sourceA,
+                    acpDispatchFence = fenceA,
+                )
+            }
             assertFailsWith<RevertClockMismatchException> {
                 db.createAskUser(
                     questions,
@@ -155,6 +180,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                     AskUserDeliveryMode.SteerTurn,
                     expectedRevertClock = f.revertClock,
                     source = sourceA,
+                    acpDispatchFence = fenceA,
                 )
             }
             val afterRevert = db.createAskUser(

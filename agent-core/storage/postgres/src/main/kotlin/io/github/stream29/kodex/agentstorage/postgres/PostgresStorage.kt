@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -357,6 +358,90 @@ internal fun latestSnapshot(sqlAgentId: Int, type: CommitType): AgentCommit? =
         .singleOrNull()
         ?.let { type.decodePayloadJson(it[AgentCommitsTable.payload], OpenAiJsonCodec) }
 
+internal fun latestAskUserEntriesAt(sqlAgentId: Int, throughIndex: Long): List<AskUserEntry> =
+    AgentCommitsTable.select(AgentCommitsTable.payload)
+        .where {
+            (AgentCommitsTable.agentId eq sqlAgentId) and
+                (AgentCommitsTable.commitType eq CommitType.SnapshotAskUser.wireName) and
+                (AgentCommitsTable.commitIndex lessEq throughIndex)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let { (CommitType.SnapshotAskUser.decodePayloadJson(it[AgentCommitsTable.payload], OpenAiJsonCodec) as AskUserSnapshot).entries }
+        .orEmpty()
+
+private fun latestContinuationRow(sqlAgentId: Int, throughIndex: Long = Long.MAX_VALUE): IndexedAgentCommit? =
+    AgentCommitsTable
+        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.partIndex, AgentCommitsTable.payload)
+        .where {
+            (AgentCommitsTable.agentId eq sqlAgentId) and
+                (AgentCommitsTable.commitType eq CommitType.Continuation.wireName) and
+                (AgentCommitsTable.commitIndex lessEq throughIndex)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let { row ->
+            IndexedAgentCommit(
+                commitIndex = row[AgentCommitsTable.commitIndex],
+                partIndex = row[AgentCommitsTable.partIndex],
+                commit = CommitType.Continuation.decodePayloadJson(row[AgentCommitsTable.payload], OpenAiJsonCodec),
+            )
+        }
+
+private fun latestCompactionPosition(
+    sqlAgentId: Int,
+    fromIndex: Long = 1L,
+    throughIndex: Long = Long.MAX_VALUE,
+): HistoryPosition? =
+    AgentCommitsTable
+        .select(AgentCommitsTable.commitIndex, AgentCommitsTable.partIndex)
+        .where {
+            (AgentCommitsTable.agentId eq sqlAgentId) and
+                (AgentCommitsTable.commitType eq CommitType.CompactionPoint.wireName) and
+                AgentCommitsTable.commitIndex.between(fromIndex, throughIndex)
+        }
+        .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
+        .limit(1)
+        .singleOrNull()
+        ?.let { HistoryPosition(it[AgentCommitsTable.commitIndex], it[AgentCommitsTable.partIndex]) }
+
+private fun activeAcpContinuationInTx(sqlAgentId: Int): IndexedContinuation<Continuation.Acp>? {
+    val row = latestContinuationRow(sqlAgentId) ?: return null
+    val checkpoint = latestCompactionPosition(sqlAgentId, fromIndex = row.commitIndex)
+    val cursor = row.activeContinuationAfter(checkpoint) as? Continuation.Acp ?: return null
+    return IndexedContinuation(row.commitIndex, row.partIndex, cursor)
+}
+
+private fun resolveNonCompactionAcpOriginInTx(
+    sqlAgentId: Int,
+    active: IndexedContinuation<Continuation.Acp>,
+): IndexedContinuation<Continuation.Acp>? {
+    var candidate = active
+    while (true) {
+        val hasCompactionInGroup = latestCompactionPosition(
+            sqlAgentId = sqlAgentId,
+            fromIndex = candidate.commitIndex,
+            throughIndex = candidate.commitIndex,
+        ) != null
+        if (!hasCompactionInGroup) return candidate
+        if (candidate.commitIndex <= 1L) return null
+        val upper = candidate.commitIndex - 1L
+        val prev = latestContinuationRow(sqlAgentId, throughIndex = upper) ?: return null
+        val prevCp = latestCompactionPosition(sqlAgentId, fromIndex = prev.commitIndex, throughIndex = upper)
+        val prevCursor = prev.activeContinuationAfter(prevCp) as? Continuation.Acp ?: return null
+        if (prevCursor.externalSessionId != active.cursor.externalSessionId ||
+            prevCursor.clientConfigId != active.cursor.clientConfigId ||
+            prevCursor.cwd != active.cursor.cwd ||
+            prevCursor.waitingForAskIds != active.cursor.waitingForAskIds
+        ) {
+            return null
+        }
+        candidate = IndexedContinuation(prev.commitIndex, prev.partIndex, prevCursor)
+    }
+}
+
 public fun latestAskUserEntries(sqlAgentId: Int): List<AskUserEntry> =
     (latestSnapshot(sqlAgentId, CommitType.SnapshotAskUser) as? AskUserSnapshot)?.entries.orEmpty()
 
@@ -579,21 +664,36 @@ private fun <T> JdbcTransaction.appendBatch(
     )
 }
 
+/** Outcome of sealing one issued PostgreSQL turn, including optional Level 3 ask withdrawal head. */
+public data class AgentTurnSettlement(
+    public val stopped: Boolean,
+    public val updatedHead: TimelineHead? = null,
+    public val withdrawnAcpNativeAsks: Boolean = false,
+    public val isSubagent: Boolean = false,
+)
+
+public suspend fun PostgresDatabase.settleAgentStopWithHead(
+    agentId: AgentId,
+    turnClock: TurnClock,
+): AgentTurnSettlement = suspendTransactionRetryingDrift {
+    val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
+        ?: return@suspendTransactionRetryingDrift AgentTurnSettlement(stopped = false)
+    settleCurrentTurnInTx(config.schema, locked, turnClock)
+}
+
 public suspend fun PostgresDatabase.settleAgentStop(
     agentId: AgentId,
     turnClock: TurnClock,
-): Boolean = suspendTransactionRetryingDrift {
-    val locked = lockSingleAgentInTree(agentId, RowLockMode.NoKeyUpdate)
-        ?: return@suspendTransactionRetryingDrift false
-    settleCurrentTurnInTx(config.schema, locked, turnClock)
-}
+): Boolean = settleAgentStopWithHead(agentId, turnClock).stopped
 
 private fun JdbcTransaction.settleCurrentTurnInTx(
     schema: String,
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
-): Boolean {
-    if (turnClock.value <= 0L || !locked.turnOpen || locked.turnClock != turnClock) return false
+): AgentTurnSettlement {
+    if (turnClock.value <= 0L || !locked.turnOpen || locked.turnClock != turnClock) {
+        return AgentTurnSettlement(stopped = false)
+    }
     val jdbc = connection.connection as Connection
     val closed = jdbc.prepareStatement(
         "UPDATE agents SET turn_open = FALSE WHERE agent_id = ? AND turn_clock = ? AND turn_open",
@@ -603,7 +703,43 @@ private fun JdbcTransaction.settleCurrentTurnInTx(
         stmt.executeUpdate()
     }
     check(closed == 1) { "Expected open turn ${turnClock.value} for agent ${locked.agentId.value}." }
-    return emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
+    var updatedHead: TimelineHead? = null
+    var withdrawn = false
+    val sqlAgentId = locked.agentId.value
+    val active = activeAcpContinuationInTx(sqlAgentId)
+    if (active != null && active.cursor.waitingForAskIds == emptySet<AskId>()) {
+        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
+        if (origin != null && origin.cursor.waitingForAskIds == emptySet<AskId>()) {
+            val baselineIds = latestAskUserEntriesAt(sqlAgentId, origin.commitIndex).mapTo(HashSet()) { it.askId }
+            val latestEntries = latestAskUserEntries(sqlAgentId)
+            val filtered = filterPendingAcpNativeAsks(latestEntries, origin.cursor.externalSessionId, baselineIds)
+            if (filtered != null) {
+                val now = pgClockTimestamp()
+                val index = nextIndex(tailUnsafe(sqlAgentId))
+                val outcome = appendBatch(
+                    schema = schema,
+                    sqlAgentId = sqlAgentId,
+                    locked = locked,
+                    commitIndex = index,
+                    commits = listOf(AskUserSnapshot(filtered)),
+                    timestamp = now,
+                    result = Unit,
+                    skipAwaitSync = true,
+                )
+                pgNotifyChannel(sessionCatalogChannel(schema))
+                updatedHead = outcome.head
+                withdrawn = true
+            }
+        }
+    }
+    // Level 3 Snapshot.AskUser above must commit/run before Level 4 AgentStopped emission.
+    val stopped = emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
+    return AgentTurnSettlement(
+        stopped = stopped,
+        updatedHead = updatedHead,
+        withdrawnAcpNativeAsks = withdrawn,
+        isSubagent = !locked.isRoot,
+    )
 }
 
 /** Finds issued turns whose current stop fact has not yet been recorded. */
@@ -827,9 +963,7 @@ public class PostgresAgentStorage private constructor(
     public override suspend fun beginTurn(
         expectedTurnClock: TurnClock?,
         verifyLease: (() -> Unit)?,
-    ): Pair<TimelineHead, MainTrackFrontier> = database.suspendTransactionRetryingDrift {
-        requireAccess()
-        val locked = lockSelfInTree(lockParentAscending = false)
+    ): Pair<TimelineHead, MainTrackFrontier> = writeTimeline { locked ->
         val jdbc = connection.connection as Connection
         if (expectedTurnClock != null && expectedTurnClock != locked.turnClock) {
             throw MainTrackFrontierMismatchException(
@@ -841,8 +975,9 @@ public class PostgresAgentStorage private constructor(
             throw DynamicEventException(DynamicEventErrorCode.GenerationExhausted, "Agent $agentId turn_clock is exhausted.")
         }
         verifyLease?.invoke()
+        // Settle the prior open turn (including Level 3 C-diff ask withdrawal) before Level 4 resetCompletion.
+        val settlement = settleCurrentTurnInTx(schema, locked, locked.turnClock)
         PostgresEventLedger(this, schema).resetCompletion(agentId)
-        settleCurrentTurnInTx(schema, locked, locked.turnClock)
         val nextTurn = locked.turnClock.value + 1L
         jdbc.prepareStatement(
             "UPDATE agents SET turn_clock = ?, turn_open = TRUE WHERE agent_id = ?",
@@ -851,14 +986,24 @@ public class PostgresAgentStorage private constructor(
             stmt.setInt(2, sqlAgentId)
             check(stmt.executeUpdate() == 1)
         }
-        TimelineHead(locked.revertClock, tailUnsafe(sqlAgentId)) to
+        val result = TimelineHead(locked.revertClock, tailUnsafe(sqlAgentId)) to
             MainTrackFrontier(locked.revertClock, TurnClock(nextTurn), mainTrackIndex())
+        WriteOutcome(
+            head = settlement.updatedHead,
+            result = result,
+            catalogChanged = settlement.withdrawnAcpNativeAsks && locked.isRoot,
+            changedTypes = if (settlement.withdrawnAcpNativeAsks) setOf(CommitType.SnapshotAskUser) else null,
+        )
     }
 
-    public override suspend fun stopTurn(turnClock: TurnClock): Boolean = database.suspendTransactionRetryingDrift {
-        requireAccess()
-        val locked = lockSelfInTree(lockParentAscending = false)
-        settleCurrentTurnInTx(schema, locked, turnClock)
+    public override suspend fun stopTurn(turnClock: TurnClock): Boolean = writeTimeline { locked ->
+        val settlement = settleCurrentTurnInTx(schema, locked, turnClock)
+        WriteOutcome(
+            head = settlement.updatedHead,
+            result = settlement.stopped,
+            catalogChanged = settlement.withdrawnAcpNativeAsks && locked.isRoot,
+            changedTypes = if (settlement.withdrawnAcpNativeAsks) setOf(CommitType.SnapshotAskUser) else null,
+        )
     }
 
     public override suspend fun commitInitial(
@@ -951,13 +1096,23 @@ public class PostgresAgentStorage private constructor(
                     }
                 })
             }
+            val effectiveBatch = if (batch.mayAffectAcpNativeAsks()) {
+                val effect = classifyAcpNativeAskBatchEffect(activeAcpContinuationInTx(sqlAgentId)?.cursor, batch)
+                if (effect == AcpNativeAskBatchEffect.None) batch
+                else applyAcpNativeAskBatchEffect(batch, effect, latestAskUserEntries(sqlAgentId))
+            } else {
+                batch
+            }
+            if (effectiveBatch !== batch) {
+                pgNotifyChannel(sessionCatalogChannel(schema))
+            }
             val index = nextIndex(currentHead)
             appendBatch(
                 schema = schema,
                 sqlAgentId = sqlAgentId,
                 locked = locked,
                 commitIndex = index,
-                commits = batch,
+                commits = effectiveBatch,
                 timestamp = timestamp,
                 result = index,
                 explicitSourceEventIds = sourceEventIds,
@@ -1452,18 +1607,32 @@ public class PostgresAgentStorage private constructor(
         (connection.connection as Connection).isPendingSubagentAsk(agentId, event)
     }
 
-    public override suspend fun createAskUser(
+    private fun JdbcTransaction.checkOpenAcpDispatchFence(
+        locked: LockedAgentMetadata,
+        fence: AcpNativeAskDispatchFence,
+    ) {
+        checkWriteFrontier(locked, fence.revertClock, fence.turnClock, fence.expectedLeaseId)
+        if (locked.turnClock.value <= 0L || !locked.turnOpen) {
+            throw MainTrackFrontierMismatchException(
+                fence.turnClock,
+                expectedMainTrackIndex = null,
+                actual = MainTrackFrontier(locked.revertClock, locked.turnClock, mainTrackIndex()),
+                stopped = locked.turnClock.value > 0L && !locked.turnOpen,
+            )
+        }
+    }
+
+    private fun JdbcTransaction.createAskUserInTx(
+        locked: LockedAgentMetadata,
         questions: RequestUserInputArgs,
         timestamp: Instant,
         deliveryMode: AskUserDeliveryMode,
-        expectedRevertClock: RevertClock?,
         source: AskUserSource?,
-    ): AskUserCreation = writeTimeline(lockParentAscending = true) { locked ->
-        expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
+    ): WriteOutcome<AskUserCreation> {
         val entries = latestAskUserEntries(sqlAgentId)
         if (source != null) {
             val existing = entries.firstOrNull { it.source == source }
-            if (existing != null) return@writeTimeline WriteOutcome(null, AskUserCreation(existing, false, locked.revertClock))
+            if (existing != null) return WriteOutcome(null, AskUserCreation(existing, false, locked.revertClock))
         }
         requireValidRequestUserInputArgs(questions)
         val normalizedTimestamp = timestamp.normalizeToPostgresMicros()
@@ -1476,7 +1645,92 @@ public class PostgresAgentStorage private constructor(
         AgentsTable.update({ AgentsTable.agentId eq sqlAgentId }) { it[askClock] = entry.askId.value }
         val outcome = appendBatch(schema, sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(entries + entry)), normalizedTimestamp, entry)
         enqueueSubagentAskInTx(schema, locked, entry.askId, locked.revertClock, normalizedTimestamp)
-        WriteOutcome(outcome.head, AskUserCreation(entry, true, locked.revertClock), outcome.catalogChanged, outcome.changedTypes)
+        return WriteOutcome(outcome.head, AskUserCreation(entry, true, locked.revertClock), outcome.catalogChanged, outcome.changedTypes)
+    }
+
+    public override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource?,
+    ): AskUserCreation = writeTimeline(lockParentAscending = true) { locked ->
+        expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
+        require(source !is AskUserSource.AcpNative) {
+            "ACP native ask creation requires an AcpNativeAskDispatchFence."
+        }
+        createAskUserInTx(locked, questions, timestamp, deliveryMode, source)
+    }
+
+    public override suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        timestamp: Instant,
+        deliveryMode: AskUserDeliveryMode,
+        expectedRevertClock: RevertClock?,
+        source: AskUserSource.AcpNative,
+        acpDispatchFence: AcpNativeAskDispatchFence,
+    ): AskUserCreation {
+        require(source.externalSessionId == acpDispatchFence.externalSessionId) {
+            "ACP native ask source externalSessionId '${source.externalSessionId}' does not match dispatch fence '${acpDispatchFence.externalSessionId}'."
+        }
+        return writeTimeline(lockParentAscending = true) { locked ->
+            expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
+            checkOpenAcpDispatchFence(locked, acpDispatchFence)
+            val active = activeAcpContinuationInTx(sqlAgentId)
+            val origin = active?.let { resolveNonCompactionAcpOriginInTx(sqlAgentId, it) }
+            if (active == null ||
+                origin == null ||
+                active.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
+                active.cursor.waitingForAskIds != emptySet<AskId>() ||
+                origin.commitIndex != acpDispatchFence.cursorCommitIndex ||
+                origin.partIndex != acpDispatchFence.cursorPartIndex ||
+                origin.cursor.externalSessionId != acpDispatchFence.externalSessionId ||
+                origin.cursor.waitingForAskIds != emptySet<AskId>()
+            ) {
+                throw AcpNativeAskFenceMismatchException(
+                    "ACP dispatch cursor (${acpDispatchFence.cursorCommitIndex}, ${acpDispatchFence.cursorPartIndex}, '${acpDispatchFence.externalSessionId}') is no longer active.",
+                )
+            }
+            createAskUserInTx(locked, questions, timestamp, deliveryMode, source)
+        }
+    }
+
+    public override suspend fun withdrawPendingAcpNativeAsksIfAtCursor(
+        fence: AcpNativeAskDispatchFence,
+        timestamp: Instant,
+    ): AcpNativeAskCleanupOutcome = writeTimeline(lockParentAscending = false) { locked ->
+        checkOpenAcpDispatchFence(locked, fence)
+        val active = activeAcpContinuationInTx(sqlAgentId)
+        if (active == null || active.cursor.externalSessionId != fence.externalSessionId) {
+            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
+        }
+        if (!active.cursor.waitingForAskIds.isNullOrEmpty()) {
+            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.HandoverRetained)
+        }
+        val origin = resolveNonCompactionAcpOriginInTx(sqlAgentId, active)
+            ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
+        if (origin.commitIndex != fence.cursorCommitIndex ||
+            origin.partIndex != fence.cursorPartIndex ||
+            origin.cursor.waitingForAskIds != emptySet<AskId>()
+        ) {
+            return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.CursorInvalidated)
+        }
+        val baselineIds = latestAskUserEntriesAt(sqlAgentId, fence.cursorCommitIndex).mapTo(HashSet()) { it.askId }
+        val latestEntries = latestAskUserEntries(sqlAgentId)
+        val filtered = filterPendingAcpNativeAsks(latestEntries, fence.externalSessionId, baselineIds)
+            ?: return@writeTimeline WriteOutcome(head = null, result = AcpNativeAskCleanupOutcome.NoDiff)
+        val index = nextIndex(tailUnsafe(sqlAgentId))
+        pgNotifyChannel(sessionCatalogChannel(schema))
+        appendBatch(
+            schema = schema,
+            sqlAgentId = sqlAgentId,
+            locked = locked,
+            commitIndex = index,
+            commits = listOf(AskUserSnapshot(filtered)),
+            timestamp = timestamp,
+            result = AcpNativeAskCleanupOutcome.Withdrawn,
+            skipAwaitSync = true,
+        )
     }
 
     /**
@@ -1613,15 +1867,15 @@ public class PostgresAgentStorage private constructor(
 
             // 4. Normalize retained AskUser snapshot on nextClock.
             val retainedAsks = latestAskUserEntries(sqlAgentId)
-            val kept = retainedAsks.filterNot { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
-            val askSnapshot = if (kept.size != retainedAsks.size) AskUserSnapshot(kept) else null
+            val kept = filterRetainedAsksOnRevert(retainedAsks) ?: retainedAsks
+            val askSnapshot = if (kept !== retainedAsks) AskUserSnapshot(kept) else null
             val cursor = AgentCommitsTable.select(AgentCommitsTable.payload, AgentCommitsTable.commitType)
                 .where { (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitType inList
                     listOf(CommitType.Continuation.wireName, CommitType.CompactionPoint.wireName)) }
                 .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.partIndex to SortOrder.DESC)
                 .limit(1).singleOrNull()?.takeIf { it[AgentCommitsTable.commitType] == CommitType.Continuation.wireName }
                 ?.let { CommitType.Continuation.decodePayloadJson(it[AgentCommitsTable.payload]) }
-            val retainedAskWakeups = retainedAsks.mapNotNull { entry ->
+            val retainedAskWakeups = kept.mapNotNull { entry ->
                 if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SteerTurn) {
                     subagentAskWakeup(locked, entry.askId, nextClock, pgNow)
                 } else {

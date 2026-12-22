@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentsession.closeBackendResources
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStoreHandle
@@ -212,6 +214,7 @@ public suspend fun openCloudStorage(
         environmentChanges = environmentChanges,
         acpClientConfigService = acpClientConfigService,
         acpAccountUsageStore = acpUsage,
+        refresh = refresh,
     )
 }
 
@@ -229,6 +232,7 @@ public class CloudStorage internal constructor(
     environmentChanges: Flow<List<EnvironmentDescriptor>>,
     acpClientConfigService: AcpClientConfigService,
     private val acpAccountUsageStore: AcpAccountUsageStore,
+    private val refresh: SessionGroupNonces,
 ) {
     private val schedulerStartLock = Any()
     private val drainMutex = Mutex()
@@ -274,6 +278,32 @@ public class CloudStorage internal constructor(
     public fun ensureAdmission() {
         if (stopping || !persistenceScope.isActive) throw BackendStopping()
         checkAdmission()
+    }
+
+    /**
+     * Publishes the new head and catalog/subagent invalidations after an out-of-repository turn
+     * seal withdrew uncommitted ACP native asks. Lost notifications only trigger re-read refreshes.
+     */
+    public suspend fun notifyTurnAskWithdrawn(agentId: AgentId, head: TimelineHead) {
+        try {
+            sessions.turnStore.publishHead(agentId, head)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            persistenceLogger.warn(failure) {
+                "Could not publish withdrawn-ask head $head for Agent ${agentId.value}."
+            }
+        }
+        try {
+            refresh.publishChange()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            persistenceLogger.warn(failure) {
+                "Could not publish catalog refresh after ACP ask withdrawal for Agent ${agentId.value}."
+            }
+        }
+        catalog.bumpChangesNonce()
     }
 
     public fun startScheduleRunner() {

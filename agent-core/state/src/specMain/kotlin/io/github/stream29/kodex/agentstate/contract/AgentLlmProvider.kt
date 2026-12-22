@@ -6,10 +6,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.agentstorage.contract.AcpNativeAskCleanupOutcome
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -29,6 +31,30 @@ public enum class ContinuationObligation {
 
     InterruptedWork,
 }
+
+/**
+ * Returns the subset of matching `SteerTurn` `AcpNative` asks from the latest `Snapshot.AskUser`
+ * at [expectedRevertClock] that are still unanswered or have a current-epoch answer not yet
+ * delivered to the owner's main track. Either the recipient delivery key or the legacy bare event
+ * ID proves consumption for that ask.
+ */
+public expect suspend fun KodexAgentStorage.findPendingAcpNativeAskIds(
+    expectedRevertClock: RevertClock,
+    externalSessionId: String? = null,
+    askIds: Set<AskId>? = null,
+): Set<AskId>
+
+/**
+ * Shared waiting predicate for one ACP continuation cursor:
+ * - Unanswered asks match only [waitingForAskIds] (or all same-[externalSessionId] asks when `null`).
+ * - Current-epoch answered asks not yet delivered to the owner's main track always match for
+ *   [externalSessionId], even when [waitingForAskIds] is empty.
+ */
+public expect suspend fun KodexAgentStorage.hasPendingAcpNativeAskOrDelivery(
+    expectedRevertClock: RevertClock,
+    externalSessionId: String,
+    waitingForAskIds: Set<AskId>?,
+): Boolean
 
 /**
  * Returns whether the latest `Snapshot.AskUser` at [expectedRevertClock] contains an unanswered
@@ -185,12 +211,38 @@ public interface ProviderHost {
 
     public suspend fun drainDeferredProgressNotes() {}
 
-    /** @throws InvalidAskUserException if a new form is invalid after checking the epoch and [source]. */
+    /**
+     * Creates a non-ACP-native ask user entry.
+     *
+     * @throws InvalidAskUserException if a new form is invalid after checking the epoch and [source].
+     * @throws IllegalArgumentException if [source] is [AskUserSource.AcpNative], which requires
+     *   the cursor-fenced overload below.
+     */
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
         source: AskUserSource? = null,
     ): AskUserEntry
+
+    /**
+     * Creates an [AskUserSource.AcpNative] entry fenced to [expectedAcpCursor] under the runtime
+     * write lock and storage lock. Never fall back to unfenced creation.
+     */
+    public suspend fun createAskUser(
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+        source: AskUserSource.AcpNative,
+        expectedAcpCursor: HistoryPosition,
+    ): AskUserEntry = error("Fenced ACP native ask creation is not supported by this provider host.")
+
+    /**
+     * Narrowly withdraws pending `AcpNative` asks created after [cursorPosition] for
+     * [externalSessionId] using the current lease and write lock.
+     */
+    public suspend fun withdrawPendingAcpNativeAsksSinceCursor(
+        cursorPosition: HistoryPosition,
+        externalSessionId: String,
+    ): AcpNativeAskCleanupOutcome = error("ACP native ask cursor withdrawal is not supported by this provider host.")
 
     public suspend fun invalidateAcpContinuationIfCurrent(
         externalSessionId: String,
