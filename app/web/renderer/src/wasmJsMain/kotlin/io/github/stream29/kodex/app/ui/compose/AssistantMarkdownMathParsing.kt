@@ -493,17 +493,15 @@ private class AssistantMarkdownFrameIndex(private val revision: Int) {
         while (indexedStableBlocks < snapshot.stableAst.size) {
             val block = snapshot.stableAst[indexedStableBlocks++]
             collectMath(block, source, stableMath)
-            collectReferenceLinks(block, source, stableLinks)
-            collectLinkDefinitions(block, source, stableLinkDefinitions)
+            collectLinks(block, source, stableLinks, stableLinkDefinitions)
         }
         val math = buildList {
             addAll(stableMath)
             snapshot.unstableAstTail.forEach { collectMath(it, source, this) }
         }
         val links = stableLinks.toMutableMap()
-        snapshot.unstableAstTail.forEach { collectReferenceLinks(it, source, links) }
         val definitions = stableLinkDefinitions.toMutableMap()
-        snapshot.unstableAstTail.forEach { collectLinkDefinitions(it, source, definitions) }
+        snapshot.unstableAstTail.forEach { collectLinks(it, source, links, definitions) }
         val handler = ReferenceLinkHandlerImpl()
         links.forEach { (label, destination) -> handler.store(label, destination) }
         return AssistantMarkdownFrame(revision, source, snapshot, math, handler, definitions.toMap())
@@ -529,35 +527,21 @@ internal fun normalizeReferenceLinkLabel(label: CharSequence): String {
     return collapsed.toString().lowercase()
 }
 
-private fun collectLinkDefinitions(root: ASTNode, source: String, definitions: MutableMap<String, String>) {
-    // Collect only explicit LINK_DEFINITION nodes; never pollute with INLINE_LINK labels.
-    // Keep a separate map per frame so unstable tail definitions can change or disappear safely.
+private fun collectLinks(
+    root: ASTNode,
+    source: String,
+    links: MutableMap<String, String?>,
+    definitions: MutableMap<String, String>,
+) {
+    // Match the renderer's private 0.45.0 lookup (including inline labels and autolinks) and
+    // explicit LINK_DEFINITION targets in one document-order pass. CODE_FENCE has no sub-blocks
+    // or inline links under markdown-wasm-js 0.7.9, so skip descending into its body while
+    // keeping separate maps per frame so unstable tails can change or disappear safely.
     val pending = ArrayDeque<ASTNode>()
     pending.add(root)
     while (pending.isNotEmpty()) {
         val node = pending.removeLast()
-        if (node.type == MarkdownElementTypes.LINK_DEFINITION) {
-            val rawLabel = node.findChildOfType(MarkdownElementTypes.LINK_LABEL)?.getTextInNode(source)
-            val key = rawLabel?.let(::normalizeReferenceLinkLabel)?.takeIf(String::isNotEmpty)
-            if (key != null && key !in definitions) {
-                val destination = node.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
-                    ?.getUnescapedTextInNode(source)
-                    ?.removeSurrounding("<", ">")
-                    .orEmpty()
-                definitions[key] = destination
-            }
-        }
-        node.children.asReversed().forEach(pending::addLast)
-    }
-}
-
-private fun collectReferenceLinks(root: ASTNode, source: String, links: MutableMap<String, String?>) {
-    // Match the renderer's private 0.45.0 lookup, including inline labels and autolinks.
-    // Keep a separate handler for each frame: an unstable definition may change or disappear.
-    val pending = ArrayDeque<ASTNode>()
-    pending.add(root)
-    while (pending.isNotEmpty()) {
-        val node = pending.removeLast()
+        if (node.type == MarkdownElementTypes.CODE_FENCE) continue
         when (node.type) {
             MarkdownElementTypes.AUTOLINK -> {
                 val label = (node.children.firstOrNull { it.type.name == MarkdownElementTypes.AUTOLINK.name } ?: node)
@@ -566,12 +550,20 @@ private fun collectReferenceLinks(root: ASTNode, source: String, links: MutableM
             }
 
             MarkdownElementTypes.LINK_DEFINITION, MarkdownElementTypes.INLINE_LINK -> {
-                val labelType = if (node.type == MarkdownElementTypes.LINK_DEFINITION) MarkdownElementTypes.LINK_LABEL
-                    else MarkdownElementTypes.LINK_TEXT
-                val label = node.findChildOfType(labelType)?.getUnescapedTextInNode(source)
-                if (label != null) {
-                    links[label] = node.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
+                val isDefinition = node.type == MarkdownElementTypes.LINK_DEFINITION
+                val labelType = if (isDefinition) MarkdownElementTypes.LINK_LABEL else MarkdownElementTypes.LINK_TEXT
+                val labelNode = node.findChildOfType(labelType)
+                if (labelNode != null) {
+                    val destination = node.findChildOfType(MarkdownElementTypes.LINK_DESTINATION)
                         ?.getUnescapedTextInNode(source)
+                    val label = labelNode.getUnescapedTextInNode(source)
+                    links[label] = destination
+                    if (isDefinition) {
+                        val key = normalizeReferenceLinkLabel(labelNode.getTextInNode(source))
+                        if (key.isNotEmpty() && key !in definitions) {
+                            definitions[key] = destination?.removeSurrounding("<", ">").orEmpty()
+                        }
+                    }
                 }
             }
         }
