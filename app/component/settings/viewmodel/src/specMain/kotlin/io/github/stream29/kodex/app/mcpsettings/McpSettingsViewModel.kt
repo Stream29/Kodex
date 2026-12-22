@@ -123,21 +123,22 @@ public data class McpEditorDraft(
     override fun toString(): String = "McpEditorDraft(name=$name, transport=$transport, fields=<redacted>)"
 }
 
+/** Primary in-page route axis for `Settings > MCP` (L1 Overview vs L2 Server Detail). */
+public sealed interface McpSettingsRoute {
+    public data object Overview : McpSettingsRoute
+    public data class Detail(
+        public val serverName: String,
+        public val error: String? = null,
+    ) : McpSettingsRoute
+}
+
 /**
- * Renderer: Hidden draws nothing; Details shows latest exact-name sanitized row and runtime
- * actions (login/cancel/logout by authentication, reconnect only Failed); Editing shows VM text,
- * transport dropdown, stdio environment selector, OAuth checkbox and error; Deleting uses
- * captured row and cancel-first focus.
+ * Renderer: Hidden draws nothing; Editing shows VM text, transport dropdown, stdio environment
+ * selector, OAuth checkbox and error; Deleting uses captured row and cancel-first focus.
  * None implies persisted success.
  */
 public sealed interface McpSettingsDialog {
     public data object Hidden : McpSettingsDialog
-    public data class Details(
-        public val token: McpDialogToken,
-        public val server: McpServerSettingsState,
-        public val error: String? = null,
-        public val settingEnabled: Boolean = false,
-    ) : McpSettingsDialog
     public data class Editing(
         public val token: McpDialogToken,
         public val originalName: String?,
@@ -153,11 +154,18 @@ public sealed interface McpSettingsDialog {
     ) : McpSettingsDialog
 }
 
-/** Ordered runtime rows / None configured and Add.
+/**
+ * Ordered runtime rows / None configured and Add.
+ * [pendingServers] gates concurrent Edit/Delete/SetEnabled on the same server to avoid stale baseline capture.
+ * [reconnectingServers] tracks independent runtime reconnect commands (outside the persistence CAS queue).
  * Closed freezes rows, hides dialog and disables commands; hosts stop rendering it.
  */
 public data class McpSettingsState(
     public val servers: List<McpServerSettingsState>,
+    public val route: McpSettingsRoute = McpSettingsRoute.Overview,
+    public val returnFocusServerName: String? = null,
+    public val pendingServers: Set<String> = emptySet(),
+    public val reconnectingServers: Set<String> = emptySet(),
     public val dialog: McpSettingsDialog = McpSettingsDialog.Hidden,
     public val closed: Boolean = false,
     /** Invalidates only transient manual authorization projections, not persistent settings. */
@@ -205,16 +213,22 @@ public interface McpSettingsViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
     public fun add(): Unit
-    /** Latest sanitized exact-name target; missing names are ignored, never matched by position. */
-    public fun details(serverName: String): Unit
-    /** Capture this Details target before opening its editor.
+    /** Navigate to L2 in-page detail for latest sanitized exact-name target. */
+    public fun openDetail(serverName: String): Unit
+    /** Navigate from L2 in-page detail back to L1 overview, restoring originating row focus. */
+    public fun navigateToOverview(): Unit
+    /** Layered Esc handler: closes active modal -> navigates back to Overview -> false. */
+    public fun handleEscape(): Boolean
+    /** Clear inline error banner on L2 detail. */
+    public fun dismissDetailError(): Unit
+    /** Capture exact server baseline before opening editor; gated by [McpSettingsState.pendingServers].
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
-    public fun edit(token: McpDialogToken): Unit
-    /** Capture exact configuration baseline when requesting delete, not at confirmation.
+    public fun edit(serverName: String): Unit
+    /** Capture exact configuration baseline when requesting delete; gated by [McpSettingsState.pendingServers].
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
-    public fun requestDelete(token: McpDialogToken): Unit
+    public fun requestDelete(serverName: String): Unit
     /**
      * Applies [update] synchronously to this token's latest VM-owned draft and clears validation.
      * A late/noneditor token is ignored without invoking [update]. The pure, non-reentrant
@@ -232,15 +246,15 @@ public interface McpSettingsViewModel : AutoCloseable {
     public fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor> = emptyList()): Unit
     /** Await deletion of the captured configuration. */
     public fun confirmDelete(token: McpDialogToken): Unit
-    /** Capture exact current configuration at click and await the update. */
-    public fun setEnabled(token: McpDialogToken, enabled: Boolean): Unit
-    /** Existing exact-name backend command; runtime source alone determines resulting status. */
-    public fun reconnect(token: McpDialogToken): Unit
-    public fun logout(token: McpDialogToken): Unit
+    /** Capture exact current configuration baseline at click and await persistence update; gated by pendingServers. */
+    public fun setEnabled(serverName: String, enabled: Boolean): Unit
+    /** Independent runtime reconnect command (outside persistence CAS queue). */
+    public fun reconnect(serverName: String): Unit
+    public fun logout(serverName: String): Unit
     /** One component-owned preparation/wait per exact name; duplicates ignored until cleanup. */
-    public fun login(token: McpDialogToken): Unit
-    /** Cancel the application's live interaction for the exact Details target only. */
-    public fun cancelLogin(token: McpDialogToken): Unit
+    public fun login(serverName: String): Unit
+    /** Cancel the application's live interaction for the exact server target only. */
+    public fun cancelLogin(serverName: String): Unit
     /** Discard only a matching active dialog and release unaccepted edits. */
     public fun dismiss(token: McpDialogToken): Unit
     /** Page leave cleanup; ongoing component-owned OAuth and admitted writes are unchanged. */

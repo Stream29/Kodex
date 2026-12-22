@@ -118,6 +118,9 @@ public interface NewSessionSettingsViewModel : AutoCloseable {
     /** Acknowledges shared failure while active; closed child does nothing. */
     public fun dismissOperationFailure(): Unit
 
+    /** Explicitly discards any staged environment or model choice without modifying persisted settings. */
+    public fun cancelPending(): Unit
+
     /** Discards environment staging without closing the defaults owner. */
     public fun hidePage(): Unit
 

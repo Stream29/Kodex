@@ -6,26 +6,18 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialo
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 
 public typealias EnvironmentDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
+
+public typealias EnvironmentFooterDialogFrameSlot =
+    @Composable (title: String, onDismiss: () -> Unit, footer: @Composable () -> Unit, content: @Composable () -> Unit) -> Unit
 
 public const val EnvironmentShellBaseField: String = "Base"
 
 /** Mounts shared environment forms only; modal geometry and scrolling stay in the renderer. */
 public interface EnvironmentDialogRenderer {
-    @Composable
-    public fun Details(
-        details: EnvironmentSettingsDialog.Details,
-        onDismiss: () -> Unit,
-        onEdit: () -> Unit,
-        onDelete: () -> Unit,
-        onRefreshShells: () -> Unit,
-        onAddShell: () -> Unit,
-        onEditShell: (String) -> Unit,
-        onDeleteShell: (String) -> Unit,
-    ): Unit
-
     @Composable
     public fun Editor(
         editor: EnvironmentSettingsDialog.Editing,
@@ -86,20 +78,7 @@ public expect fun EnvironmentSettingsContent(
     renderer: SettingsRenderer,
     onConnect: () -> Unit,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
-): Unit
-
-@Composable
-public expect fun EnvironmentDetailsContent(
-    details: EnvironmentSettingsDialog.Details,
-    renderer: SettingsRenderer,
-    onDismiss: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    onRefreshShells: () -> Unit,
-    onAddShell: () -> Unit,
-    onEditShell: (String) -> Unit,
-    onDeleteShell: (String) -> Unit,
-    frame: EnvironmentDialogFrameSlot,
+    returnFocusEnvironmentId: EnvironmentId? = null,
 ): Unit
 
 @Composable
@@ -141,7 +120,7 @@ public expect fun EnvironmentShellEditorContent(
     onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
-    frame: EnvironmentDialogFrameSlot,
+    frame: EnvironmentFooterDialogFrameSlot,
 ): Unit
 
 @Composable

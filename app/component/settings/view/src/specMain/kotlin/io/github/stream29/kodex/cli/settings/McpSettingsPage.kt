@@ -8,9 +8,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.StateFlow
 
 public typealias McpDialogFrameSlot = @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
+public typealias McpFooterDialogFrameSlot =
+    @Composable (title: String, onDismiss: () -> Unit, footer: @Composable () -> Unit, content: @Composable () -> Unit) -> Unit
 public enum class McpChoiceField { Transport, TargetEnvironment }
 
-/** Mounts shared forms only; modal geometry, menu anchors and scrolling stay in the renderer. */
+/** Mounts shared MCP forms and host-specific manual authorization / clipboard leaves. */
 public interface McpDialogRenderer {
     @Composable
     public fun Editor(
@@ -22,23 +24,6 @@ public interface McpDialogRenderer {
     ): Unit
 
     @Composable
-    public fun Details(
-        server: McpServerSettingsState,
-        environments: List<EnvironmentDescriptor>,
-        operationError: String?,
-        settingEnabled: Boolean,
-        onDismiss: () -> Unit,
-        onEdit: () -> Unit,
-        onDelete: () -> Unit,
-        onSetEnabled: () -> Unit,
-        onLogin: () -> Unit,
-        onCancelLogin: () -> Unit,
-        onLogout: () -> Unit,
-        onReconnect: () -> Unit,
-        manualAuthorization: McpManualAuthorization?,
-    ): Unit
-
-    @Composable
     public fun Deleting(
         server: McpServerSettingsState,
         error: String?,
@@ -46,12 +31,29 @@ public interface McpDialogRenderer {
         onDismiss: () -> Unit,
         onConfirm: () -> Unit,
     ): Unit
+
+    /** Renders host-specific manual OAuth authorization controls inside MCP L2 in-page detail. */
+    @Composable
+    public fun ManualAuthorization(
+        authorization: McpManualAuthorization,
+        showCancel: Boolean,
+    ): Unit
+
+    /** Compact one-click copy action for diagnostics and commands on the active host. */
+    @Composable
+    public fun CopyAction(
+        label: String,
+        value: String,
+    ): Unit
 }
 
 @Composable
 public expect fun McpSettingsPage(
     viewModel: McpSettingsViewModel,
     renderer: SettingsRenderer,
+    dialogRenderer: McpDialogRenderer,
+    environments: StateFlow<List<EnvironmentDescriptor>>,
+    loginAvailable: Boolean = true,
 ): Unit
 
 @Composable
@@ -64,9 +66,15 @@ public expect fun McpSettingsDialogHost(
 @Composable
 public expect fun McpSettingsContent(
     servers: List<McpServerSettingsState>,
+    environments: List<EnvironmentDescriptor>,
+    pendingServers: Set<String>,
+    reconnectingServers: Set<String>,
+    returnFocusServerName: String?,
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (McpServerSettingsState) -> Unit,
+    onSetEnabled: (McpServerSettingsState, Boolean) -> Unit,
+    onReconnect: (McpServerSettingsState) -> Unit,
 ): Unit
 
 /**
@@ -88,26 +96,7 @@ public expect fun McpEditorContent(
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
-    frame: McpDialogFrameSlot,
-): Unit
-
-@Composable
-public expect fun McpDetailsContent(
-    server: McpServerSettingsState,
-    environments: List<EnvironmentDescriptor> = emptyList(),
-    operationError: String? = null,
-    settingEnabled: Boolean = false,
-    onDismiss: () -> Unit,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
-    onSetEnabled: () -> Unit,
-    onLogin: () -> Unit,
-    onCancelLogin: () -> Unit,
-    onLogout: () -> Unit,
-    onReconnect: () -> Unit,
-    loginAvailable: Boolean = true,
-    manualAuthorization: McpManualAuthorization? = null,
-    frame: McpDialogFrameSlot,
+    frame: McpFooterDialogFrameSlot,
 ): Unit
 
 @Composable

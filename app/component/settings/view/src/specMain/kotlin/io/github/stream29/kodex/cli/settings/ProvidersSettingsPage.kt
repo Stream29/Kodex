@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 
 public enum class ProvidersChoiceField {
+    AddProvider,
     WebSearchProvider,
     ImageProvider,
     CompactionStrategy,
@@ -16,6 +17,9 @@ public const val ProvidersAcpDefaultChoicePrefix: String = "AcpDefault:"
 
 public typealias ProvidersDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
+
+public typealias ProvidersFooterDialogFrameSlot =
+    @Composable (title: String, onDismiss: () -> Unit, footer: @Composable () -> Unit, content: @Composable () -> Unit) -> Unit
 
 /**
  * Shared `Settings > Providers` body rendering either:
@@ -40,5 +44,6 @@ public expect fun ProvidersSettingsDialogHost(
     renderer: PasswordSettingsRenderer,
     loginAvailable: Boolean = true,
     frame: ProvidersDialogFrameSlot,
+    footerFrame: ProvidersFooterDialogFrameSlot,
     usageResetFrame: ProvidersDialogFrameSlot,
 ): Unit

@@ -33,7 +33,14 @@ public enum class SettingsPage {
  * bound to the target captured when the popup opened, never to a later selected tab.
  */
 public interface SettingsViewModel : AutoCloseable {
-    /** Stable flow of the current destination; initially the factory's requested page. */
+    /**
+     * Stable flow of the current destination.
+     *
+     * If the factory requested [SettingsPage.CurrentSession] while [SessionSettingsViewModel.state]
+     * does not expose the current-session page, the initial selection is normalized to
+     * [SettingsPage.General]. If the captured target later becomes non-configurable or expires while
+     * [SettingsPage.CurrentSession] is selected, selection falls back through [selectPage].
+     */
     public val selectedPage: StateFlow<SettingsPage>
     /** Stable global composition; children and failure authority are consumed directly. */
     public val global: GlobalSettingsViewModel
@@ -45,7 +52,8 @@ public interface SettingsViewModel : AutoCloseable {
     public val access: AccessSettingsViewModel? get() = null
 
     /**
-     * Switches navigation once; same-page and closed-owner requests are no-ops.
+     * Switches navigation once; same-page, hidden-[SettingsPage.CurrentSession], and closed-owner
+     * requests are no-ops.
      *
      * Before publishing the new page, calls only the leaving page's hide operation:
      * CurrentSession -> session, Mcp -> MCP, Hooks -> Hooks, ContextSources -> context sources,

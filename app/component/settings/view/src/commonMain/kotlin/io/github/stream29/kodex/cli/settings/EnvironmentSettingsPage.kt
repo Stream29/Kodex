@@ -9,12 +9,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.baseShellNames
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiBadgeTone
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiEditor
@@ -23,6 +25,7 @@ import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
@@ -38,12 +41,40 @@ public actual fun EnvironmentSettingsPage(
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
     key(viewModel) {
-        EnvironmentSettingsContent(
-            environments = state.environments,
-            renderer = renderer,
-            onConnect = viewModel::connect,
-            onOpenDetails = { viewModel.details(it.environmentId) },
-        )
+        when (val route = state.route) {
+            EnvironmentSettingsRoute.Overview -> EnvironmentSettingsContent(
+                environments = state.environments,
+                renderer = renderer,
+                onConnect = viewModel::connect,
+                onOpenDetails = { viewModel.openDetail(it.environmentId) },
+                returnFocusEnvironmentId = state.returnFocusEnvironmentId,
+            )
+            is EnvironmentSettingsRoute.Detail -> {
+                val environment = state.environments.firstOrNull { it.environmentId == route.environmentId }
+                if (environment == null) {
+                    EnvironmentSettingsContent(
+                        environments = state.environments,
+                        renderer = renderer,
+                        onConnect = viewModel::connect,
+                        onOpenDetails = { viewModel.openDetail(it.environmentId) },
+                        returnFocusEnvironmentId = state.returnFocusEnvironmentId,
+                    )
+                } else {
+                    EnvironmentDetailPageContent(
+                        environment = environment,
+                        detail = route,
+                        renderer = renderer,
+                        onBack = viewModel::navigateToOverview,
+                        onEdit = { viewModel.edit(environment.environmentId) },
+                        onDelete = { viewModel.requestDelete(environment.environmentId) },
+                        onRefreshShells = { viewModel.refreshShells(environment.environmentId) },
+                        onAddShell = { viewModel.addShell(environment.environmentId) },
+                        onEditShell = { name -> viewModel.editShell(environment.environmentId, name) },
+                        onDeleteShell = { name -> viewModel.requestDeleteShell(environment.environmentId, name) },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -56,18 +87,6 @@ public actual fun EnvironmentSettingsDialogHost(
     if (state.closed) return
     when (val dialog = state.dialog) {
         EnvironmentSettingsDialog.Hidden -> Unit
-        is EnvironmentSettingsDialog.Details -> key(viewModel, dialog.token) {
-            renderer.Details(
-                details = dialog,
-                onDismiss = { viewModel.dismiss(dialog.token) },
-                onEdit = { viewModel.edit(dialog.token) },
-                onDelete = { viewModel.requestDelete(dialog.token) },
-                onRefreshShells = { viewModel.refreshShells(dialog.token) },
-                onAddShell = { viewModel.addShell(dialog.token) },
-                onEditShell = { name -> viewModel.editShell(dialog.token, name) },
-                onDeleteShell = { name -> viewModel.requestDeleteShell(dialog.token, name) },
-            )
-        }
         is EnvironmentSettingsDialog.Editing -> key(viewModel, dialog.token) {
             renderer.Editor(
                 editor = dialog,
@@ -118,6 +137,7 @@ public actual fun EnvironmentSettingsContent(
     renderer: SettingsRenderer,
     onConnect: () -> Unit,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
+    returnFocusEnvironmentId: EnvironmentId?,
 ) {
     UiColumn {
         renderer.SectionHeader("Execution environments") {
@@ -134,9 +154,19 @@ public actual fun EnvironmentSettingsContent(
         } else {
             environments.forEach { env ->
                 key(env.environmentId.value) {
+                    val label = env.displayName.takeIf(String::isNotBlank) ?: env.environmentId.value
+                    val subtitle = buildList {
+                        add(env.osPlatform.settingsLabel())
+                        env.hostname.takeIf(String::isNotBlank)?.let(::add)
+                    }.joinToString(", ")
                     renderer.Entry(
-                        label = env.settingsDisplayLabel(),
+                        label = label,
+                        supportingText = subtitle,
+                        trailingText = env.status.environmentBadgeLabel(),
+                        trailingTone = env.status.environmentBadgeTone(),
                         enabled = true,
+                        autoFocus = returnFocusEnvironmentId == env.environmentId,
+                        trailingActions = null,
                     ) {
                         onOpenDetails(env)
                     }
@@ -147,41 +177,65 @@ public actual fun EnvironmentSettingsContent(
 }
 
 @Composable
-public actual fun EnvironmentDetailsContent(
-    details: EnvironmentSettingsDialog.Details,
+private fun EnvironmentDetailPageContent(
+    environment: EnvironmentDescriptor,
+    detail: EnvironmentSettingsRoute.Detail,
     renderer: SettingsRenderer,
-    onDismiss: () -> Unit,
+    onBack: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onRefreshShells: () -> Unit,
     onAddShell: () -> Unit,
     onEditShell: (String) -> Unit,
     onDeleteShell: (String) -> Unit,
-    frame: EnvironmentDialogFrameSlot,
 ) {
-    val environment = details.environment
-    val title = environment.displayName.ifBlank { "Environment" }
-    val shellsBusy = details.loadingShells || details.refreshingShells
-    val catalog = details.shellCatalog
-    frame(title, onDismiss) {
-        when (environment.status) {
-            EnvironmentStatus.Online -> Unit
-            EnvironmentStatus.Offline -> EnvironmentDetail("Status", "Offline")
-            EnvironmentStatus.Revoked -> EnvironmentDetail("Status", "Revoked")
+    val title = environment.displayName.ifBlank { environment.environmentId.value }
+    val shellsBusy = detail.loadingShells || detail.refreshingShells
+    val catalog = detail.shellCatalog
+    UiColumn {
+        renderer.Action(
+            label = "← Environments",
+            onClick = onBack,
+            enabled = true,
+            autoFocus = false,
+            role = UiActionRole.Normal,
+        )
+        UiText(title, UiTextRole.Title)
+
+        renderer.Section("Overview") {
+            EnvironmentDetail("Status", environment.status.environmentBadgeLabel())
+            EnvironmentDetail("Platform", environment.osPlatform.settingsLabel())
+            if (environment.hostname.isNotBlank()) {
+                EnvironmentDetail("Hostname", environment.hostname)
+            }
+            EnvironmentDetail("Environment ID", environment.environmentId.value)
+            environment.lastHeartbeatEpochMillis?.let { epochMillis ->
+                EnvironmentDetail(
+                    "Last heartbeat",
+                    formatPopupTimestamp(Instant.fromEpochMilliseconds(epochMillis), TimeZone.currentSystemDefault()),
+                )
+            }
+            UiActions {
+                renderer.Action(
+                    label = "Rename…",
+                    onClick = onEdit,
+                    enabled = true,
+                    autoFocus = false,
+                    role = UiActionRole.Normal,
+                )
+                renderer.Action(
+                    label = "Remove",
+                    onClick = onDelete,
+                    enabled = true,
+                    autoFocus = false,
+                    role = UiActionRole.Destructive,
+                )
+            }
         }
-        EnvironmentDetail("Platform", environment.osPlatform.settingsLabel())
-        if (environment.hostname.isNotBlank()) {
-            EnvironmentDetail("Hostname", environment.hostname)
-        }
-        environment.lastHeartbeatEpochMillis?.let { epochMillis ->
-            EnvironmentDetail(
-                "Last heartbeat",
-                formatPopupTimestamp(Instant.fromEpochMilliseconds(epochMillis), TimeZone.currentSystemDefault()),
-            )
-        }
+
         renderer.SectionHeader("Shells") {
             renderer.Action(
-                label = if (details.refreshingShells) "Refreshing…" else "Refresh",
+                label = if (detail.refreshingShells) "Refreshing…" else "Refresh",
                 onClick = onRefreshShells,
                 enabled = environment.status == EnvironmentStatus.Online && !shellsBusy,
                 autoFocus = false,
@@ -195,7 +249,7 @@ public actual fun EnvironmentDetailsContent(
                 role = UiActionRole.Secondary,
             )
         }
-        if (details.loadingShells && catalog == null) {
+        if (detail.loadingShells && catalog == null) {
             UiText("Loading shells…", UiTextRole.Supporting)
         } else if (catalog != null) {
             if (catalog.shells.isEmpty()) {
@@ -229,17 +283,7 @@ public actual fun EnvironmentDetailsContent(
                 }
             }
         }
-        details.shellError?.let { UiProse(it, UiTextRole.Error) }
-        UiActions {
-            UiAction("Close", onClick = onDismiss, enabled = !details.refreshingShells)
-            UiAction("Edit", onClick = onEdit, enabled = !details.refreshingShells)
-            UiAction(
-                "Remove",
-                onClick = onDelete,
-                enabled = !details.refreshingShells,
-                role = UiActionRole.Destructive,
-            )
-        }
+        detail.shellError?.let { UiProse(it, UiTextRole.Error) }
     }
 }
 
@@ -253,12 +297,14 @@ public actual fun EnvironmentEditorContent(
     frame: EnvironmentDialogFrameSlot,
 ) {
     key(editor.token) {
-        frame("Edit environment", onDismiss) {
+        frame("Edit environment", { if (!editor.saving) onDismiss() }) {
             renderer.TextField(
-                editor.token,
-                "Display name",
-                editor.displayName,
+                token = editor.token,
+                label = "Display name",
+                value = editor.displayName,
                 autoFocus = true,
+                enabled = !editor.saving,
+                onSubmit = onSave,
                 onChange = onDisplayNameChange,
             )
             editor.error?.let { UiProse(it, UiTextRole.Error) }
@@ -285,7 +331,7 @@ public actual fun EnvironmentDeleteContent(
     frame: EnvironmentDialogFrameSlot,
 ) {
     val name = environment.displayName.ifBlank { "this environment" }
-    frame("Remove environment", onDismiss) {
+    frame("Remove environment", { if (!deleting) onDismiss() }) {
         UiText("Remove '$name'?")
         UiText(
             "Active connections and bound tokens will be revoked immediately, and this environment will be removed.",
@@ -316,16 +362,18 @@ public actual fun EnvironmentConnectContent(
     frame: EnvironmentDialogFrameSlot,
 ) {
     key(connecting.token) {
-        frame("Connect remote environment", onDismiss) {
+        frame("Connect remote environment", { if (!connecting.generating) onDismiss() }) {
             UiText(
                 "Generate a single-use 15-minute command to enroll a remote machine and start its daemon.",
                 UiTextRole.Supporting,
             )
             renderer.TextField(
-                connecting.token,
-                "Display name (optional)",
-                connecting.displayName,
+                token = connecting.token,
+                label = "Display name (optional)",
+                value = connecting.displayName,
                 autoFocus = true,
+                enabled = !connecting.generating,
+                onSubmit = onGenerate,
                 onChange = onDisplayNameChange,
             )
             renderer.Toggle(
@@ -371,13 +419,28 @@ public actual fun EnvironmentShellEditorContent(
     onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
-    frame: EnvironmentDialogFrameSlot,
+    frame: EnvironmentFooterDialogFrameSlot,
 ) {
     key(editor.token) {
         val draft = editor.draft
         val title = if (editor.originalName == null) "Add derived shell" else "Edit derived shell"
         val bases = editor.catalog.baseShellNames
-        frame(title, { if (!editor.saving) onDismiss() }) {
+        val dismiss = { if (!editor.saving) onDismiss() }
+        frame(
+            title,
+            dismiss,
+            {
+                UiActions {
+                    UiAction("Cancel", onClick = dismiss, enabled = !editor.saving)
+                    UiAction(
+                        label = if (editor.saving) "Saving…" else "Save",
+                        onClick = onSave,
+                        enabled = !editor.saving,
+                        role = UiActionRole.Primary,
+                    )
+                }
+            },
+        ) {
             renderer.TextField(
                 token = editor.token,
                 label = "Name",
@@ -417,15 +480,6 @@ public actual fun EnvironmentShellEditorContent(
                 onChange = { value -> onDraftChange { it.copy(description = value) } },
             )
             editor.error?.let { UiProse(it, UiTextRole.Error) }
-            UiActions {
-                UiAction("Cancel", onClick = onDismiss, enabled = !editor.saving)
-                UiAction(
-                    label = if (editor.saving) "Saving…" else "Save",
-                    onClick = onSave,
-                    enabled = !editor.saving,
-                    role = UiActionRole.Primary,
-                )
-            }
         }
     }
 }
@@ -526,4 +580,15 @@ private fun OsPlatform.settingsLabel(): String = when (this) {
     OsPlatform.Linux -> "Linux"
     OsPlatform.Macos -> "macOS"
     OsPlatform.Windows -> "Windows"
+}
+
+private fun EnvironmentStatus.environmentBadgeLabel(): String = when (this) {
+    EnvironmentStatus.Online -> "Online"
+    EnvironmentStatus.Offline -> "Offline"
+    EnvironmentStatus.Revoked -> "Revoked"
+}
+
+private fun EnvironmentStatus.environmentBadgeTone(): UiBadgeTone = when (this) {
+    EnvironmentStatus.Online -> UiBadgeTone.Positive
+    EnvironmentStatus.Offline, EnvironmentStatus.Revoked -> UiBadgeTone.Error
 }

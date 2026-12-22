@@ -53,7 +53,11 @@ public interface AccessSettingsViewModel : AutoCloseable {
      * that exposes the native registration bridge should call this. The adapter starts on
      * the caller's stack to preserve user activation.
      */
-    public fun registerPasskey(label: String, register: suspend (String) -> Unit): Unit
+    public fun registerPasskey(
+        label: String,
+        register: suspend (String) -> Unit,
+        onRegistered: () -> Unit = {},
+    ): Unit
     /** Report success (null) or the dialog's error while the originating page is still active. */
     public fun changePassword(currentPassword: String, newPassword: String, onResult: (String?) -> Unit): Unit
     public fun logoutAllBrowsers(): Unit

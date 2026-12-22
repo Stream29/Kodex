@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.settings
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
@@ -11,11 +12,13 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
 import io.github.stream29.kodex.cli.components.TextInput
 import io.github.stream29.kodex.cli.components.TextInputLayout
 import io.github.stream29.kodex.cli.components.TextInputState
 import io.github.stream29.kodex.cli.components.TextInputValue
+import io.github.stream29.kodex.cli.components.TuiTheme
 
 internal class MosaicAccessSettingsRenderer(override val fields: SettingsRenderer) : AccessSettingsRenderer {
     override val hasPasskeyRegistration = false
@@ -46,14 +49,20 @@ internal fun MosaicPasswordField(
             if (state.value.text != value) state.reset(TextInputValue(value))
         }
         DisposableEffect(state) { onDispose { state.reset() } }
+        val fieldBg = if (!readOnly) {
+            TuiTheme.colorScheme.surfaceContainerHighest
+        } else {
+            TuiTheme.colorScheme.surfaceContainerHigh
+        }
         Column(Modifier.fillMaxWidth()) {
-            UiText(label)
-            SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+            UiText(label, UiTextRole.Supporting)
+            SubcomposeLayout(Modifier.fillMaxWidth().background(fieldBg)) { constraints ->
                 val width = minOf(constraints.maxWidth, columns).coerceAtLeast(1)
                 val nodes = subcompose(label) {
                     // Preserve UTF-16 offsets for selection and cursor movement without drawing plaintext.
                     TextInput(
-                        state, TextInputLayout.create(maskPassword(state.value), width), Modifier.fillMaxWidth(),
+                        state, TextInputLayout.create(maskPassword(state.value), width, firstLinePrefix = "│ "),
+                        Modifier.fillMaxWidth(),
                         focusRequester = focus,
                         autoFocus = autoFocus,
                         readOnly = readOnly,

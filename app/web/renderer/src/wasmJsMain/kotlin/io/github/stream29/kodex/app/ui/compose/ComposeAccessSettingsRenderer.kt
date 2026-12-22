@@ -2,18 +2,9 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
+import io.github.stream29.kodex.app.ui.BrowserUiPasswordEditor
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
@@ -59,17 +50,44 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
 internal fun BrowserPasswordField(
     label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
 ) {
-    OutlinedTextField(
-        value = value, onValueChange = onChange,
-        modifier = rememberInitialFocusModifier(autoFocus, enabled = true).fillMaxWidth(),
-        label = { UiText(label) }, singleLine = true, readOnly = readOnly,
-        shape = RoundedCornerShape(6.dp), visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = if (allowsFocusProjection()) MaterialTheme.colorScheme.primary
-                else MaterialTheme.colorScheme.outline,
-        ),
+    val cursorState = remember { PasswordCursorState(value) }
+    val cursor = cursorState.project(value, enabled = true)
+    BrowserUiPasswordEditor(
+        text = value,
+        cursorOffset = cursor,
+        onChange = { next, offset ->
+            val safeOffset = offset.coerceIn(0, next.length)
+            if (cursorState.observe(next, safeOffset)) onChange(next)
+            null
+        },
+        onSubmit = { _, _ -> },
+        label = label,
+        enabled = true,
+        readOnly = readOnly,
+        autoFocus = autoFocus,
     )
+}
+
+private class PasswordCursorState(initialText: String) {
+    private var cursor by mutableIntStateOf(initialText.length)
+    private var externalText = initialText
+    private var observedText = initialText
+
+    fun project(text: String, enabled: Boolean): Int {
+        if (text != externalText) {
+            externalText = text
+            observedText = text
+        }
+        if (!enabled) observedText = text
+        return cursor.coerceIn(0, text.length)
+    }
+
+    fun observe(text: String, cursor: Int): Boolean {
+        this.cursor = cursor
+        if (text == observedText) return false
+        observedText = text
+        return true
+    }
 }
 
 @Composable

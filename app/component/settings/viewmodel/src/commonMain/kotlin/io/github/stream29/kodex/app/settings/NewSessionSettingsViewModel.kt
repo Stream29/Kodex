@@ -219,8 +219,15 @@ private class DefaultNewSessionSettingsViewModel(
         if (active) dependencies.dismissFailure()
     }
 
+    override fun cancelPending() {
+        if (!active) return
+        val snapshot = mutableState.value
+        if (snapshot.pendingEnvironment == null && snapshot.pendingResponses == null) return
+        mutableState.value = project(snapshot.revision + 1, dependencies.defaults.value, pending = null, draft = null)
+    }
+
     override fun hidePage() {
-        if (active) setPending(mutableState.value, null)
+        cancelPending()
     }
 
     override fun close() {

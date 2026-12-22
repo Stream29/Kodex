@@ -123,7 +123,8 @@ private class DefaultContextSourceSettingsViewModel(
     }
 
     override fun dismiss(token: ContextSourceDialogToken) {
-        if (adding(token) == null) return
+        val current = adding(token) ?: return
+        if (current.submitting) return
         mutable.value = mutable.value.copy(dialog = ContextSourceSettingsDialog.Hidden)
     }
     override fun hidePage() {

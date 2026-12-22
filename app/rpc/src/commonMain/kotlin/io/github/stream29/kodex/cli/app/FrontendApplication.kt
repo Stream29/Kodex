@@ -193,6 +193,7 @@ private fun frontendSettingsFactory(
             ),
             RpcNewSessionSettings(settings, frontendScope),
             editAccess(),
+            frontendScope,
         )
     }
 }

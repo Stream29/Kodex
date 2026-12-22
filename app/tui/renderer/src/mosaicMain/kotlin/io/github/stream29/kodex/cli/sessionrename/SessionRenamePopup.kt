@@ -17,11 +17,14 @@ internal fun BoxScope.SessionRenamePopup(
     onDismissRequest: () -> Unit,
     onSubmitted: () -> Unit,
     presentation: SessionRenamePresentation = SessionRenamePresentation.Compact,
-    onFailure: (Throwable) -> Unit = { throw it },
+    onFailure: (Throwable) -> Unit = {},
 ) {
+    val columns = LocalTerminalState.current.size.columns
     val width = if (presentation == SessionRenamePresentation.Labeled) {
-        (LocalTerminalState.current.size.columns - 4).coerceIn(1, 72)
-    } else 48
+        (columns - 4).coerceIn(1, 72)
+    } else {
+        (columns - 4).coerceIn(1, 48)
+    }
     SessionRenameContent(viewModel, onSubmitted, presentation, onFailure, onDismissRequest = onDismissRequest, frame = { content ->
         TuiDialog(
             onDismissRequest = onDismissRequest,

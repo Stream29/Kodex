@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewMode
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
+import kotlinx.coroutines.CoroutineScope
 
 /** Navigation and child disposal only; each supplied child already owns its exact commands. */
 public expect fun createSettingsViewModel(
@@ -14,4 +15,5 @@ public expect fun createSettingsViewModel(
     session: SessionSettingsViewModel,
     newSession: NewSessionSettingsViewModel,
     access: AccessSettingsViewModel? = null,
+    ownerScope: CoroutineScope? = null,
 ): SettingsViewModel

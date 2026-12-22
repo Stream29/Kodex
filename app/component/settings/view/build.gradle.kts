@@ -12,5 +12,8 @@ kotlin {
             api(project(":app-component-widgets"))
             api(compose.runtime)
         }
+        commonMain.dependencies {
+            implementation(libs.kotlin.logging)
+        }
     }
 }

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
@@ -25,9 +26,32 @@ public data class SessionSettingsSnapshot(
     }
 }
 
+/** Whether this session snapshot exposes any editable session-level settings on CurrentSession. */
+public fun SessionSettingsSnapshot.hasConfigurableSettings(): Boolean =
+    canRenameSession || settings.runner is AgentRunnerSettings.Responses
+
 public sealed interface SessionSettingsDataState {
+    /** Opened without any captured session target (for example Global settings or New session). */
     public data object Unavailable : SessionSettingsDataState
+    /** Opened with a captured session target whose initial snapshot is not ready yet. */
+    public data object Loading : SessionSettingsDataState
+    /** Captured session target snapshot is ready. */
     public data class Available(public val snapshot: SessionSettingsSnapshot) : SessionSettingsDataState
+    /** Captured session target expired mid-flight (closed, deleted, or rebound). */
+    public data object Expired : SessionSettingsDataState
+}
+
+/**
+ * Whether Settings navigation should display [SettingsPage.CurrentSession] for this state.
+ *
+ * Loading keeps the destination visible to avoid navigation flicker while awaiting readiness;
+ * explicitly targetless, confirmed non-configurable, and expired targets hide it.
+ */
+public fun SessionSettingsDataState.showsCurrentSessionPage(): Boolean = when (this) {
+    SessionSettingsDataState.Unavailable -> false
+    SessionSettingsDataState.Loading -> true
+    is SessionSettingsDataState.Available -> snapshot.hasConfigurableSettings()
+    SessionSettingsDataState.Expired -> false
 }
 
 /** Bound to an exact persisted target. Delayed writes must never resolve the active tab again. */
@@ -61,10 +85,19 @@ public class SessionSettingsDependencies(
     public val reportUnhandledError: ((Throwable, String) -> Unit)? = null,
 )
 
+/** Transient feedback for the current session's auto-compaction token limit submission. */
+public sealed interface SessionLimitUpdateState {
+    public data object Idle : SessionLimitUpdateState
+    public data class Saving(public val requestedLimit: Long?) : SessionLimitUpdateState
+    public data class Applied(public val limit: Long?) : SessionLimitUpdateState
+    public data class Failed(public val message: String) : SessionLimitUpdateState
+}
+
 /** Session management only. Execution settings are owned by the Agent runtime configuration. */
 public interface SessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<SessionSettingsDataState>
     public val rename: StateFlow<SessionSettingsRename?>
+    public val limitUpdateState: StateFlow<SessionLimitUpdateState>
     public fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?): Unit
     public fun requestRename(expectedRevision: Long): Unit
     public fun dismissRename(expected: SessionSettingsRename): Boolean

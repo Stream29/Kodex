@@ -9,29 +9,58 @@ import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 
 @Composable
-public actual fun HookSettingsPage(viewModel: HookSettingsViewModel, renderer: SettingsRenderer) {
+public actual fun HookSettingsPage(
+    viewModel: HookSettingsViewModel,
+    renderer: SettingsRenderer,
+    title: String,
+) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
     key(viewModel) {
-        HookSettingsContent(state.hooks, renderer, viewModel::add) { viewModel.details(it.name) }
+        HookSettingsContent(
+            title = title,
+            hooks = state.hooks,
+            environments = state.environments,
+            renderer = renderer,
+            onAdd = viewModel::add,
+        ) { viewModel.details(it.name) }
     }
 }
 
 @Composable
 public actual fun HookSettingsContent(
+    title: String,
     hooks: List<NotificationHook>,
+    environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (NotificationHook) -> Unit,
 ) {
+    val environmentLabels = remember(environments) {
+        environments.associate { it.environmentId.value to it.settingsDisplayLabel() }
+    }
     UiColumn {
-        UiActions {
+        renderer.SectionHeader(title) {
             renderer.Action("Add", onClick = onAdd, enabled = true, autoFocus = false, role = UiActionRole.Secondary)
         }
         if (hooks.isEmpty()) UiText("None configured", UiTextRole.Supporting)
         hooks.forEach { hook ->
             key(hook.name) {
-                renderer.Entry("${hook.name} ${hook.types.joinToString { it.settingsLabel() }}", enabled = true) {
+                val envLabel = environmentLabels[hook.environmentId] ?: hook.environmentId
+                val commandPreview = hook.command.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty().let {
+                    if (hook.command.contains('\n')) "$it …" else it
+                }
+                val supporting = if (commandPreview.isNotEmpty()) "$envLabel: $commandPreview" else envLabel
+                val triggers = hook.types.joinToString(", ") { it.settingsLabel() }
+                renderer.Entry(
+                    label = hook.name,
+                    supportingText = supporting,
+                    trailingText = triggers,
+                    trailingTone = UiBadgeTone.Neutral,
+                    enabled = true,
+                    autoFocus = false,
+                    trailingActions = null,
+                ) {
                     onOpenDetails(hook)
                 }
             }
@@ -72,7 +101,7 @@ public actual fun HookEditorContent(
     onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
-    frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
+    frame: HookFooterDialogFrameSlot,
 ) {
     key(editor.token) {
         val draft = editor.draft
@@ -80,7 +109,22 @@ public actual fun HookEditorContent(
             UiChoiceOption(environment.environmentId.value, environment.settingsDisplayLabel())
         }
         val selectedEnv = draft.environmentId.trim()
-        frame(if (editor.originalName == null) "Add Hook" else "Edit Hook", { if (!editor.saving) onDismiss() }) {
+        val dismiss = { if (!editor.saving) onDismiss() }
+        frame(
+            if (editor.originalName == null) "Add Hook" else "Edit Hook",
+            dismiss,
+            {
+                UiActions {
+                    UiAction("Cancel", onClick = dismiss, enabled = !editor.saving)
+                    UiAction(
+                        if (editor.saving) "Saving…" else "Save",
+                        onClick = onSave,
+                        enabled = !editor.saving,
+                        role = UiActionRole.Primary,
+                    )
+                }
+            },
+        ) {
             renderer.TextField(editor.token, "Name", draft.name, autoFocus = true) { value ->
                 onDraftChange { it.copy(name = value) }
             }
@@ -118,11 +162,6 @@ public actual fun HookEditorContent(
                 onDraftChange { it.copy(command = value) }
             }
             editor.error?.let { UiProse(it, UiTextRole.Error) }
-            UiActions {
-                UiAction("Cancel", onClick = onDismiss, enabled = !editor.saving)
-                UiAction(if (editor.saving) "Saving…" else "Save", onClick = onSave,
-                    enabled = !editor.saving, role = UiActionRole.Primary)
-            }
         }
     }
 }
@@ -142,7 +181,8 @@ public actual fun HookDetailsContent(
     frame(hook.name, onDismiss) {
         UiText("Target environment: $environmentLabel", UiTextRole.Supporting)
         UiText("Types: ${hook.types.joinToString { it.settingsLabel() }}", UiTextRole.Supporting)
-        UiProse("Command: ${hook.command}", UiTextRole.Supporting)
+        UiText("Command", UiTextRole.Supporting)
+        UiCodeBlock(hook.command, UiTextRole.Body)
         operationError?.let { UiProse(it, UiTextRole.Error) }
         UiActions {
             UiAction("Close", onClick = onDismiss)

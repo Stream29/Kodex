@@ -10,6 +10,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.app.ui.UiAction
@@ -60,7 +61,9 @@ public actual fun SessionRenameContent(
                             } catch (failure: Throwable) {
                                 ensureActive()
                                 if (viewModel.isActive) {
-                                    error = failure.settingsDiagnostic("Rename session")
+                                    val diagnostic = failure.settingsDiagnostic("Rename session")
+                                    SessionRenameLogger.error(failure) { diagnostic }
+                                    error = diagnostic
                                     reportFailure(failure)
                                 }
                                 return@launch
@@ -92,7 +95,7 @@ public actual fun SessionRenameContent(
                 )
                 error?.let { UiProse(it, UiTextRole.Error) }
                 UiActions {
-                    UiAction("Cancel", onClick = onDismissRequest)
+                    UiAction("Cancel", onClick = onDismissRequest, enabled = !submitting)
                     UiAction(if (submitting) "Saving…" else "Save", onClick = submit,
                         enabled = draft.isNotBlank() && !submitting, role = UiActionRole.Primary)
                 }
@@ -100,3 +103,5 @@ public actual fun SessionRenameContent(
         }
     }
 }
+
+private val SessionRenameLogger = KotlinLogging.logger {}

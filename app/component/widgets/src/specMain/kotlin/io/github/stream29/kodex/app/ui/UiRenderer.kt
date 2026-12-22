@@ -15,12 +15,29 @@ public interface UiRenderer {
     public fun UiActions(content: @Composable () -> Unit): Unit
 
     @Composable
+    public fun UiSplitActions(
+        leading: @Composable () -> Unit,
+        trailing: @Composable () -> Unit,
+    ): Unit
+
+    @Composable
     public fun UiText(
         text: String, role: UiTextRole, maximumLines: Int,
     ): Unit
 
     @Composable
     public fun UiProse(text: String, role: UiTextRole): Unit
+
+    @Composable
+    public fun UiCodeBlock(text: String, role: UiTextRole): Unit
+
+    @Composable
+    public fun UiProgressBar(
+        label: String,
+        valueText: String,
+        fraction: Float,
+        tone: UiBadgeTone,
+    ): Unit
 
     @Composable
     public fun UiAction(

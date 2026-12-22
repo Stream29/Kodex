@@ -6,6 +6,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
@@ -35,9 +37,11 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiBadgeTone
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiProse
+import io.github.stream29.kodex.app.ui.UiSplitActions
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageContent
@@ -106,85 +110,99 @@ private fun ProvidersOverviewContent(
     loginAvailable: Boolean,
     viewModel: ProvidersSettingsViewModel,
 ) {
+    val addProviderOptions = buildList {
+        add(
+            UiChoiceOption(
+                key = ProviderProtocol.ChatGptOAuth.name,
+                label = if (loginAvailable) {
+                    ProviderProtocol.ChatGptOAuth.displayLabel()
+                } else {
+                    "${ProviderProtocol.ChatGptOAuth.displayLabel()} (unavailable in this host)"
+                },
+                enabled = loginAvailable,
+            ),
+        )
+        for (protocol in ProviderProtocol.entries) {
+            if (!protocol.isApiKey) continue
+            add(UiChoiceOption(key = protocol.name, label = protocol.displayLabel()))
+        }
+    }
     UiColumn {
         // Section 1: Cloud Providers
-        renderer.Section("Providers") {
-            UiActions {
-                renderer.Action(
-                    label = "+ Add ChatGPT OAuth",
-                    onClick = { viewModel.requestAddChatGptOAuth() },
-                    enabled = loginAvailable,
-                    autoFocus = false,
-                    role = UiActionRole.Secondary,
-                )
-                for (protocol in ProviderProtocol.entries) {
-                    if (!protocol.isApiKey) continue
-                    renderer.Action(
-                        label = "+ Add ${protocol.displayLabel()}",
-                        onClick = { viewModel.openAddApiKey(protocol) },
+        renderer.SectionHeader("Providers") {
+            renderer.ActionMenu(
+                menuKey = ProvidersChoiceField.AddProvider.name,
+                label = "+ Add provider",
+                options = addProviderOptions,
+                onSelect = { selected ->
+                    when (val protocol = ProviderProtocol.entries.firstOrNull { it.name == selected }) {
+                        ProviderProtocol.ChatGptOAuth -> if (loginAvailable) viewModel.requestAddChatGptOAuth()
+                        null -> Unit
+                        else -> if (protocol.isApiKey) viewModel.openAddApiKey(protocol)
+                    }
+                },
+                enabled = true,
+                role = UiActionRole.Secondary,
+            )
+        }
+        if (!loginAvailable) {
+            UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
+        }
+        if (state.providerCatalogs.isEmpty()) {
+            UiText("No providers configured.", UiTextRole.Supporting)
+        } else {
+            for (entry in state.providerCatalogs) {
+                val provider = entry.provider
+                key(provider.id) {
+                    renderer.Entry(
+                        label = provider.label,
+                        supportingText = provider.overviewIdentity(),
+                        trailingText = provider.overviewBadge(entry),
+                        trailingTone = provider.overviewBadgeTone(entry),
                         enabled = true,
-                        autoFocus = false,
-                        role = UiActionRole.Secondary,
-                    )
-                }
-            }
-            if (!loginAvailable) {
-                UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
-            }
-            if (state.providerCatalogs.isEmpty()) {
-                UiText("No providers configured.", UiTextRole.Supporting)
-            } else {
-                for (entry in state.providerCatalogs) {
-                    val provider = entry.provider
-                    key(provider.id) {
-                        renderer.Entry(
-                            label = provider.label,
-                            supportingText = provider.overviewIdentity(),
-                            trailingText = provider.overviewBadge(entry),
-                            enabled = true,
-                            autoFocus = state.returnFocusProviderId == provider.id,
-                        ) {
-                            viewModel.openProviderDetail(provider.id)
-                        }
+                        autoFocus = state.returnFocusProviderId == provider.id,
+                        trailingActions = null,
+                    ) {
+                        viewModel.openProviderDetail(provider.id)
                     }
                 }
             }
         }
 
         // Section 2: ACP Clients
-        renderer.Section("ACP clients") {
-            UiActions {
-                renderer.Action(
-                    label = "+ Add ACP client",
-                    onClick = { viewModel.openAddAcpClient() },
-                    enabled = true,
-                    autoFocus = false,
-                    role = UiActionRole.Secondary,
-                )
-                renderer.Action(
-                    label = if (state.acpClientsLoading) "Refreshing…" else "Refresh",
-                    onClick = viewModel::refreshAcpClients,
-                    enabled = !state.acpClientsLoading,
-                    autoFocus = false,
-                    role = UiActionRole.Normal,
-                )
-            }
-            state.acpClientsError?.let { UiText(it, UiTextRole.Error) }
-            if (state.acpClients.isEmpty() && !state.acpClientsLoading) {
-                UiText("No ACP clients configured.", UiTextRole.Supporting)
-            } else {
-                for (client in state.acpClients) {
-                    key(client.id) {
-                        val envLabel = client.environmentName.ifBlank { client.environmentId }
-                        renderer.Entry(
-                            label = client.name,
-                            supportingText = "$envLabel: ${client.command}",
-                            trailingText = if (client.online) "Online" else "Offline",
-                            enabled = true,
-                            autoFocus = state.returnFocusAcpClientId == client.id,
-                        ) {
-                            viewModel.openAcpClientDetail(client.id)
-                        }
+        renderer.SectionHeader("ACP clients") {
+            renderer.Action(
+                label = "+ Add ACP client",
+                onClick = { viewModel.openAddAcpClient() },
+                enabled = true,
+                autoFocus = false,
+                role = UiActionRole.Secondary,
+            )
+            renderer.Action(
+                label = if (state.acpClientsLoading) "Refreshing…" else "Refresh",
+                onClick = viewModel::refreshAcpClients,
+                enabled = !state.acpClientsLoading,
+                autoFocus = false,
+                role = UiActionRole.Normal,
+            )
+        }
+        state.acpClientsError?.let { UiText(it, UiTextRole.Error) }
+        if (state.acpClients.isEmpty() && !state.acpClientsLoading) {
+            UiText("No ACP clients configured.", UiTextRole.Supporting)
+        } else {
+            for (client in state.acpClients) {
+                key(client.id) {
+                    val envLabel = client.environmentName.ifBlank { client.environmentId }
+                    renderer.Entry(
+                        label = client.name,
+                        supportingText = "$envLabel: ${client.command}",
+                        trailingText = if (client.online) "Online" else "Offline",
+                        trailingTone = if (client.online) UiBadgeTone.Positive else UiBadgeTone.Error,
+                        enabled = true,
+                        autoFocus = state.returnFocusAcpClientId == client.id,
+                        trailingActions = null,
+                    ) {
+                        viewModel.openAcpClientDetail(client.id)
                     }
                 }
             }
@@ -248,7 +266,13 @@ private fun AcpClientDetailContent(
     viewModel: ProvidersSettingsViewModel,
 ) {
     UiColumn {
-        UiActions { UiAction("← Providers", onClick = viewModel::navigateToOverview) }
+        renderer.Action(
+            label = "← Providers",
+            onClick = viewModel::navigateToOverview,
+            enabled = true,
+            autoFocus = false,
+            role = UiActionRole.Normal,
+        )
         UiText(client.name, UiTextRole.Title)
         renderer.Section("Connection") {
             val environment = client.environmentName.ifBlank { client.environmentId }
@@ -266,9 +290,20 @@ private fun AcpClientDetailContent(
             }
             state.acpClientProbeError?.let { UiProse(it, UiTextRole.Error) }
         }
-        state.acpClientUsage?.let { usage ->
-            AcpAccountUsageContent(usage, onRefresh = { viewModel.refreshAcpClientUsage(client.id) })
-        }
+        state.acpClientUsage
+            ?.takeUnless {
+                it is AcpAccountUsageState.Unavailable &&
+                    it.reason == AcpAccountUsageUnavailableReason.UnsupportedClient
+            }
+            ?.let { usage ->
+                renderer.Section("Account usage") {
+                    AcpAccountUsageContent(
+                        state = usage,
+                        onRefresh = { viewModel.refreshAcpClientUsage(client.id) },
+                        showHeading = false,
+                    )
+                }
+            }
         renderer.Section("Default options") {
             if (client.cachedConfigOptions.isEmpty() && client.defaults.isEmpty()) {
                 UiText("No options cached. Probe options to discover what this client supports.", UiTextRole.Supporting)
@@ -309,16 +344,14 @@ private fun ProviderDetailContent(
     val imageEnabled = ProviderCapability.Image in provider.capabilities
 
     UiColumn {
-        // Top navigation bar: separate back action and title element (no '|' or middle-dot)
-        UiActions {
-            renderer.Action(
-                label = "← Providers",
-                onClick = viewModel::navigateToOverview,
-                enabled = true,
-                autoFocus = false,
-                role = UiActionRole.Normal,
-            )
-        }
+        // Top-left standalone back navigation row above the L2 title.
+        renderer.Action(
+            label = "← Providers",
+            onClick = viewModel::navigateToOverview,
+            enabled = true,
+            autoFocus = false,
+            role = UiActionRole.Normal,
+        )
         UiText(provider.label, UiTextRole.Title)
 
         state.detailError?.let { error ->
@@ -530,13 +563,18 @@ private fun ProviderDetailContent(
                     } else {
                         for (modelId in provider.extraModelIds) {
                             key(modelId.value) {
-                                renderer.Entry(
+                                renderer.Item(
                                     label = modelId.value,
-                                    supportingText = "Appended to base catalog. Click to remove.",
-                                    trailingText = "Remove",
+                                    supportingText = "Appended to base catalog.",
                                     enabled = !state.detailUpdating,
                                 ) {
-                                    viewModel.removeExtraModelId(provider.id, modelId)
+                                    renderer.Action(
+                                        label = "Remove",
+                                        onClick = { viewModel.removeExtraModelId(provider.id, modelId) },
+                                        enabled = !state.detailUpdating,
+                                        autoFocus = false,
+                                        role = UiActionRole.Destructive,
+                                    )
                                 }
                             }
                         }
@@ -558,6 +596,10 @@ private fun ProviderDetailContent(
                         UiTextRole.Supporting,
                     )
                 } else {
+                    UiText(
+                        "Rules apply in order (later rules win). Select a rule to edit, reorder, or remove.",
+                        UiTextRole.Supporting,
+                    )
                     provider.modelOverrides.forEachIndexed { index, rule ->
                         key("${index}:${rule.pattern}") {
                             val matchedCount = entry.baseModels.count { matchesModelPattern(rule.pattern, it.slug.value) }
@@ -565,7 +607,10 @@ private fun ProviderDetailContent(
                                 label = rule.pattern,
                                 supportingText = rule.naturalSummary(),
                                 trailingText = "#${index + 1} ($matchedCount/${entry.baseModels.size})",
+                                trailingTone = UiBadgeTone.Neutral,
                                 enabled = !state.detailUpdating,
+                                autoFocus = false,
+                                trailingActions = null,
                             ) {
                                 viewModel.openEditRule(provider.id, index)
                             }
@@ -650,6 +695,7 @@ public actual fun ProvidersSettingsDialogHost(
     renderer: PasswordSettingsRenderer,
     loginAvailable: Boolean,
     frame: ProvidersDialogFrameSlot,
+    footerFrame: ProvidersFooterDialogFrameSlot,
     usageResetFrame: ProvidersDialogFrameSlot,
 ) {
     val state by viewModel.state.collectAsState()
@@ -663,7 +709,7 @@ public actual fun ProvidersSettingsDialogHost(
                 dialog = dialog,
                 renderer = renderer,
                 viewModel = viewModel,
-                frame = frame,
+                frame = footerFrame,
             )
         }
         is ProvidersDialog.EditConnection -> key(viewModel, dialog.token) {
@@ -697,11 +743,11 @@ public actual fun ProvidersSettingsDialogHost(
                 entry = entry,
                 renderer = renderer,
                 viewModel = viewModel,
-                frame = frame,
+                frame = footerFrame,
             )
         }
         is ProvidersDialog.DeleteProvider -> key(viewModel, dialog.token) {
-            val dismiss = { viewModel.dismissDialog(dialog.token) }
+            val dismiss = { if (!dialog.deleting) viewModel.dismissDialog(dialog.token) }
             frame("Delete provider", dismiss) {
                 UiColumn {
                     UiText("Delete '${dialog.provider.label}'?")
@@ -711,7 +757,7 @@ public actual fun ProvidersSettingsDialogHost(
                     )
                     dialog.error?.let { UiProse(it, UiTextRole.Error) }
                     UiActions {
-                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting)
+                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting, autoFocus = true)
                         UiAction(
                             label = if (dialog.deleting) "Deleting…" else "Delete",
                             onClick = { viewModel.confirmDeleteProvider(dialog.token) },
@@ -732,11 +778,11 @@ public actual fun ProvidersSettingsDialogHost(
                 environments = state.environments,
                 renderer = renderer,
                 viewModel = viewModel,
-                frame = frame,
+                frame = footerFrame,
             )
         }
         is ProvidersDialog.DeleteAcpClient -> key(viewModel, dialog.token) {
-            val dismiss = { viewModel.dismissDialog(dialog.token) }
+            val dismiss = { if (!dialog.deleting) viewModel.dismissDialog(dialog.token) }
             frame("Delete ACP client", dismiss) {
                 UiColumn {
                     UiText("Delete ACP client '${dialog.client.name}'?")
@@ -746,7 +792,7 @@ public actual fun ProvidersSettingsDialogHost(
                     )
                     dialog.error?.let { UiProse(it, UiTextRole.Error) }
                     UiActions {
-                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting)
+                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting, autoFocus = true)
                         UiAction(
                             label = if (dialog.deleting) "Deleting…" else "Delete",
                             onClick = { viewModel.confirmDeleteAcpClient(dialog.token) },
@@ -792,14 +838,28 @@ private fun AddApiKeyModal(
     dialog: ProvidersDialog.AddApiKey,
     renderer: PasswordSettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
-    frame: ProvidersDialogFrameSlot,
+    frame: ProvidersFooterDialogFrameSlot,
 ) {
     val draft = dialog.draft
     val editable = !dialog.saving
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val allowedCaps = draft.protocol.maxCapabilities()
 
-    frame("Add ${draft.protocol.displayLabel()} provider", dismiss) {
+    frame(
+        "Add ${draft.protocol.displayLabel()} provider",
+        dismiss,
+        {
+            UiActions {
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
+                UiAction(
+                    label = if (dialog.saving) "Saving…" else "Save",
+                    onClick = { viewModel.saveAddApiKey(dialog.token) },
+                    enabled = editable,
+                    role = UiActionRole.Primary,
+                )
+            }
+        },
+    ) {
         UiColumn {
             renderer.TextField(
                 token = "add-api-key-label-${dialog.token}",
@@ -882,15 +942,6 @@ private fun AddApiKeyModal(
                 )
             }
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
-            UiActions {
-                UiAction("Cancel", onClick = dismiss, enabled = editable)
-                UiAction(
-                    label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveAddApiKey(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
-                )
-            }
         }
     }
 }
@@ -904,7 +955,7 @@ private fun EditConnectionModal(
 ) {
     val draft = dialog.draft
     val editable = !dialog.saving
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val title = if (draft.protocol.isApiKey) "Edit connection" else "Rename provider"
 
     frame(title, dismiss) {
@@ -972,7 +1023,7 @@ private fun EditImageModelModal(
     frame: ProvidersDialogFrameSlot,
 ) {
     val editable = !dialog.saving
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
 
     frame("Edit image model", dismiss) {
         UiColumn {
@@ -1013,7 +1064,7 @@ private fun AddExtraModelModal(
     frame: ProvidersDialogFrameSlot,
 ) {
     val editable = !dialog.saving
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
 
     frame("Add extra model ID", dismiss) {
         UiColumn {
@@ -1056,16 +1107,60 @@ private fun EditRuleModal(
     entry: ProviderCatalogEntry?,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
-    frame: ProvidersDialogFrameSlot,
+    frame: ProvidersFooterDialogFrameSlot,
 ) {
     val draft = dialog.draft
     val editable = !dialog.saving
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val ruleIndex = dialog.ruleIndex
     val title = if (ruleIndex == null) "Add override rule" else "Edit override rule #${ruleIndex + 1}"
     val existingRules = entry?.provider?.modelOverrides.orEmpty()
 
-    frame(title, dismiss) {
+    frame(
+        title,
+        dismiss,
+        {
+            UiSplitActions(
+                leading = {
+                    if (ruleIndex != null) {
+                        UiAction(
+                            label = "Move up",
+                            onClick = { viewModel.moveRuleInDialog(dialog.token, -1) },
+                            enabled = editable && ruleIndex > 0,
+                        )
+                        UiAction(
+                            label = "Move down",
+                            onClick = { viewModel.moveRuleInDialog(dialog.token, 1) },
+                            enabled = editable && ruleIndex < existingRules.lastIndex,
+                        )
+                        UiAction(
+                            label = "Remove",
+                            onClick = { viewModel.removeRuleInDialog(dialog.token) },
+                            enabled = editable,
+                            role = UiActionRole.Destructive,
+                        )
+                    }
+                },
+                trailing = {
+                    if (dialog.generationConflict) {
+                        UiAction(
+                            label = "Reload",
+                            onClick = { viewModel.reloadDialog(dialog.token) },
+                            enabled = editable,
+                            role = UiActionRole.Secondary,
+                        )
+                    }
+                    UiAction("Cancel", onClick = dismiss, enabled = editable)
+                    UiAction(
+                        label = if (dialog.saving) "Saving…" else "Save",
+                        onClick = { viewModel.saveRuleDraft(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Primary,
+                    )
+                },
+            )
+        },
+    ) {
         UiColumn {
             renderer.TextField(
                 token = "rule-pattern-${dialog.token}-${dialog.expectedGeneration}",
@@ -1136,41 +1231,6 @@ private fun EditRuleModal(
             }
 
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
-            UiActions {
-                if (ruleIndex != null) {
-                    UiAction(
-                        label = "Move up",
-                        onClick = { viewModel.moveRuleInDialog(dialog.token, -1) },
-                        enabled = editable && ruleIndex > 0,
-                    )
-                    UiAction(
-                        label = "Move down",
-                        onClick = { viewModel.moveRuleInDialog(dialog.token, 1) },
-                        enabled = editable && ruleIndex < existingRules.lastIndex,
-                    )
-                    UiAction(
-                        label = "Remove",
-                        onClick = { viewModel.removeRuleInDialog(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Destructive,
-                    )
-                }
-                if (dialog.generationConflict) {
-                    UiAction(
-                        label = "Reload",
-                        onClick = { viewModel.reloadDialog(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Secondary,
-                    )
-                }
-                UiAction("Cancel", onClick = dismiss, enabled = editable)
-                UiAction(
-                    label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveRuleDraft(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
-                )
-            }
         }
     }
 }
@@ -1246,18 +1306,44 @@ private fun EditAcpClientModal(
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
-    frame: ProvidersDialogFrameSlot,
+    frame: ProvidersFooterDialogFrameSlot,
 ) {
     val draft = dialog.draft
     val editable = !dialog.saving && !dialog.probing
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
     val title = if (draft.isNew) {
         "Add ACP client"
     } else {
         "ACP client: ${draft.name.ifBlank { draft.clientId.orEmpty() }}"
     }
 
-    frame(title, dismiss) {
+    frame(
+        title,
+        dismiss,
+        {
+            UiSplitActions(
+                leading = {
+                    if (existingClient != null) {
+                        UiAction(
+                            label = "Delete",
+                            onClick = { viewModel.requestDeleteAcpClient(existingClient.id) },
+                            enabled = editable,
+                            role = UiActionRole.Destructive,
+                        )
+                    }
+                },
+                trailing = {
+                    UiAction("Cancel", onClick = dismiss, enabled = !dialog.saving)
+                    UiAction(
+                        label = if (dialog.saving) "Saving…" else "Save",
+                        onClick = { viewModel.saveAcpClientDraft(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Primary,
+                    )
+                },
+            )
+        },
+    ) {
         UiColumn {
             if (existingClient != null) {
                 val envLabel = existingClient.environmentName.ifBlank { existingClient.environmentId }
@@ -1405,23 +1491,6 @@ private fun EditAcpClientModal(
             }
 
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
-            UiActions {
-                if (existingClient != null) {
-                    UiAction(
-                        label = "Delete",
-                        onClick = { viewModel.requestDeleteAcpClient(existingClient.id) },
-                        enabled = editable,
-                        role = UiActionRole.Destructive,
-                    )
-                }
-                UiAction("Cancel", onClick = dismiss, enabled = !dialog.saving)
-                UiAction(
-                    label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveAcpClientDraft(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
-                )
-            }
         }
     }
 }
@@ -1484,6 +1553,15 @@ private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
     }
     return protocol.displayLabel()
 }
+
+private fun ProviderSummary.overviewBadgeTone(entry: ProviderCatalogEntry): UiBadgeTone =
+    if (health == ProviderHealth.RefreshFailed ||
+        (ProviderCapability.Llm in capabilities && entry.catalogStatus.lastAttempt?.succeeded == false)
+    ) {
+        UiBadgeTone.Error
+    } else {
+        UiBadgeTone.Neutral
+    }
 
 private fun ProviderSummary.oauthIdentityLabel(): String {
     val identity = email ?: accountId ?: "Signed in"

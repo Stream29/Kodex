@@ -5,6 +5,8 @@ import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
+import com.jakewharton.mosaic.ui.unit.Constraints
+import com.jakewharton.mosaic.ui.unit.constrainWidth
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
@@ -14,7 +16,13 @@ import io.github.stream29.kodex.app.mcpsettings.McpManualAuthorization
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsDialog
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.ui.UiAction
+import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiProse
+import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
+import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.newsessiondefaults.DefaultsChoiceField
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
@@ -127,34 +135,55 @@ private class MosaicSettingsRoot(
     ) = with(box) {
         val terminalSize = LocalTerminalState.current.size
         val width = (terminalSize.columns - 4).coerceIn(1, SettingsMaximumWidth)
-        val height = (terminalSize.rows - 4).coerceAtLeast(1)
+        val height = (terminalSize.rows - 4).coerceAtLeast(minOf(terminalSize.rows, 4)).coerceAtLeast(1)
         val routeScrolls = remember(selectedPage) { mutableMapOf<Any, ScrollState>() }
         val scroll = routeScrolls.getOrPut(routeKey) { ScrollState() }
+        val navScroll = rememberScrollState()
         LaunchedEffect(selectedPage, routeKey) {
             if (routeKey == Unit) routeScrolls.keys.retainAll(setOf(Unit))
             providers.dismissAll()
         }
-        val navigationWidth = SettingsNavigationWidth.coerceAtMost((width - 1).coerceAtLeast(1))
-        val contentWidth = (width - navigationWidth).coerceAtLeast(1)
+        val hasDivider = width >= 4
+        val dividerWidth = if (hasDivider) 1 else 0
+        val maxNavigationWidth = (width - dividerWidth - 1).coerceAtLeast(1)
+        val navigationWidth = minOf(SettingsNavigationWidth, maxOf(8, width / 3)).coerceAtMost(maxNavigationWidth)
+        val contentWidth = (width - navigationWidth - dividerWidth).coerceAtLeast(1)
         TuiDialog(
             onDismissRequest = onDismiss,
             onEscapeRequest = onEscape,
             modifier = Modifier.width(width).height(height).background(SettingsDialogBackground),
         ) {
             Column(Modifier.fillMaxWidth()) {
-                Text(
-                    "Settings", Modifier.fillMaxWidth().background(SettingsHeaderBackground),
-                    color = SettingsForeground, textStyle = TuiTheme.typography.headline,
-                )
+                SettingsHeaderBar("Settings", scroll)
                 banner()
                 Row(Modifier.fillMaxWidth().weight(1f)) {
-                    Column(Modifier.width(navigationWidth).fillMaxHeight().background(SettingsNavigationBackground)) {
+                    Column(
+                        Modifier
+                            .width(navigationWidth)
+                            .fillMaxHeight()
+                            .background(SettingsNavigationBackground)
+                            .verticalScroll(navScroll),
+                    ) {
                         navigation.forEach { entry ->
                             SettingsNavigationButton(
                                 entry.label, modifier = Modifier.fillMaxWidth(), selected = entry.page == selectedPage,
                                 onClick = { onSelect(entry.page) },
                             )
                         }
+                    }
+                    if (hasDivider) {
+                        val dividerColor = TuiTheme.colorScheme.outline
+                        Spacer(
+                            Modifier
+                                .width(1)
+                                .fillMaxHeight()
+                                .background(SettingsDialogBackground)
+                                .drawBehind {
+                                    for (row in 0 until this.height) {
+                                        drawText(row, 0, "│", foreground = dividerColor)
+                                    }
+                                },
+                        )
                     }
                     key(selectedPage, routeKey) {
                         SettingsPageViewport(contentWidth, scroll) {
@@ -190,12 +219,25 @@ private class MosaicSettingsRoot(
 
     @Composable
     override fun Modal(kind: SettingsModalFrame, title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) = with(box) {
-        when (kind) {
-            SettingsModalFrame.ContextSource -> SettingsModalDialogFrame(title, 96, onDismiss, content)
-            SettingsModalFrame.Providers -> SettingsModalDialogFrame(title, 72, onDismiss, content, scrollContent = true)
-            SettingsModalFrame.UsageReset -> SettingsModalDialogFrame(title, 72, onDismiss, content)
-            SettingsModalFrame.Access -> SettingsModalDialogFrame(title, 72, onDismiss, content, scrollContent = true)
-        }
+        SettingsModalDialogFrame(title, modalMaximumWidth(kind), onDismiss, footer = null, content = content)
+    }
+
+    @Composable
+    override fun Modal(
+        kind: SettingsModalFrame,
+        title: String,
+        onDismiss: () -> Unit,
+        footer: @Composable () -> Unit,
+        content: @Composable () -> Unit,
+    ) = with(box) {
+        SettingsModalDialogFrame(title, modalMaximumWidth(kind), onDismiss, footer = footer, content = content)
+    }
+
+    private fun modalMaximumWidth(kind: SettingsModalFrame): Int = when (kind) {
+        SettingsModalFrame.ContextSource -> 96
+        SettingsModalFrame.Providers -> 92
+        SettingsModalFrame.UsageReset -> 84
+        SettingsModalFrame.Access -> 92
     }
 
     @Composable
@@ -241,8 +283,8 @@ internal fun BoxScope.HookEditorDialog(
     val renderer = remember(targetEnvironmentDropdown) {
         MosaicSettingsRenderer(mapOf("TargetEnvironment" to targetEnvironmentDropdown))
     }
-    HookEditorContent(editor, renderer, supportedTypes, environments, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 96, dismiss, content)
+    HookEditorContent(editor, renderer, supportedTypes, environments, onDraftChange, onDismiss, onSave) { title, dismiss, footer, content ->
+        SettingsModalDialogFrame(title, 96, dismiss, footer = footer, content = content)
     }
     with(renderer) { Menus() }
 }
@@ -257,7 +299,7 @@ internal fun BoxScope.HookDetailsDialog(
     operationError: String? = null,
 ) {
     HookDetailsContent(hook, environments, operationError, onDismiss, onEdit, onDelete) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 72, dismiss, content)
+        SettingsModalDialogFrame(title, 72, dismiss, footer = null, content = content)
     }
 }
 
@@ -266,39 +308,11 @@ internal fun BoxScope.HookDeleteConfirmationDialog(
     hook: NotificationHook, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null, deleting: Boolean = false,
 ) {
     HookDeleteContent(hook, error, deleting, onDismiss, onConfirm) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 56, dismiss, content)
+        SettingsModalDialogFrame(title, 56, dismiss, footer = null, content = content)
     }
 }
 
 internal class MosaicEnvironmentDialogs(private val box: BoxScope) : EnvironmentDialogRenderer {
-    @Composable override fun Details(
-        details: EnvironmentSettingsDialog.Details,
-        onDismiss: () -> Unit,
-        onEdit: () -> Unit,
-        onDelete: () -> Unit,
-        onRefreshShells: () -> Unit,
-        onAddShell: () -> Unit,
-        onEditShell: (String) -> Unit,
-        onDeleteShell: (String) -> Unit,
-    ) {
-        with(box) {
-            val renderer = remember { MosaicSettingsRenderer(emptyMap()) }
-            EnvironmentDetailsContent(
-                details = details,
-                renderer = renderer,
-                onDismiss = onDismiss,
-                onEdit = onEdit,
-                onDelete = onDelete,
-                onRefreshShells = onRefreshShells,
-                onAddShell = onAddShell,
-                onEditShell = onEditShell,
-                onDeleteShell = onDeleteShell,
-            ) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 76, dismiss, content)
-            }
-        }
-    }
-
     @Composable override fun Editor(
         editor: EnvironmentSettingsDialog.Editing,
         onDisplayNameChange: (String) -> Unit,
@@ -308,7 +322,7 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
         with(box) {
             val renderer = remember { MosaicSettingsRenderer(emptyMap()) }
             EnvironmentEditorContent(editor, renderer, onDisplayNameChange, onDismiss, onSave) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 64, dismiss, content)
+                SettingsModalDialogFrame(title, 64, dismiss, footer = null, content = content)
             }
         }
     }
@@ -322,7 +336,7 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
     ) {
         with(box) {
             EnvironmentDeleteContent(environment, deleting, error, onDismiss, onConfirm) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 56, dismiss, content)
+                SettingsModalDialogFrame(title, 56, dismiss, footer = null, content = content)
             }
         }
     }
@@ -345,7 +359,7 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
                 onDismiss = onDismiss,
                 onGenerate = onGenerate,
             ) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 72, dismiss, content)
+                SettingsModalDialogFrame(title, 72, dismiss, footer = null, content = content)
             }
         }
     }
@@ -358,8 +372,8 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
     ) {
         with(box) {
             val renderer = rememberChoiceDropdowns(listOf(EnvironmentShellBaseField)).renderer
-            EnvironmentShellEditorContent(editor, renderer, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 80, dismiss, content)
+            EnvironmentShellEditorContent(editor, renderer, onDraftChange, onDismiss, onSave) { title, dismiss, footer, content ->
+                SettingsModalDialogFrame(title, 80, dismiss, footer = footer, content = content)
             }
             with(renderer) { Menus() }
         }
@@ -372,7 +386,7 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
     ) {
         with(box) {
             EnvironmentShellDeleteContent(deleting, onDismiss, onConfirm) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 60, dismiss, content)
+                SettingsModalDialogFrame(title, 60, dismiss, footer = null, content = content)
             }
         }
     }
@@ -384,23 +398,34 @@ internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
         onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
         onDismiss: () -> Unit, onSave: () -> Unit,
     ) { with(box) { McpServerEditorDialog(editor, environments, onDraftChange, onDismiss, onSave) } }
-    @Composable override fun Details(
-        server: McpServerSettingsState, environments: List<EnvironmentDescriptor>, operationError: String?, settingEnabled: Boolean,
-        onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
-        onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
-        manualAuthorization: McpManualAuthorization?,
-    ) {
-        with(box) {
-            McpServerDetailsDialog(
-                server, onDismiss, onEdit, onDelete, onSetEnabled,
-                onLogin, onCancelLogin, onLogout, onReconnect, manualAuthorization, environments, operationError, settingEnabled,
-            )
-        }
-    }
+
     @Composable override fun Deleting(
         server: McpServerSettingsState, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
     ) {
         with(box) { McpDeleteConfirmationDialog(server, onDismiss, onConfirm, error, deleting) }
+    }
+
+    @Composable override fun ManualAuthorization(
+        authorization: McpManualAuthorization,
+        showCancel: Boolean,
+    ) {
+        authorization.launchDiagnostic?.let { diagnostic ->
+            UiProse("Could not open the browser: $diagnostic", UiTextRole.Error)
+        }
+        UiText("Open this address in your browser:", UiTextRole.Supporting)
+        UiProse(authorization.url, UiTextRole.Supporting)
+        UiActions {
+            UiAction("Copy", onClick = {
+                if (authorization.isActive()) print(terminalClipboardControlSequence(authorization.url))
+            })
+            if (showCancel) {
+                UiAction("Cancel login", onClick = authorization.cancel)
+            }
+        }
+    }
+
+    @Composable override fun CopyAction(label: String, value: String) {
+        UiAction(label, onClick = { print(terminalClipboardControlSequence(value)) })
     }
 }
 
@@ -411,28 +436,10 @@ internal fun BoxScope.McpServerEditorDialog(
     onDismiss: () -> Unit, onSave: () -> Unit,
 ) {
     val renderer = rememberTwoChoiceDropdowns(McpChoiceField.Transport.name, McpChoiceField.TargetEnvironment.name).renderer
-    McpEditorContent(editor, renderer, environments, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 84, dismiss, content)
+    McpEditorContent(editor, renderer, environments, onDraftChange, onDismiss, onSave) { title, dismiss, footer, content ->
+        SettingsModalDialogFrame(title, 84, dismiss, footer = footer, content = content)
     }
     with(renderer) { Menus() }
-}
-
-@Composable
-internal fun BoxScope.McpServerDetailsDialog(
-    server: McpServerSettingsState, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
-    onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
-    manualAuthorization: McpManualAuthorization? = null,
-    environments: List<EnvironmentDescriptor> = emptyList(),
-    operationError: String? = null,
-    settingEnabled: Boolean = false,
-) {
-    McpDetailsContent(
-        server, environments, operationError, settingEnabled,
-        onDismiss, onEdit, onDelete, onSetEnabled, onLogin, onCancelLogin, onLogout, onReconnect,
-        manualAuthorization = manualAuthorization,
-    ) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 84, dismiss, content)
-    }
 }
 
 @Composable
@@ -440,34 +447,212 @@ internal fun BoxScope.McpDeleteConfirmationDialog(
     server: McpServerSettingsState, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null, deleting: Boolean = false,
 ) {
     McpDeleteContent(server, error, deleting, onDismiss, onConfirm) { title, dismiss, content ->
-        SettingsModalDialogFrame(title, 56, dismiss, content)
+        SettingsModalDialogFrame(title, 56, dismiss, footer = null, content = content)
     }
 }
 
 @Composable
 internal fun BoxScope.SettingsModalDialogFrame(
-    title: String, maximumWidth: Int, onDismiss: () -> Unit, content: @Composable () -> Unit,
-    scrollContent: Boolean = true,
+    title: String,
+    maximumWidth: Int,
+    onDismiss: () -> Unit,
+    footer: (@Composable () -> Unit)? = null,
+    content: @Composable () -> Unit,
 ) {
     val size = LocalTerminalState.current.size
     val width = (size.columns - 4).coerceIn(1, maximumWidth)
+    val dialogMaxHeight = (size.rows - 4).coerceAtLeast(minOf(size.rows, 4)).coerceAtLeast(2)
+    val scroll = rememberScrollState()
+    var measuredHeaderHeight by remember(title, width) { mutableIntStateOf(1) }
+    var measuredFooterHeight by remember(footer != null, width) { mutableIntStateOf(if (footer != null) 1 else 0) }
+    val remainingBodyHeight = dialogMaxHeight - measuredHeaderHeight - (if (footer != null) measuredFooterHeight else 0)
+    // Dynamic degradation based on actual measured header, wrapped footer, and remaining body height;
+    // never compresses the dialog body to 0 rows.
+    val pinChrome = if (footer != null) {
+        remainingBodyHeight >= MinPinnedModalBodyRows
+    } else {
+        (dialogMaxHeight - measuredHeaderHeight) >= 2
+    }
+    val showScrollbar = scroll.maxValue > 0 && width >= 4
+    val bodyWidth = if (showScrollbar) width - 1 else width
+    val movableBody = remember {
+        movableContentOf { block: @Composable () -> Unit -> block() }
+    }
+    val movableFooter = remember {
+        movableContentOf { block: @Composable () -> Unit -> block() }
+    }
     TuiDialog(onDismissRequest = onDismiss, modifier = Modifier.width(width).background(SettingsDialogBackground)) {
-        Column(Modifier.fillMaxWidth().background(SettingsDialogBackground)) {
-            SettingsDialogHeader(title)
-            if (scrollContent) {
-                Column(Modifier.fillMaxWidth().heightIn(max = (size.rows - 5).coerceAtLeast(1))
-                    .verticalScroll(remember { ScrollState() }), content = { content() })
-            } else content()
+        if (pinChrome) {
+            Layout(
+                content = {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onPlaced { coords ->
+                                val h = coords.size.height
+                                if (h > 0 && measuredHeaderHeight != h) measuredHeaderHeight = h
+                            },
+                    ) {
+                        SettingsHeaderBar(title, scroll)
+                    }
+                    Row(Modifier.fillMaxWidth()) {
+                        Column(
+                            Modifier
+                                .width(bodyWidth)
+                                .verticalScroll(scroll),
+                        ) {
+                            movableBody(content)
+                        }
+                        if (showScrollbar) {
+                            TuiVerticalScrollIndicator(
+                                scrollState = scroll,
+                                background = SettingsDialogBackground,
+                                modifier = Modifier.width(1).height(scroll.viewportSize.coerceAtLeast(1)),
+                            )
+                        }
+                    }
+                    if (footer != null) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(SettingsActionBackground)
+                                .onPlaced { coords ->
+                                    val h = coords.size.height
+                                    if (h > 0 && measuredFooterHeight != h) measuredFooterHeight = h
+                                },
+                        ) {
+                            movableFooter(footer)
+                        }
+                    }
+                },
+                modifier = Modifier.width(width).clipToBounds().background(SettingsDialogBackground),
+                debugInfo = { "SettingsModalDialogFrame" },
+            ) { measurables, constraints ->
+                val w = constraints.constrainWidth(width)
+                val chromeConstraints = Constraints(
+                    minWidth = w,
+                    maxWidth = w,
+                    minHeight = 0,
+                    maxHeight = Constraints.Infinity,
+                )
+                val headerPlaceable = measurables[0].measure(chromeConstraints)
+                val footerPlaceable = if (measurables.size > 2) measurables[2].measure(chromeConstraints) else null
+                val actualHeaderH = headerPlaceable.height
+                val actualFooterH = footerPlaceable?.height ?: 0
+                val availableBodyH = (dialogMaxHeight - actualHeaderH - actualFooterH).coerceAtLeast(1)
+                val bodyPlaceable = measurables[1].measure(
+                    Constraints(minWidth = w, maxWidth = w, minHeight = 0, maxHeight = availableBodyH),
+                )
+                val totalH = (actualHeaderH + bodyPlaceable.height + actualFooterH).coerceAtMost(dialogMaxHeight)
+                layout(w, totalH) {
+                    headerPlaceable.place(0, 0)
+                    bodyPlaceable.place(0, actualHeaderH)
+                    footerPlaceable?.place(0, (totalH - actualFooterH).coerceAtLeast(actualHeaderH))
+                }
+            }
+        } else {
+            Row(Modifier.width(width).background(SettingsDialogBackground)) {
+                Column(
+                    Modifier
+                        .width(bodyWidth)
+                        .heightIn(max = dialogMaxHeight)
+                        .verticalScroll(scroll),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .onPlaced { coords ->
+                                val h = coords.size.height
+                                if (h > 0 && measuredHeaderHeight != h) measuredHeaderHeight = h
+                            },
+                    ) {
+                        SettingsHeaderBar(title, scroll)
+                    }
+                    movableBody(content)
+                    if (footer != null) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .background(SettingsActionBackground)
+                                .onPlaced { coords ->
+                                    val h = coords.size.height
+                                    if (h > 0 && measuredFooterHeight != h) measuredFooterHeight = h
+                                },
+                        ) {
+                            movableFooter(footer)
+                        }
+                    }
+                }
+                if (showScrollbar) {
+                    TuiVerticalScrollIndicator(
+                        scrollState = scroll,
+                        background = SettingsDialogBackground,
+                        modifier = Modifier.width(1).height(scroll.viewportSize.coerceAtLeast(1)),
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SettingsDialogHeader(title: String) {
-    Text(
-        title, Modifier.fillMaxWidth().background(SettingsHeaderBackground),
-        color = SettingsForeground, textStyle = TuiTheme.typography.headline,
+internal fun SettingsHeaderBar(title: String, scrollState: ScrollState) {
+    val indicator = scrollPositionIndicator(scrollState)
+    Row(Modifier.fillMaxWidth().background(SettingsHeaderBackground)) {
+        EllipsizedText(
+            value = title,
+            modifier = Modifier.weight(1f),
+            color = SettingsForeground,
+            textStyle = TuiTheme.typography.headline,
+        )
+        if (indicator != null) {
+            Text(
+                value = " $indicator",
+                color = SettingsSupportingForeground,
+                textStyle = TuiTheme.typography.supporting,
+            )
+        }
+    }
+}
+
+@Composable
+internal fun TuiVerticalScrollIndicator(
+    scrollState: ScrollState,
+    background: Color,
+    modifier: Modifier,
+) {
+    val trackColor = TuiTheme.colorScheme.outline
+    val thumbColor = TuiTheme.colorScheme.primary
+    Spacer(
+        modifier.background(background).drawBehind {
+            val max = scrollState.maxValue
+            if (height <= 0 || max <= 0) return@drawBehind
+            val total = (height + max).coerceAtLeast(1)
+            val thumbHeight = ((height * height) / total).coerceIn(1, height)
+            val travel = (height - thumbHeight).coerceAtLeast(0)
+            val thumbStart = if (travel == 0) 0 else ((scrollState.value.toLong() * travel) / max).toInt().coerceIn(0, travel)
+            val thumbEnd = (thumbStart + thumbHeight).coerceAtMost(height)
+            for (row in 0 until height) {
+                if (row in thumbStart until thumbEnd) {
+                    drawText(row, 0, "┃", foreground = thumbColor)
+                } else {
+                    drawText(row, 0, "│", foreground = trackColor, textStyle = TextStyle.Dim)
+                }
+            }
+        },
     )
+}
+
+private fun scrollPositionIndicator(scrollState: ScrollState): String? {
+    val max = scrollState.maxValue
+    if (max <= 0) return null
+    val percent = ((scrollState.value.toLong() * 100L) / max).toInt().coerceIn(0, 100)
+    val arrows = when {
+        scrollState.value <= 0 -> "↓"
+        scrollState.value >= max -> "↑"
+        else -> "↑↓"
+    }
+    return "$arrows $percent%"
 }
 
 @Composable
@@ -485,10 +670,22 @@ internal fun SettingsOperationFailureBanner(
 
 @Composable
 internal fun SettingsPageViewport(width: Int, scrollState: ScrollState, content: @Composable () -> Unit) {
-    Column(
-        Modifier.width(width).fillMaxHeight().background(SettingsHomeBackground).verticalScroll(scrollState),
-    ) { content() }
+    val showScrollbar = scrollState.maxValue > 0 && width >= 4
+    val bodyWidth = if (showScrollbar) width - 1 else width
+    Row(Modifier.width(width).fillMaxHeight().background(SettingsHomeBackground)) {
+        Column(
+            Modifier.width(bodyWidth).fillMaxHeight().background(SettingsHomeBackground).verticalScroll(scrollState),
+        ) { content() }
+        if (showScrollbar) {
+            TuiVerticalScrollIndicator(
+                scrollState = scrollState,
+                background = SettingsHomeBackground,
+                modifier = Modifier.width(1).fillMaxHeight(),
+            )
+        }
+    }
 }
 
-private const val SettingsMaximumWidth: Int = 84
+private const val SettingsMaximumWidth: Int = 132
 private const val SettingsNavigationWidth: Int = 19
+private const val MinPinnedModalBodyRows: Int = 4

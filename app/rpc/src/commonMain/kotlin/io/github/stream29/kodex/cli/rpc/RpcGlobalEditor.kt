@@ -51,7 +51,7 @@ public actual class RpcGlobalEditor actual constructor(
         global.operationFailure
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
     private fun reportOperationFailure(operation: String, failure: Throwable) {
-        global.reportOperationFailure(operation, failure, visible = !closed)
+        global.reportOperationFailure(operation, failure, visible = !closed, fallbackToUnhandled = closed)
     }
 
     actual override val environmentSettings: EnvironmentSettingsViewModel = createEnvironmentSettingsViewModel(
@@ -194,7 +194,7 @@ public actual class RpcGlobalEditor actual constructor(
     /** Admission only. Frozen closures drain after child close and preserve original queue order. */
     private fun acceptWrite(action: suspend () -> Unit) {
         check(owner.isActive) { "The Settings editor is closed." }
-        updates.enqueue(global.captureFailureReporter(), action)
+        updates.enqueue(global.captureFailureReporter(isVisible = { !closed }), action)
     }
 
     private suspend fun write(action: suspend () -> Unit) {

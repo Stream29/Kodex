@@ -11,21 +11,93 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
 @Composable
-public actual fun McpSettingsPage(viewModel: McpSettingsViewModel, renderer: SettingsRenderer) {
+public actual fun McpSettingsPage(
+    viewModel: McpSettingsViewModel,
+    renderer: SettingsRenderer,
+    dialogRenderer: McpDialogRenderer,
+    environments: StateFlow<List<EnvironmentDescriptor>>,
+    loginAvailable: Boolean,
+) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
+    val envList = environments.collectAsState().value
     key(viewModel) {
-        McpSettingsContent(state.servers, renderer, viewModel::add) { viewModel.details(it.serverName) }
+        when (val route = state.route) {
+            McpSettingsRoute.Overview -> McpSettingsContent(
+                servers = state.servers,
+                environments = envList,
+                pendingServers = state.pendingServers,
+                reconnectingServers = state.reconnectingServers,
+                returnFocusServerName = state.returnFocusServerName,
+                renderer = renderer,
+                onAdd = viewModel::add,
+                onOpenDetails = { viewModel.openDetail(it.serverName) },
+                onSetEnabled = { server, enabled -> viewModel.setEnabled(server.serverName, enabled) },
+                onReconnect = { server -> viewModel.reconnect(server.serverName) },
+            )
+            is McpSettingsRoute.Detail -> {
+                val server = state.servers.firstOrNull { it.serverName == route.serverName }
+                if (server == null) {
+                    McpSettingsContent(
+                        servers = state.servers,
+                        environments = envList,
+                        pendingServers = state.pendingServers,
+                        reconnectingServers = state.reconnectingServers,
+                        returnFocusServerName = state.returnFocusServerName,
+                        renderer = renderer,
+                        onAdd = viewModel::add,
+                        onOpenDetails = { viewModel.openDetail(it.serverName) },
+                        onSetEnabled = { target, enabled -> viewModel.setEnabled(target.serverName, enabled) },
+                        onReconnect = { target -> viewModel.reconnect(target.serverName) },
+                    )
+                } else {
+                    val manual = remember(state.authorizationRevision, server.serverName) {
+                        viewModel.manualAuthorizations().firstOrNull {
+                            it.serverName == server.serverName && it.isActive()
+                        }
+                    }?.takeIf { it.isActive() }
+                    McpDetailPageContent(
+                        server = server,
+                        environments = envList,
+                        operationError = route.error,
+                        isPending = server.serverName in state.pendingServers,
+                        isReconnecting = server.serverName in state.reconnectingServers,
+                        loginAvailable = loginAvailable,
+                        manualAuthorization = manual,
+                        renderer = renderer,
+                        dialogRenderer = dialogRenderer,
+                        onBack = viewModel::navigateToOverview,
+                        onDismissError = viewModel::dismissDetailError,
+                        onEdit = { viewModel.edit(server.serverName) },
+                        onDelete = { viewModel.requestDelete(server.serverName) },
+                        onSetEnabled = { viewModel.setEnabled(server.serverName, !server.enabled) },
+                        onLogin = { viewModel.login(server.serverName) },
+                        onCancelLogin = manual?.cancel ?: { viewModel.cancelLogin(server.serverName) },
+                        onLogout = { viewModel.logout(server.serverName) },
+                        onReconnect = { viewModel.reconnect(server.serverName) },
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
 public actual fun McpSettingsContent(
     servers: List<McpServerSettingsState>,
+    environments: List<EnvironmentDescriptor>,
+    pendingServers: Set<String>,
+    reconnectingServers: Set<String>,
+    returnFocusServerName: String?,
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (McpServerSettingsState) -> Unit,
+    onSetEnabled: (McpServerSettingsState, Boolean) -> Unit,
+    onReconnect: (McpServerSettingsState) -> Unit,
 ) {
+    val environmentLabels = remember(environments) {
+        environments.associate { it.environmentId.value to it.settingsDisplayLabel() }
+    }
     UiColumn {
         renderer.SectionHeader("MCP servers") {
             renderer.Action("Add", onClick = onAdd, enabled = true, autoFocus = false, role = UiActionRole.Secondary)
@@ -33,18 +105,262 @@ public actual fun McpSettingsContent(
         if (servers.isEmpty()) UiText("None configured", UiTextRole.Supporting)
         servers.forEach { server ->
             key(server.serverName) {
-                val description = server.description.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                val isPending = server.serverName in pendingServers
+                val isReconnecting = server.serverName in reconnectingServers
+                val transportSummary = when (server.transport) {
+                    McpTransportKind.StreamableHttp -> {
+                        val endpoint = server.streamableHttpUrl?.let(::extractUrlHost) ?: server.streamableHttpUrl
+                        if (endpoint.isNullOrBlank()) "HTTP" else "HTTP ($endpoint)"
+                    }
+                    McpTransportKind.Stdio -> {
+                        val envLabel = server.stdioEnvironmentId?.let { id -> environmentLabels[id] ?: id }
+                        if (envLabel.isNullOrBlank()) "stdio" else "stdio ($envLabel)"
+                    }
+                }
+                val descriptionLine = server.description.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                val supporting = listOfNotNull(transportSummary, descriptionLine).joinToString("\n")
                 renderer.Entry(
                     label = server.serverName,
-                    supportingText = description,
-                    trailingText = server.status.takeUnless { it is McpServerSettingsStatus.Healthy }?.settingsLabel(),
+                    supportingText = supporting,
+                    trailingText = if (isPending) "Updating…" else server.status.settingsLabel(),
+                    trailingTone = if (isPending) UiBadgeTone.Warning else server.status.settingsTone(),
                     enabled = true,
+                    autoFocus = returnFocusServerName == server.serverName,
+                    trailingActions = {
+                        renderer.InlineToggle(
+                            label = "Enabled",
+                            contentDescription = "${server.serverName}: Enabled",
+                            checked = server.enabled,
+                            onChange = { next -> onSetEnabled(server, next) },
+                            enabled = !isPending,
+                        )
+                        if (server.status is McpServerSettingsStatus.Failed) {
+                            renderer.Action(
+                                label = if (isReconnecting) "Reconnecting…" else "Reconnect",
+                                onClick = { onReconnect(server) },
+                                enabled = !isReconnecting,
+                                autoFocus = false,
+                                role = UiActionRole.Secondary,
+                            )
+                        }
+                    },
                 ) {
                     onOpenDetails(server)
                 }
             }
         }
     }
+}
+
+@Composable
+private fun McpDetailPageContent(
+    server: McpServerSettingsState,
+    environments: List<EnvironmentDescriptor>,
+    operationError: String?,
+    isPending: Boolean,
+    isReconnecting: Boolean,
+    loginAvailable: Boolean,
+    manualAuthorization: McpManualAuthorization?,
+    renderer: SettingsRenderer,
+    dialogRenderer: McpDialogRenderer,
+    onBack: () -> Unit,
+    onDismissError: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit,
+    onSetEnabled: () -> Unit,
+    onLogin: () -> Unit,
+    onCancelLogin: () -> Unit,
+    onLogout: () -> Unit,
+    onReconnect: () -> Unit,
+) {
+    val status = server.status
+    UiColumn {
+        renderer.Action(
+            label = "← MCP",
+            onClick = onBack,
+            enabled = true,
+            autoFocus = false,
+            role = UiActionRole.Normal,
+        )
+        UiText(server.serverName, UiTextRole.Title)
+
+        if (manualAuthorization != null && manualAuthorization.isActive()) {
+            renderer.Section("Browser authorization") {
+                dialogRenderer.ManualAuthorization(
+                    authorization = manualAuthorization,
+                    showCancel = server.authentication != McpAuthenticationState.Authorizing,
+                )
+            }
+        }
+
+        if (operationError != null) {
+            UiProse(operationError, UiTextRole.Error)
+            UiActions {
+                renderer.Action(
+                    label = "Dismiss",
+                    onClick = onDismissError,
+                    enabled = true,
+                    autoFocus = false,
+                    role = UiActionRole.Normal,
+                )
+            }
+        }
+
+        renderer.Section("Overview") {
+            if (server.description.isNotBlank()) UiProse("Description: ${server.description}", UiTextRole.Supporting)
+            McpDetailRow("Transport", server.transport.settingsLabel())
+            when (status) {
+                is McpServerSettingsStatus.Healthy -> McpDetailRow("Tools", "${status.toolCount}")
+                else -> McpDetailRow("Status", status.settingsLabel())
+            }
+            if (server.authentication !in listOf(McpAuthenticationState.Authorized, McpAuthenticationState.NotConfigured)) {
+                McpDetailRow("Authentication", server.authentication.settingsLabel())
+            }
+            server.streamableHttpUrl?.let { McpDetailRow("URL", it) }
+            server.stdioEnvironmentId?.let { id ->
+                McpDetailRow(
+                    "Target environment",
+                    environments.firstOrNull { it.environmentId.value == id }?.settingsDisplayLabel() ?: id,
+                )
+            }
+            server.stdioCommand?.let { command ->
+                val isLongCommand = command.contains('\n') || command.length > 120
+                var commandExpanded by remember(server.serverName, command) { mutableStateOf(!isLongCommand) }
+                renderer.SectionHeader("Command") {
+                    if (isLongCommand) {
+                        renderer.Action(
+                            label = if (commandExpanded) "Hide" else "Show full",
+                            onClick = { commandExpanded = !commandExpanded },
+                            enabled = true,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                    dialogRenderer.CopyAction("Copy", command)
+                }
+                if (commandExpanded) {
+                    UiCodeBlock(command, UiTextRole.Body)
+                } else {
+                    val preview = command.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                    UiCodeBlock(if (preview.length > 120) preview.take(120) + "…" else "$preview …", UiTextRole.Body)
+                }
+            }
+            if (server.headerNames.isNotEmpty()) {
+                McpDetailRow("Headers", "${server.headerNames.joinToString()} (values hidden)")
+            }
+            server.oauth?.let { oauth ->
+                McpDetailRow("OAuth client", oauth.clientId ?: "Dynamic registration pending")
+                McpDetailRow("OAuth client secret", if (oauth.hasClientSecret) "Configured" else "None")
+                oauth.resource?.let { McpDetailRow("OAuth resource", it) }
+                if (oauth.scopes.isNotEmpty()) McpDetailRow("OAuth scopes", oauth.scopes.joinToString())
+            }
+        }
+
+        renderer.Section("Actions") {
+            UiActions {
+                when (server.authentication) {
+                    McpAuthenticationState.LoginRequired,
+                    McpAuthenticationState.ReauthorizationRequired,
+                    is McpAuthenticationState.Failed,
+                    -> renderer.Action(
+                        label = "Log in",
+                        onClick = onLogin,
+                        enabled = loginAvailable,
+                        autoFocus = false,
+                        role = UiActionRole.Primary,
+                    )
+                    McpAuthenticationState.Authorized,
+                    McpAuthenticationState.Refreshing,
+                    -> renderer.Action(
+                        label = "Log out",
+                        onClick = onLogout,
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                    McpAuthenticationState.Authorizing -> renderer.Action(
+                        label = "Cancel login",
+                        onClick = onCancelLogin,
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                    McpAuthenticationState.NotConfigured -> Unit
+                }
+                if (status is McpServerSettingsStatus.Failed) {
+                    renderer.Action(
+                        label = if (isReconnecting) "Reconnecting…" else "Reconnect",
+                        onClick = onReconnect,
+                        enabled = !isReconnecting,
+                        autoFocus = false,
+                        role = UiActionRole.Secondary,
+                    )
+                }
+                renderer.Action(
+                    label = if (isPending) "Updating…" else if (server.enabled) "Disable" else "Enable",
+                    onClick = onSetEnabled,
+                    enabled = !isPending,
+                    autoFocus = false,
+                    role = UiActionRole.Secondary,
+                )
+                renderer.Action(
+                    label = "Edit",
+                    onClick = onEdit,
+                    enabled = !isPending,
+                    autoFocus = false,
+                    role = UiActionRole.Normal,
+                )
+                renderer.Action(
+                    label = "Delete",
+                    onClick = onDelete,
+                    enabled = !isPending,
+                    autoFocus = false,
+                    role = UiActionRole.Destructive,
+                )
+            }
+            if (!loginAvailable) {
+                UiText("Provider sign-in is unavailable in this host. Use the Native client.", UiTextRole.Supporting)
+            }
+        }
+
+        status.connectionFailureDiagnostic()?.takeIf(String::isNotBlank)?.let { diagnostic ->
+            val escaped = remember(diagnostic) {
+                buildString {
+                    diagnostic.forEach { char ->
+                        if (char != '\n' && char != '\t' && char.isISOControl()) {
+                            append("\\u").append(char.code.toString(16).padStart(4, '0'))
+                        } else append(char)
+                    }
+                }
+            }
+            val isLong = escaped.contains('\n') || escaped.length > 120
+            var expanded by remember(server.serverName, escaped) { mutableStateOf(!isLong) }
+            renderer.SectionHeader("Failure details") {
+                if (isLong) {
+                    renderer.Action(
+                        label = if (expanded) "Collapse" else "Expand",
+                        onClick = { expanded = !expanded },
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+                dialogRenderer.CopyAction("Copy", escaped)
+            }
+            if (expanded) {
+                UiCodeBlock(escaped, UiTextRole.Error)
+            } else {
+                val firstLine = escaped.lineSequence().firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+                val summary = if (firstLine.length > 120) firstLine.take(120) + "…" else firstLine
+                UiText(summary, UiTextRole.Error, maximumLines = 2)
+            }
+        }
+    }
+}
+
+@Composable
+private fun McpDetailRow(label: String, value: String) {
+    UiText("$label: $value", UiTextRole.Supporting)
 }
 
 @Composable
@@ -57,17 +373,6 @@ public actual fun McpSettingsDialogHost(
     if (state.closed) return
     when (val dialog = state.dialog) {
         McpSettingsDialog.Hidden -> Unit
-        is McpSettingsDialog.Details -> key(viewModel, dialog.token) {
-            val inventory = if (dialog.server.stdioEnvironmentId != null) environments.collectAsState().value else emptyList()
-            renderer.Details(
-                dialog.server, inventory, dialog.error, dialog.settingEnabled,
-                { viewModel.dismiss(dialog.token) }, { viewModel.edit(dialog.token) },
-                { viewModel.requestDelete(dialog.token) }, { viewModel.setEnabled(dialog.token, !dialog.server.enabled) },
-                { viewModel.login(dialog.token) }, { viewModel.cancelLogin(dialog.token) },
-                { viewModel.logout(dialog.token) }, { viewModel.reconnect(dialog.token) },
-                viewModel.manualAuthorizations().firstOrNull { it.serverName == dialog.server.serverName && it.isActive() },
-            )
-        }
         is McpSettingsDialog.Editing -> key(viewModel, dialog.token) {
             val inventory = if (dialog.draft.transport == McpTransportKind.Stdio) {
                 environments.collectAsState().value
@@ -114,9 +419,25 @@ internal fun McpServerSettingsStatus.settingsLabel(): String = when (this) {
     is McpServerSettingsStatus.AuthenticationBlocked -> "Authentication: ${state.settingsLabel()}"
     McpServerSettingsStatus.Initializing -> "Initializing / syncing"
     McpServerSettingsStatus.Connecting -> "Connecting"
-    is McpServerSettingsStatus.Healthy -> "Healthy ($toolCount ${if (toolCount == 1) "tool" else "tools"})"
+    is McpServerSettingsStatus.Healthy -> "$toolCount ${if (toolCount == 1) "tool" else "tools"}"
     is McpServerSettingsStatus.Failed -> reason.settingsLabel()
     McpServerSettingsStatus.Closed -> "Closed"
+}
+
+internal fun McpServerSettingsStatus.settingsTone(): UiBadgeTone = when (this) {
+    is McpServerSettingsStatus.Healthy -> UiBadgeTone.Positive
+    McpServerSettingsStatus.Disabled, McpServerSettingsStatus.Closed -> UiBadgeTone.Neutral
+    McpServerSettingsStatus.Initializing,
+    McpServerSettingsStatus.Connecting,
+    is McpServerSettingsStatus.AuthenticationBlocked,
+    -> UiBadgeTone.Warning
+    is McpServerSettingsStatus.Failed -> UiBadgeTone.Error
+}
+
+private fun McpServerSettingsStatus.connectionFailureDiagnostic(): String? = when (this) {
+    is McpServerSettingsStatus.Failed -> diagnostic
+    is McpServerSettingsStatus.AuthenticationBlocked -> connectionDiagnostic
+    else -> null
 }
 
 internal fun McpAuthenticationState.settingsLabel(): String = when (this) {

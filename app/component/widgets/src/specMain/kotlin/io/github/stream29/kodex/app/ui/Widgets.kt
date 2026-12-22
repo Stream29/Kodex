@@ -5,6 +5,7 @@ import io.github.stream29.kodex.cli.settings.SubmitKey
 
 public enum class UiTextRole { Body, Title, Supporting, Error }
 public enum class UiActionRole { Normal, Primary, Secondary, Destructive }
+public enum class UiBadgeTone { Neutral, Positive, Warning, Error }
 
 /** Installs renderer theme and packaged graphical fallback fonts before mounting its content. */
 @Composable
@@ -18,6 +19,13 @@ public expect fun UiColumn(content: @Composable () -> Unit): Unit
 @Composable
 public expect fun UiActions(content: @Composable () -> Unit): Unit
 
+/** Split command bar separating secondary/destructive leading actions from primary trailing actions. */
+@Composable
+public expect fun UiSplitActions(
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit,
+): Unit
+
 @Composable
 public expect fun UiText(
     text: String, role: UiTextRole = UiTextRole.Body, maximumLines: Int = Int.MAX_VALUE,
@@ -26,6 +34,19 @@ public expect fun UiText(
 /** Complete read-only text, wrapped and selectable using the renderer's own measurement. */
 @Composable
 public expect fun UiProse(text: String, role: UiTextRole = UiTextRole.Body): Unit
+
+/** Monospace read-only diagnostic or command block, wrapped and selectable without altering raw text. */
+@Composable
+public expect fun UiCodeBlock(text: String, role: UiTextRole = UiTextRole.Body): Unit
+
+/** Compact progress indicator rendered only when an explicit denominator/fraction exists. */
+@Composable
+public expect fun UiProgressBar(
+    label: String,
+    valueText: String,
+    fraction: Float,
+    tone: UiBadgeTone = UiBadgeTone.Neutral,
+): Unit
 
 /** Keyboard and pointer activation share one command; disabled controls cannot admit it. */
 @Composable

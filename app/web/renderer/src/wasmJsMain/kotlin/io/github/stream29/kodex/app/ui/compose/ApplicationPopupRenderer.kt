@@ -41,11 +41,10 @@ import kotlin.coroutines.resume
 @Composable
 internal fun rememberComposeApplicationPopupRenderer(
     browserSession: BrowserSessionDisplay? = null,
-    onOperationFailure: (Throwable) -> Unit = { throw it },
     openExternalUrl: suspend (String) -> Boolean,
 ): ApplicationPopupRenderer {
     val open = rememberUpdatedState(openExternalUrl)
-    val settings = rememberComposeSettingsRootRenderer(browserSession, onOperationFailure)
+    val settings = rememberComposeSettingsRootRenderer(browserSession)
     val directory = rememberComposeDirectoryPickerRenderer()
     return remember(open, settings, directory) { ComposeApplicationPopups(open, settings, directory) }
 }
@@ -64,7 +63,7 @@ private class ComposeApplicationPopups(
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
-        ComposeSessionRenamePopup(viewModel, onClose, onFailure)
+        ComposeSessionRenamePopup(viewModel, onClose)
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {

@@ -44,63 +44,152 @@ private class DefaultMcpSettingsViewModel(
     init {
         scope.launch {
             dependencies.servers.collect { servers ->
-                val dialog = mutable.value.dialog
-                mutable.value = mutable.value.copy(servers = servers, dialog =
-                    if (dialog is McpSettingsDialog.Details) {
-                        servers.find { it.serverName == dialog.server.serverName }
-                            ?.let { dialog.copy(server = it) } ?: McpSettingsDialog.Hidden
-                    } else dialog,
-                )
+                mutable.update { current ->
+                    val nextRoute = when (val r = current.route) {
+                        McpSettingsRoute.Overview -> McpSettingsRoute.Overview
+                        is McpSettingsRoute.Detail ->
+                            if (servers.any { it.serverName == r.serverName }) r else McpSettingsRoute.Overview
+                    }
+                    val nextReturnFocus = current.returnFocusServerName?.takeIf { name ->
+                        servers.any { it.serverName == name }
+                    }
+                    current.copy(
+                        servers = servers,
+                        route = nextRoute,
+                        returnFocusServerName = nextReturnFocus,
+                    )
+                }
             }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
     }
     private val active: Boolean get() = owner.isActive && !mutable.value.closed
-    override fun add() { if (active) openEditor(null) }
-    override fun details(serverName: String) {
-        if (!active) return
-        val server = mutable.value.servers.find { it.serverName == serverName } ?: return
+
+    private fun isDialogBusy(): Boolean = when (val d = mutable.value.dialog) {
+        McpSettingsDialog.Hidden -> false
+        is McpSettingsDialog.Editing -> d.saving
+        is McpSettingsDialog.Deleting -> d.deleting
+    }
+
+    private fun isServerMutatingInDialog(serverName: String): Boolean = when (val d = mutable.value.dialog) {
+        McpSettingsDialog.Hidden -> false
+        is McpSettingsDialog.Editing -> d.originalName == serverName
+        is McpSettingsDialog.Deleting -> d.server.serverName == serverName
+    }
+
+    private fun updateDetailError(serverName: String, error: String?) {
+        mutable.update { current ->
+            val detail = current.route as? McpSettingsRoute.Detail
+            if (detail != null && detail.serverName == serverName) {
+                current.copy(route = detail.copy(error = error))
+            } else {
+                current
+            }
+        }
+    }
+
+    private fun reportServerError(serverName: String, operation: String, failure: Throwable) {
+        val detail = mutable.value.route as? McpSettingsRoute.Detail
+        if (detail != null && detail.serverName == serverName) {
+            updateDetailError(serverName, failure.settingsDiagnostic(operation))
+        } else {
+            dependencies.reportFailure(failure)
+        }
+    }
+
+    override fun add() {
+        if (!active || isDialogBusy()) return
+        openEditor(null)
+    }
+
+    override fun openDetail(serverName: String) {
+        if (!active || isDialogBusy()) return
+        if (mutable.value.servers.none { it.serverName == serverName }) return
         clearDialog()
-        mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Details(McpDialogToken(), server))
-    }
-    private fun detail(token: McpDialogToken): McpSettingsDialog.Details? =
-        (mutable.value.dialog as? McpSettingsDialog.Details)
-            ?.takeIf { active && it.token === token }
-
-    private fun updateDetails(token: McpDialogToken, transform: (McpSettingsDialog.Details) -> McpSettingsDialog.Details) {
-        val current = detail(token) ?: return
-        mutable.value = mutable.value.copy(dialog = transform(current))
+        mutable.update {
+            it.copy(
+                route = McpSettingsRoute.Detail(serverName),
+                returnFocusServerName = null,
+            )
+        }
     }
 
-    override fun edit(token: McpDialogToken) {
-        detail(token)?.takeUnless { it.settingEnabled }?.let { openEditor(it.server.serverName, token) }
+    override fun navigateToOverview() {
+        if (!active || isDialogBusy()) return
+        val previous = (mutable.value.route as? McpSettingsRoute.Detail)?.serverName
+        clearDialog()
+        mutable.update {
+            it.copy(
+                route = McpSettingsRoute.Overview,
+                returnFocusServerName = previous,
+            )
+        }
     }
-    private fun openEditor(name: String?, token: McpDialogToken? = null) {
-        val handle = capture(token, "Edit MCP server") {
+
+    override fun handleEscape(): Boolean {
+        if (!active) return false
+        val currentDialog = mutable.value.dialog
+        if (currentDialog != McpSettingsDialog.Hidden) {
+            currentDialog.tokenOrNull()?.let(::dismiss)
+            return true
+        }
+        if (mutable.value.route is McpSettingsRoute.Detail) {
+            navigateToOverview()
+            return true
+        }
+        return false
+    }
+
+    override fun dismissDetailError() {
+        if (!active) return
+        val detail = mutable.value.route as? McpSettingsRoute.Detail ?: return
+        mutable.update { it.copy(route = detail.copy(error = null)) }
+    }
+
+    override fun edit(serverName: String) {
+        if (!active || isDialogBusy()) return
+        if (serverName in mutable.value.pendingServers) return
+        if (mutable.value.servers.none { it.serverName == serverName }) return
+        openEditor(serverName)
+    }
+
+    private fun openEditor(name: String?) {
+        val handle = capture(name, "Edit MCP server") {
             checkNotNull(dependencies.captureEditor(name)) { "MCP server '$name' is no longer available." }
         } ?: return
         if (!active) { handle.release(); return }
         clearDialog()
         editor = handle
-        mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Editing(
-            McpDialogToken(), handle.originalName, handle.initialDraft.editorFields(),
-        ))
+        mutable.update {
+            it.copy(
+                dialog = McpSettingsDialog.Editing(
+                    McpDialogToken(), handle.originalName, handle.initialDraft.editorFields(),
+                ),
+            )
+        }
     }
-    override fun requestDelete(token: McpDialogToken) {
-        val server = detail(token)?.takeUnless { it.settingEnabled }?.server ?: return
-        val handle = captureServer(token, server.serverName, "Delete MCP server") ?: return
+
+    override fun requestDelete(serverName: String) {
+        if (!active || isDialogBusy()) return
+        if (serverName in mutable.value.pendingServers) return
+        val server = mutable.value.servers.find { it.serverName == serverName } ?: return
+        val handle = captureServer(server.serverName, "Delete MCP server") ?: return
         if (!active) { handle.release(); return }
         clearDialog()
         deletion = handle
-        mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Deleting(McpDialogToken(), server))
+        mutable.update {
+            it.copy(dialog = McpSettingsDialog.Deleting(McpDialogToken(), server))
+        }
     }
+
     override fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
         if (active && current.token === token && !current.saving) {
-            mutable.value = mutable.value.copy(dialog = current.copy(draft = update(current.draft), error = null))
+            mutable.update { it.copy(dialog = current.copy(draft = update(current.draft), error = null)) }
         }
     }
+
     override fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor>) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
         if (!active || current.token !== token || current.saving) return
@@ -118,28 +207,86 @@ private class DefaultMcpSettingsViewModel(
                 }
             }
         } catch (failure: IllegalArgumentException) {
-            mutable.value = mutable.value.copy(dialog = current.copy(error =
-                failure.message ?: "The MCP server configuration is invalid.",
-            ))
+            mutable.update {
+                it.copy(
+                    dialog = current.copy(
+                        error = failure.message ?: "The MCP server configuration is invalid.",
+                    ),
+                )
+            }
             return
         }
-        mutable.value = mutable.value.copy(dialog = current.copy(saving = true, error = null))
-        write(token, "Save MCP server", { error -> current.copy(error = error) }) {
+        val lockedNames = setOfNotNull(current.originalName, draft.serverName)
+        mutable.update {
+            it.copy(
+                pendingServers = it.pendingServers + lockedNames,
+                dialog = current.copy(saving = true, error = null),
+            )
+        }
+        write(
+            token = token,
+            operation = "Save MCP server",
+            lockedNames = lockedNames,
+            onSuccess = {
+                val orig = current.originalName
+                if (orig != null && orig != draft.serverName) {
+                    mutable.update { state ->
+                        val detail = state.route as? McpSettingsRoute.Detail
+                        if (detail != null && detail.serverName == orig) {
+                            state.copy(route = detail.copy(serverName = draft.serverName, error = null))
+                        } else {
+                            state
+                        }
+                    }
+                }
+            },
+            restore = { error -> current.copy(error = error) },
+        ) {
             handle.save(draft)
         }
     }
+
     override fun confirmDelete(token: McpDialogToken) {
         val current = mutable.value.dialog as? McpSettingsDialog.Deleting ?: return
         if (!active || current.token !== token || current.deleting) return
         val handle = deletion ?: return
-        mutable.value = mutable.value.copy(dialog = current.copy(deleting = true, error = null))
-        write(token, "Delete MCP server", { error -> current.copy(error = error) }) {
+        val targetName = current.server.serverName
+        val lockedNames = setOf(targetName)
+        mutable.update {
+            it.copy(
+                pendingServers = it.pendingServers + lockedNames,
+                dialog = current.copy(deleting = true, error = null),
+            )
+        }
+        write(
+            token = token,
+            operation = "Delete MCP server",
+            lockedNames = lockedNames,
+            onSuccess = {
+                mutable.update { state ->
+                    val detail = state.route as? McpSettingsRoute.Detail
+                    val nextRoute = if (detail != null && detail.serverName == targetName) {
+                        McpSettingsRoute.Overview
+                    } else {
+                        state.route
+                    }
+                    state.copy(
+                        route = nextRoute,
+                        returnFocusServerName = if (state.returnFocusServerName == targetName) null else state.returnFocusServerName,
+                    )
+                }
+            },
+            restore = { error -> current.copy(error = error) },
+        ) {
             handle.delete()
         }
     }
+
     private fun write(
         token: McpDialogToken,
         operation: String,
+        lockedNames: Set<String>,
+        onSuccess: () -> Unit = {},
         restore: (String?) -> McpSettingsDialog,
         action: suspend () -> Unit,
     ) {
@@ -148,6 +295,7 @@ private class DefaultMcpSettingsViewModel(
             try {
                 action()
                 ensureActive()
+                if (active) onSuccess()
                 if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -155,24 +303,50 @@ private class DefaultMcpSettingsViewModel(
                 ensureActive()
                 error = failure.settingsDiagnostic(operation)
             } finally {
-                if (active && mutable.value.dialog.tokenOrNull() === token) {
-                    mutable.value = mutable.value.copy(dialog = restore(error))
+                mutable.update { state ->
+                    val nextDialog = if (active && state.dialog.tokenOrNull() === token) {
+                        restore(error)
+                    } else {
+                        state.dialog
+                    }
+                    state.copy(
+                        pendingServers = state.pendingServers - lockedNames,
+                        dialog = nextDialog,
+                    )
                 }
             }
         }
     }
-    private fun captureServer(token: McpDialogToken, name: String, operation: String): McpServerHandle? =
-        capture(token, operation) {
+
+    private fun captureServer(name: String, operation: String): McpServerHandle? =
+        capture(name, operation) {
             checkNotNull(dependencies.captureServer(name)) { "MCP server '$name' is no longer available." }
         }
 
-    override fun setEnabled(token: McpDialogToken, enabled: Boolean) {
-        val current = detail(token) ?: return
-        if (current.settingEnabled || current.server.enabled == enabled) return
+    override fun setEnabled(serverName: String, enabled: Boolean) {
+        if (!active) return
+        if (serverName in mutable.value.pendingServers || isServerMutatingInDialog(serverName)) return
+        val server = mutable.value.servers.find { it.serverName == serverName } ?: return
+        if (server.enabled == enabled) return
         val operation = if (enabled) "Enable MCP server" else "Disable MCP server"
-        val handle = captureServer(token, current.server.serverName, operation) ?: return
-        if (detail(token) == null) { handle.release(); return }
-        updateDetails(token) { it.copy(settingEnabled = true, error = null) }
+        // Capture exact configuration baseline now; never re-read by name on persistence write.
+        val handle = captureServer(serverName, operation) ?: return
+        if (!active || serverName in mutable.value.pendingServers || isServerMutatingInDialog(serverName)) {
+            handle.release()
+            return
+        }
+        mutable.update { state ->
+            val detail = state.route as? McpSettingsRoute.Detail
+            val nextRoute = if (detail != null && detail.serverName == serverName) {
+                detail.copy(error = null)
+            } else {
+                state.route
+            }
+            state.copy(
+                pendingServers = state.pendingServers + serverName,
+                route = nextRoute,
+            )
+        }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 handle.setEnabled(enabled)
@@ -180,41 +354,71 @@ private class DefaultMcpSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 ensureActive()
-                updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
+                reportServerError(serverName, operation, failure)
             } finally {
                 handle.release()
-                updateDetails(token) { it.copy(settingEnabled = false) }
+                mutable.update { it.copy(pendingServers = it.pendingServers - serverName) }
             }
         }
     }
-    override fun reconnect(token: McpDialogToken) {
-        val name = detail(token)?.server?.serverName ?: return
-        command(token, "Reconnect MCP server") { dependencies.reconnect(name) }
-    }
-    override fun logout(token: McpDialogToken) {
-        val name = detail(token)?.server?.serverName ?: return
-        command(token, "Log out of MCP server") { dependencies.logout(name) }
-    }
-    private fun command(token: McpDialogToken, operation: String, action: suspend () -> Unit) {
-        updateDetails(token) { it.copy(error = null) }
+
+    override fun reconnect(serverName: String) {
+        if (!active) return
+        if (serverName in mutable.value.reconnectingServers) return
+        if (mutable.value.servers.none { it.serverName == serverName }) return
+        // Independent runtime command: never enters persistence CAS queue or pendingServers.
+        mutable.update { state ->
+            val detail = state.route as? McpSettingsRoute.Detail
+            val nextRoute = if (detail != null && detail.serverName == serverName) {
+                detail.copy(error = null)
+            } else {
+                state.route
+            }
+            state.copy(
+                reconnectingServers = state.reconnectingServers + serverName,
+                route = nextRoute,
+            )
+        }
         scope.launch {
-            try { action() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Throwable) {
+            try {
+                dependencies.reconnect(serverName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
                 ensureActive()
-                updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
+                reportServerError(serverName, "Reconnect MCP server", failure)
+            } finally {
+                mutable.update { it.copy(reconnectingServers = it.reconnectingServers - serverName) }
             }
         }
     }
-    override fun login(token: McpDialogToken) {
-        val name = detail(token)?.server?.serverName ?: return
-        if (logins[name] != null || sharedLogin(name) != null) return
-        updateDetails(token) { it.copy(error = null) }
+
+    override fun logout(serverName: String) {
+        if (!active) return
+        if (mutable.value.servers.none { it.serverName == serverName }) return
+        updateDetailError(serverName, null)
+        scope.launch {
+            try {
+                dependencies.logout(serverName)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                ensureActive()
+                reportServerError(serverName, "Log out of MCP server", failure)
+            }
+        }
+    }
+
+    override fun login(serverName: String) {
+        if (!active) return
+        if (mutable.value.servers.none { it.serverName == serverName }) return
+        if (logins[serverName] != null || sharedLogin(serverName) != null) return
+        updateDetailError(serverName, null)
         val login = LoginWork()
         val work = scope.launch(start = CoroutineStart.LAZY) {
             var attempt: McpSettingsLogin? = null
             try {
-                attempt = dependencies.startLogin(name, scope) ?: return@launch
+                attempt = dependencies.startLogin(serverName, scope) ?: return@launch
                 login.attempt = attempt
                 if (login.explicitlyCancelled) {
                     attempt.cancel()
@@ -223,17 +427,17 @@ private class DefaultMcpSettingsViewModel(
                 if (!active) return@launch
                 val redirectUrl = attempt.authorizationUrl
                 effectChannel.send(McpSettingsEffect.OpenAuthorizationUrl(
-                    name, redirectUrl,
+                    serverName, redirectUrl,
                     // Host effect disposal/failure is release, not an explicit user cancel.
                     cancel = { login.work.cancel() },
-                    isActive = { active && logins[name] === login && login.work.isActive },
+                    isActive = { active && logins[serverName] === login && login.work.isActive },
                     onLaunchFailed = { diagnostic ->
-                        if (active && logins[name] === login && login.work.isActive) {
+                        if (active && logins[serverName] === login && login.work.isActive) {
                             login.manual = McpManualAuthorization(
-                                name, redirectUrl,
-                                isActive = { active && logins[name] === login && login.work.isActive },
+                                serverName, redirectUrl,
+                                isActive = { active && logins[serverName] === login && login.work.isActive },
                                 cancel = {
-                                    if (active && logins[name] === login && login.work.isActive) {
+                                    if (active && logins[serverName] === login && login.work.isActive) {
                                         login.cancelExplicitly()
                                     }
                                 },
@@ -248,7 +452,7 @@ private class DefaultMcpSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 ensureActive()
-                updateDetails(token) { it.copy(error = failure.settingsDiagnostic("Log in to MCP server")) }
+                reportServerError(serverName, "Log in to MCP server", failure)
             } finally {
                 if (login.manual != null) {
                     login.manual = null
@@ -258,11 +462,11 @@ private class DefaultMcpSettingsViewModel(
             }
         }
         login.work = work
-        logins[name] = login
-        val registration = ActiveMcpLogin(dependencies.loginOwner, name, login)
+        logins[serverName] = login
+        val registration = ActiveMcpLogin(dependencies.loginOwner, serverName, login)
         activeMcpLogins.update { it + registration }
         work.invokeOnCompletion {
-            if (logins[name] === login) logins.remove(name)
+            if (logins[serverName] === login) logins.remove(serverName)
             activeMcpLogins.update { it - registration }
         }
         work.start()
@@ -271,47 +475,68 @@ private class DefaultMcpSettingsViewModel(
     private fun sharedLogin(name: String): LoginWork? =
         activeMcpLogins.value.firstOrNull { it.application === dependencies.loginOwner && it.name == name }?.work
 
-    override fun cancelLogin(token: McpDialogToken) {
-        val server = detail(token)?.server ?: return
+    override fun cancelLogin(serverName: String) {
+        if (!active) return
+        val server = mutable.value.servers.find { it.serverName == serverName } ?: return
         val login = sharedLogin(server.serverName)
         if (login != null) {
             login.cancelExplicitly()
         } else if (server.authentication == McpAuthenticationState.Authorizing) {
-            updateDetails(token) {
-                it.copy(error = "The sign-in attempt for MCP server '${server.serverName}' is not available in this client. Cancel it from the client that started it.")
-            }
+            updateDetailError(
+                server.serverName,
+                "The sign-in attempt for MCP server '${server.serverName}' is not available in this client. Cancel it from the client that started it.",
+            )
         }
     }
+
     override fun manualAuthorizations(): List<McpManualAuthorization> =
         if (active) logins.values.mapNotNull { it.manual } else emptyList()
 
     private fun bumpAuthorizationRevision() {
-        mutable.value = mutable.value.copy(authorizationRevision = mutable.value.authorizationRevision + 1)
+        mutable.update { it.copy(authorizationRevision = it.authorizationRevision + 1) }
     }
+
     override fun dismiss(token: McpDialogToken) {
-        if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
+        val current = mutable.value.dialog
+        if (!active || current.tokenOrNull() !== token) return
+        if ((current as? McpSettingsDialog.Editing)?.saving == true) return
+        if ((current as? McpSettingsDialog.Deleting)?.deleting == true) return
+        clearDialog()
     }
+
     override fun hidePage() { if (active) clearDialog() }
+
     private fun clearDialog() {
-        mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Hidden)
+        mutable.update { it.copy(dialog = McpSettingsDialog.Hidden) }
         editor?.release()
         editor = null
         deletion?.release()
         deletion = null
     }
-    private inline fun <T> capture(token: McpDialogToken?, operation: String, action: () -> T): T? = try {
+
+    private inline fun <T> capture(serverName: String?, operation: String, action: () -> T): T? = try {
         action()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Throwable) {
-        if (active && token == null) dependencies.reportFailure(failure)
-        if (token != null) updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
+        if (active) {
+            if (serverName != null) reportServerError(serverName, operation, failure)
+            else dependencies.reportFailure(failure)
+        }
         null
     }
+
     override fun close() {
         if (mutable.value.closed) return
         clearDialog()
-        mutable.value = mutable.value.copy(closed = true)
+        mutable.update {
+            it.copy(
+                closed = true,
+                route = McpSettingsRoute.Overview,
+                pendingServers = emptySet(),
+                reconnectingServers = emptySet(),
+            )
+        }
         effectChannel.close()
         owner.cancel()
     }
@@ -337,7 +562,6 @@ private class LoginWork {
 
 private fun McpSettingsDialog.tokenOrNull(): McpDialogToken? = when (this) {
     McpSettingsDialog.Hidden -> null
-    is McpSettingsDialog.Details -> token
     is McpSettingsDialog.Editing -> token
     is McpSettingsDialog.Deleting -> token
 }

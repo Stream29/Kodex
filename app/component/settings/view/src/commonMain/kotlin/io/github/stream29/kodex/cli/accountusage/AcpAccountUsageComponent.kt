@@ -18,20 +18,29 @@ import io.github.stream29.kodex.acp.contract.snapshotOrNull
 import io.github.stream29.kodex.acp.contract.toRemainingPercentRounded
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiBadgeTone
 import io.github.stream29.kodex.app.ui.UiColumn
+import io.github.stream29.kodex.app.ui.UiProgressBar
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import kotlinx.coroutines.delay
+import kotlinx.datetime.TimeZone
 import kotlin.time.Clock
 import kotlin.time.Instant
 
 @Composable
-public actual fun AcpAccountUsageContent(state: AcpAccountUsageState, onRefresh: () -> Unit) {
+public actual fun AcpAccountUsageContent(
+    state: AcpAccountUsageState,
+    onRefresh: () -> Unit,
+    showHeading: Boolean,
+) {
     if (state is AcpAccountUsageState.Unavailable && state.reason == AcpAccountUsageUnavailableReason.UnsupportedClient) return
     val snapshot = state.snapshotOrNull()
+    val zone = TimeZone.currentSystemDefault()
     UiColumn {
-        UiText("Account usage", UiTextRole.Title)
+        if (showHeading) UiText("Account usage", UiTextRole.Title)
         when (state) {
             AcpAccountUsageState.Idle -> UiText("Usage has not been loaded yet.", UiTextRole.Supporting)
             is AcpAccountUsageState.Loading ->
@@ -71,14 +80,56 @@ public actual fun AcpAccountUsageContent(state: AcpAccountUsageState, onRefresh:
             snapshot.groups.forEach { group ->
                 UiText(group.name, UiTextRole.Title)
                 group.description?.let { UiProse(it, UiTextRole.Supporting) }
-                group.buckets.forEach { UiProse(it.usageLabel(now)) }
+                group.buckets.forEach { bucket ->
+                    AcpQuotaBucketRow(bucket, now)
+                }
             }
-            UiText("Fetched at ${snapshot.fetchedAt}", UiTextRole.Supporting)
+            UiText("Fetched at ${formatPopupTimestamp(snapshot.fetchedAt, zone)}", UiTextRole.Supporting)
         }
         if (!state.isStaticallyUnsupported()) {
             UiActions { UiAction("Refresh", enabled = state.canRefresh(), onClick = onRefresh) }
         }
     }
+}
+
+@Composable
+private fun AcpQuotaBucketRow(bucket: AcpQuotaBucket, now: Instant) {
+    val resetSuffix = bucket.resetsAt?.let { " (resets ${(it - now).inWholeSeconds.resetDelayLabel()})" }.orEmpty()
+    when (val balance = bucket.remaining) {
+        AcpQuotaRemaining.Unavailable -> UiProse(bucket.usageLabel(now))
+        is AcpQuotaRemaining.Fraction -> {
+            val fraction = balance.remainingFraction.coerceIn(0.0, 1.0).toFloat()
+            val percent = balance.remainingFraction.toRemainingPercentRounded()
+            val exhausted = if (balance.remainingFraction == 0.0) " (exhausted)" else ""
+            UiProgressBar(
+                label = "${bucket.name}$resetSuffix",
+                valueText = "$percent% remaining$exhausted",
+                fraction = fraction,
+                tone = remainingQuotaTone(fraction),
+            )
+        }
+        is AcpQuotaRemaining.Count -> {
+            val fractionValue = balance.remainingFraction
+            if (fractionValue == null) {
+                UiProse(bucket.usageLabel(now))
+            } else {
+                val fraction = fractionValue.coerceIn(0.0, 1.0).toFloat()
+                val percent = fractionValue.toRemainingPercentRounded()
+                UiProgressBar(
+                    label = "${bucket.name}$resetSuffix",
+                    valueText = "${balance.remainingAmount} remaining ($percent%)",
+                    fraction = fraction,
+                    tone = remainingQuotaTone(fraction),
+                )
+            }
+        }
+    }
+}
+
+private fun remainingQuotaTone(remainingFraction: Float): UiBadgeTone = when {
+    remainingFraction <= 0.05f -> UiBadgeTone.Error
+    remainingFraction <= 0.20f -> UiBadgeTone.Warning
+    else -> UiBadgeTone.Positive
 }
 
 private fun AcpQuotaBucket.usageLabel(now: Instant): String = buildString {

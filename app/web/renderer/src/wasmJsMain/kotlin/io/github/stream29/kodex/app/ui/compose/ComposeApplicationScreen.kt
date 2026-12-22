@@ -35,10 +35,13 @@ import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
@@ -653,6 +656,7 @@ private fun GraphicalApplication(
                                         selectedBuiltIn != null && selectedAgent != null -> {
                                             key(GraphicalRootOwnerKey(selectedBuiltIn), GraphicalRootOwnerKey(selectedAgent)) {
                                                 val pageTarget = rememberAgentPageActionTarget(selectedBuiltIn, selectedAgent)
+                                                val canRenameSession = readSummary(selectedBuiltIn.agentId)?.role == AgentTabRole.Root
                                                 ComposeBuiltInSessionConfigBody(
                                                     agent = selectedAgent,
                                                     environments = viewModel.sessionCatalog?.environments,
@@ -664,6 +668,23 @@ private fun GraphicalApplication(
                                                     onOpenSettings = {
                                                         openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) }
                                                     },
+                                                    onRenameSession = if (canRenameSession) {
+                                                        {
+                                                            fun canOpenRenameNow(): Boolean =
+                                                                viewModel.navigation.value.selectedTab === selectedBuiltIn &&
+                                                                    pageTarget.isCurrent() &&
+                                                                    viewModel.summaries.value[selectedBuiltIn.agentId]?.role == AgentTabRole.Root &&
+                                                                    selectedBuiltIn.lifecycle.value == PersistedSessionLifecycleState.Open &&
+                                                                    selectedAgent.lifecycle.value == AgentLifecycleState.Open
+                                                            if (canOpenRenameNow()) {
+                                                                command {
+                                                                    if (canOpenRenameNow()) {
+                                                                        viewModel.openRename(selectedBuiltIn.agentId, selectedBuiltIn)
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    } else null,
                                                     onOperationFailure = onOperationFailure,
                                                     isCurrent = {
                                                         viewModel.navigation.value.selectedTab === selectedBuiltIn &&
@@ -1007,7 +1028,7 @@ private fun GraphicalApplication(
                 }
             }
             ApplicationPopupContent(
-                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, onOperationFailure, openExternalUrl),
+                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, openExternalUrl),
                 onOperationFailure, openExternalUrl,
             )
             if (pendingPreviewReplacement) {

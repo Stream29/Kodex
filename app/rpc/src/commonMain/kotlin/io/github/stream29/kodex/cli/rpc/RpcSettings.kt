@@ -79,6 +79,7 @@ public actual class RpcGlobalSettings private constructor(
     private val localScope: CoroutineScope,
     private val owner: Job,
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
+    private val onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
 ) : AutoCloseable {
     public actual val models: StateFlow<List<ModelInfo>> = providerCatalogs.projectState { catalogs ->
         catalogs
@@ -237,20 +238,49 @@ public actual class RpcGlobalSettings private constructor(
     private val mutableOperationFailure = MutableStateFlow<SettingsOperationFailure?>(null)
     internal val operationFailure: StateFlow<SettingsOperationFailure?> = mutableOperationFailure.asStateFlow()
     private var failureEpoch = 0L
-    internal fun captureFailureReporter(): (Throwable) -> Unit {
+    internal fun captureFailureReporter(
+        operation: String = "Settings operation failed",
+        isVisible: () -> Boolean = { true },
+    ): (Throwable) -> Unit {
         val epoch = failureEpoch
-        return { error -> reportOperationFailure("Settings operation failed", error, visible = epoch == failureEpoch) }
+        return { error ->
+            val showInBanner = epoch == failureEpoch && isVisible()
+            reportOperationFailure(
+                operation = operation,
+                error = error,
+                visible = showInBanner,
+                fallbackToUnhandled = !showInBanner,
+            )
+        }
     }
     public actual fun ensureActive(): Unit = owner.ensureActive()
     internal fun reportOperationFailure(error: Throwable) =
         reportOperationFailure("Settings operation failed", error)
 
-    internal fun reportOperationFailure(operation: String, error: Throwable, visible: Boolean = true) {
+    internal fun reportOperationFailure(
+        operation: String,
+        error: Throwable,
+        visible: Boolean = true,
+        fallbackToUnhandled: Boolean = false,
+    ) {
         if (error is CancellationException) return
         if (notifications.upgradeQuiesced.value || error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) return
-        val failure = error.toSettingsOperationFailure(operation)
-        SettingsOperationLogger.error(error) { failure.displayText() }
-        if (visible) mutableOperationFailure.value = failure
+        if (visible) {
+            val failure = error.toSettingsOperationFailure(operation)
+            SettingsOperationLogger.error(error) { failure.displayText() }
+            mutableOperationFailure.value = failure
+        } else if (fallbackToUnhandled) {
+            val fallback = onUnhandledOperationFailure
+            if (fallback != null) {
+                fallback(error)
+            } else {
+                val failure = error.toSettingsOperationFailure(operation)
+                SettingsOperationLogger.error(error) { failure.displayText() }
+            }
+        } else {
+            val failure = error.toSettingsOperationFailure(operation)
+            SettingsOperationLogger.error(error) { failure.displayText() }
+        }
     }
     internal fun dismissOperationFailure() {
         failureEpoch++
@@ -295,6 +325,7 @@ public actual class RpcGlobalSettings private constructor(
             scope: CoroutineScope,
             applicationWidth: Int,
             notifications: RpcReconnectNotifications,
+            onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
             acpRefreshJitter: () -> Double = { Random.nextDouble(0.8, 1.2) },
         ): RpcGlobalSettings = coroutineScope {
             require(applicationWidth >= 0)
@@ -328,6 +359,7 @@ public actual class RpcGlobalSettings private constructor(
                     localScope = local,
                     owner = owner,
                     notifications = notifications,
+                    onUnhandledOperationFailure = onUnhandledOperationFailure,
                 ).also { instance ->
                     instance.startAcpClientAutoRefresh(rpc, notifications, acpRefreshJitter)
                 }

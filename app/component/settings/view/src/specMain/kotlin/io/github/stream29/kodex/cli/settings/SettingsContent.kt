@@ -91,6 +91,13 @@ public interface SettingsRootRenderer {
         onDismiss: () -> Unit,
         content: @Composable () -> Unit,
     )
+    @Composable public fun Modal(
+        kind: SettingsModalFrame,
+        title: String,
+        onDismiss: () -> Unit,
+        footer: @Composable () -> Unit,
+        content: @Composable () -> Unit,
+    )
     @Composable public fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit)
     @Composable public fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit)
 }

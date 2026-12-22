@@ -96,7 +96,11 @@ private class AccessSettingsPageOwner(
         }
     }
 
-    override fun registerPasskey(label: String, register: suspend (String) -> Unit) {
+    override fun registerPasskey(
+        label: String,
+        register: suspend (String) -> Unit,
+        onRegistered: () -> Unit,
+    ) {
         if (label.isBlank()) return
         runOperation("Could not confirm passkey registration. Refresh before retrying.") {
             try {
@@ -113,6 +117,8 @@ private class AccessSettingsPageOwner(
                 fail("Could not confirm passkey registration. Refresh before retrying.")
                 return@runOperation
             }
+            currentCoroutineContext().ensureActive()
+            onRegistered()
             metadataFailure("Passkey registered, but the passkey list could not be refreshed.", ::refreshPasskeys)
                 ?.let(::fail)
         }

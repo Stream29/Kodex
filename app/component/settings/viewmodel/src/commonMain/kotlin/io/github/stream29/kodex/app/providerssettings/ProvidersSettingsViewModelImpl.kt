@@ -347,8 +347,21 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun dismissDialog(token: Long) {
         if (!active) return
-        if (currentDialogToken() != token) return
+        val current = mutableState.value.dialog
+        if (currentDialogToken() != token || current.isMutationInFlight()) return
         mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
+    }
+
+    private fun ProvidersDialog.isMutationInFlight(): Boolean = when (this) {
+        ProvidersDialog.Hidden -> false
+        is ProvidersDialog.AddApiKey -> saving
+        is ProvidersDialog.EditConnection -> saving
+        is ProvidersDialog.EditImageModel -> saving
+        is ProvidersDialog.EditRule -> saving
+        is ProvidersDialog.AddExtraModel -> saving
+        is ProvidersDialog.DeleteProvider -> deleting
+        is ProvidersDialog.EditAcpClient -> saving
+        is ProvidersDialog.DeleteAcpClient -> deleting
     }
 
     override fun reloadDialog(token: Long) {

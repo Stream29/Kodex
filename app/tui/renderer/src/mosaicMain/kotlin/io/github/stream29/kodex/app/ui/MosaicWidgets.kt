@@ -10,26 +10,34 @@ import androidx.compose.runtime.withFrameNanos
 import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.focus.onFocusChanged
+import com.jakewharton.mosaic.layout.Placeable
+import com.jakewharton.mosaic.layout.background
+import com.jakewharton.mosaic.layout.clipToBounds
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Layout
 import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.unit.Constraints
 import com.jakewharton.mosaic.ui.unit.constrainHeight
 import com.jakewharton.mosaic.ui.unit.constrainWidth
 import io.github.stream29.kodex.cli.components.ActionTextInput
 import io.github.stream29.kodex.cli.components.EllipsizedText
+import io.github.stream29.kodex.cli.components.EllipsizedTextWithTrailingContent
 import io.github.stream29.kodex.cli.components.LocalTextInputFocusRequester
 import io.github.stream29.kodex.cli.components.TextInputLayout
 import io.github.stream29.kodex.cli.components.TextInputState
 import io.github.stream29.kodex.cli.components.TextInputValue
-import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiDialogActionRow
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
+import io.github.stream29.kodex.cli.settings.SettingsRoleActionButton
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.cli.history.WrappedHistoryText
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
+import kotlin.math.roundToInt
 
 internal object MosaicUiRenderer : UiRenderer {
     @Composable
@@ -46,6 +54,79 @@ internal object MosaicUiRenderer : UiRenderer {
     }
 
     @Composable
+    override fun UiCodeBlock(text: String, role: UiTextRole) {
+        val color = if (role == UiTextRole.Error) TuiTheme.colorScheme.error else TuiTheme.colorScheme.onSurface
+        Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainerHigh)) {
+            WrappedHistoryText(
+                value = text,
+                textStyle = TuiTheme.typography.body,
+                color = color,
+            )
+        }
+    }
+
+    @Composable
+    override fun UiProgressBar(
+        label: String,
+        valueText: String,
+        fraction: Float,
+        tone: UiBadgeTone,
+    ) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val barColor = when (tone) {
+            UiBadgeTone.Error -> TuiTheme.colorScheme.error
+            UiBadgeTone.Warning -> TuiTheme.colorScheme.primary
+            UiBadgeTone.Positive -> TuiTheme.colorScheme.success
+            UiBadgeTone.Neutral -> TuiTheme.colorScheme.primary
+        }
+        val valueColor = if (tone == UiBadgeTone.Error) TuiTheme.colorScheme.error else TuiTheme.colorScheme.onSurfaceVariant
+        val terminalColumns = LocalTerminalState.current.size.columns.coerceAtLeast(1)
+        Column(Modifier.fillMaxWidth()) {
+            EllipsizedTextWithTrailingContent(
+                value = label,
+                modifier = Modifier.fillMaxWidth(),
+                color = TuiTheme.colorScheme.onSurface,
+                textStyle = TuiTheme.typography.body,
+            ) {
+                Text(
+                    value = " $valueText",
+                    color = valueColor,
+                    textStyle = TuiTheme.typography.supporting,
+                )
+            }
+            SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+                val availableWidth = if (constraints.hasBoundedWidth) {
+                    constraints.maxWidth.coerceAtLeast(1)
+                } else {
+                    terminalColumns
+                }
+                val innerWidth = (availableWidth - 2).coerceIn(1, 24)
+                val filled = (clamped * innerWidth).roundToInt().coerceIn(0, innerWidth)
+                val empty = (innerWidth - filled).coerceAtLeast(0)
+                val barText = if (availableWidth >= 4) {
+                    "[" + "█".repeat(filled) + "░".repeat(empty) + "]"
+                } else {
+                    "█".repeat((clamped * availableWidth).roundToInt().coerceIn(0, availableWidth))
+                        .padEnd(availableWidth, '░')
+                }
+                val placeable = subcompose(ProgressBarSlot) {
+                    Text(
+                        value = barText,
+                        color = barColor,
+                        textStyle = TextStyle.Unspecified,
+                    )
+                }.single().measure(constraints.copy(minWidth = 0, minHeight = 0))
+                layout(
+                    width = constraints.constrainWidth(placeable.width),
+                    height = constraints.constrainHeight(placeable.height),
+                ) {
+                    placeable.place(0, 0)
+                }
+            }
+        }
+    }
+
+    @Composable
     override fun UiTheme(content: @Composable () -> Unit): Unit = TuiTheme(content = content)
 
     @Composable
@@ -54,6 +135,14 @@ internal object MosaicUiRenderer : UiRenderer {
     @Composable
     override fun UiActions(content: @Composable () -> Unit): Unit =
         TuiDialogActionRow(modifier = Modifier.fillMaxWidth()) { content() }
+
+    @Composable
+    override fun UiSplitActions(
+        leading: @Composable () -> Unit,
+        trailing: @Composable () -> Unit,
+    ) {
+        SplitActionRow(leading = leading, trailing = trailing)
+    }
 
     @Composable
     override fun UiText(text: String, role: UiTextRole, maximumLines: Int) {
@@ -95,9 +184,12 @@ internal object MosaicUiRenderer : UiRenderer {
     override fun UiAction(
         label: String, onClick: () -> Unit, enabled: Boolean, autoFocus: Boolean, role: UiActionRole,
     ) {
-        TuiButton(
-            label, onClick = onClick, enabled = enabled, autoFocus = autoFocus,
-            color = if (role == UiActionRole.Destructive) TuiTheme.colorScheme.error else TuiTheme.colorScheme.onSurface,
+        SettingsRoleActionButton(
+            label = label,
+            role = role,
+            enabled = enabled,
+            autoFocus = autoFocus,
+            onClick = onClick,
         )
     }
 
@@ -169,8 +261,8 @@ internal object MosaicUiRenderer : UiRenderer {
                     val full = TextInputLayout.create(
                         input.value,
                         width,
-                        firstLinePrefix = if (label.isEmpty()) "> " else "",
-                        continuationLinePrefix = if (label.isEmpty()) "  " else "",
+                        firstLinePrefix = if (label.isEmpty()) "> " else "│ ",
+                        continuationLinePrefix = if (label.isEmpty()) "  " else "│ ",
                         softWrap = multiline,
                     )
                     ActionTextInput(
@@ -224,9 +316,19 @@ internal object MosaicUiRenderer : UiRenderer {
                 }
             }
         }
+        val inputSurfaceModifier = if (label.isNotEmpty()) {
+            val fieldBg = if (enabled && !readOnly) {
+                TuiTheme.colorScheme.surfaceContainerHighest
+            } else {
+                TuiTheme.colorScheme.surfaceContainerHigh
+            }
+            Modifier.fillMaxWidth().background(fieldBg)
+        } else {
+            Modifier.fillMaxWidth()
+        }
         Column {
             if (label.isNotEmpty()) UiText(label, UiTextRole.Supporting)
-            SubcomposeLayout(modifier = Modifier.fillMaxWidth().onFocusChanged { state ->
+            SubcomposeLayout(modifier = inputSurfaceModifier.onFocusChanged { state ->
                 if (focusHistory.hasFocus && !state.hasFocus) focusHistory.lossRevision++
                 focusHistory.hasFocus = state.hasFocus
             }) { constraints ->
@@ -395,3 +497,102 @@ private fun wrapUiTextLines(text: String, width: Int, maximumLines: Int): List<S
 }
 
 private data object WrappedUiTextSlot
+private data object ProgressBarSlot
+
+@Composable
+private fun SplitActionRow(
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit,
+) {
+    Layout(
+        content = {
+            WrappingActionGroup(alignEnd = false, content = leading)
+            WrappingActionGroup(alignEnd = true, content = trailing)
+        },
+        modifier = Modifier.fillMaxWidth().clipToBounds(),
+        debugInfo = { "SplitActionRow" },
+    ) { measurables, constraints ->
+        val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else Constraints.Infinity
+        val loose = Constraints(minWidth = 0, maxWidth = maxWidth, minHeight = 0, maxHeight = Constraints.Infinity)
+        val left = measurables[0].measure(loose)
+        val right = measurables[1].measure(loose)
+        if (left.width == 0 && left.height == 0) {
+            val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else right.width)
+            val height = constraints.constrainHeight(right.height)
+            return@Layout layout(width, height) {
+                right.place((width - right.width).coerceAtLeast(0), 0)
+            }
+        }
+        val gap = 2
+        if (left.height <= 1 && right.height <= 1 &&
+            (!constraints.hasBoundedWidth || left.width + gap + right.width <= maxWidth)
+        ) {
+            val width = constraints.constrainWidth(
+                if (constraints.hasBoundedWidth) maxWidth else left.width + gap + right.width,
+            )
+            val height = constraints.constrainHeight(maxOf(left.height, right.height))
+            layout(width, height) {
+                left.place(0, 0)
+                right.place((width - right.width).coerceAtLeast(left.width + 1), 0)
+            }
+        } else {
+            val width = constraints.constrainWidth(if (constraints.hasBoundedWidth) maxWidth else maxOf(left.width, right.width))
+            val height = constraints.constrainHeight(left.height + right.height)
+            layout(width, height) {
+                left.place(0, 0)
+                right.place((width - right.width).coerceAtLeast(0), left.height)
+            }
+        }
+    }
+}
+
+@Composable
+private fun WrappingActionGroup(
+    alignEnd: Boolean,
+    content: @Composable () -> Unit,
+) {
+    Layout(
+        content = content,
+        modifier = Modifier.clipToBounds(),
+        debugInfo = { "WrappingActionGroup" },
+    ) { measurables, constraints ->
+        val maxWidth = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else Constraints.Infinity
+        val childConstraints = Constraints(minWidth = 0, maxWidth = maxWidth, minHeight = 0, maxHeight = Constraints.Infinity)
+        val placeables = measurables.map { it.measure(childConstraints) }
+        if (placeables.isEmpty()) {
+            return@Layout layout(constraints.constrainWidth(0), constraints.constrainHeight(0)) {}
+        }
+        val rows = mutableListOf<MutableList<Placeable>>()
+        val rowWidths = mutableListOf<Int>()
+        for (placeable in placeables) {
+            val currentRow = rows.lastOrNull()
+            val currentWidth = rowWidths.lastOrNull() ?: 0
+            val candidateWidth = if (currentRow == null) placeable.width else currentWidth + 1 + placeable.width
+            if (currentRow != null && constraints.hasBoundedWidth && candidateWidth > maxWidth) {
+                rows.add(mutableListOf(placeable))
+                rowWidths.add(placeable.width)
+            } else if (currentRow == null) {
+                rows.add(mutableListOf(placeable))
+                rowWidths.add(placeable.width)
+            } else {
+                currentRow.add(placeable)
+                rowWidths[rowWidths.lastIndex] = candidateWidth
+            }
+        }
+        val widest = rowWidths.maxOrNull() ?: 0
+        val width = constraints.constrainWidth(widest)
+        val rowHeights = rows.map { row -> row.maxOfOrNull(Placeable::height) ?: 0 }
+        val totalHeight = constraints.constrainHeight(rowHeights.sum())
+        layout(width, totalHeight) {
+            var y = 0
+            rows.forEachIndexed { index, row ->
+                var x = if (alignEnd) (width - rowWidths[index]).coerceAtLeast(0) else 0
+                row.forEach { placeable ->
+                    placeable.place(x, y)
+                    x += placeable.width + 1
+                }
+                y += rowHeights[index]
+            }
+        }
+    }
+}

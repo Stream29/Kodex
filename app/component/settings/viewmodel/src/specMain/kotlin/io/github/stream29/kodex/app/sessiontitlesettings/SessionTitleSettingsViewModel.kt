@@ -63,6 +63,9 @@ public interface SessionTitleSettingsViewModel : AutoCloseable {
      */
     public fun setReasoningEffort(reasoningEffort: ReasoningEffort): Unit
 
+    /** Explicitly discards any staged title model choice without modifying persisted settings. */
+    public fun cancelPending(): Unit
+
     /** Acknowledge shared failure; no-op when closed. */
     public fun dismissFailure(): Unit
 

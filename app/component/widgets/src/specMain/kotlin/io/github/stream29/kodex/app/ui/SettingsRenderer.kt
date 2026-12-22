@@ -50,6 +50,23 @@ public interface SettingsRenderer {
         onClick: () -> Unit,
     ): Unit
 
+    /**
+     * Structured selectable row with semantic trailing badge tone and optional horizontal sibling
+     * trailing actions. TUI implementations must place [trailingActions] as horizontal siblings
+     * of the primary pressable region (never nested pressables).
+     */
+    @Composable
+    public fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        trailingTone: UiBadgeTone,
+        enabled: Boolean,
+        autoFocus: Boolean,
+        trailingActions: (@Composable () -> Unit)?,
+        onClick: () -> Unit,
+    ): Unit
+
     @Composable
     public fun Action(
         label: String,
@@ -57,6 +74,24 @@ public interface SettingsRenderer {
         enabled: Boolean,
         autoFocus: Boolean,
         role: UiActionRole,
+    ): Unit
+
+    /** Compact action button that opens a dropdown menu and invokes [onSelect] with the chosen option key. */
+    @Composable
+    public fun ActionMenu(
+        menuKey: String,
+        label: String,
+        options: List<UiChoiceOption>,
+        onSelect: (String) -> Unit,
+        enabled: Boolean,
+        role: UiActionRole,
+    ): Unit
+
+    /** Highlighted banner for staged local edits with explicit action controls (e.g., Cancel). */
+    @Composable
+    public fun StagingBanner(
+        message: String,
+        actions: @Composable () -> Unit,
     ): Unit
 
     /** Controlled value from the owning child; activation emits a Boolean without optimistic storage. */

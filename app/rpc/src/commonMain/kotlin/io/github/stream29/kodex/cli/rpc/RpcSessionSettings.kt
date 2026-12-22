@@ -58,28 +58,43 @@ internal class RpcSessionSettingsSource private constructor(
     private val owner = Job(scope.coroutineContext[Job])
     private val lock = Mutex()
     private val mutable = MutableStateFlow<SessionSettingsDataState>(
-        SessionSettingsDataState.Available(snapshot(0, binding.settings.value, sessionNameFlow.value, binding.coreSync.value)),
+        if (isCurrent()) {
+            SessionSettingsDataState.Available(snapshot(0, binding.settings.value, sessionNameFlow.value, binding.coreSync.value))
+        } else {
+            SessionSettingsDataState.Expired
+        },
     )
     override val state: StateFlow<SessionSettingsDataState> = mutable.asStateFlow()
 
     init {
-        CoroutineScope(scope.coroutineContext + owner).launch {
-            try {
-                combine(binding.settings, sessionNameFlow, binding.coreSync, currentChanges) { settings, name, sync, current ->
-                    if (current && isCurrent()) snapshot(0, settings, name, sync) else null
-                }.collect { next ->
-                    if (next == null) {
-                        close()
-                    } else {
-                        val previous = (mutable.value as? SessionSettingsDataState.Available)?.snapshot ?: return@collect
-                        val revision = if (next.revisionKey() == previous.revisionKey()) previous.revision else previous.revision + 1
-                        mutable.value = SessionSettingsDataState.Available(next.copy(revision = revision))
+        if (mutable.value is SessionSettingsDataState.Available) {
+            CoroutineScope(scope.coroutineContext + owner).launch {
+                try {
+                    combine(binding.settings, sessionNameFlow, binding.coreSync, currentChanges) { settings, name, sync, current ->
+                        if (current && isCurrent()) snapshot(0, settings, name, sync) else null
+                    }.collect { next ->
+                        if (next == null) {
+                            expire()
+                        } else {
+                            val previous = (mutable.value as? SessionSettingsDataState.Available)?.snapshot ?: return@collect
+                            val revision = if (next.revisionKey() == previous.revisionKey()) previous.revision else previous.revision + 1
+                            mutable.value = SessionSettingsDataState.Available(next.copy(revision = revision))
+                        }
+                    }
+                } finally {
+                    if (mutable.value !is SessionSettingsDataState.Expired) {
+                        mutable.value = SessionSettingsDataState.Unavailable
                     }
                 }
-            } finally {
-                mutable.value = SessionSettingsDataState.Unavailable
             }
+        } else {
+            owner.cancel()
         }
+    }
+
+    private fun expire() {
+        mutable.value = SessionSettingsDataState.Expired
+        owner.cancel()
     }
 
     private fun snapshot(revision: Long, settings: KodexAgentSettings, name: String, sync: AgentCoreSyncState) =
@@ -124,7 +139,9 @@ internal class RpcSessionSettingsSource private constructor(
     }
 
     override fun close() {
-        mutable.value = SessionSettingsDataState.Unavailable
+        if (mutable.value !is SessionSettingsDataState.Expired) {
+            mutable.value = SessionSettingsDataState.Unavailable
+        }
         owner.cancel()
     }
 }

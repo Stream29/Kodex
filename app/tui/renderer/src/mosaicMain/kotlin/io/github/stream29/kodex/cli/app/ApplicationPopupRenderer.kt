@@ -37,7 +37,7 @@ private class MosaicApplicationPopups(private val scope: BoxScope) : Application
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
-        with(scope) { SessionRenamePopup(viewModel, onClose, onClose, onFailure = onFailure) }
+        with(scope) { SessionRenamePopup(viewModel, onClose, onClose, onFailure = {}) }
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {

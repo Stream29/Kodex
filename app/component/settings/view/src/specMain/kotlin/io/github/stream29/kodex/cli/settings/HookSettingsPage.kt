@@ -39,10 +39,14 @@ public interface HookDialogRenderer {
     ): Unit
 }
 
+public typealias HookFooterDialogFrameSlot =
+    @Composable (title: String, onDismiss: () -> Unit, footer: @Composable () -> Unit, content: @Composable () -> Unit) -> Unit
+
 @Composable
 public expect fun HookSettingsPage(
     viewModel: HookSettingsViewModel,
     renderer: SettingsRenderer,
+    title: String = "Hooks",
 ): Unit
 
 /** Branches and all callbacks are bound to the displayed token, not the latest same-name Hook. */
@@ -54,7 +58,9 @@ public expect fun HookSettingsDialogHost(
 
 @Composable
 public expect fun HookSettingsContent(
+    title: String,
     hooks: List<NotificationHook>,
+    environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
     onAdd: () -> Unit,
     onOpenDetails: (NotificationHook) -> Unit,
@@ -69,7 +75,7 @@ public expect fun HookEditorContent(
     onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit,
     onDismiss: () -> Unit,
     onSave: () -> Unit,
-    frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,
+    frame: HookFooterDialogFrameSlot,
 ): Unit
 
 @Composable

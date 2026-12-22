@@ -28,6 +28,26 @@ public actual fun NewSessionDefaultsContent(
                 val unselected = state.pendingEnvironment != null && staged == null
                 val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected || staged != null }
                 val environmentId = state.effectiveEnvironmentId
+                val stagingMessage = when {
+                    state.pendingEnvironment != null && staged != null ->
+                        "Unapplied environment and model change (${staged.model.value}): choose a reasoning effort to apply."
+                    state.pendingEnvironment != null ->
+                        "Unapplied environment change: select a compatible provider to apply."
+                    staged != null ->
+                        "Unapplied model change (${staged.model.value}): choose a reasoning effort to apply."
+                    else -> null
+                }
+                if (stagingMessage != null) {
+                    renderer.StagingBanner(stagingMessage) {
+                        renderer.Action(
+                            label = "Cancel",
+                            onClick = viewModel::cancelPending,
+                            enabled = state.active,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                }
                 renderer.Choice(
                     fieldKey = DefaultsChoiceField.DefaultEnvironment.name,
                     label = "Default environment",

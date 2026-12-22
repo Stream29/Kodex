@@ -64,6 +64,7 @@ internal fun ComposeBuiltInSessionConfigBody(
     environments: StateFlow<List<EnvironmentDescriptor>>?,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    onRenameSession: (() -> Unit)? = null,
     onOperationFailure: (Throwable) -> Unit,
     isCurrent: () -> Boolean,
 ) {
@@ -200,14 +201,32 @@ internal fun ComposeBuiltInSessionConfigBody(
             ContextUsageSectionContent(metrics)
         }
 
-        ConfigSectionDivider()
+        val showRename = onRenameSession != null
+        val showSessionSettings = settings.runner is AgentRunnerSettings.Responses
+        if (showRename || showSessionSettings) {
+            ConfigSectionDivider()
 
-        ConfigSection("Session") {
-            SettingsEntry(
-                onOpen = onOpenSettings,
-                modifier = Modifier.semantics { contentDescription = "Session settings" },
-                label = "Session settings",
-            )
+            ConfigSection("Session") {
+                FlowRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (showRename) {
+                        CompactTextButton(
+                            onClick = onRenameSession,
+                            modifier = Modifier.semantics { contentDescription = "Rename session" },
+                        ) { Text("Rename", maxLines = 1) }
+                    }
+                    if (showSessionSettings) {
+                        SettingsEntry(
+                            onOpen = onOpenSettings,
+                            modifier = Modifier.semantics { contentDescription = "Session settings" },
+                            label = "Session settings",
+                        )
+                    }
+                }
+            }
         }
     }
 }

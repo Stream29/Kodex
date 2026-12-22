@@ -53,7 +53,12 @@ private class RpcNewSessionDefaultsDependencies(
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     ) {
         check(!closed) { "The New Session defaults editor is closed." }
-        updates.enqueue(global.captureFailureReporter()) {
+        updates.enqueue(
+            global.captureFailureReporter(
+                operation = "New session defaults operation failed",
+                isVisible = { !closed },
+            ),
+        ) {
             check(global.settings.editField(expected, { select(it.newSession) },
                 { it.copy(newSession = replace(it.newSession)) }, global::ensureActive)) {
                 "The New Session defaults changed before this edit was applied."
@@ -61,7 +66,14 @@ private class RpcNewSessionDefaultsDependencies(
         }
     }
 
-    override fun reportFailure(failure: Throwable) { global.reportOperationFailure("New session defaults operation failed", failure) }
+    override fun reportFailure(failure: Throwable) {
+        global.reportOperationFailure(
+            operation = "New session defaults operation failed",
+            error = failure,
+            visible = !closed,
+            fallbackToUnhandled = closed,
+        )
+    }
     override fun dismissFailure() { global.dismissOperationFailure() }
     override fun close() { closed = true; updates.close() }
 }

@@ -67,17 +67,20 @@ public data class EnvironmentShellDraft(
     public val description: String = "",
 )
 
-public sealed interface EnvironmentSettingsDialog {
-    public data object Hidden : EnvironmentSettingsDialog
+public sealed interface EnvironmentSettingsRoute {
+    public data object Overview : EnvironmentSettingsRoute
 
-    public data class Details(
-        public val token: String,
-        public val environment: EnvironmentDescriptor,
+    public data class Detail(
+        public val environmentId: EnvironmentId,
         public val shellCatalog: EnvironmentShellCatalog? = null,
         public val loadingShells: Boolean = false,
         public val refreshingShells: Boolean = false,
         public val shellError: String? = null,
-    ) : EnvironmentSettingsDialog
+    ) : EnvironmentSettingsRoute
+}
+
+public sealed interface EnvironmentSettingsDialog {
+    public data object Hidden : EnvironmentSettingsDialog
 
     public data class Editing(
         public val token: String,
@@ -125,6 +128,8 @@ public sealed interface EnvironmentSettingsDialog {
 
 public data class EnvironmentSettingsState(
     public val environments: List<EnvironmentDescriptor> = emptyList(),
+    public val route: EnvironmentSettingsRoute = EnvironmentSettingsRoute.Overview,
+    public val returnFocusEnvironmentId: EnvironmentId? = null,
     public val dialog: EnvironmentSettingsDialog = EnvironmentSettingsDialog.Hidden,
     public val closed: Boolean = false,
 )
@@ -132,30 +137,35 @@ public data class EnvironmentSettingsState(
 /**
  * Settings management ViewModel for execution environments (`SettingsPage.Environments`).
  *
- * Revoked environments are hidden from the visible inventory (`delete = revoke = remove`).
- * Unknown and already-`Revoked` environments cannot be revoked or renamed.
+ * Revoked environments are hidden from the visible inventory (`delete = revoke = remove`), while
+ * [allEnvironments] preserves the raw read-only inventory (including `Revoked`) for cross-page
+ * display resolution. Unknown and already-`Revoked` environments cannot be revoked or renamed.
  * Ordinary RPC errors report to the shared `operationFailure` authority; cancellation propagates.
  */
 public interface EnvironmentSettingsViewModel : AutoCloseable {
     public val state: StateFlow<EnvironmentSettingsState>
     public val environments: StateFlow<List<EnvironmentDescriptor>>
+    /** Raw read-only environment inventory including `Revoked` entries for historical name lookup. */
+    public val allEnvironments: StateFlow<List<EnvironmentDescriptor>>
 
-    public fun details(environmentId: EnvironmentId): Unit
-    public fun edit(token: String): Unit
+    public fun openDetail(environmentId: EnvironmentId): Unit
+    public fun navigateToOverview(): Unit
+    public fun handleEscape(): Boolean
+    public fun edit(environmentId: EnvironmentId): Unit
     public fun updateDisplayName(token: String, displayName: String): Unit
     public fun save(token: String): Unit
-    public fun requestDelete(token: String): Unit
+    public fun requestDelete(environmentId: EnvironmentId): Unit
     public fun confirmDelete(token: String): Unit
     public fun connect(): Unit
     public fun updateConnectDisplayName(token: String, displayName: String): Unit
     public fun setConnectForeground(token: String, foreground: Boolean): Unit
     public fun generateConnectCommand(token: String): Unit
-    public fun refreshShells(token: String): Unit
-    public fun addShell(token: String): Unit
-    public fun editShell(token: String, shellName: String): Unit
+    public fun refreshShells(environmentId: EnvironmentId): Unit
+    public fun addShell(environmentId: EnvironmentId): Unit
+    public fun editShell(environmentId: EnvironmentId, shellName: String): Unit
     public fun updateShellDraft(token: String, transform: (EnvironmentShellDraft) -> EnvironmentShellDraft): Unit
     public fun saveShell(token: String): Unit
-    public fun requestDeleteShell(token: String, shellName: String): Unit
+    public fun requestDeleteShell(environmentId: EnvironmentId, shellName: String): Unit
     public fun confirmDeleteShell(token: String): Unit
     public fun dismiss(token: String): Unit
     public fun hidePage()

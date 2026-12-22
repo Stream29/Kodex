@@ -126,6 +126,12 @@ private class DefaultSessionTitleSettingsViewModel(
         }
     }
 
+    override fun cancelPending() {
+        if (!active || pending == null) return
+        pending = null
+        mutable.value = project()
+    }
+
     override fun dismissFailure() {
         if (active) dependencies.dismissFailure()
     }

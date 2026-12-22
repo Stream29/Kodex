@@ -14,40 +14,53 @@ public actual fun ContextSourceSettingsContent(
     if (state.closed) return
     key(viewModel) { UiColumn {
         renderer.Section("Built-in sources") {
+            UiText(
+                "Enabled directories are scanned by the bound environment for skills, rules, and instructions.",
+                UiTextRole.Supporting,
+            )
             renderer.Toggle("Agents home", state.sources.agentsHomeEnabled,
-                { viewModel.setBuiltInEnabled(BuiltInContextSource.AgentsHome, it) }, enabled = true, supportingText = "~/.agents/")
+                { viewModel.setBuiltInEnabled(BuiltInContextSource.AgentsHome, it) }, enabled = true,
+                supportingText = "~/.agents/ (shared agent skills and rules)")
             renderer.Toggle("Kodex home", state.sources.kodexHomeEnabled,
-                { viewModel.setBuiltInEnabled(BuiltInContextSource.KodexHome, it) }, enabled = true, supportingText = "~/.kodex/")
+                { viewModel.setBuiltInEnabled(BuiltInContextSource.KodexHome, it) }, enabled = true,
+                supportingText = "~/.kodex/ (Kodex user context)")
             renderer.Toggle("Codex home", state.sources.codexHomeEnabled,
-                { viewModel.setBuiltInEnabled(BuiltInContextSource.CodexHome, it) }, enabled = true, supportingText = "~/.codex/")
+                { viewModel.setBuiltInEnabled(BuiltInContextSource.CodexHome, it) }, enabled = true,
+                supportingText = "~/.codex/ (Codex compatibility context)")
             renderer.Toggle("Git root", state.sources.gitRootEnabled,
-                { viewModel.setBuiltInEnabled(BuiltInContextSource.GitRoot, it) }, enabled = true, supportingText = "<git-root>/")
+                { viewModel.setBuiltInEnabled(BuiltInContextSource.GitRoot, it) }, enabled = true,
+                supportingText = "<git-root>/ (repository root context)")
             renderer.Toggle("Working directory", state.sources.workingDirectoryEnabled,
-                { viewModel.setBuiltInEnabled(BuiltInContextSource.WorkingDirectory, it) }, enabled = true, supportingText = "<cwd>/")
+                { viewModel.setBuiltInEnabled(BuiltInContextSource.WorkingDirectory, it) }, enabled = true,
+                supportingText = "<cwd>/ (current session directory context)")
         }
-        renderer.Section("Custom sources") {
-            renderer.Item("Add a global context source", supportingText = null, enabled = true) {
-                renderer.Action("Add source", onClick = viewModel::add, enabled = true, autoFocus = false, role = UiActionRole.Normal)
-            }
-            if (state.sources.customSources.isEmpty()) UiText("None configured", UiTextRole.Supporting)
-            state.sources.customSources.forEach { source ->
-                key(source.path) {
-                    renderer.Item(source.path, supportingText = "Global context source", enabled = true) {
-                        renderer.InlineToggle(
-                            label = "Enabled",
-                            contentDescription = "${source.path}: Enabled",
-                            checked = source.enabled,
-                            onChange = { viewModel.setCustomEnabled(source.path, it) },
-                            enabled = true,
-                        )
-                        renderer.Action(
-                            label = "Remove",
-                            onClick = { viewModel.removeCustom(source.path) },
-                            enabled = true,
-                            autoFocus = false,
-                            role = UiActionRole.Destructive,
-                        )
-                    }
+        renderer.SectionHeader("Custom sources") {
+            renderer.Action(
+                label = "Add source",
+                onClick = viewModel::add,
+                enabled = true,
+                autoFocus = false,
+                role = UiActionRole.Secondary,
+            )
+        }
+        if (state.sources.customSources.isEmpty()) UiText("None configured", UiTextRole.Supporting)
+        state.sources.customSources.forEach { source ->
+            key(source.path) {
+                renderer.Item(source.path, supportingText = "Global context source", enabled = true) {
+                    renderer.InlineToggle(
+                        label = "Enabled",
+                        contentDescription = "${source.path}: Enabled",
+                        checked = source.enabled,
+                        onChange = { viewModel.setCustomEnabled(source.path, it) },
+                        enabled = true,
+                    )
+                    renderer.Action(
+                        label = "Remove",
+                        onClick = { viewModel.removeCustom(source.path) },
+                        enabled = true,
+                        autoFocus = false,
+                        role = UiActionRole.Destructive,
+                    )
                 }
             }
         }
@@ -65,15 +78,21 @@ public actual fun ContextSourceSettingsDialogHost(
     when (val dialog = state.dialog) {
         ContextSourceSettingsDialog.Hidden -> Unit
         is ContextSourceSettingsDialog.Adding -> key(viewModel, dialog.token) {
-            val dismiss = { viewModel.dismiss(dialog.token) }
+            val dismiss = { if (!dialog.submitting) viewModel.dismiss(dialog.token) }
             frame("Add context source", dismiss) {
                 UiText("Enter an absolute path, ~, or ~/path.", UiTextRole.Supporting)
-                renderer.TextField(dialog.token, "Context source path", dialog.draft, autoFocus = true) {
-                    viewModel.updateDraft(dialog.token, it)
-                }
+                renderer.TextField(
+                    token = dialog.token,
+                    label = "Context source path",
+                    value = dialog.draft,
+                    autoFocus = true,
+                    enabled = !dialog.submitting,
+                    onSubmit = { viewModel.save(dialog.token) },
+                    onChange = { viewModel.updateDraft(dialog.token, it) },
+                )
                 dialog.error?.let { UiProse(it, UiTextRole.Error) }
                 UiActions {
-                    UiAction("Cancel", onClick = dismiss)
+                    UiAction("Cancel", onClick = dismiss, enabled = !dialog.submitting)
                     UiAction(
                         if (dialog.submitting) "Adding…" else "Add",
                         enabled = !dialog.submitting,

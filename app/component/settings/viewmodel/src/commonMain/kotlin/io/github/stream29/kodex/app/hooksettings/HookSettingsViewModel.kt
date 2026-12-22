@@ -172,7 +172,11 @@ private class DefaultHookSettingsViewModel(
         }
     }
     override fun dismiss(token: HookDialogToken) {
-        if (active && token === mutable.value.dialog.tokenOrNull()) clearDialog()
+        val current = mutable.value.dialog
+        if (!active || token !== current.tokenOrNull()) return
+        if ((current as? HookSettingsDialog.Editing)?.saving == true) return
+        if ((current as? HookSettingsDialog.Deleting)?.deleting == true) return
+        clearDialog()
     }
     override fun hidePage() { if (active) clearDialog() }
     private fun clearDialog() {

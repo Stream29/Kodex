@@ -17,12 +17,30 @@ internal object BrowserUiRenderer : UiRenderer {
         BrowserUiActions(content)
 
     @Composable
+    override fun UiSplitActions(
+        leading: @Composable () -> Unit,
+        trailing: @Composable () -> Unit,
+    ): Unit = BrowserUiSplitActions(leading, trailing)
+
+    @Composable
     override fun UiText(text: String, role: UiTextRole, maximumLines: Int): Unit =
         BrowserUiText(text, role, maximumLines)
 
     @Composable
     override fun UiProse(text: String, role: UiTextRole): Unit =
         BrowserUiProse(text, role)
+
+    @Composable
+    override fun UiCodeBlock(text: String, role: UiTextRole): Unit =
+        BrowserUiCodeBlock(text, role)
+
+    @Composable
+    override fun UiProgressBar(
+        label: String,
+        valueText: String,
+        fraction: Float,
+        tone: UiBadgeTone,
+    ): Unit = BrowserUiProgressBar(label, valueText, fraction, tone)
 
     @Composable
     override fun UiAction(label: String, onClick: () -> Unit, enabled: Boolean, autoFocus: Boolean, role: UiActionRole): Unit =

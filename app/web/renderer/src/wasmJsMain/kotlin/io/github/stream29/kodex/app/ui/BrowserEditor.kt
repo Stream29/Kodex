@@ -40,8 +40,10 @@ import io.github.stream29.kodex.app.ui.compose.allowsFocusProjection
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.browser.document
 import kotlinx.browser.window
-import org.w3c.dom.HTMLTextAreaElement
 import org.w3c.dom.HTMLElement
+import org.w3c.dom.HTMLInputElement
+import org.w3c.dom.HTMLTextAreaElement
+import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
 import kotlin.math.roundToInt
 import kotlin.js.js
@@ -305,22 +307,227 @@ private fun rememberBrowserEditorBackAction(): (() -> Unit)? {
     return remember(input) { input?.let { { it.backCompleted() } } }
 }
 
+@OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
+@Composable
+internal fun BrowserUiPasswordEditor(
+    text: String,
+    cursorOffset: Int,
+    onChange: (String, Int) -> Long?,
+    onSubmit: (text: String, cursorOffset: Int) -> Unit,
+    label: String,
+    enabled: Boolean,
+    readOnly: Boolean,
+    autoFocus: Boolean,
+) {
+    require(cursorOffset in 0..text.length)
+    val change by rememberUpdatedState(onChange)
+    val submit by rememberUpdatedState(onSubmit)
+    val obscured = isUiEditorObscured()
+    val interactive = enabled && !obscured
+    val policy by rememberUpdatedState(EditorPolicy(interactive, readOnly, multiline = false, submitKey = SubmitKey.Enter, sendHint = false))
+    val scene = LocalSceneFocusScope.current
+    val bridge = remember { BrowserEditorBridge(scene) }
+    val focus = remember { FocusRequester() }
+    BindUiEditorFocus {
+        if (!policy.enabled) false else try { focus.requestFocus() } catch (_: IllegalStateException) { false }
+    }
+    val focusManager = LocalFocusManager.current
+    val backAction by rememberUpdatedState(rememberBrowserEditorBackAction())
+    val colors = MaterialTheme.colorScheme
+    val interactions = remember { MutableInteractionSource() }
+    var focusInteraction by remember { mutableStateOf<FocusInteraction.Focus?>(null) }
+    val focusObserver by rememberUpdatedState(LocalEditorFocusChanged.current)
+    DisposableEffect(scene) {
+        if (scene != null) scene.editorCount++
+        onDispose {
+            if (scene != null) {
+                scene.editorCount--
+                if (bridge.composeFocused) scene.editorFocused = false
+            }
+            focusObserver?.invoke(false)
+        }
+    }
+    var releaseListeners by remember { mutableStateOf<(() -> Unit)?>(null) }
+    Box(
+        Modifier.fillMaxWidth().padding(top = if (label.isEmpty()) 0.dp else 8.dp)
+            .focusRequester(focus).onFocusChanged {
+                if (scene != null && bridge.composeFocused != it.isFocused) {
+                    scene.editorFocused = it.isFocused
+                    if (it.isFocused) scene.host.advance()
+                }
+                bridge.composeFocus(it.isFocused)
+                focusObserver?.invoke(it.isFocused)
+                if (it.isFocused && focusInteraction == null) {
+                    FocusInteraction.Focus().also { event -> focusInteraction = event; interactions.tryEmit(event) }
+                } else if (!it.isFocused) {
+                    focusInteraction?.let { event -> interactions.tryEmit(FocusInteraction.Unfocus(event)) }
+                    focusInteraction = null
+                }
+            }.focusable(interactive)
+            .onPointerEvent(PointerEventType.Press) { if (interactive) focus.requestFocus() },
+    ) {
+        val innerField: @Composable () -> Unit = {
+            HtmlElementView(
+                modifier = Modifier.fillMaxWidth().height(24.dp),
+                factory = {
+                    ensureBrowserEditorSelectionStyle()
+                    (document.createElement("input") as HTMLInputElement).apply {
+                        type = "password"
+                        className = "kodex-browser-editor"
+                        style.cssText = "box-sizing:border-box;width:100%;height:100%;" +
+                            "font-size:16px;line-height:24px;font-weight:400;padding:0;" +
+                            "border:0;outline:none;background:transparent;"
+                        style.fontFamily = BrowserInputFontFamily
+                        setAttribute("autocomplete", "new-password")
+                        setAttribute("autocapitalize", "off")
+                        setAttribute("autocorrect", "off")
+                        setAttribute("data-1p-ignore", "true")
+                        setAttribute("data-lpignore", "true")
+                        setAttribute("data-bwignore", "true")
+                        spellcheck = false
+                        val control = InputControl(this)
+                        bridge.bindFocus { focused ->
+                            if (focused && policy.enabled) bridge.focusNative(control)
+                            else if (!focused) bridge.restoreCanvasAfterFocusChange(this)
+                        }
+                        onfocus = {
+                            bridge.rememberCanvasForRelease(this)
+                            if (!bridge.composeFocused) focus.requestFocus()
+                        }
+                        onblur = {
+                            bridge.nativeBlur(this) { focusManager.clearFocus() }
+                        }
+                        oninput = {
+                            bridge.releaseEnter()
+                            bridge.publish(control, change, multiline = false)
+                        }
+                        onkeyup = { event ->
+                            if (event.key == "Enter") bridge.releaseEnter()
+                            bridge.publish(control, change, multiline = false)
+                        }
+                        onselect = { bridge.publish(control, change, multiline = false) }
+                        val onSelectionChange: (Event) -> Unit = { bridge.publish(control, change, multiline = false) }
+                        val onCompositionStart: (Event) -> Unit = { bridge.composing = true }
+                        val onCompositionEnd: (Event) -> Unit = {
+                            bridge.composing = false
+                            bridge.publish(control, change, multiline = false)
+                        }
+                        addEventListener("selectionchange", onSelectionChange)
+                        addEventListener("compositionstart", onCompositionStart)
+                        addEventListener("compositionend", onCompositionEnd)
+                        releaseListeners = {
+                            removeEventListener("selectionchange", onSelectionChange)
+                            removeEventListener("compositionstart", onCompositionStart)
+                            removeEventListener("compositionend", onCompositionEnd)
+                        }
+                        onkeydown = keyDown@{ event ->
+                            val current = policy
+                            if (bridge.routeBack(event, current.enabled, backAction)) return@keyDown
+                            if (bridge.routeVerticalFocus(event, control, multiline = false, focusManager::moveFocus)) {
+                                return@keyDown
+                            }
+                            if (event.key == "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey &&
+                                !bridge.composing && !event.isComposing
+                            ) {
+                                val direction = if (event.shiftKey) FocusDirection.Previous else FocusDirection.Next
+                                val moved = bridge.transferFocus(this) { focusManager.moveFocus(direction) }
+                                if (moved) {
+                                    event.preventDefault()
+                                }
+                            } else {
+                                bridge.routeEnter(event, control, current, change, submit)
+                            }
+                        }
+                    }
+                },
+                update = { input ->
+                    if (!interactive) bridge.deactivate()
+                    configureBrowserPasswordInteraction(input, enabled, obscured)
+                    input.readOnly = readOnly
+                    input.setAttribute("aria-label", label.ifEmpty { "Password" })
+                    input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
+                    input.style.setProperty("caret-color", colors.primary.css())
+                    input.style.setProperty("color-scheme", if (colors.surface.luminance() < 0.5f) "dark" else "light")
+                    input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
+                    input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
+                    val control = InputControl(input)
+                    bridge.project(control, text, cursorOffset, revision = null, disabled = !enabled)
+                    bridge.focus(control, requested = autoFocus && enabled)
+                },
+                onRelease = { input ->
+                    bridge.release()
+                    releaseListeners?.invoke()
+                    releaseListeners = null
+                    input.oninput = null
+                    input.onfocus = null
+                    input.onblur = null
+                    input.onkeyup = null
+                    input.onselect = null
+                    input.onkeydown = null
+                    input.value = ""
+                },
+            )
+        }
+        OutlinedTextFieldDefaults.DecorationBox(
+            value = text,
+            enabled = enabled,
+            singleLine = true,
+            visualTransformation = VisualTransformation.None,
+            interactionSource = interactions,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedBorderColor = if (allowsFocusProjection()) colors.primary else colors.outline,
+            ),
+            contentPadding = browserEditorContentPadding(adaptive = false, multiline = false),
+            label = if (label.isEmpty()) null else { { Text(label) } },
+            innerTextField = innerField,
+        )
+    }
+}
+
 internal fun configureBrowserEditorInteraction(
     input: HTMLTextAreaElement, enabled: Boolean, obscured: Boolean, sendHint: Boolean = false,
 ) {
+    configureBrowserControlInteraction(
+        element = input,
+        setDisabled = { input.disabled = it },
+        enabled = enabled,
+        obscured = obscured,
+        sendHint = sendHint,
+    )
+}
+
+internal fun configureBrowserPasswordInteraction(
+    input: HTMLInputElement, enabled: Boolean, obscured: Boolean,
+) {
+    configureBrowserControlInteraction(
+        element = input,
+        setDisabled = { input.disabled = it },
+        enabled = enabled,
+        obscured = obscured,
+        sendHint = false,
+    )
+}
+
+private fun configureBrowserControlInteraction(
+    element: HTMLElement,
+    setDisabled: (Boolean) -> Unit,
+    enabled: Boolean,
+    obscured: Boolean,
+    sendHint: Boolean,
+) {
     val interactive = enabled && !obscured
-    if (!interactive && input.nativeFocused()) {
-        input.focusCanvas()
-        if (input.nativeFocused()) input.blur()
+    if (!interactive && element.nativeFocused()) {
+        element.focusCanvas()
+        if (element.nativeFocused()) element.blur()
     }
-    // The interop placement wrapper is above the canvas as well as its textarea.
-    // Let only the visible textarea hit-test; an empty wrapper must not block dialogs.
-    (input.parentElement as? HTMLElement)?.style?.setProperty("pointer-events", "none")
-    input.style.setProperty("pointer-events", if (interactive) "auto" else "none")
-    input.disabled = !interactive
-    input.style.visibility = if (obscured) "hidden" else "visible"
-    input.setAttribute("aria-hidden", obscured.toString())
-    if (sendHint) input.setAttribute("enterkeyhint", "send") else input.removeAttribute("enterkeyhint")
+    // The interop placement wrapper is above the canvas as well as its input.
+    // Let only the visible control hit-test; an empty wrapper must not block dialogs.
+    (element.parentElement as? HTMLElement)?.style?.setProperty("pointer-events", "none")
+    element.style.setProperty("pointer-events", if (interactive) "auto" else "none")
+    setDisabled(!interactive)
+    element.style.visibility = if (obscured) "hidden" else "visible"
+    element.setAttribute("aria-hidden", obscured.toString())
+    if (sendHint) element.setAttribute("enterkeyhint", "send") else element.removeAttribute("enterkeyhint")
 }
 
 internal data class EditorPolicy(
@@ -366,6 +573,48 @@ private class EditorMeasurementFrame {
 }
 private data class EditorProjection(val text: String, val cursor: Int, val revision: Long?)
 
+internal interface BrowserEditableControl {
+    val element: HTMLElement
+    var value: String
+    val disabled: Boolean
+    var readOnly: Boolean
+    val selectionStart: Int?
+    val selectionEnd: Int?
+    val selectionDirection: String?
+    fun setSelectionRange(start: Int, end: Int)
+}
+
+private class TextAreaControl(override val element: HTMLTextAreaElement) : BrowserEditableControl {
+    override var value: String
+        get() = element.value
+        set(next) { element.value = next }
+    override val disabled: Boolean get() = element.disabled
+    override var readOnly: Boolean
+        get() = element.readOnly
+        set(next) { element.readOnly = next }
+    override val selectionStart: Int? get() = element.selectionStart
+    override val selectionEnd: Int? get() = element.selectionEnd
+    override val selectionDirection: String? get() = element.selectionDirection
+    override fun setSelectionRange(start: Int, end: Int) = element.setSelectionRange(start, end)
+}
+
+private class InputControl(override val element: HTMLInputElement) : BrowserEditableControl {
+    override var value: String
+        get() = element.value
+        set(next) { element.value = next }
+    override val disabled: Boolean get() = element.disabled
+    override var readOnly: Boolean
+        get() = element.readOnly
+        set(next) { element.readOnly = next }
+    override val selectionStart: Int? get() = element.selectionStart
+    override val selectionEnd: Int? get() = element.selectionEnd
+    override val selectionDirection: String? get() = element.selectionDirection
+    override fun setSelectionRange(start: Int, end: Int) = element.setSelectionRange(start, end)
+}
+
+private fun BrowserEditableControl.activeCursor(): Int =
+    (if (selectionDirection == "backward") selectionStart else selectionEnd) ?: value.length
+
 /** The DOM owns editing; this bridge only tracks projection/acknowledgment and mount lifetime. */
 internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     var composing = false
@@ -410,7 +659,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         }
     }
 
-    fun rememberCanvasForRelease(input: HTMLTextAreaElement) {
+    fun rememberCanvasForRelease(input: HTMLElement) {
         deactivate()
         val canvas = editorCanvas(input) ?: return
         val revocation = scene?.host?.revocationGeneration
@@ -420,7 +669,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         }
     }
 
-    fun nativeBlur(input: HTMLTextAreaElement, windowFocused: Boolean = document.hasFocus(), clearFocus: () -> Unit) {
+    fun nativeBlur(input: HTMLElement, windowFocused: Boolean = document.hasFocus(), clearFocus: () -> Unit) {
         releaseEnter()
         deactivate()
         // An inactive window can still own the editor and its IME selection.
@@ -445,19 +694,19 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         focusBinding?.invoke(focused)
     }
 
-    private fun restoreConnectedCanvas(input: HTMLTextAreaElement, revocation: Long?) {
+    private fun restoreConnectedCanvas(input: HTMLElement, revocation: Long?) {
         if (alive && !composeFocused && input.isConnected && deepActiveElement() === input &&
             scene.canReleaseEditor(revocation)
         ) editorCanvas(input)?.let(::focusWithoutScroll)
     }
 
-    fun transferFocus(input: HTMLTextAreaElement, move: () -> Boolean): Boolean {
+    fun transferFocus(input: HTMLElement, move: () -> Boolean): Boolean {
         val revocation = scene?.host?.revocationGeneration
         val wasFocused = composeFocused
         return move().also { if (it && wasFocused) restoreConnectedCanvas(input, revocation) }
     }
 
-    fun restoreCanvasAfterFocusChange(input: HTMLTextAreaElement) {
+    fun restoreCanvasAfterFocusChange(input: HTMLElement) {
         if (!alive || !input.nativeFocused() || !document.hasFocus()) return
         canvasFocusTask?.let(window::clearTimeout)
         val epoch = focusEpoch
@@ -472,16 +721,23 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     fun publish(
         input: HTMLTextAreaElement,
         change: (String, Int) -> Long?,
-    ) = publish(input, change, multiline = true)
+    ) = publish(TextAreaControl(input), change, multiline = true)
 
     fun publish(
         input: HTMLTextAreaElement,
         multiline: Boolean,
         change: (String, Int) -> Long?,
-    ) = publish(input, change, multiline)
+    ) = publish(TextAreaControl(input), change, multiline)
 
     fun publish(
         input: HTMLTextAreaElement,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+    ) = publish(TextAreaControl(input), change, multiline, readOnly)
+
+    fun publish(
+        input: BrowserEditableControl,
         change: (String, Int) -> Long?,
         multiline: Boolean,
         readOnly: Boolean = false,
@@ -507,6 +763,11 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
 
     fun routeEnter(
         event: KeyboardEvent, input: HTMLTextAreaElement, policy: EditorPolicy,
+        change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
+    ) = routeEnter(event, TextAreaControl(input), policy, change, submit)
+
+    fun routeEnter(
+        event: KeyboardEvent, input: BrowserEditableControl, policy: EditorPolicy,
         change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
     ) {
         if (!alive) return
@@ -537,7 +798,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                     input.readOnly = true
                     return
                 }
-                transferFocus(input) {
+                transferFocus(input.element) {
                     submit(input.value, input.activeCursor())
                     !composeFocused
                 }
@@ -556,6 +817,11 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     fun routeVerticalFocus(
         event: KeyboardEvent, input: HTMLTextAreaElement, multiline: Boolean,
         moveFocus: (FocusDirection) -> Boolean,
+    ): Boolean = routeVerticalFocus(event, TextAreaControl(input), multiline, moveFocus)
+
+    fun routeVerticalFocus(
+        event: KeyboardEvent, input: BrowserEditableControl, multiline: Boolean,
+        moveFocus: (FocusDirection) -> Boolean,
     ): Boolean {
         if (!alive || input.disabled || event.defaultPrevented ||
             (event.key != "ArrowUp" && event.key != "ArrowDown") ||
@@ -563,10 +829,10 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             composing || event.isComposing || event.keyCode == 229 ||
             !shouldBridgeVerticalFocus(
                 event.key, multiline, input.value, input.selectionStart, input.selectionEnd,
-                input.scrollHeight, input.clientHeight,
+                input.element.scrollHeight, input.element.clientHeight,
             )
         ) return false
-        val moved = transferFocus(input) {
+        val moved = transferFocus(input.element) {
             moveFocus(if (event.key == "ArrowUp") FocusDirection.Up else FocusDirection.Down)
         }
         if (moved) {
@@ -588,6 +854,16 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
 
     fun project(
         input: HTMLTextAreaElement,
+        text: String,
+        cursor: Int,
+        revision: Long?,
+        disabled: Boolean = false,
+        alignSelection: Boolean = false,
+        alignText: Boolean = false,
+    ) = project(TextAreaControl(input), text, cursor, revision, disabled, alignSelection, alignText)
+
+    fun project(
+        input: BrowserEditableControl,
         text: String,
         cursor: Int,
         revision: Long?,
@@ -624,7 +900,9 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         published = text to cursor
     }
 
-    fun focus(input: HTMLTextAreaElement, requested: Boolean) {
+    fun focus(input: HTMLTextAreaElement, requested: Boolean) = focus(TextAreaControl(input), requested)
+
+    fun focus(input: BrowserEditableControl, requested: Boolean) {
         if (!alive) return
         if (!requested && automaticFrame) {
             focusFrame?.let(window::cancelAnimationFrame)
@@ -638,23 +916,25 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         }
         if (!requested || autoFocused) return
         autoFocused = true
-        if (input.disabled || input.nativeFocused() || composeFocused) return
+        if (input.disabled || input.element.nativeFocused() || composeFocused) return
         // Consume the initial request on this mount. Revealing an editor is not a focus action.
         scheduleNativeFocus(input)
     }
 
-    fun focusNative(input: HTMLTextAreaElement) {
+    fun focusNative(input: HTMLTextAreaElement) = focusNative(TextAreaControl(input))
+
+    fun focusNative(input: BrowserEditableControl) {
         if (!alive || !composeFocused) return
         // The first explicit focus request can itself give an embedded document focus.
-        if (!input.nativeFocused() && input.isConnected && !input.disabled) focusWithoutScroll(input)
-        if (input.nativeFocused()) {
+        if (!input.element.nativeFocused() && input.element.isConnected && !input.disabled) focusWithoutScroll(input.element)
+        if (input.element.nativeFocused()) {
             awaitingNativeMount = false
         } else if (composeFocused && focusFrame == null) {
             scheduleNativeFocus(input)
         }
     }
 
-    private fun scheduleNativeFocus(input: HTMLTextAreaElement) {
+    private fun scheduleNativeFocus(input: BrowserEditableControl) {
         val previous = deepActiveElement()
         val previousInApp = previous == null || escapedToPage(previous) || scene?.host?.browser?.inApp(previous) == true
         val windowFocused = document.hasFocus()
@@ -664,13 +944,13 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             // ComposeViewport can acquire its own canvas between the initial SideEffect
             // and attachment of the HTML leaf. A different input always wins.
             val sameOwner = active === previous || explicit && active != null &&
-                previousInApp && active === editorCanvas(input)
-            if (input.isConnected && !input.disabled && (!windowFocused || document.hasFocus()) &&
+                previousInApp && active === editorCanvas(input.element)
+            if (input.element.isConnected && !input.disabled && (!windowFocused || document.hasFocus()) &&
                 scene?.isTop != false && scene?.enabled != false && scene?.host?.browser?.hostAllowsProjection != false &&
                 sameOwner
             ) {
-                focusWithoutScroll(input)
-                if (input.nativeFocused()) deactivate()
+                focusWithoutScroll(input.element)
+                if (input.element.nativeFocused()) deactivate()
             } else if (!sameOwner) {
                 deactivate()
             }
@@ -739,9 +1019,6 @@ internal fun shouldBridgeVerticalFocus(
     return (key == "ArrowUp" && selectionStart == 0) ||
         (key == "ArrowDown" && selectionStart == value.length)
 }
-
-private fun HTMLTextAreaElement.activeCursor(): Int =
-    (if (selectionDirection == "backward") selectionStart else selectionEnd) ?: value.length
 
 internal fun editorCssWidth(input: HTMLTextAreaElement): Double =
     js("input.getBoundingClientRect().width")
@@ -843,7 +1120,7 @@ private fun SceneFocusScope?.canReleaseEditor(revocation: Long?): Boolean =
     this != null && isTop && enabled && host.revocationGeneration == revocation && host.browser?.viewportReady == true
 
 private fun restoreReleasedEditorCanvas(
-    canvas: HTMLElement, input: HTMLTextAreaElement, scene: SceneFocusScope?, revocation: Long?,
+    canvas: HTMLElement, input: HTMLElement, scene: SceneFocusScope?, revocation: Long?,
 ) {
     if (scene.canReleaseEditor(revocation) && canvas.isConnected && !input.isConnected &&
         escapedToPage(deepActiveElement())

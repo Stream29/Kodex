@@ -23,12 +23,30 @@ public actual fun UiActions(content: @Composable () -> Unit): Unit =
     LocalUiRenderer.current.UiActions(content)
 
 @Composable
+public actual fun UiSplitActions(
+    leading: @Composable () -> Unit,
+    trailing: @Composable () -> Unit,
+): Unit = LocalUiRenderer.current.UiSplitActions(leading, trailing)
+
+@Composable
 public actual fun UiText(text: String, role: UiTextRole, maximumLines: Int): Unit =
     LocalUiRenderer.current.UiText(text, role, maximumLines)
 
 @Composable
 public actual fun UiProse(text: String, role: UiTextRole): Unit =
     LocalUiRenderer.current.UiProse(text, role)
+
+@Composable
+public actual fun UiCodeBlock(text: String, role: UiTextRole): Unit =
+    LocalUiRenderer.current.UiCodeBlock(text, role)
+
+@Composable
+public actual fun UiProgressBar(
+    label: String,
+    valueText: String,
+    fraction: Float,
+    tone: UiBadgeTone,
+): Unit = LocalUiRenderer.current.UiProgressBar(label, valueText, fraction, tone)
 
 @Composable
 public actual fun UiAction(label: String, onClick: () -> Unit, enabled: Boolean, autoFocus: Boolean, role: UiActionRole): Unit =

@@ -1,11 +1,13 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
+import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiColumn
 
@@ -16,10 +18,24 @@ public actual fun SessionTitleSettingsContent(
 ) {
     val state by viewModel.state.collectAsState()
     if (state.closed) return
+    DisposableEffect(viewModel) { onDispose(viewModel::cancelPending) }
     key(viewModel) {
         UiColumn {
             renderer.Section(title = "Title generation") {
                 val staged = state.pendingResponses
+                if (staged != null) {
+                    renderer.StagingBanner(
+                        "Unapplied title model (${staged.model.value}): choose a reasoning effort to apply.",
+                    ) {
+                        renderer.Action(
+                            label = "Cancel",
+                            onClick = viewModel::cancelPending,
+                            enabled = !state.closed,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                }
                 val selectedProviderId = staged?.providerId ?: state.providerId
                 val providerChoices = buildList {
                     add(UiChoiceOption("", "Disabled"))
@@ -45,6 +61,7 @@ public actual fun SessionTitleSettingsContent(
                         "Applies to all sessions, whether they use Responses or ACP."
                     },
                 )
+                val disabledByProvider = selectedProviderId == null
                 renderer.Choice(
                     fieldKey = TitleChoiceField.Model.name,
                     label = "Title model",
@@ -53,8 +70,13 @@ public actual fun SessionTitleSettingsContent(
                     onSelect = { selected ->
                         state.modelOptions.firstOrNull { it.value == selected }?.let(viewModel::setModel)
                     },
-                    enabled = state.modelOptions.isNotEmpty(),
-                    supportingText = null,
+                    enabled = !disabledByProvider && state.modelOptions.isNotEmpty(),
+                    supportingText = when {
+                        disabledByProvider -> "Select a title provider above to choose a title model."
+                        state.selectedProviderUnavailable -> "Unavailable until a valid title provider is selected."
+                        state.modelOptions.isEmpty() -> "No supported models are available for the selected title provider."
+                        else -> null
+                    },
                 )
                 renderer.Choice(
                     fieldKey = TitleChoiceField.Reasoning.name,
@@ -64,8 +86,12 @@ public actual fun SessionTitleSettingsContent(
                     onSelect = { selected ->
                         state.reasoningOptions.firstOrNull { it.wireName == selected }?.let(viewModel::setReasoningEffort)
                     },
-                    enabled = state.reasoningOptions.isNotEmpty(),
-                    supportingText = "Reasoning effort used to generate automatic session titles.",
+                    enabled = !disabledByProvider && state.reasoningOptions.isNotEmpty(),
+                    supportingText = when {
+                        disabledByProvider -> "Select a title provider above to configure title reasoning effort."
+                        state.selectedProviderUnavailable -> "Unavailable until a valid title provider is selected."
+                        else -> "Reasoning effort used to generate automatic session titles."
+                    },
                 )
             }
         }

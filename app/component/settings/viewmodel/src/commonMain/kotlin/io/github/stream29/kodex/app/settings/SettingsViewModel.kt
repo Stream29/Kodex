@@ -1,8 +1,13 @@
 package io.github.stream29.kodex.app.settings
 
 import io.github.stream29.kodex.app.settings.contract.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 public actual fun createSettingsViewModel(
     initialPage: SettingsPage,
@@ -10,7 +15,8 @@ public actual fun createSettingsViewModel(
     session: SessionSettingsViewModel,
     newSession: NewSessionSettingsViewModel,
     access: AccessSettingsViewModel?,
-): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access)
+    ownerScope: CoroutineScope?,
+): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access, ownerScope)
 
 private class SettingsViewModelImpl(
     initialPage: SettingsPage,
@@ -18,18 +24,36 @@ private class SettingsViewModelImpl(
     override val session: SessionSettingsViewModel,
     override val newSession: NewSessionSettingsViewModel,
     override val access: AccessSettingsViewModel?,
+    ownerScope: CoroutineScope?,
 ) : SettingsViewModel {
-    private val page = MutableStateFlow(initialPage)
+    private val normalizedInitialPage: SettingsPage =
+        if (initialPage == SettingsPage.CurrentSession && !session.state.value.showsCurrentSessionPage()) {
+            SettingsPage.General
+        } else {
+            initialPage
+        }
+    private val page = MutableStateFlow(normalizedInitialPage)
     override val selectedPage = page.asStateFlow()
+    private val observerJob: Job? = ownerScope?.let { SupervisorJob(it.coroutineContext[Job]) }
     private var closed = false
 
     init {
-        if (initialPage == SettingsPage.Providers) global.providersSettings.showPage()
-        if (initialPage == SettingsPage.Access) access?.showPage()
+        if (normalizedInitialPage == SettingsPage.Providers) global.providersSettings.showPage()
+        if (normalizedInitialPage == SettingsPage.Access) access?.showPage()
+        if (ownerScope != null && observerJob != null) {
+            CoroutineScope(ownerScope.coroutineContext + observerJob).launch(start = CoroutineStart.UNDISPATCHED) {
+                session.state.collect { state ->
+                    if (!closed && !state.showsCurrentSessionPage() && page.value == SettingsPage.CurrentSession) {
+                        selectPage(SettingsPage.General)
+                    }
+                }
+            }
+        }
     }
 
     override fun selectPage(page: SettingsPage) {
         if (closed || this.page.value == page) return
+        if (page == SettingsPage.CurrentSession && !session.state.value.showsCurrentSessionPage()) return
         if (this.page.value == SettingsPage.CurrentSession) session.hidePage()
         if (this.page.value == SettingsPage.Mcp) global.mcpSettings.hidePage()
         if (this.page.value == SettingsPage.Hooks) {
@@ -40,7 +64,10 @@ private class SettingsViewModelImpl(
         if (this.page.value == SettingsPage.Providers) global.providersSettings.hidePage()
         if (this.page.value == SettingsPage.Access) access?.hidePage()
         if (this.page.value == SettingsPage.Environments) global.environmentSettings.hidePage()
-        if (this.page.value == SettingsPage.NewSession) newSession.hidePage()
+        if (this.page.value == SettingsPage.NewSession) {
+            newSession.hidePage()
+            global.sessionTitleSettings.cancelPending()
+        }
         global.dismissOperationFailure()
         this.page.value = page
         if (page == SettingsPage.Providers) global.providersSettings.showPage()
@@ -50,6 +77,7 @@ private class SettingsViewModelImpl(
     override fun close() {
         if (closed) return
         closed = true
+        observerJob?.cancel()
         global.dismissOperationFailure()
         try { access?.close() } finally {
             try { global.close() } finally {

@@ -41,9 +41,14 @@ private class DefaultEnvironmentSettingsViewModel(
     private var closed = false
     private var nextToken = 0L
     private var shellLoadJob: Job? = null
+    private var shellRefreshJob: Job? = null
     private var observedDetailsGeneration: Pair<EnvironmentId, ConnectionGeneration?>? = null
+    private val mutableRoute = MutableStateFlow<EnvironmentSettingsRoute>(EnvironmentSettingsRoute.Overview)
+    private val mutableReturnFocus = MutableStateFlow<EnvironmentId?>(null)
     private val mutableDialog = MutableStateFlow<EnvironmentSettingsDialog>(EnvironmentSettingsDialog.Hidden)
     private val mutableClosed = MutableStateFlow(false)
+
+    override val allEnvironments: StateFlow<List<EnvironmentDescriptor>> = dependencies.environments
 
     override val environments: StateFlow<List<EnvironmentDescriptor>> = dependencies.environments
         .map(::visibleEnvironments)
@@ -51,15 +56,21 @@ private class DefaultEnvironmentSettingsViewModel(
 
     override val state: StateFlow<EnvironmentSettingsState> = combine(
         environments,
+        mutableRoute,
+        mutableReturnFocus,
         mutableDialog,
         mutableClosed,
-    ) { visible, dialog, isClosed ->
+    ) { visible, route, returnFocus, dialog, isClosed ->
         if (isClosed) {
             EnvironmentSettingsState(closed = true)
         } else {
+            val reconciledRoute = reconcileRoute(route, visible)
             val reconciledDialog = reconcileDialog(dialog, visible)
+            val reconciledReturnFocus = returnFocus?.takeIf { id -> visible.any { it.environmentId == id } }
             EnvironmentSettingsState(
                 environments = visible,
+                route = reconciledRoute,
+                returnFocusEnvironmentId = reconciledReturnFocus,
                 dialog = reconciledDialog,
                 closed = false,
             )
@@ -69,6 +80,8 @@ private class DefaultEnvironmentSettingsViewModel(
         SharingStarted.Eagerly,
         EnvironmentSettingsState(
             environments = visibleEnvironments(dependencies.environments.value),
+            route = EnvironmentSettingsRoute.Overview,
+            returnFocusEnvironmentId = null,
             dialog = EnvironmentSettingsDialog.Hidden,
             closed = false,
         ),
@@ -84,14 +97,21 @@ private class DefaultEnvironmentSettingsViewModel(
         } else {
             scope.launch {
                 environments.collect { visible ->
-                    val dialog = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return@collect
-                    val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId } ?: return@collect
+                    val detail = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return@collect
+                    val latest = visible.firstOrNull { it.environmentId == detail.environmentId }
+                    if (latest == null) {
+                        shellLoadJob?.cancel()
+                        shellRefreshJob?.cancel()
+                        observedDetailsGeneration = null
+                        mutableRoute.value = EnvironmentSettingsRoute.Overview
+                        return@collect
+                    }
                     val nextObserved = latest.environmentId to latest.connectionGeneration
                     val previous = observedDetailsGeneration
                     observedDetailsGeneration = nextObserved
                     if (previous != null && previous.first == nextObserved.first && previous.second != nextObserved.second) {
-                        if (!dialog.refreshingShells) {
-                            loadShellCatalog(dialog.token, latest.environmentId, showLoading = dialog.shellCatalog == null)
+                        if (!detail.refreshingShells) {
+                            loadShellCatalog(latest.environmentId, showLoading = detail.shellCatalog == null)
                         }
                     }
                 }
@@ -101,15 +121,20 @@ private class DefaultEnvironmentSettingsViewModel(
 
     private fun issueToken(): String = "env-${++nextToken}"
 
+    private fun reconcileRoute(
+        route: EnvironmentSettingsRoute,
+        visible: List<EnvironmentDescriptor>,
+    ): EnvironmentSettingsRoute = when (route) {
+        EnvironmentSettingsRoute.Overview -> EnvironmentSettingsRoute.Overview
+        is EnvironmentSettingsRoute.Detail ->
+            if (visible.any { it.environmentId == route.environmentId }) route else EnvironmentSettingsRoute.Overview
+    }
+
     private fun reconcileDialog(
         dialog: EnvironmentSettingsDialog,
         visible: List<EnvironmentDescriptor>,
     ): EnvironmentSettingsDialog = when (dialog) {
         EnvironmentSettingsDialog.Hidden -> EnvironmentSettingsDialog.Hidden
-        is EnvironmentSettingsDialog.Details -> {
-            val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId }
-            if (latest == null) EnvironmentSettingsDialog.Hidden else dialog.copy(environment = latest)
-        }
         is EnvironmentSettingsDialog.Editing -> {
             val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId }
             if (latest == null) EnvironmentSettingsDialog.Hidden else dialog.copy(environment = latest)
@@ -129,78 +154,94 @@ private class DefaultEnvironmentSettingsViewModel(
         }
     }
 
-    private fun openDetailsDialog(
-        target: EnvironmentDescriptor,
-        catalog: EnvironmentShellCatalog? = null,
-    ) {
-        shellLoadJob?.cancel()
-        val token = issueToken()
-        observedDetailsGeneration = target.environmentId to target.connectionGeneration
-        mutableDialog.value = EnvironmentSettingsDialog.Details(
-            token = token,
-            environment = target,
-            shellCatalog = catalog,
-            loadingShells = catalog == null,
-        )
-        if (catalog == null) {
-            loadShellCatalog(token, target.environmentId, showLoading = true)
-        }
-    }
-
     private fun loadShellCatalog(
-        token: String,
         environmentId: EnvironmentId,
         showLoading: Boolean,
     ) {
         shellLoadJob?.cancel()
         if (showLoading) {
-            mutableDialog.update { dialog ->
-                if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                    dialog.copy(loadingShells = true, shellError = null)
+            mutableRoute.update { route ->
+                if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                    route.copy(loadingShells = true, shellError = null)
                 } else {
-                    dialog
+                    route
                 }
             }
         }
         shellLoadJob = scope.launch {
             try {
                 val catalog = dependencies.listShells(environmentId)
-                mutableDialog.update { dialog ->
-                    if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                        dialog.copy(shellCatalog = catalog, loadingShells = false, shellError = null)
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                        route.copy(shellCatalog = catalog, loadingShells = false, shellError = null)
                     } else {
-                        dialog
+                        route
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                mutableDialog.update { dialog ->
-                    if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                        dialog.copy(
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                        route.copy(
                             loadingShells = false,
                             shellError = failure.settingsDiagnostic("Could not load shells"),
                         )
                     } else {
-                        dialog
+                        route
                     }
                 }
             }
         }
     }
 
-    override fun details(environmentId: EnvironmentId) {
+    override fun openDetail(environmentId: EnvironmentId) {
         if (!active) return
         val target = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
-        openDetailsDialog(target, catalog = null)
+        shellLoadJob?.cancel()
+        shellRefreshJob?.cancel()
+        mutableDialog.value = EnvironmentSettingsDialog.Hidden
+        mutableReturnFocus.value = null
+        observedDetailsGeneration = target.environmentId to target.connectionGeneration
+        mutableRoute.value = EnvironmentSettingsRoute.Detail(
+            environmentId = target.environmentId,
+            shellCatalog = null,
+            loadingShells = true,
+        )
+        loadShellCatalog(target.environmentId, showLoading = true)
     }
 
-    override fun edit(token: String) {
+    override fun navigateToOverview() {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
+        val currentDialog = mutableDialog.value
+        if (currentDialog.isBusy()) return
+        val previous = (mutableRoute.value as? EnvironmentSettingsRoute.Detail)?.environmentId
         shellLoadJob?.cancel()
+        shellRefreshJob?.cancel()
+        observedDetailsGeneration = null
+        mutableDialog.value = EnvironmentSettingsDialog.Hidden
+        mutableReturnFocus.value = previous
+        mutableRoute.value = EnvironmentSettingsRoute.Overview
+    }
+
+    override fun handleEscape(): Boolean {
+        if (!active) return false
+        val currentDialog = mutableDialog.value
+        if (currentDialog != EnvironmentSettingsDialog.Hidden) {
+            dismiss(currentDialog.tokenOrNull() ?: return true)
+            return true
+        }
+        if (mutableRoute.value is EnvironmentSettingsRoute.Detail) {
+            navigateToOverview()
+            return true
+        }
+        return false
+    }
+
+    override fun edit(environmentId: EnvironmentId) {
+        if (!active) return
+        if (mutableDialog.value.isBusy()) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         mutableDialog.value = EnvironmentSettingsDialog.Editing(
             token = issueToken(),
             environment = latest,
@@ -271,12 +312,10 @@ private class DefaultEnvironmentSettingsViewModel(
         }
     }
 
-    override fun requestDelete(token: String) {
+    override fun requestDelete(environmentId: EnvironmentId) {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
-        shellLoadJob?.cancel()
+        if (mutableDialog.value.isBusy()) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         mutableDialog.value = EnvironmentSettingsDialog.Deleting(
             token = issueToken(),
             environment = latest,
@@ -298,6 +337,13 @@ private class DefaultEnvironmentSettingsViewModel(
         scope.launch {
             try {
                 check(dependencies.revoke(targetId)) { "Environment '${targetId.value}' was not revoked." }
+                if ((mutableRoute.value as? EnvironmentSettingsRoute.Detail)?.environmentId == targetId) {
+                    shellLoadJob?.cancel()
+                    shellRefreshJob?.cancel()
+                    observedDetailsGeneration = null
+                    mutableRoute.value = EnvironmentSettingsRoute.Overview
+                }
+                if (mutableReturnFocus.value == targetId) mutableReturnFocus.value = null
                 mutableDialog.update { dialog ->
                     if (dialog is EnvironmentSettingsDialog.Deleting && dialog.token == token) {
                         EnvironmentSettingsDialog.Hidden
@@ -321,7 +367,7 @@ private class DefaultEnvironmentSettingsViewModel(
 
     override fun connect() {
         if (!active) return
-        shellLoadJob?.cancel()
+        if (mutableDialog.value.isBusy()) return
         mutableDialog.value = EnvironmentSettingsDialog.Connecting(
             token = issueToken(),
         )
@@ -403,61 +449,62 @@ private class DefaultEnvironmentSettingsViewModel(
         }
     }
 
-    override fun refreshShells(token: String) {
+    override fun refreshShells(environmentId: EnvironmentId) {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token || current.refreshingShells || current.loadingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
+        val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
+        if (current.environmentId != environmentId || current.refreshingShells || current.loadingShells) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         if (latest.status != EnvironmentStatus.Online) return
         shellLoadJob?.cancel()
-        mutableDialog.update { dialog ->
-            if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                dialog.copy(refreshingShells = true, shellError = null)
+        shellRefreshJob?.cancel()
+        mutableRoute.update { route ->
+            if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                route.copy(refreshingShells = true, shellError = null)
             } else {
-                dialog
+                route
             }
         }
-        scope.launch {
+        shellRefreshJob = scope.launch {
             try {
                 val catalog = dependencies.refreshShells(latest.environmentId)
-                mutableDialog.update { dialog ->
-                    if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                        dialog.copy(
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                        route.copy(
                             shellCatalog = catalog,
                             loadingShells = false,
                             refreshingShells = false,
                             shellError = null,
                         )
                     } else {
-                        dialog
+                        route
                     }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                mutableDialog.update { dialog ->
-                    if (dialog is EnvironmentSettingsDialog.Details && dialog.token == token) {
-                        dialog.copy(
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
+                        route.copy(
                             refreshingShells = false,
                             shellError = failure.settingsDiagnostic("Could not refresh shells"),
                         )
                     } else {
-                        dialog
+                        route
                     }
                 }
             }
         }
     }
 
-    override fun addShell(token: String) {
+    override fun addShell(environmentId: EnvironmentId) {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
+        if (mutableDialog.value.isBusy()) return
+        val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
+        if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         val catalog = current.shellCatalog ?: return
         val bases = catalog.baseShellNames
         val base = catalog.defaultShell?.takeIf { it in bases } ?: bases.firstOrNull() ?: return
-        shellLoadJob?.cancel()
         mutableDialog.value = EnvironmentSettingsDialog.EditingShell(
             token = issueToken(),
             environment = latest,
@@ -466,15 +513,15 @@ private class DefaultEnvironmentSettingsViewModel(
         )
     }
 
-    override fun editShell(token: String, shellName: String) {
+    override fun editShell(environmentId: EnvironmentId, shellName: String) {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
+        if (mutableDialog.value.isBusy()) return
+        val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
+        if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         val catalog = current.shellCatalog ?: return
         val shell = catalog.shells.firstOrNull { it.name == shellName } ?: return
         val spec = shell.spec as? EnvironmentShellSpec.Derived ?: return
-        shellLoadJob?.cancel()
         mutableDialog.value = EnvironmentSettingsDialog.EditingShell(
             token = issueToken(),
             environment = latest,
@@ -538,8 +585,9 @@ private class DefaultEnvironmentSettingsViewModel(
                 dialog
             }
         }
+        val envId = current.environment.environmentId
         val request = UpsertEnvironmentShellRequest(
-            environmentId = current.environment.environmentId,
+            environmentId = envId,
             name = name,
             base = draft.base,
             script = draft.script,
@@ -553,12 +601,19 @@ private class DefaultEnvironmentSettingsViewModel(
         scope.launch {
             try {
                 val updatedCatalog = dependencies.upsertShell(request)
-                val latestDialog = mutableDialog.value
-                if (latestDialog is EnvironmentSettingsDialog.EditingShell && latestDialog.token == token) {
-                    val latestEnv = environments.value.firstOrNull {
-                        it.environmentId == latestDialog.environment.environmentId
-                    } ?: latestDialog.environment
-                    openDetailsDialog(latestEnv, catalog = updatedCatalog)
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == envId) {
+                        route.copy(shellCatalog = updatedCatalog, loadingShells = false, shellError = null)
+                    } else {
+                        route
+                    }
+                }
+                mutableDialog.update { dialog ->
+                    if (dialog is EnvironmentSettingsDialog.EditingShell && dialog.token == token) {
+                        EnvironmentSettingsDialog.Hidden
+                    } else {
+                        dialog
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -577,16 +632,16 @@ private class DefaultEnvironmentSettingsViewModel(
         }
     }
 
-    override fun requestDeleteShell(token: String, shellName: String) {
+    override fun requestDeleteShell(environmentId: EnvironmentId, shellName: String) {
         if (!active) return
-        val current = mutableDialog.value as? EnvironmentSettingsDialog.Details ?: return
-        if (current.token != token || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId } ?: return
+        if (mutableDialog.value.isBusy()) return
+        val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
+        if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
+        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         val catalog = current.shellCatalog ?: return
         val shell = catalog.shells.firstOrNull {
             it.name == shellName && it.spec is EnvironmentShellSpec.Derived
         } ?: return
-        shellLoadJob?.cancel()
         mutableDialog.value = EnvironmentSettingsDialog.DeletingShell(
             token = issueToken(),
             environment = latest,
@@ -606,19 +661,27 @@ private class DefaultEnvironmentSettingsViewModel(
                 dialog
             }
         }
+        val envId = current.environment.environmentId
         val request = DeleteEnvironmentShellRequest(
-            environmentId = current.environment.environmentId,
+            environmentId = envId,
             name = current.shell.name,
         )
         scope.launch {
             try {
                 val updatedCatalog = dependencies.deleteShell(request)
-                val latestDialog = mutableDialog.value
-                if (latestDialog is EnvironmentSettingsDialog.DeletingShell && latestDialog.token == token) {
-                    val latestEnv = environments.value.firstOrNull {
-                        it.environmentId == latestDialog.environment.environmentId
-                    } ?: latestDialog.environment
-                    openDetailsDialog(latestEnv, catalog = updatedCatalog)
+                mutableRoute.update { route ->
+                    if (route is EnvironmentSettingsRoute.Detail && route.environmentId == envId) {
+                        route.copy(shellCatalog = updatedCatalog, loadingShells = false, shellError = null)
+                    } else {
+                        route
+                    }
+                }
+                mutableDialog.update { dialog ->
+                    if (dialog is EnvironmentSettingsDialog.DeletingShell && dialog.token == token) {
+                        EnvironmentSettingsDialog.Hidden
+                    } else {
+                        dialog
+                    }
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -642,13 +705,6 @@ private class DefaultEnvironmentSettingsViewModel(
         val current = mutableDialog.value
         when (current) {
             EnvironmentSettingsDialog.Hidden -> Unit
-            is EnvironmentSettingsDialog.Details -> {
-                if (current.token == token && !current.refreshingShells) {
-                    shellLoadJob?.cancel()
-                    observedDetailsGeneration = null
-                    mutableDialog.value = EnvironmentSettingsDialog.Hidden
-                }
-            }
             is EnvironmentSettingsDialog.Editing -> {
                 if (current.token == token && !current.saving) {
                     mutableDialog.value = EnvironmentSettingsDialog.Hidden
@@ -666,16 +722,12 @@ private class DefaultEnvironmentSettingsViewModel(
             }
             is EnvironmentSettingsDialog.EditingShell -> {
                 if (current.token == token && !current.saving) {
-                    val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId }
-                    if (latest != null) openDetailsDialog(latest, catalog = current.catalog)
-                    else mutableDialog.value = EnvironmentSettingsDialog.Hidden
+                    mutableDialog.value = EnvironmentSettingsDialog.Hidden
                 }
             }
             is EnvironmentSettingsDialog.DeletingShell -> {
                 if (current.token == token && !current.deleting) {
-                    val latest = environments.value.firstOrNull { it.environmentId == current.environment.environmentId }
-                    if (latest != null) openDetailsDialog(latest, catalog = current.catalog)
-                    else mutableDialog.value = EnvironmentSettingsDialog.Hidden
+                    mutableDialog.value = EnvironmentSettingsDialog.Hidden
                 }
             }
         }
@@ -684,8 +736,11 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun hidePage() {
         if (active) {
             shellLoadJob?.cancel()
+            shellRefreshJob?.cancel()
             observedDetailsGeneration = null
             mutableDialog.value = EnvironmentSettingsDialog.Hidden
+            mutableRoute.value = EnvironmentSettingsRoute.Overview
+            mutableReturnFocus.value = null
         }
     }
 
@@ -693,9 +748,30 @@ private class DefaultEnvironmentSettingsViewModel(
         if (closed) return
         closed = true
         shellLoadJob?.cancel()
+        shellRefreshJob?.cancel()
         observedDetailsGeneration = null
         mutableClosed.value = true
         mutableDialog.value = EnvironmentSettingsDialog.Hidden
+        mutableRoute.value = EnvironmentSettingsRoute.Overview
+        mutableReturnFocus.value = null
         owner.cancel()
     }
+}
+
+private fun EnvironmentSettingsDialog.isBusy(): Boolean = when (this) {
+    EnvironmentSettingsDialog.Hidden -> false
+    is EnvironmentSettingsDialog.Editing -> saving
+    is EnvironmentSettingsDialog.Deleting -> deleting
+    is EnvironmentSettingsDialog.Connecting -> generating
+    is EnvironmentSettingsDialog.EditingShell -> saving
+    is EnvironmentSettingsDialog.DeletingShell -> deleting
+}
+
+private fun EnvironmentSettingsDialog.tokenOrNull(): String? = when (this) {
+    EnvironmentSettingsDialog.Hidden -> null
+    is EnvironmentSettingsDialog.Editing -> token
+    is EnvironmentSettingsDialog.Deleting -> token
+    is EnvironmentSettingsDialog.Connecting -> token
+    is EnvironmentSettingsDialog.EditingShell -> token
+    is EnvironmentSettingsDialog.DeletingShell -> token
 }

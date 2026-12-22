@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
+import io.github.stream29.kodex.app.mcpsettings.McpSettingsRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -23,21 +25,39 @@ public actual fun SettingsContent(
 ) {
     key(viewModel) {
         val selectedPage = viewModel.selectedPage.collectAsState().value
+        val sessionState = viewModel.session.state.collectAsState().value
+        val showCurrentSession = sessionState.showsCurrentSessionPage()
+        val navigationEntries = remember(showCurrentSession) {
+            SettingsPage.entries
+                .filter { it != SettingsPage.CurrentSession || showCurrentSession }
+                .map { SettingsNavigationEntry(it, it.settingsLabel()) }
+        }
+        LaunchedEffect(viewModel, showCurrentSession, selectedPage) {
+            if (!showCurrentSession && selectedPage == SettingsPage.CurrentSession) {
+                viewModel.selectPage(SettingsPage.General)
+            }
+        }
         val providersState = viewModel.global.providersSettings.state.collectAsState().value
+        val environmentsState = viewModel.global.environmentSettings.state.collectAsState().value
+        val mcpState = viewModel.global.mcpSettings.state.collectAsState().value
+        val allEnvironments = viewModel.global.environmentSettings.allEnvironments.collectAsState().value
         val failure = viewModel.global.operationFailure.collectAsState().value
         val currentOpenLogin by rememberUpdatedState(onOpenLogin)
         val loginAvailable by rememberUpdatedState(capabilities.providerLogin)
-        val routeKey: Any = if (
-            selectedPage == SettingsPage.Providers &&
-            providersState.route != ProvidersRoute.Overview
-        ) {
-            providersState.route
-        } else {
-            Unit
+        val routeKey: Any = when (selectedPage) {
+            SettingsPage.Providers ->
+                if (providersState.route != ProvidersRoute.Overview) providersState.route else Unit
+            SettingsPage.Environments ->
+                (environmentsState.route as? EnvironmentSettingsRoute.Detail)?.environmentId ?: Unit
+            SettingsPage.Mcp ->
+                (mcpState.route as? McpSettingsRoute.Detail)?.serverName ?: Unit
+            else -> Unit
         }
         val onEscape: () -> Unit = {
             val handled = when (selectedPage) {
                 SettingsPage.Providers -> viewModel.global.providersSettings.handleEscape()
+                SettingsPage.Environments -> viewModel.global.environmentSettings.handleEscape()
+                SettingsPage.Mcp -> viewModel.global.mcpSettings.handleEscape()
                 else -> false
             }
             if (!handled) onDismissRequest()
@@ -59,7 +79,7 @@ public actual fun SettingsContent(
         renderer.Frame(
             selectedPage,
             routeKey,
-            SettingsPage.entries.map { SettingsNavigationEntry(it, it.settingsLabel()) },
+            navigationEntries,
             viewModel::selectPage,
             onDismissRequest,
             onEscape,
@@ -82,16 +102,30 @@ public actual fun SettingsContent(
                 )
                 SettingsPage.Access -> if (accessPresentation != null) {
                     LocalClientSignOutContent(renderer.access.fields, accessPresentation)
-                    if (access != null) AccessSettingsContent(access, renderer.access, accessPresentation, tokenReveal != null)
+                    if (access != null) AccessSettingsContent(
+                        viewModel = access,
+                        renderer = renderer.access,
+                        presentation = accessPresentation,
+                        revealingToken = tokenReveal != null,
+                        allEnvironments = allEnvironments,
+                    )
                     else UiText("Access management is unavailable in this host.")
                 }
-                SettingsPage.Mcp -> McpSettingsPage(viewModel.global.mcpSettings, fields.preferences)
+                SettingsPage.Mcp -> McpSettingsPage(
+                    viewModel = viewModel.global.mcpSettings,
+                    renderer = fields.preferences,
+                    dialogRenderer = renderer.mcp,
+                    environments = viewModel.global.environmentSettings.allEnvironments,
+                    loginAvailable = capabilities.providerLogin,
+                )
                 SettingsPage.Hooks -> {
-                    fields.preferences.Section("Backend notifications") {
-                        HookSettingsPage(viewModel.global.hookSettings, fields.preferences)
-                    }
-                    if (capabilities.frontendErrorHooks) fields.preferences.Section(renderer.frontendErrorHooksLabel) {
-                        HookSettingsPage(viewModel.global.frontendErrorHooks, fields.preferences)
+                    HookSettingsPage(viewModel.global.hookSettings, fields.preferences, title = "Backend notifications")
+                    if (capabilities.frontendErrorHooks) {
+                        HookSettingsPage(
+                            viewModel.global.frontendErrorHooks,
+                            fields.preferences,
+                            title = renderer.frontendErrorHooksLabel,
+                        )
                     }
                 }
                 SettingsPage.CurrentSession -> SessionSettingsContent(viewModel.session, fields.session, capabilities.directoryBrowsing)
@@ -147,6 +181,9 @@ public actual fun SettingsContent(
                     frame = { title, dismiss, content ->
                         renderer.Modal(SettingsModalFrame.Providers, title, dismiss, content)
                     },
+                    footerFrame = { title, dismiss, footer, content ->
+                        renderer.Modal(SettingsModalFrame.Providers, title, dismiss, footer, content)
+                    },
                     usageResetFrame = { title, dismiss, content ->
                         renderer.Modal(SettingsModalFrame.UsageReset, title, dismiss, content)
                     },
@@ -154,8 +191,8 @@ public actual fun SettingsContent(
                 renderer.Menus(SettingsFieldGroup.Providers)
             }
             SettingsPage.Access -> if (accessPresentation != null) {
+                AccessDialogHost(access, renderer, accessPresentation, tokenReveal, allEnvironments)
                 renderer.Menus(SettingsFieldGroup.Access)
-                AccessDialogHost(access, renderer, accessPresentation, tokenReveal)
             }
             SettingsPage.CurrentSession -> {
                 renderer.Menus(SettingsFieldGroup.Session)

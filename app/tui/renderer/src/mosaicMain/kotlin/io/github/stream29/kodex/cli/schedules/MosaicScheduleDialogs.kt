@@ -41,7 +41,6 @@ internal fun BoxScope.ScheduleMutationDialog(
         if (deleting) "Delete schedule" else "Edit schedule",
         if (deleting) 56 else 60,
         onDismiss,
-        scrollContent = true,
         content = {
             if (deleting) {
                 WrappedHistoryText("Delete “${state.baseline.title().visiblePathText()}” from ${sessionTitle.visiblePathText()}?")

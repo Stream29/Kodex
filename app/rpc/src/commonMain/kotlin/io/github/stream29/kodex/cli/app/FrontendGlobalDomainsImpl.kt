@@ -33,7 +33,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     val notifications = rpcReconnectNotifications()
     val (settings, initialGroupHeads) = coroutineScope {
         val settingsDeferred = async {
-            RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications)
+            RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications, reportUnhandledError)
         }
         val groupHeadsDeferred = async {
             try {
