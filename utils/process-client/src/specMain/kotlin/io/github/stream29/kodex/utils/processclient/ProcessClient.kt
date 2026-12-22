@@ -6,7 +6,14 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.io.files.Path
 
-/** One direct executable invocation without an intermediate shell. */
+/**
+ * One direct executable invocation without an intermediate shell.
+ * Keep [arguments] and [environment] unchanged while the command is in use.
+ *
+ * @throws IllegalArgumentException on construction or `copy` if [executable] is blank,
+ * an [environment] key is empty or contains `=`, or [executable], an argument,
+ * [workingDirectory], an override key or an override value contains NUL.
+ */
 public data class ProcessCommand(
     public val executable: String,
     public val arguments: List<String> = emptyList(),
@@ -14,7 +21,20 @@ public data class ProcessCommand(
     public val workingDirectory: Path = Path("."),
     /** Overrides layered over the inherited host environment. */
     public val environment: Map<String, String> = emptyMap(),
-)
+) {
+    init {
+        require(executable.isNotBlank()) { "Process executable must not be blank." }
+        require('\u0000' !in executable) { "Process executable must not contain NUL." }
+        require(arguments.none { '\u0000' in it }) { "Process arguments must not contain NUL." }
+        require('\u0000' !in workingDirectory.toString()) { "Process working directory must not contain NUL." }
+        for ((key, value) in environment) {
+            require(key.isNotEmpty()) { "Environment override keys must not be empty." }
+            require('\u0000' !in key) { "Environment override keys must not contain NUL." }
+            require('=' !in key) { "Environment override keys must not contain '='." }
+            require('\u0000' !in value) { "Environment override values must not contain NUL." }
+        }
+    }
+}
 
 /**
  * Direct child process with independent raw standard input/output/error pipes.

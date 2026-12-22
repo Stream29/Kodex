@@ -24,8 +24,8 @@ public interface ShellClient : CoroutineScope, AutoCloseable {
      * @throws ProcessException when the client is closed, [command] is blank, a required temporary
      * script cannot be created, the platform cannot create the requested PTY, or process startup
      * fails.
-     * @throws IllegalArgumentException when [command] contains NUL or [environment] violates
-     * [RawProcessCommand] validation.
+     * @throws IllegalArgumentException when [command] or [workingDirectory] contains NUL
+     * or [environment] violates [RawProcessCommand] validation.
      * @throws kotlinx.coroutines.CancellationException when suspendable startup is cancelled.
      */
     public suspend fun launchShellCommand(

@@ -8,10 +8,15 @@ import kotlin.native.Platform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 @OptIn(ExperimentalNativeApi::class)
 public actual suspend fun openExternalUrl(url: String): OpenExternalUrlResult {
     if (url.isBlank()) return OpenExternalUrlResult.Failed("The URL must not be blank.")
+    if ('\u0000' in url) {
+        currentCoroutineContext().ensureActive()
+        return OpenExternalUrlResult.Failed("The URL must not contain NUL.")
+    }
     val command = when (Platform.osFamily) {
         OsFamily.MACOSX -> ProcessCommand(
             executable = "open",

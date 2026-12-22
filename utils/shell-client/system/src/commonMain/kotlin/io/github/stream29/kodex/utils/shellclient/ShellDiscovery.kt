@@ -263,7 +263,7 @@ internal class BuiltInShellProbe(
     }
 
     private fun addPath(path: MutableSet<String>, value: String?) {
-        value?.split(if (windows) ';' else ':')?.filterTo(path) { it.isNotBlank() }
+        value?.split(if (windows) ';' else ':')?.filterTo(path) { it.isNotBlank() && '\u0000' !in it }
     }
 
     private fun isWindowsStub(path: String): Boolean {

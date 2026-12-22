@@ -6,7 +6,14 @@ import kotlinx.io.files.Path
 
 private val EnvironmentVariableName: Regex = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
-/** An OS executable and its literal arguments (not including argv[0]). */
+/**
+ * An OS executable and its literal arguments (not including argv[0]).
+ * Keep [argv] and [environment] unchanged while the command is in use.
+ *
+ * @throws IllegalArgumentException on construction or `copy` if [executable] is blank,
+ * an [environment] key does not match `[A-Za-z_][A-Za-z0-9_]*`, or [executable],
+ * an argument, [workingDirectory] or an override value contains NUL.
+ */
 public data class RawProcessCommand(
     public val executable: String,
     public val argv: List<String> = emptyList(),
@@ -19,6 +26,7 @@ public data class RawProcessCommand(
         require(executable.isNotBlank() && '\u0000' !in executable && argv.none { '\u0000' in it }) {
             "An executable must be nonblank and process arguments must not contain NUL."
         }
+        require('\u0000' !in workingDirectory.toString()) { "Process working directory must not contain NUL." }
         require(environment.keys.all(EnvironmentVariableName::matches) && environment.values.none { '\u0000' in it }) {
             "Environment overrides must use portable names and NUL-free values."
         }
