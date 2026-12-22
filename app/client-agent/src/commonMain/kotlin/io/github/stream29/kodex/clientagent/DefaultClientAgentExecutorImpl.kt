@@ -15,11 +15,11 @@ import io.github.stream29.kodex.utils.applypatch.parsePatch
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.processclient.ProcessClient
+import io.github.stream29.kodex.utils.processclient.ProcessCommand
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.ProcessStdinClosedException
-import io.github.stream29.kodex.utils.shellclient.RawProcessCommand
 import io.github.stream29.kodex.utils.shellclient.ShellClient
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.utils.shellclient.resolveDefaultHostCommandShell
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
@@ -30,9 +30,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -41,7 +43,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlin.concurrent.Volatile
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 internal class ClientAgentToolException(
@@ -53,15 +54,17 @@ internal class ClientAgentToolException(
 public actual class DefaultClientAgentExecutor internal constructor(
     parentScope: CoroutineScope,
     private val osPlatform: OsPlatform,
-    userContextRoots: List<Path>?,
-    userHomeOverride: Path?,
-    defaultWorkingDirectory: Path?,
+    userContextRoots: List<Path>? = null,
+    userHomeOverride: Path? = null,
+    defaultWorkingDirectory: Path? = null,
     private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     openFile: suspend (Path) -> EnvironmentOperationResult.LocalFileOpened = { openFileOnHost(osPlatform, it) },
     private val terminalReportHeartbeatMillis: Long = io.github.stream29.kodex.env.protocol.DefaultTerminalReportHeartbeatMillis,
+    private val oneShotWarning: ((String) -> Unit)? = null,
 ) : ClientAgentExecutor {
     private val ownerScope: CoroutineScope = parentScope.supervisorChildScope()
     private val shellClient: ShellClient = ownerScope.ShellClient()
+    private val processClient = ownerScope.ProcessClient()
     private val pathResolver: ClientAgentPathResolver = ClientAgentPathResolver(
         osPlatform = osPlatform,
         fileSystem = fileSystem,
@@ -80,7 +83,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
     private var fileTransferClient: ClientAgentFileTransferClient? = null
 
     private val processMutex: Mutex = Mutex()
-    private val inFlightCallProcesses: MutableMap<ExecutionCallId, ProcessSession> = linkedMapOf()
+    private val transientCalls = linkedMapOf<ExecutionCallId, Job>()
     private val activeTerminals: MutableMap<EnvironmentTerminalRef, ManagedTerminal> = linkedMapOf()
 
     @Volatile
@@ -120,7 +123,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         is EnvironmentOperation.SpawnTerminal -> executeSpawnTerminal(operation, injectedEnv)
         is EnvironmentOperation.WriteTerminal -> executeWriteTerminal(operation)
         is EnvironmentOperation.KillTerminal -> executeKillTerminal(operation)
-        is EnvironmentOperation.RunOneShotCommand -> executeRunOneShotCommand(callId, operation)
+        is EnvironmentOperation.RunOneShotCommand -> withTransientCall(callId) { executeRunOneShotCommand(operation) }
         is EnvironmentOperation.ProbeShells -> handleProbeShells()
         is EnvironmentOperation.ApplyPatch -> executeApplyPatch(operation)
         is EnvironmentOperation.StatFile -> fileOperations.stat(operation)
@@ -135,15 +138,35 @@ public actual class DefaultClientAgentExecutor internal constructor(
             workingDirectory = operation.workingDirectory,
             sources = operation.sources,
         )
-        is EnvironmentOperation.InvokeEnvironmentHook -> executeEnvironmentHook(callId, operation, injectedEnv)
+        is EnvironmentOperation.InvokeEnvironmentHook -> withTransientCall(callId) {
+            executeEnvironmentHook(operation, injectedEnv)
+        }
         is EnvironmentOperation.McpCallTool,
         is EnvironmentOperation.McpReconnect,
         -> error("Stdio MCP requires an active control session.")
     }
 
+    private suspend fun <T> withTransientCall(callId: ExecutionCallId, block: suspend () -> T): T = coroutineScope {
+        val operation = coroutineContext.job
+        processMutex.withLock {
+            ownerScope.ensureActive()
+            operation.ensureActive()
+            check(callId !in transientCalls) { "Transient call is already active" }
+            transientCalls[callId] = operation
+        }
+        try {
+            block()
+        } finally {
+            withContext(NonCancellable) {
+                processMutex.withLock {
+                    if (transientCalls[callId] === operation) transientCalls.remove(callId)
+                }
+            }
+        }
+    }
+
     public actual override suspend fun cancelCall(callId: ExecutionCallId) {
-        val process = processMutex.withLock { inFlightCallProcesses.remove(callId) } ?: return
-        terminateAndAwaitProcess(process)
+        processMutex.withLock { transientCalls[callId] }?.cancel()
     }
 
     /**
@@ -151,25 +174,17 @@ public actual class DefaultClientAgentExecutor internal constructor(
      * while leaving running remote terminals alive so they continue reporting over HTTP.
      */
     public actual override suspend fun cancelInFlightCalls() {
-        val processesToTerminate = processMutex.withLock {
-            inFlightCallProcesses.values.toList().also { inFlightCallProcesses.clear() }
-        }
-        for (process in processesToTerminate) {
-            terminateAndAwaitProcess(process)
+        val caller = currentCoroutineContext().job
+        val calls = processMutex.withLock { transientCalls.values.toList() }
+        calls.forEach { it.cancel() }
+        withContext(NonCancellable) {
+            for (call in calls) if (call !== caller) call.join()
         }
     }
 
     public actual override suspend fun cleanupDisconnected() {
-        val processesToTerminate: List<ProcessSession>
-        val terminalsToCleanup: List<ManagedTerminal>
-        processMutex.withLock {
-            processesToTerminate = inFlightCallProcesses.values.toList()
-            inFlightCallProcesses.clear()
-            terminalsToCleanup = activeTerminals.values.toList()
-        }
-        for (process in processesToTerminate) {
-            terminateAndAwaitProcess(process)
-        }
+        cancelInFlightCalls()
+        val terminalsToCleanup = processMutex.withLock { activeTerminals.values.toList() }
         for (terminal in terminalsToCleanup) {
             try {
                 when (val outcome = terminateManagedTerminal(terminal, fromReporter = false)) {
@@ -192,6 +207,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
 
     public actual override fun close() {
         try {
+            processClient.close()
             shellClient.close()
         } finally {
             ownerScope.cancel()
@@ -498,75 +514,24 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     private suspend fun executeRunOneShotCommand(
-        callId: ExecutionCallId,
         operation: EnvironmentOperation.RunOneShotCommand,
     ): EnvironmentOperationResult.OneShotCommandOutput {
-        require(operation.executable.isNotBlank()) { "RunOneShotCommand.executable must not be blank" }
-        require(operation.timeoutMillis > 0L) { "RunOneShotCommand.timeoutMillis must be positive: ${operation.timeoutMillis}" }
-        require(operation.maxOutputBytes > 0) { "RunOneShotCommand.maxOutputBytes must be positive: ${operation.maxOutputBytes}" }
+        require(operation.timeoutMillis > 0L) { "RunOneShotCommand.timeoutMillis must be positive" }
+        require(operation.maxOutputBytes in 1..MaxOneShotOutputBytes) {
+            "RunOneShotCommand.maxOutputBytes must be in 1..$MaxOneShotOutputBytes"
+        }
 
         val resolvedWorkdir = pathResolver.resolveWorkingDirectory(operation.workingDirectory)
-        val process = shellClient.start(
-            RawProcessCommand(
+        val process = processClient.start(
+            ProcessCommand(
                 executable = operation.executable,
-                argv = operation.arguments,
+                arguments = operation.arguments,
                 workingDirectory = resolvedWorkdir.physical,
                 environment = OneShotScrubbedEnv,
-                tty = false,
             ),
         )
-        var registeredInFlight = false
-        try {
-            processMutex.withLock {
-                inFlightCallProcesses[callId] = process
-                registeredInFlight = true
-            }
-            runCatching { process.closeStdin() }
-
-            var timedOut = false
-            val exitCode = withTimeoutOrNull(operation.timeoutMillis.milliseconds) {
-                readExitCode(process, "one-shot command '${operation.executable}'")
-            } ?: run {
-                timedOut = true
-                terminateAndAwaitProcess(process, context = "one-shot command '${operation.executable}'")
-                null
-            }
-
-            val slice = process.stdout.read(offset = 0uL, limit = operation.maxOutputBytes.toUInt())
-            val rawBytes = if (slice.omittedByteCount > 0uL) {
-                slice.renderedBytes()
-            } else if (slice.tail.isEmpty()) {
-                slice.head
-            } else {
-                slice.head + slice.tail
-            }
-            val outputTruncated = slice.omittedByteCount > 0uL ||
-                slice.totalByteCount > operation.maxOutputBytes.toULong() ||
-                rawBytes.size > operation.maxOutputBytes
-            val boundedBytes = if (rawBytes.size > operation.maxOutputBytes) {
-                rawBytes.copyOf(operation.maxOutputBytes)
-            } else {
-                rawBytes
-            }
-            return EnvironmentOperationResult.OneShotCommandOutput(
-                exitCode = exitCode,
-                output = boundedBytes.decodeToString(),
-                timedOut = timedOut,
-                outputTruncated = outputTruncated,
-            )
-        } finally {
-            withContext(NonCancellable) {
-                if (registeredInFlight) {
-                    processMutex.withLock {
-                        if (inFlightCallProcesses[callId] === process) {
-                            inFlightCallProcesses.remove(callId)
-                        }
-                    }
-                }
-                if (!process.exitCode.isCompleted) {
-                    terminateAndAwaitProcess(process, context = "one-shot command '${operation.executable}'")
-                }
-            }
+        return process.captureOneShot(operation.timeoutMillis, operation.maxOutputBytes) { message ->
+            if (oneShotWarning != null) oneShotWarning(message) else ExecutorLogger.warn { message }
         }
     }
 
@@ -611,7 +576,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
     }
 
     private suspend fun executeEnvironmentHook(
-        callId: ExecutionCallId,
         operation: EnvironmentOperation.InvokeEnvironmentHook,
         injectedEnv: Map<String, String>,
     ): EnvironmentOperationResult.HookInvoked {
@@ -630,9 +594,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
                     login = false,
                 )
                 process = started
-                processMutex.withLock {
-                    inFlightCallProcesses[callId] = started
-                }
                 started.writeStdin(operation.payloadJson)
                 started.closeStdin()
                 started.exitCode.await()
@@ -646,15 +607,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
             )
         } finally {
             withContext(NonCancellable) {
-                val started = process
-                if (started != null) {
-                    processMutex.withLock {
-                        if (inFlightCallProcesses[callId] === started) {
-                            inFlightCallProcesses.remove(callId)
-                        }
-                    }
-                    terminateAndAwaitProcess(started)
-                }
+                process?.let { terminateAndAwaitProcess(it) }
             }
         }
     }

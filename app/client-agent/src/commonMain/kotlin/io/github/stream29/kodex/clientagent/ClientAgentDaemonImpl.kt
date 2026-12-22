@@ -114,6 +114,7 @@ public actual class ClientAgentDaemon internal constructor(
     },
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
     private val createAcpHost: (CoroutineScope) -> ClientAgentAcpHost = { ClientAgentAcpHost(it) },
+    oneShotWarning: ((String) -> Unit)? = null,
 ) : CoroutineScope, AutoCloseable {
     init {
         require(protocolVersion.isNotBlank()) { "Daemon protocol version must not be blank." }
@@ -124,8 +125,10 @@ public actual class ClientAgentDaemon internal constructor(
     public actual override val coroutineContext: CoroutineContext = daemonScope.coroutineContext
 
     private val ownsExecutor: Boolean = suppliedExecutor == null
-    private val executor: ClientAgentExecutor = suppliedExecutor ?: daemonScope.DefaultClientAgentExecutor(
+    private val executor: ClientAgentExecutor = suppliedExecutor ?: DefaultClientAgentExecutor(
+        parentScope = daemonScope,
         osPlatform = config.osPlatform,
+        oneShotWarning = oneShotWarning,
     )
 
     private val wsUrl: String = clientAgentWebSocketUrl(
@@ -431,7 +434,10 @@ public actual class ClientAgentDaemon internal constructor(
         suspend fun sendFrame(frame: EnvironmentControlFrame) {
             try {
                 val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), frame)
-                sendMutex.withLock { socket.send(Frame.Text(encoded)) }
+                sendMutex.withLock {
+                    currentCoroutineContext().ensureActive()
+                    socket.send(Frame.Text(encoded))
+                }
             } catch (cancelled: CancellationException) {
                 currentCoroutineContext().ensureActive()
                 throw IllegalStateException("Could not send ${frame.diagnosticContext()}", cancelled)
@@ -886,6 +892,22 @@ public actual class ClientAgentDaemon internal constructor(
 
         // Run the cancellation/registry path even if CancelCall arrives before the job is scheduled.
         val job = callsScope.launch(start = CoroutineStart.ATOMIC) {
+            suspend fun deliver(outcome: EnvironmentCallOutcome) {
+                var reply = EnvironmentControlFrame.CallResult(frame.callId, activeGeneration, outcome)
+                if (frame.operation is EnvironmentOperation.RunOneShotCommand &&
+                    outcome is EnvironmentCallOutcome.ToolError &&
+                    outcome.message.length.toLong() + outcome.code.orEmpty().length > MaxOneShotOutputBytes
+                ) {
+                    // Short diagnostics fit even fully escaped. Measure the rest after redaction.
+                    val encoded = EnvironmentControlJson.encodeToString(EnvironmentControlFrame.serializer(), reply)
+                    if (encoded.length > DefaultEnvironmentMaxFrameBytes || encoded.encodeToByteArray().size > DefaultEnvironmentMaxFrameBytes) {
+                        reply = reply.copy(outcome = EnvironmentCallOutcome.ToolError("One-shot diagnostic exceeds frame limit"))
+                    }
+                }
+                ensureActive()
+                if (!handle.cancelledByBackend) sendFrame(reply)
+            }
+
             try {
                 ensureActive()
                 val effectiveInjectedEnv = if (
@@ -922,15 +944,7 @@ public actual class ClientAgentDaemon internal constructor(
                         injectedEnv = effectiveInjectedEnv,
                     )
                 }
-                if (!handle.cancelledByBackend) {
-                    sendFrame(
-                        EnvironmentControlFrame.CallResult(
-                            callId = frame.callId,
-                            generation = activeGeneration,
-                            outcome = EnvironmentCallOutcome.Succeeded(result),
-                        ),
-                    )
-                }
+                deliver(EnvironmentCallOutcome.Succeeded(result))
             } catch (cancelled: CancellationException) {
                 if (handle.cancelledByBackend) {
                     withContext(NonCancellable) {
@@ -941,16 +955,12 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             } catch (failure: Throwable) {
                 if (failure is Error) throw failure
-                sendFrame(
-                    EnvironmentControlFrame.CallResult(
-                        callId = frame.callId,
-                        generation = activeGeneration,
-                        outcome = EnvironmentCallOutcome.ToolError(
-                            message = failure.safeClientAgentCause(
-                                listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
-                            ),
-                            code = (failure as? ClientAgentToolException)?.code,
+                deliver(
+                    EnvironmentCallOutcome.ToolError(
+                        message = failure.safeClientAgentCause(
+                            listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
                         ),
+                        code = (failure as? ClientAgentToolException)?.code,
                     ),
                 )
             } finally {
