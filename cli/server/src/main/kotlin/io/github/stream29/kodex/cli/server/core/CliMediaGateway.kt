@@ -142,7 +142,8 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
     }
 
     override suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String {
-        val kodexHome = hub.localKodexHome(target.environmentId) ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
+        val kodexHome = hub.kodexHome(target.environmentId)
+            ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
         val path = "${kodexHome.trimEnd('/', '\\')}/$homeRelativePath"
         return when (val result = EnvironmentFileSystem(hub, target.environmentId)
             .writeFile(path, bytes, FileWriteCondition.CreateNew, createParents = true).requireMediaValue()) {

@@ -227,16 +227,6 @@ public sealed interface TargetResolution {
 }
 
 @Serializable
-public sealed interface CreationLookup {
-    @Serializable @SerialName("found")
-    public data class Found(public val creation: IndexedAgentCommit) : CreationLookup
-    @Serializable @SerialName("not_found")
-    public data object NotFound : CreationLookup
-    @Serializable @SerialName("scan_budget_reached")
-    public data class ScanBudgetReached(public val resumeCursor: Long) : CreationLookup
-}
-
-@Serializable
 public sealed interface ChildMatch {
     @Serializable @SerialName("matched")
     public data class Matched(public val row: IndexedAgentCommit) : ChildMatch
@@ -317,9 +307,6 @@ public sealed interface UnitRow {
 }
 
 @Serializable
-public data class CreationLink(public val completion: Row, public val lookup: CreationLookup)
-
-@Serializable
 public data class ExpandedProgressNote(
     public val row: Row,
     public val items: List<WorkItem>,
@@ -340,7 +327,6 @@ public data class WindowView(
     public val newer: PageContinuation,
     public val openBoundary: Boundary,
     public val targetResolution: TargetResolution?,
-    public val subagentCreations: List<CreationLink>,
     public val expandedGroups: List<ExpandedGroup>,
     public val expandedProgressNotes: List<ExpandedProgressNote> = emptyList(),
 )

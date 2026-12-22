@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.contract.DeferredProgressNote
 import io.github.stream29.kodex.agentstorage.contract.HistoryProjectionScope
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.PositionSpan
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -148,6 +149,7 @@ public expect class InMemoryKodexAgentStorage(
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote>,
+        verifyLease: (() -> Unit)?,
     ): Long?
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
@@ -174,6 +176,8 @@ public expect class InMemoryKodexAgentStorage(
         timestamp: Instant,
         verifyLease: (() -> Unit)?,
     ): Long
+
+    /** Inherits the admission and rejection order of [MutableKodexAgentStorage.createAskUser]. */
     override suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -181,6 +185,8 @@ public expect class InMemoryKodexAgentStorage(
         expectedRevertClock: RevertClock?,
         source: AskUserSource?,
     ): AskUserCreation
+
+    /** Inherits the first-answer contract of [MutableKodexAgentStorage.answerAskUser]. */
     override suspend fun answerAskUser(
         askId: AskId,
         response: RequestUserInputResponse,

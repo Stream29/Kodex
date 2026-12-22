@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
@@ -36,6 +35,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
+import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -193,11 +193,16 @@ internal class BuiltInSessionCore(
     val settings = publishedCore.projectState { checkNotNull(it).core.settings }
     val askUserTrackUpdates = projections.projectState { current ->
         val clock = checkNotNull(current.head).revertClock
-        AskUserTrackSnapshot(clock, current.published?.takeIf { it.head.revertClock == clock }?.core?.ask)
+        AskUserTrackSnapshot(clock, current.published?.takeIf { it.head.revertClock == clock }?.core?.pendingAsk)
     }
-    val askUserUpdates = askUserTrackUpdates.projectState { it.snapshot }
-    val pendingAskUser = askUserUpdates.projectState { snapshot ->
-        snapshot?.entries?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
+    val parkedStopSnapshot: StateFlow<AgentSnapshotResult?> = projections.projectState { current ->
+        val clock = current.head?.revertClock ?: return@projectState null
+        current.published?.takeIf { snapshot ->
+            snapshot.head.revertClock == clock &&
+                snapshot.core.state.value.durablePosition is AgentStateValue.AwaitPending &&
+                (snapshot.core.pendingSnapshotIndex ?: 0L) > 0L &&
+                snapshot.core.pendingAsk == null
+        }
     }
 
     init {

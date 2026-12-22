@@ -31,6 +31,9 @@ private val DefaultEmptyProviderCatalogFlow: StateFlow<List<ProviderCatalogEntry
 private val DefaultEmptyAcpConfigOptionsFlow: StateFlow<List<AcpConfigOption>> =
     MutableStateFlow<List<AcpConfigOption>>(emptyList()).asStateFlow()
 
+private val DefaultNullPendingSnapshotIndexFlow: StateFlow<Long?> =
+    MutableStateFlow<Long?>(null).asStateFlow()
+
 public actual fun defaultAgentEnvironmentIdState(): StateFlow<String> = UnboundEnvironmentIdFlow
 
 public actual fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?> =
@@ -50,3 +53,6 @@ public actual fun defaultAgentProviderCatalogState(): StateFlow<List<ProviderCat
 
 public actual fun defaultAgentAcpConfigOptionsState(): StateFlow<List<AcpConfigOption>> =
     DefaultEmptyAcpConfigOptionsFlow
+
+internal actual fun defaultAgentPendingSnapshotIndexState(): StateFlow<Long?> =
+    DefaultNullPendingSnapshotIndexFlow

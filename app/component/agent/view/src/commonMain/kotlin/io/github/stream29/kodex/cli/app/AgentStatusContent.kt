@@ -32,8 +32,14 @@ public actual fun AgentRuntimeStatusContent(
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState?,
 ) {
+    val pendingSnapshotIndex = viewModel.pendingSnapshotIndex.collectAsState().value
     val hasPendingAsk = viewModel.requestUserInput.state.collectAsState().value is RequestUserInputState.Pending
-    val canStopParked = canStopParkedAwait(turnState, state, hasPendingAsk = hasPendingAsk)
+    val canStopParked = canStopParkedAwait(
+        turnState = turnState,
+        state = state.value,
+        pendingSnapshotIndex = pendingSnapshotIndex,
+        hasPendingAsk = hasPendingAsk,
+    )
     renderAgentRuntimeStatus(
         viewModel, turnState, if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList(),
         viewModel.timelineCommandInProgress.collectAsState().value,
@@ -71,7 +77,8 @@ internal fun renderAgentRuntimeStatus(
                     val liveCanStopLive = liveTurn is TurnState.Active && !liveTurn.isCancelling()
                     val liveCanStopParked = canStopParkedAwait(
                         turnState = liveTurn,
-                        state = viewModel.state.value,
+                        state = viewModel.state.value.value,
+                        pendingSnapshotIndex = viewModel.pendingSnapshotIndex.value,
                         hasPendingAsk = viewModel.requestUserInput.state.value is RequestUserInputState.Pending,
                     )
                     if (viewModel.coreSync.value == AgentCoreSyncState.Ready &&

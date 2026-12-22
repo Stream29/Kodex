@@ -24,6 +24,7 @@ import io.github.stream29.kodex.agentstate.contract.SteerPreflightResult
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -44,6 +45,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -70,9 +72,11 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
+import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputArgs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
@@ -89,6 +93,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -820,12 +826,13 @@ public class AcpLlmProvider internal constructor(
         @Volatile private var cursorQuarantined = false
         private val toolCalls = linkedMapOf<String, ToolCall>()
         private val settledToolCalls = mutableSetOf<String>()
-        private var persistedAskCallIds: Set<String>? = null
+        private var persistedAskIdsByCallId: Map<String, AskId>? = null
+        private val observedNativeAskIds = mutableSetOf<AskId>()
         private val text = StringBuilder()
         private var part: Part? = null
         private var pendingAlert: PendingAlert? = null
         private var latestUsage: AcpContextUsage? = null
-        private var hasNativeAsk = false
+        private var lastInvalidNativeAskReason: String? = null
         private var hasExecutionUpdate = false
         private var realProgressObservedInNormalPhase = false
         private var progressResetPersisted = false
@@ -896,7 +903,7 @@ public class AcpLlmProvider internal constructor(
                                     handle.requireTransportReady(cursor.externalSessionId)
                                     handle.requireAgyReadyBeforeSend(client, cursor.externalSessionId,
                                         expectedModelTarget, expectedModelSource, operation = "prompt")
-                                    host.advancePromptSeq()
+                                    host.requireActiveTurn()
                                     if (host.hasValidPreemptingControl()) throw PromptPreempted()
                                     val frontier = if (resumeAfterAlert == null) frozenFrontier else host.currentFrontier()
                                     cursorCommitBeforeFrontier = frontier
@@ -1369,9 +1376,11 @@ public class AcpLlmProvider internal constructor(
                 else -> null
             }
             pendingAlert = null
-            val awaitingNativeAsk = hasNativeAsk && (
-                host.storage.hasPendingAcpNativeAsk(host.currentFrontier().revertClock, cursor.externalSessionId) ||
-                    host.hasValidPreemptingControl()
+            val awaitingNativeAsk = observedNativeAskIds.isNotEmpty() &&
+                host.storage.hasPendingAcpNativeAsk(
+                    expectedRevertClock = host.currentFrontier().revertClock,
+                    externalSessionId = cursor.externalSessionId,
+                    askIds = observedNativeAskIds,
                 )
             val decision = classifyAcpPromptTermination(
                 AcpPromptTerminationInput(
@@ -1381,6 +1390,7 @@ public class AcpLlmProvider internal constructor(
                     retiredPendingToolCount = retiredPendingToolCount,
                     hasFinalText = hasFinalText,
                     awaitingNativeAsk = awaitingNativeAsk,
+                    invalidNativeAskReason = lastInvalidNativeAskReason,
                     segmentAlert = segmentAlert,
                     isTransientSegmentAlert = segmentAlert != null && isTransientAgyAlert(segmentAlert),
                 ),
@@ -1648,7 +1658,13 @@ public class AcpLlmProvider internal constructor(
         }
 
         private suspend fun applyUpdate(update: AcpV1SessionUpdate) {
-            // Keep wire identities intact for correlation; sanitize only persisted payloads.
+            // Retain wire IDs and form text until admission, even if the tool name arrives later.
+            if (update.updateType == "tool_call" || update.updateType == "tool_call_update") {
+                val callId = update.updateObject.stringField("toolCallId") ?: return
+                hasExecutionUpdate = true
+                applyToolUpdate(callId, update.updateObject)
+                return
+            }
             val obj = update.updateObject.withoutNul()
             when (update.updateType) {
                 "agent_thought_chunk" -> {
@@ -1660,11 +1676,6 @@ public class AcpLlmProvider internal constructor(
                     val delta = ((obj["content"] as? JsonObject)?.stringField("text") ?: obj.stringField("text")).orEmpty()
                     if (delta.isNotEmpty()) hasExecutionUpdate = true
                     addText(Part.Message, delta)
-                }
-                "tool_call", "tool_call_update" -> {
-                    val callId = update.updateObject.stringField("toolCallId") ?: return
-                    hasExecutionUpdate = true
-                    applyToolUpdate(callId, obj)
                 }
                 "plan" -> Unit
                 "usage_update" -> {
@@ -1678,48 +1689,69 @@ public class AcpLlmProvider internal constructor(
             }
         }
 
-        private suspend fun applyToolUpdate(callId: String, obj: JsonObject) {
+        private suspend fun applyToolUpdate(callId: String, deltaObj: JsonObject) {
             if (callId in settledToolCalls) return
             // Late tool_call_update frames may carry only the ID, even after reconnecting.
-            val persistedAsks = persistedAskCallIds ?: host.storage.getAskUsersAt(Long.MAX_VALUE)
-                .mapNotNullTo(HashSet()) { entry ->
-                    (entry.source as? AskUserSource.AcpNative)
-                        ?.takeIf { it.externalSessionId == cursor.externalSessionId }
-                        ?.toolCallId
-                }.also { persistedAskCallIds = it }
-            if (callId in persistedAsks) {
-                hasNativeAsk = true
+            val persistedAsks = persistedAskIdsByCallId ?: buildMap<String, AskId> {
+                for (entry in host.storage.getAskUsersAt(Long.MAX_VALUE)) {
+                    val source = entry.source as? AskUserSource.AcpNative ?: continue
+                    if (source.externalSessionId == cursor.externalSessionId) {
+                        getOrPut(source.toolCallId) { entry.askId }
+                    }
+                }
+            }.also { persistedAskIdsByCallId = it }
+            val persistedAskId = persistedAsks[callId]
+            if (persistedAskId != null) {
+                observedNativeAskIds.add(persistedAskId)
                 settledToolCalls.add(callId)
                 return
             }
             val call = toolCalls[callId]
-            val merged = JsonObject(call?.payload.orEmpty() + obj)
-            val status = merged.stringField("status") ?: "pending"
+            val merged = JsonObject(call?.payload.orEmpty() + deltaObj)
+            val status = merged.stringField("status")?.withoutNul() ?: "pending"
             val previous = call?.pending
             flush(finalMessage = false, duringNormalPhase = true)
-            if (merged.stringField("name") == "ask_question") {
-                val args = merged.toNativeAskArgs()
-                if (status in NativeAskStatuses) {
-                    // Some peers announce the tool before supplying the questions.
-                    if (args == null) {
-                        toolCalls[callId] = ToolCall(merged, previous)
+            if (merged.stringField("name")?.withoutNul() == "ask_question") {
+                // A corrected rawInput must beat stale args; a status-only update must not erase a rejection.
+                val parsed = when (val delta = deltaObj.parseNativeAsk()) {
+                    NativeAskParseResult.Incomplete -> when {
+                        call == null -> delta
+                        call.invalidAskReason != null -> NativeAskParseResult.Invalid(call.invalidAskReason)
+                        else -> merged.parseNativeAsk()
+                    }
+                    else -> delta
+                }
+                if (parsed is NativeAskParseResult.Invalid) {
+                    if (status == "completed" || status == "failed") {
+                        val failed = failedNativeAsk(callId, previous, parsed.reason)
+                        finishToolCall(callId, previous, failed, countsAsRealProgress = false)
+                        lastInvalidNativeAskReason = parsed.reason
                     } else {
-                        host.requireActiveTurn()
-                        host.createAskUser(
-                            args, AskUserDeliveryMode.SteerTurn, AskUserSource.AcpNative(cursor.externalSessionId, callId),
-                        )
-                        hasNativeAsk = true
-                        finishToolCall(callId, previous, null)
+                        toolCalls[callId] = ToolCall(merged, previous, invalidAskReason = parsed.reason)
                     }
                     return
                 }
-                if (status == "completed" && args != null) {
-                    finishToolCall(callId, previous, null)
+                if (status in NativeAskStatuses) {
+                    if (parsed is NativeAskParseResult.Incomplete) {
+                        toolCalls[callId] = ToolCall(merged, previous)
+                    } else if (parsed is NativeAskParseResult.Valid) {
+                        host.requireActiveTurn()
+                        val created = host.createAskUser(
+                            parsed.args, AskUserDeliveryMode.SteerTurn, AskUserSource.AcpNative(cursor.externalSessionId, callId),
+                        )
+                        observedNativeAskIds.add(created.askId)
+                        lastInvalidNativeAskReason = null
+                        finishToolCall(callId, previous, null, countsAsRealProgress = false)
+                    }
+                    return
+                }
+                if (status == "completed" && parsed is NativeAskParseResult.Valid) {
+                    finishToolCall(callId, previous, null, countsAsRealProgress = false)
                     return
                 }
             }
 
-            val tool = AcpToolProjection(callId.withoutNul(), merged)
+            val tool = AcpToolProjection(callId.withoutNul(), merged.withoutNul())
             if (status in ActiveToolStatuses) {
                 val next = tool.pending(status)
                 outputWriteMutex.withLock {
@@ -1738,9 +1770,9 @@ public class AcpLlmProvider internal constructor(
             callId: String,
             pending: PendingRecord?,
             completed: AgentCommit?,
+            countsAsRealProgress: Boolean = completed != null,
         ) {
-            val isRealProgress = completed != null
-            val progressReset = if (isRealProgress &&
+            val progressReset = if (countsAsRealProgress &&
                 shouldEmitAcpProgressReset(initialRecoveryState.attempt, progressResetPersisted)
             ) {
                 StableRetry(0, AcpRecoveryRealProgressMessage, recoveryScope)
@@ -1756,7 +1788,7 @@ public class AcpLlmProvider internal constructor(
             } else if (completed != null) {
                 commitOutputReconciled(listOf(completed) + trailing)
             }
-            if (isRealProgress) {
+            if (countsAsRealProgress) {
                 realProgressObservedInNormalPhase = true
                 if (progressReset != null) progressResetPersisted = true
             }
@@ -1774,22 +1806,28 @@ public class AcpLlmProvider internal constructor(
             interruptedBy: Exception? = null,
         ): Int {
             var retiredCount = 0
-            val calls = toolCalls.values.iterator()
+            val calls = toolCalls.entries.iterator()
             while (calls.hasNext()) {
-                val call = calls.next()
-                val pending = call.pending ?: continue
-                val isNativeAskPlaceholder = call.payload.stringField("name") == "ask_question"
-                val failedCommit = pending.failAcpTool(message)
+                val (callId, call) = calls.next()
+                val pending = call.pending
+                val reason = call.invalidAskReason
+                if (pending == null && reason == null) continue
                 suspend fun settle() {
-                    val settled = settleAcpToolReconciled(
-                        pending = pending,
-                        completed = failedCommit,
-                        trailingCommits = emptyList(),
-                    )
-                    if (settled && failedCommit != null && !isNativeAskPlaceholder) {
-                        retiredCount++
+                    if (reason != null) {
+                        val failed = failedNativeAsk(callId, pending, reason)
+                        if (pending != null) settleAcpToolReconciled(pending, failed, emptyList())
+                        else commitOutputReconciled(listOf(failed))
+                        calls.remove()
+                        settledToolCalls.add(callId)
+                        lastInvalidNativeAskReason = reason
+                    } else if (pending != null) {
+                        val failed = pending.failAcpTool(message)
+                        val settled = settleAcpToolReconciled(pending, failed, emptyList())
+                        if (settled && failed != null && call.payload.stringField("name")?.withoutNul() != "ask_question") {
+                            retiredCount++
+                        }
+                        calls.remove()
                     }
-                    calls.remove()
                 }
                 if (interruptedBy == null) settle() else interruptedBy.suppressCleanup { settle() }
             }
@@ -1833,7 +1871,11 @@ public class AcpLlmProvider internal constructor(
         }
     }
 
-    private data class ToolCall(val payload: JsonObject, val pending: PendingRecord?)
+    private data class ToolCall(
+        val payload: JsonObject,
+        val pending: PendingRecord?,
+        val invalidAskReason: String? = null,
+    )
 
     private enum class Part { Message, Reasoning }
 
@@ -2077,6 +2119,7 @@ internal data class AcpPromptTerminationInput(
     val awaitingNativeAsk: Boolean,
     val segmentAlert: String?,
     val isTransientSegmentAlert: Boolean,
+    val invalidNativeAskReason: String? = null,
 ) {
     init {
         require(retiredPendingToolCount >= 0) { "retiredPendingToolCount must be >= 0" }
@@ -2112,6 +2155,9 @@ internal fun classifyAcpPromptTermination(
     }
     if (input.awaitingNativeAsk) {
         return AcpPromptTerminationDecision.AwaitingNativeAsk
+    }
+    if (input.invalidNativeAskReason != null) {
+        return AcpPromptTerminationDecision.TerminalFailure("ACP native ask_question rejected: ${input.invalidNativeAskReason}")
     }
     if (input.retiredPendingToolCount > 0) {
         return AcpPromptTerminationDecision.RecoverableInterruption(
@@ -2447,10 +2493,9 @@ internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List
                 }
             }
             is StableAskUserEvent -> {
-                val answersText = event.response.answers.entries.joinToString("\n") { (qid, ans) ->
-                    "- $qid: ${ans.answers.joinToString(", ")}"
-                }
-                add(AcpPromptPart.Text("[User answered ask #${event.askId.value}]\n$answersText"))
+                val message = event.toResponseHistoryItems().single() as ResponseItem.Message
+                val text = message.content.single() as ContentItem.InputText
+                add(AcpPromptPart.Text(text.text))
             }
             is StableScheduleEvent -> add(AcpPromptPart.Text(event.promptText))
             is StableSubagentCompletedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
@@ -2479,24 +2524,58 @@ private fun parseDataUrl(url: String): Pair<String, String>? {
 private fun JsonObject.booleanField(name: String): Boolean =
     (get(name) as? JsonPrimitive)?.booleanOrNull == true
 
-internal fun JsonObject.toNativeAskArgs(): RequestUserInputArgs? {
-    val questions = sequenceOf(get("args"), get("rawInput"))
-        .mapNotNull { (it as? JsonObject)?.get("questions") as? JsonArray }
-        .firstOrNull { it.isNotEmpty() } ?: return null
+private fun failedNativeAsk(callId: String, pending: PendingRecord?, reason: String): StableAcpToolCall =
+    (pending as? PendingAcpToolCall ?: PendingAcpToolCall(callId.withoutNul(), "ask_question"))
+        .toFailedStableToolCall(reason)
+
+private sealed interface NativeAskParseResult {
+    data object Incomplete : NativeAskParseResult
+    data class Valid(val args: RequestUserInputArgs) : NativeAskParseResult
+    data class Invalid(val reason: String) : NativeAskParseResult
+}
+
+private fun JsonObject.parseNativeAsk(): NativeAskParseResult {
+    var firstInvalid: NativeAskParseResult.Invalid? = null
+    for (key in listOf("args", "rawInput")) {
+        val questions = (get(key) as? JsonObject)?.get("questions") ?: continue
+        if (questions == JsonNull) continue
+        when (val result = parseNativeQuestions(questions)) {
+            is NativeAskParseResult.Valid -> return result
+            is NativeAskParseResult.Invalid -> if (firstInvalid == null) firstInvalid = result
+            NativeAskParseResult.Incomplete -> continue
+        }
+    }
+    return firstInvalid ?: NativeAskParseResult.Incomplete
+}
+
+private fun parseNativeQuestions(questions: JsonElement): NativeAskParseResult {
+    if (questions !is JsonArray) return NativeAskParseResult.Invalid("questions must be an array.")
     val normalized = questions.mapIndexed { index, item ->
-        val obj = item as? JsonObject ?: return null
-        val question = obj.stringField("question")?.takeIf { it.isNotBlank() } ?: return null
-        val options = (obj["options"] as? JsonArray)?.mapNotNull {
-            when (it) {
-                is JsonPrimitive -> it.takeIf { it.isString }?.content?.let { label ->
-                    RequestUserInputQuestionOption(label, "")
+        val path = "questions[$index]"
+        val obj = item as? JsonObject ?: return NativeAskParseResult.Invalid("$path must be an object.")
+        val question = obj.stringField("question")
+            ?: return NativeAskParseResult.Invalid("$path.question must be a string.")
+        val options = when (val choices = obj["options"]) {
+            null, JsonNull -> null
+            is JsonArray -> choices.mapIndexed { optionIndex, choice ->
+                val optionPath = "$path.options[$optionIndex]"
+                when {
+                    choice is JsonPrimitive && choice.isString -> RequestUserInputQuestionOption(choice.content, "")
+                    choice is JsonObject -> {
+                        val label = choice.stringField("label")
+                            ?: return NativeAskParseResult.Invalid("$optionPath.label must be a string.")
+                        val description = when (choice["description"]) {
+                            null, JsonNull -> ""
+                            else -> choice.stringField("description")
+                                ?: return NativeAskParseResult.Invalid("$optionPath.description must be a string.")
+                        }
+                        RequestUserInputQuestionOption(label, description)
+                    }
+                    else -> return NativeAskParseResult.Invalid("$optionPath must be a string or an option object.")
                 }
-                is JsonObject -> it.stringField("label")?.let { label ->
-                    RequestUserInputQuestionOption(label, it.stringField("description").orEmpty())
-                }
-                else -> null
-            }
-        }?.takeIf { it.isNotEmpty() }
+            }.takeIf { it.isNotEmpty() }
+            else -> return NativeAskParseResult.Invalid("$path.options must be an array or null.")
+        }
         RequestUserInputQuestion(
             id = obj.stringField("id")?.takeIf { it.isNotBlank() } ?: "question-${index + 1}",
             header = obj.stringField("header").orEmpty(),
@@ -2507,6 +2586,11 @@ internal fun JsonObject.toNativeAskArgs(): RequestUserInputArgs? {
             isMultiSelect = obj.booleanField("isMultiSelect") || obj.booleanField("is_multi_select"),
         )
     }
-    return RequestUserInputArgs(normalized)
-        .takeIf { it.questions.map { q -> q.id }.distinct().size == normalized.size }
+    val args = RequestUserInputArgs(normalized)
+    return try {
+        requireValidRequestUserInputArgs(args)
+        NativeAskParseResult.Valid(args)
+    } catch (failure: InvalidAskUserException) {
+        NativeAskParseResult.Invalid(failure.message ?: "Invalid AskUser payload.")
+    }
 }

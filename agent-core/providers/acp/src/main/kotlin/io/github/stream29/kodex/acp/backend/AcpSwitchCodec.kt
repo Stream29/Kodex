@@ -10,12 +10,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 
 private const val ManualSummaryCharBudget = 8_000
 
@@ -79,6 +83,11 @@ public object AcpSwitchCodec : SwitchCodec {
         is StableAgentMessage -> sequenceOf(
             "Agent ${commit.author} to ${commit.recipient}: " +
                 commit.content.filterIsInstance<AgentMessageInputContent.InputText>().joinToString("\n") { it.text },
+        )
+        is StableAskUserEvent -> sequenceOf(
+            "ask_user #${commit.askId} answered.\n" +
+                "answers: ${OpenAiJsonCodec.encodeToString(RequestUserInputResponse.serializer(), commit.response)}\n" +
+                "questions: ${OpenAiJsonCodec.encodeToString(RequestUserInputArgs.serializer(), commit.arguments)}",
         )
         is AgentCommit.Steerable -> formatSteerAsPromptParts(listOf(commit)).asSequence()
             .filterIsInstance<AcpPromptPart.Text>().map { it.text }

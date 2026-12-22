@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
@@ -150,8 +151,13 @@ internal class ControlsMirror(
     }
 }
 
-internal fun AwaitTimeoutAnchor.Acp.matches(frontier: MainTrackFrontier, currentPrompt: Long): Boolean =
-    revertClock == frontier.revertClock.value && turnClock == frontier.turnClock.value && promptSeq == currentPrompt
+internal fun TurnControl.AwaitTimeout.matchesActiveAwait(
+    phase: AgentState,
+    frontier: MainTrackFrontier,
+): Boolean = targetEpoch == frontier.revertClock && when (val anchor = anchor) {
+    is AwaitTimeoutAnchor.Builtin -> phase is AgentState.AwaitPending && phase.events.any { it.callId == anchor.callId }
+    is AwaitTimeoutAnchor.Acp -> false
+}
 
 private fun PendingAwaitRecord.targetEventIds(): List<String> = when (this) {
     is PendingAwait -> arguments.eventIds.orEmpty()
@@ -168,19 +174,18 @@ internal fun TurnControl.Steer.pureListenerObservedEventIdOrNull(self: AgentId):
 }
 
 internal suspend fun KodexAgentStorage.hasValidPreemptingHead(
-    commands: List<TurnControl>, frontier: MainTrackFrontier, promptSeq: Long = 0L,
+    commands: List<TurnControl>, frontier: MainTrackFrontier,
 ): Boolean {
     val ids = commands.filterIsInstance<TurnControl.Steer>().mapNotNullTo(mutableSetOf()) { it.sourceEventId }
     val committed = if (ids.isEmpty()) emptySet() else findCommittedSourceEventIds(ids, frontier.revertClock)
     for (command in commands) {
         if (command.targetEpoch != null && command.targetEpoch != frontier.revertClock) continue
         when (command) {
-            is TurnControl.ProgressNote -> continue
-            is TurnControl.AwaitTimeout -> if ((command.anchor as? AwaitTimeoutAnchor.Acp)?.matches(frontier, promptSeq) == true) return true
+            is TurnControl.ProgressNote, is TurnControl.AwaitTimeout -> continue
             is TurnControl.Steer -> {
                 if (command.sourceEventId in committed) continue
                 val self = agentId
-                if (self != null && promptSeq == 0L) {
+                if (self != null) {
                     val observedEventId = command.pureListenerObservedEventIdOrNull(self)
                     if (observedEventId != null &&
                         !getPendingToolsAtOrNull(frontier.mainTrackIndex).orEmpty().hasActiveBuiltinAwaitFor(observedEventId)
@@ -373,19 +378,9 @@ internal class RuntimeProviderHost(
 
     override fun observeControlsVersion(): Flow<Long> = controls.observeVersion()
 
-    override suspend fun advancePromptSeq(): Long = writes.withLock {
-        val active = ownState()
-        check(active.phase is TurnPhase.RequestLlm)
-        val snapshot = controls.refresh()
-        store.advancePromptSeq(agentId, leaseId, turnClock, snapshot.version)
-            ?: throw RecoverableTurnInterruptionException("Controls changed before ACP dispatch.")
-    }
-
-    suspend fun promptSeq(): Long = ownState().promptSeq
-
     override suspend fun hasValidPreemptingControl(): Boolean {
         val snapshot = controls.refresh()
-        return mutableStorage.hasValidPreemptingHead(snapshot.commands, currentFrontier(), promptSeq())
+        return mutableStorage.hasValidPreemptingHead(snapshot.commands, currentFrontier())
     }
 
     suspend fun phase(phase: TurnPhase) {
@@ -843,6 +838,7 @@ internal class RuntimeProviderHost(
         targets: List<PendingRecord>,
         trailingCommits: List<AgentCommit> = emptyList(),
         trailingSourceEventIds: Map<Int, String> = emptyMap(),
+        inboundOccurred: EventOutcome.Occurred? = null,
         buildCompletedCommit: (PendingRecord, EventOutcome?, Instant) -> AgentCommit.CompletedTool,
     ): BuiltinAwaitBatchSettlementResult = writes.withLock {
         val current = ownedFrontier()
@@ -856,6 +852,7 @@ internal class RuntimeProviderHost(
             targets = targets,
             trailingCommits = trailingCommits,
             trailingSourceEventIds = trailingSourceEventIds,
+            inboundOccurred = inboundOccurred,
             buildCompletedCommit = buildCompletedCommit,
             timestamp = clock.now(),
         )

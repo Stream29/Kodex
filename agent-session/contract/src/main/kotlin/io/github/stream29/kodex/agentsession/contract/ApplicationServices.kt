@@ -107,6 +107,12 @@ public data class BackendAskReceipt(
 public interface AgentSnapshotReadScope {
     public val storage: KodexAgentStorage
 
+    /**
+     * Reads [agentId]'s persisted neighbors in the same snapshot as [storage].
+     *
+     * [AgentNeighborhood.selected]'s [StoredAgentSummary.hasPendingAsk] must be evaluated at
+     * [storage]'s `currentHead()` cut and left unredacted for both root Agents and subagents.
+     */
     public suspend fun readNeighborhood(
         agentId: AgentId,
         includeChildren: Boolean,
@@ -234,13 +240,17 @@ public interface TurnApplicationService {
 
 /** Parallel A-track operations. No active Turn or resident session is required. */
 public interface AskUserApplicationService {
+    /** Rejects invalid forms without creating a question or notifying its recipient. */
     public suspend fun create(
         agentId: AgentId,
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry
 
-    /** Atomically writes the answer, event and (only for SteerTurn) the wakeup obligation. */
+    /**
+     * Atomically writes the answer, event and (only for SteerTurn) the wakeup obligation.
+     * An invalid answer is rejected without settling the question or unarchiving the session.
+     */
     public suspend fun answer(
         agentId: AgentId,
         askId: AskId,

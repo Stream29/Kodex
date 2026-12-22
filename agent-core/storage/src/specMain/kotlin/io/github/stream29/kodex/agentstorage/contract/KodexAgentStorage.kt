@@ -14,8 +14,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentHistoryCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
+import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.SerialName
@@ -51,44 +53,41 @@ public data class WorkIntervalSummary(
     }
 }
 
-/** History-projection filters separating outer anchors, progress notes, work items, index commits, and work spans. */
+/** Main history projection. The separate History Index still includes all [CommitType.IndexCommitTypes]. */
 public enum class HistoryProjectionScope {
-    /** Outer sealing anchors `A = I - P` (all [CommitType.IndexCommitTypes] excluding user [IndexEvent.NoSteer.ProgressNote]). */
+    /** Sealing anchors `A = I - (N ∪ D)`, including system notices. */
     OuterAnchors,
 
-    /** User progress notes `P` ([IndexEvent.NoSteer.ProgressNote] with `systemNotice == false` only). */
+    /** User progress notes `N` ([IndexEvent.NoSteer.ProgressNote] with `systemNotice == false` only). */
     ProgressNotes,
 
-    /** Work-group contents `S = W ∪ P` ([CommitType.WorkCommitTypes] plus user [IndexEvent.NoSteer.ProgressNote]). */
+    /** Work-group contents `G = W ∪ N`. */
     WorkSpan,
 
-    /** Work items `W` ([CommitType.WorkCommitTypes] only). */
+    /** Work items `W`: [CommitType.WorkCommitTypes] and [SubagentHistoryCommit] events `D`. */
     WorkItems,
 
-    /** All index commits `I` ([CommitType.IndexCommitTypes]). */
-    IndexCommits;
+    /** Work timing and containment boundaries `B = A ∪ N = I - D`. */
+    HistoryBoundaries;
 
     public val coarseCommitTypes: Set<CommitType>
         get() = when (this) {
-            OuterAnchors -> CommitType.IndexCommitTypes
+            OuterAnchors, HistoryBoundaries -> CommitType.IndexCommitTypes
             ProgressNotes -> setOf(CommitType.IndexEventNoSteer)
-            WorkSpan -> WorkSpanCoarseCommitTypes
-            WorkItems -> CommitType.WorkCommitTypes
-            IndexCommits -> CommitType.IndexCommitTypes
+            WorkSpan, WorkItems -> WorkSpanCoarseCommitTypes
         }
 
     public fun matches(commit: AgentCommit): Boolean = when (this) {
-        OuterAnchors -> commit.commitType in CommitType.IndexCommitTypes &&
-            !(commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice)
+        OuterAnchors -> HistoryBoundaries.matches(commit) && !ProgressNotes.matches(commit)
         ProgressNotes -> commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice
-        WorkSpan -> commit.commitType in CommitType.WorkCommitTypes ||
-            (commit is IndexEvent.NoSteer.ProgressNote && !commit.systemNotice)
-        WorkItems -> commit.commitType in CommitType.WorkCommitTypes
-        IndexCommits -> commit.commitType in CommitType.IndexCommitTypes
+        WorkSpan -> WorkItems.matches(commit) || ProgressNotes.matches(commit)
+        WorkItems -> commit.commitType in CommitType.WorkCommitTypes || commit is SubagentHistoryCommit
+        HistoryBoundaries -> commit.commitType in CommitType.IndexCommitTypes && commit !is SubagentHistoryCommit
     }
 }
 
-private val WorkSpanCoarseCommitTypes: Set<CommitType> = CommitType.WorkCommitTypes + CommitType.IndexEventNoSteer
+private val WorkSpanCoarseCommitTypes: Set<CommitType> =
+    CommitType.WorkCommitTypes + CommitType.IndexEventNoSteer + CommitType.IndexEventSteer
 
 public enum class CommitGroupPageDirection {
     First,
@@ -220,8 +219,8 @@ public interface KodexAgentStorage {
                 HistoryProjectionScope.WorkSpan,
                 expectedRevertClock = expectedRevertClock,
             )
-            val itemCount = span.count { it.commit.commitType in CommitType.WorkCommitTypes }
             val progressNoteCount = span.count { HistoryProjectionScope.ProgressNotes.matches(it.commit) }
+            val itemCount = span.size - progressNoteCount
             if (itemCount == 0 && progressNoteCount == 0) {
                 WorkIntervalSummary()
             } else {
@@ -257,6 +256,55 @@ public interface KodexAgentStorage {
         ).lastOrNull()?.commit as? AskUserSnapshot
         return snapshot?.entries?.firstOrNull { it.askId == askId }
     }
+
+    /**
+     * Reads the pending [AskUserEntry] with the smallest [AskUserEntry.askId] (preserving snapshot
+     * order on ties) from the latest `Snapshot.AskUser` visible at or before [head], fenced to
+     * [head.revertClock].
+     *
+     * Returns `null` when no `Snapshot.AskUser` exists within `1..head.headIndex` or when that
+     * latest snapshot contains no pending entry.
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [head.revertClock].
+     */
+    public suspend fun readEarliestPendingAskUserAt(
+        head: TimelineHead,
+    ): AskUserEntry? {
+        val snapshot = getLastCommitsIn(
+            1L..head.headIndex,
+            setOf(CommitType.SnapshotAskUser),
+            limit = 1,
+            expectedRevertClock = head.revertClock,
+        ).lastOrNull()?.commit as? AskUserSnapshot
+        return snapshot?.entries?.asSequence()?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
+    }
+
+    /**
+     * Returns whether the latest `Snapshot.AskUser` visible at or before [head] contains any
+     * pending [AskUserEntry], fenced to [head.revertClock].
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [head.revertClock].
+     */
+    public suspend fun hasPendingAskUserAt(
+        head: TimelineHead,
+    ): Boolean = readEarliestPendingAskUserAt(head) != null
+
+    /**
+     * Reads the timestamp of the latest commit visible at or before [head], fenced to
+     * [head.revertClock].
+     *
+     * Returns `null` when no commit exists within `1..head.headIndex`.
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [head.revertClock].
+     */
+    public suspend fun readLatestCommitTimestampAt(
+        head: TimelineHead,
+    ): Instant? = getLastCommitsIn(
+        1L..head.headIndex,
+        CommitType.entries.toSet(),
+        limit = 1,
+        expectedRevertClock = head.revertClock,
+    ).lastOrNull()?.createdAt
 }
 
 private suspend fun KodexAgentStorage.readHistoryCommitsByRange(
@@ -404,7 +452,8 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
     /**
      * Atomically settles a parked `AwaitPending` Stop at the exact `(epoch, pendingSnapshotIndex, expectedTurnClock)`
-     * without advancing `turnClock`, excluding pending `AskUser` entries and completed positions.
+     * without advancing `turnClock`, excluding open turns, pending `AskUser` entries and completed positions.
+     * On a match, [verifyLease] runs under the write lock immediately before appending; failure aborts the write.
      * Any non-duplicate [deferredProgressNotes] are persisted in the same transaction between
      * `Snapshot.PendingTools(emptyList())` and `TurnAborted` + `Completed.Failure`.
      * Returns the newly appended commit group index on match, or `null` if the target no longer matches.
@@ -414,6 +463,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote> = emptyList(),
+        verifyLease: (() -> Unit)? = null,
     ): Long?
 
     public suspend fun patchSettingsIfAt(
@@ -456,6 +506,10 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         verifyLease: (() -> Unit)? = null,
     ): Long
 
+    /**
+     * @throws InvalidAskUserException if the new form is invalid, after checking [expectedRevertClock]
+     * and before allocating an ID or writing a snapshot.
+     */
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant = Clock.System.now(),
@@ -463,6 +517,12 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedRevertClock: RevertClock? = null,
     ): AskUserEntry = createAskUser(questions, timestamp, deliveryMode, expectedRevertClock, source = null).entry
 
+    /**
+     * Checks [expectedRevertClock] first, then returns the existing entry for a matching non-null
+     * [source] without validating the replayed form.
+     *
+     * @throws InvalidAskUserException if a new form is invalid. No ID or snapshot is allocated.
+     */
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
         timestamp: Instant,
@@ -471,6 +531,12 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         source: AskUserSource?,
     ): AskUserCreation
 
+    /**
+     * Checks [expectedRevertClock], existence and pending status in that order under the write lock.
+     *
+     * @throws InvalidAskUserException if [response] is invalid for the locked entry. The question
+     * remains pending and no answer, unarchive or notification is committed.
+     */
     public suspend fun answerAskUser(
         askId: AskId,
         response: RequestUserInputResponse,
@@ -487,7 +553,16 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
 }
 
-public data class AskUserCreation(public val entry: AskUserEntry, public val created: Boolean)
+/**
+ * Result of `createAskUser`: [revertClock] is the authoritative epoch held under the write lock
+ * when this creation or idempotent source lookup executed (not necessarily the original creation
+ * epoch if an existing entry survived a revert and was matched by [AskUserSource]).
+ */
+public data class AskUserCreation(
+    public val entry: AskUserEntry,
+    public val created: Boolean,
+    public val revertClock: RevertClock,
+)
 
 public class AskUserUnavailable(askId: AskId) : IllegalArgumentException("ASK_UNAVAILABLE: $askId")
 

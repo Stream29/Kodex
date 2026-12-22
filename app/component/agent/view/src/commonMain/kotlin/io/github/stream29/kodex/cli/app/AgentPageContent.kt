@@ -31,7 +31,13 @@ public actual fun AgentPageContent(
         val timelineCommandInProgress = viewModel.timelineCommandInProgress.collectAsState().value
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
-        val canStopParked = canStopParkedAwait(turnState, state, hasPendingAsk = pendingRequest != null)
+        val pendingSnapshotIndex = viewModel.pendingSnapshotIndex.collectAsState().value
+        val canStopParked = canStopParkedAwait(
+            turnState = turnState,
+            state = state.value,
+            pendingSnapshotIndex = pendingSnapshotIndex,
+            hasPendingAsk = pendingRequest != null,
+        )
         val idleControls = if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList()
         val settings = viewModel.settings.collectAsState().value
         val pendingWorkspace = viewModel.pendingWorkspace.collectAsState().value

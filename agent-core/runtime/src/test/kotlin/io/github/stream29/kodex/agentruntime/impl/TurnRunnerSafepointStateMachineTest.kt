@@ -11,15 +11,12 @@ import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -45,13 +42,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.eventbus.contract.DynamicEventAuthScope
-import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
-import io.github.stream29.kodex.eventbus.contract.DynamicEventRecordPayload
-import io.github.stream29.kodex.eventbus.contract.EventLedger
-import io.github.stream29.kodex.eventbus.contract.PendingEvent
-import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -67,7 +57,6 @@ import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -140,78 +129,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                 1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest),
             ).single().commit)
         }
-    }
-
-    test("ACP timeout observes occurrence before removing listeners and uses the outbox identity") {
-        val operations = mutableListOf<String>()
-        val payload = DynamicEventRecordPayload(authScope = DynamicEventAuthScope(),
-            body = DynamicEventBody.AgentStopped(AgentId(42), TurnClock(1L)))
-        var occurred = true
-        val ledger = object : EventLedger {
-            override fun read(eventId: String): PendingEvent? {
-                operations += "read:$eventId"
-                return if (occurred && eventId == "b") PendingEvent(eventId, payload = payload, deadline = Instant.DISTANT_FUTURE) else null
-            }
-            override fun unlisten(eventId: String, agentId: AgentId) { operations += "remove:$eventId" }
-            override fun listen(eventId: String, agentId: AgentId): PendingEvent? = error("Unexpected listen")
-            override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
-            override fun resetCompletion(agentId: AgentId): Unit = error("Unexpected reset")
-            override fun gc(now: Instant): Int = error("Unexpected GC")
-            override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?): Unit = error("Unexpected wakeup")
-        }
-        val ids = listOf("b", "a", "b")
-        val delivered = ledger.resolveAcpEvents(testAgent, ids)
-        assertEquals(mapOf("event:b:$testAgent" to payload.toObservedSteerable("b")), delivered)
-        assertEquals(listOf("read:a", "read:b"), operations)
-        occurred = false
-        operations.clear()
-        assertEquals(emptyMap(), ledger.resolveAcpEvents(testAgent, ids))
-        assertEquals(listOf("read:a", "read:b", "remove:a", "remove:b", "read:a", "read:b"), operations)
-    }
-
-    test("resolveAcpEvents uses deliveryCommandId for SubagentCompleted while preserving public wait addresses") {
-        val child = AgentId(42)
-        val observer = AgentId(202)
-        val completedId = DynamicEventId.Completed(child).encode()
-        val withSource = DynamicEventRecordPayload(
-            ownerAgentId = testAgent,
-            authScope = DynamicEventAuthScope(rootAgentId = testAgent, agentId = child, parentAgentId = testAgent),
-            body = DynamicEventBody.SubagentCompleted(
-                childAgentId = child,
-                parentAgentId = testAgent,
-                outcome = AgentCompletionOutcome.Success,
-                sourceEventId = "completion-commit:77",
-            ),
-        )
-        val withoutSource = withSource.copy(
-            body = (withSource.body as DynamicEventBody.SubagentCompleted).copy(sourceEventId = null),
-        )
-        var currentPayload = withSource
-        val ledger = object : EventLedger {
-            override fun read(eventId: String): PendingEvent? =
-                if (eventId == completedId) PendingEvent(eventId, payload = currentPayload, deadline = Instant.DISTANT_FUTURE) else null
-            override fun unlisten(eventId: String, agentId: AgentId) = error("Unexpected unlisten")
-            override fun listen(eventId: String, agentId: AgentId): PendingEvent? = error("Unexpected listen")
-            override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean = error("Unexpected emit")
-            override fun resetCompletion(agentId: AgentId) = error("Unexpected reset")
-            override fun gc(now: Instant): Int = error("Unexpected GC")
-            override fun enqueueDirectWakeup(agentId: AgentId, command: TurnControl, createdAt: Instant?) = error("Unexpected wakeup")
-        }
-
-        val ownerResult = ledger.resolveAcpEvents(testAgent, listOf(completedId))
-        val ownerCommit = assertIs<StableSubagentCompletedEvent>(ownerResult["event:completion-commit:77:$testAgent"])
-        assertEquals(completedId, ownerCommit.completionEventId)
-        assertEquals(1, ownerResult.size)
-
-        val observerResult = ledger.resolveAcpEvents(observer, listOf(completedId))
-        val observed = assertIs<Work.Event.DynamicEventObserved>(observerResult["event:completion-commit:77:$observer"])
-        assertEquals(completedId, observed.eventId)
-        assertEquals(1, observerResult.size)
-
-        currentPayload = withoutSource
-        val fallbackResult = ledger.resolveAcpEvents(testAgent, listOf(completedId))
-        assertIs<StableSubagentCompletedEvent>(fallbackResult["event:$completedId:$testAgent"])
-        assertEquals(1, fallbackResult.size)
     }
 
     stateMachineSuite(
@@ -322,7 +239,7 @@ private sealed interface QueuedCmd {
 
 /**
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
- *   1. Cancelling preemption (leaves untouched queue in FIFO and releases the lease)
+ *   1. Before binding a turn, parked states discard the stale timeout prefix; cancellation preempts the remaining FIFO
  *   2. ToolPending defers non-Revert controls until ordinary tools are settled
  *   3. Strict FIFO otherwise; ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
  * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
@@ -425,6 +342,15 @@ private class SafepointOracleModel {
             lastOutcome = StepOutcome.AlreadyActive
             return
         }
+        val initialPhase = effectivePhase()
+        if (initialPhase != ObservedPhase.ToolPending && !canRequestLlm(initialPhase)) {
+            while (true) {
+                val timeout = queue.firstOrNull() as? QueuedCmd.AwaitTimeout ?: break
+                if (timeout.callId == pendingAwait) break
+                consumed += queue.removeAt(0).id
+                if (queue.isEmpty()) return park(initialPhase)
+            }
+        }
         turnClock++
         leaseHeld = true
         watchdogState = WatchdogState.QueuedWork
@@ -515,12 +441,14 @@ private class SafepointOracleModel {
                 continue
             }
 
-            // Idle or AwaitPending park: release lease and remove watchdog entry.
-            leaseHeld = false
-            watchdogState = WatchdogState.None
-            lastOutcome = if (phaseAfterCmd == ObservedPhase.AwaitPending) StepOutcome.ParkedAwait else StepOutcome.Finished
-            return
+            return park(phaseAfterCmd)
         }
+    }
+
+    private fun park(phase: ObservedPhase) {
+        leaseHeld = false
+        watchdogState = WatchdogState.None
+        lastOutcome = if (phase == ObservedPhase.AwaitPending) StepOutcome.ParkedAwait else StepOutcome.Finished
     }
 
     fun observe(): TurnRunnerObservation = TurnRunnerObservation(

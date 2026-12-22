@@ -1,19 +1,26 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
-import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 
 public object PostgresAgentTransactions : AgentTxLockPort {
-    override fun lockSingleAgentInTree(tx: JdbcTransaction, agent: AgentId): LockedAgentMetadata? = tx.lockSingleAgentInTree(agent)
-    override fun latestAsks(tx: JdbcTransaction, agent: AgentId): List<AskUserEntry> = latestAskUserEntries(agent.value)
+    override fun isAcpRunner(tx: JdbcTransaction, agent: AgentId, expectedTurn: TurnClock?): Boolean? {
+        val turnCheck = if (expectedTurn == null) "" else " AND turn_open AND turn_clock = ?"
+        return (tx.connection.connection as Connection).prepareStatement(
+            "SELECT provider_config->>'type' = 'acp'$turnCheck FROM agents WHERE agent_id = ?",
+        ).use { stmt ->
+            if (expectedTurn != null) stmt.setLong(1, expectedTurn.value)
+            stmt.setInt(if (expectedTurn == null) 1 else 2, agent.value)
+            stmt.executeQuery().use { rs -> if (rs.next()) rs.getBoolean(1) else null }
+        }
+    }
+
     override fun isPendingSubagentAsk(tx: JdbcTransaction, parent: AgentId, event: StableSubagentAskEvent): Boolean =
         (tx.connection.connection as Connection).isPendingSubagentAsk(parent, event)
 
@@ -35,12 +42,4 @@ public object PostgresAgentTransactions : AgentTxLockPort {
             }
         }
     }
-
-    override fun currentEpoch(tx: JdbcTransaction, agent: AgentId): RevertClock? =
-        (tx.connection.connection as Connection).prepareStatement("SELECT revert_clock FROM agents WHERE agent_id = ?").use { stmt ->
-            stmt.setInt(1, agent.value)
-            stmt.executeQuery().use { rs ->
-                if (rs.next()) RevertClock(rs.getLong(1)) else null
-            }
-        }
 }

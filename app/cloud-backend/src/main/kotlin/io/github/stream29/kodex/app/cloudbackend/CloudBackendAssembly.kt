@@ -20,7 +20,6 @@ import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTi
 import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -79,7 +78,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
-import io.github.stream29.kodex.environment.host.OnShellsDiscovered
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -97,7 +95,6 @@ import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.shell.withDetectedShells
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -106,6 +103,7 @@ import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.auth.authenticate
 import io.ktor.server.auth.principal
@@ -234,7 +232,6 @@ internal class CloudBackendAssembly(
         // Agent runtime borrows the same session, ACP, shell and environment adapters as HTTP and CLI.
         val dependencies = KodexAgentDependencies(
             client = api,
-            modelCatalog = providers.catalog.asDefaultModelCatalogStore(),
             contextSettings = unified.settings.map { ContextSnapshot(it.contextSources) }
                 .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(unified.settings.value.contextSources)),
             clock = Clock.System,
@@ -355,10 +352,6 @@ internal class CloudBackendAssembly(
                 val activeHub = EnvironmentConnectionHub(
                     auth = environmentAuth,
                     injector = CloudEnvironmentInjector(effectiveRegistry, config.environmentHub, resolvedBackendUrl::get, environmentAuth),
-                    // Hello already holds the admission lock on the store dispatcher. Use the synchronous shell transition.
-                    onShellsDiscovered = OnShellsDiscovered { id, detected, default ->
-                        shellStore.updateBlocking(id) { it.withDetectedShells(detected, default) }
-                    },
                     // Inventory disconnects live sockets after the atomic revoke commits.
                     onRevoked = OnEnvironmentRevoked { environmentStore.revokeEnvironmentAndTokens(it, tokenStore) },
                     environments = environmentStore,
@@ -400,13 +393,14 @@ internal class CloudBackendAssembly(
                 // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
                 activeHub.channel.onAcpEnvironmentDisconnected = acpBridges::onEnvironmentDisconnected
                 val sharedListenHub = persistence.listenHub
-                val waits = PostgresEventWaits(database, sharedListenHub, environmentTerminalStore::hasPendingExit)
+                val waits = PostgresEventWaits(database, sharedListenHub, environmentTerminalStore::pendingExits)
                 val terminalEvents = PostgresTerminalEvents(database, waits)
                 val terminalOperations = TerminalService(
                     HubTerminalEnvironment(activeHub), TerminalShellPort(shellCatalog.resolver::lowerLaunch),
                     environmentTerminalStore, terminalEvents,
                 )
                 val cliDrain = CliDrain()
+                val isDraining = { cliDrain.draining.isCompleted || !activeHub.channel.isAcceptingConnections }
                 val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
                 val businessAuthentication = CloudBusinessAuthentication(
                     protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry,
@@ -433,9 +427,11 @@ internal class CloudBackendAssembly(
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
                 val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
                     registerCliEventAwaitCommand(
-                        database, turnStore,
-                        isAcpRunner = { cliBackend.readAgentSnapshot(it).settings.runner is AgentRunnerSettings.Acp },
+                        database,
                         awaitExternal = waits::await,
+                        awaitManaged = { agent, targets, timeout, message ->
+                            waits.awaitManaged(agent, targets, timeout, message, turnStore)
+                        },
                     )
                     registerCliTerminalFollowCommand(environmentTerminalStore)
                     registerCliAskWaitCommands(asks)
@@ -490,7 +486,7 @@ internal class CloudBackendAssembly(
                             checkRedisReady = checkRedisReady,
                             checkTurnWakeupWorkerReady = effectiveCheckTurnWakeupWorkerReady,
                             webAssets = webAssets,
-                            isDraining = { cliDrain.draining.isCompleted },
+                            isDraining = isDraining,
                         )
 
                         installCloudEnvironmentConnectRoutes(
@@ -526,6 +522,13 @@ internal class CloudBackendAssembly(
 
                         route(AgentConnectWebSocketPath) {
                             install(NoStoreHeadersPlugin)
+                            install(createRouteScopedPlugin("AgentWebSocketAdmissionDrain") {
+                                onCall { call ->
+                                    if (isDraining()) {
+                                        call.respondNoStore(HttpStatusCode.ServiceUnavailable, CloudErrorResponse("Backend is draining."))
+                                    }
+                                }
+                            })
                             authenticate(AgentBearerAuth) {
                                 webSocket {
                                     val agentPrincipal = call.principal<AgentPrincipal>()!!
@@ -619,6 +622,7 @@ internal class CloudBackendAssembly(
                     CloudBackendHandle(boundPort, config.tls != null, activeHub.channel.backendInstanceId,
                         activeHub, activeTurnWatchdog, effectiveRegistry)
                 }, stop = {
+                    activeHub.channel.closeAdmission()
                     cliDrain.drain()
                     businessSubscriptions.stop()
                     try {

@@ -52,6 +52,12 @@ class BusinessRoutesGoldenTest {
         }
         assertFalse(routes.any { "workspace" in it.pathTemplate.split('/') })
 
+        val reset = GlobalBusinessRoutes.consumeProviderUsageReset
+        assertEquals("G100", reset.id)
+        assertTrue(BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE in reset.domainErrors)
+        assertEquals(BusinessRecovery.NeverReplay, reset.recovery)
+        assertEquals(BusinessCancellation.AcceptedWorkOwned, reset.budget.cancellation)
+
         val redirectRoute = GlobalBusinessRoutes.getMcpOAuthRedirectUri
         assertEquals("G122", redirectRoute.id)
         assertEquals(BusinessHttpMethod.GET, redirectRoute.method)

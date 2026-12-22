@@ -281,12 +281,9 @@ private fun projectAskUserEntryJson(
     currentRevertClock: RevertClock,
 ): JsonObject {
     val base = CliJson.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
-    val resolvedEventId: String? = when {
-        entry.isPending -> DynamicEventId.Resolved(agentId, currentRevertClock, entry.askId).encode()
-        entry.answer != null -> entry.answer?.resolvedEpoch?.let {
-            DynamicEventId.Resolved(agentId, it, entry.askId).encode()
-        }
-        else -> null
+    val eventEpoch = if (entry.isPending) currentRevertClock else entry.answer?.resolvedEpoch
+    val resolvedEventId = eventEpoch?.let {
+        DynamicEventId.Resolved(agentId, it, entry.askId).encode()
     }
     return buildJsonObject {
         for ((key, value) in base) put(key, value)
@@ -691,12 +688,6 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
             rootAgentId,
             status = HttpStatusCode.Conflict,
         )
-    } catch (ask: AskAnswerRejected) {
-        val (code, msg, status) = when {
-            ask.alreadyAnswered -> Triple("already_answered", "The question has already been answered.", HttpStatusCode.Conflict)
-            else -> Triple("ask_unavailable", "Question unavailable.", HttpStatusCode.NotFound)
-        }
-        operationFailure(code, msg, phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = status)
     } catch (_: AskUserAlreadyAnswered) {
         operationFailure("already_answered", "The question has already been answered.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId, status = HttpStatusCode.Conflict)
     } catch (_: AskUserUnavailable) {

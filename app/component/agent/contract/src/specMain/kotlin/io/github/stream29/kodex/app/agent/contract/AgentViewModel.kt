@@ -152,6 +152,16 @@ public interface AgentViewModel :
 
     /** The backend's eight-state projection, not a phase inferred from frontend history or streaming. */
     public val state: StateFlow<AgentStateSnapshot>
+    /**
+     * Durable pending-snapshot commit index from the current-epoch published Core when its durable
+     * frontier is a stoppable parked `AwaitPending` (positive index, no pending `AskUser`), else `null`.
+     * Resets to `null` immediately across epoch changes; during same-epoch non-ready sync states it
+     * retains the last same-epoch view like [state] and never encodes live [turnState], [coreSync],
+     * or [requestUserInput] synchronization. Consumers must gate Stop with `canStopParkedAwait` and
+     * `coreSync == AgentCoreSyncState.Ready`.
+     */
+    public val pendingSnapshotIndex: StateFlow<Long?>
+        get() = defaultAgentPendingSnapshotIndexState()
     public val turnState: StateFlow<TurnState>
     /** The same atomic head drives history and index invalidation at a RevertClock change. */
     public val head: StateFlow<TimelineHead>

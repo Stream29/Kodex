@@ -1,9 +1,6 @@
 package io.github.stream29.kodex.agentruntime.composition
 
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-
-import io.github.stream29.kodex.eventbus.contract.EventLedger
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
@@ -31,10 +28,13 @@ import kotlin.time.Clock
  * Capabilities supplied by the host to compose an Agent runtime.
  * The runtime borrows shared services; their application owner closes them
  * after its Sessions and Workers have stopped.
+ *
+ * @property modelResolver Provider-specific model lookup, or null to use [modelCatalog].
+ * @property modelCatalog Standalone catalog, or null to use the built-in catalog when [modelResolver] is absent.
  */
 public data class KodexAgentDependencies(
     public val client: OpenAiClient,
-    public val modelCatalog: OpenAiModelCatalogStore,
+    public val modelCatalog: OpenAiModelCatalogStore? = null,
     public val contextSettings: StateFlow<AgentContextSettings>,
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
@@ -56,7 +56,6 @@ public data class KodexAgentDependencies(
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
     public val readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
-    public val withEventLedger: (suspend ((EventLedger) -> Unit) -> Unit)? = null,
     public val geminiProviderResolver: (suspend (providerId: String) -> GeminiExecutionTarget?)? = null,
 )
 

@@ -89,8 +89,9 @@ public actual fun ProviderCatalogEntry.chooseResponses(
         val tier = serviceTier ?: previous?.serviceTier ?: ServiceTier.Default
         if (tier !in row.availableServiceTiers(protocol)) return null
         val productDefault = defaults.reasoningEffort.takeIf { !deepSeek && row.slug == preferred && it in efforts }
-        val effort = (reasoningEffort ?: previous?.reasoningEffort ?: productDefault ?: row.defaultReasoningLevel)
-            ?.let(protocol::normalizeEffort) ?: return null
+        val fallbackDefault = if (deepSeek) null else efforts.singleOrNull()
+        val effort = (reasoningEffort ?: previous?.reasoningEffort ?: productDefault ?: row.defaultReasoningLevel
+            ?: fallbackDefault)?.let(protocol::normalizeEffort) ?: return null
         if (effort !is ReasoningEffort.Known || effort !in efforts) return null
         return AgentProviderSelection.Responses(provider.id, row.slug, effort, tier)
     }

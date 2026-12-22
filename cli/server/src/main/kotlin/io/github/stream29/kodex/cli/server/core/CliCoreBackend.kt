@@ -51,8 +51,8 @@ public data class CliAgentSnapshot(
     public val lastStopEventId: String? = null,
     public val nextStopEventId: String? = null,
     public val completionEventId: String? = null,
+    /** Original parked wait snapshot, absent if any AskUser entry is pending. */
     public val pendingSnapshotIndex: Long? = null,
-    public val hasPendingAsk: Boolean = false,
 )
 
 public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = null, public val queued: Boolean = false)

@@ -99,7 +99,7 @@ public object GlobalBusinessRoutes {
         .post(providerUrl, SettingsAccountUsageState.serializer(), W)
     public val consumeProviderUsageReset: BusinessHttpRoute<BusinessParameters.Provider, BusinessRequests.ConsumeReset, CodexRateLimitResetOutcome> =
         g("G100", GlobalBusiness::consumeProviderUsageReset, "/providers/{providerId}/usage/consume-reset", Provider,
-        errors = arrayOf(CREDENTIAL_NOT_FOUND))
+        errors = arrayOf(CREDENTIAL_NOT_FOUND, USAGE_RESET_NOT_AVAILABLE))
         .post(providerUrl, BusinessRequests.ConsumeReset.serializer(), CodexRateLimitResetOutcome.serializer(), W)
 
     // --- ACP Client Profiles ---
@@ -269,7 +269,7 @@ public object GlobalBusinessRoutes {
     public val getAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, Unit, AcpAccountUsageState> =
         g("G116", GlobalBusiness::getAcpClientAccountUsage, "/acp/clients/{clientId}/usage", AcpConfig,
         errors = arrayOf(ACP_CLIENT_NOT_FOUND))
-        .get(acpClientUrl, AcpAccountUsageState.serializer(), Q)
+        .get(acpClientUrl, AcpAccountUsageState.serializer(), QX)
     public val refreshAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, BusinessRequests.RefreshAcpClientUsage, AcpAccountUsageState> =
         g("G117", GlobalBusiness::refreshAcpClientAccountUsage, "/acp/clients/{clientId}/usage/refresh", AcpConfig,
         errors = arrayOf(INVALID_REQUEST, ACP_CLIENT_NOT_FOUND))

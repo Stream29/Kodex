@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.*
@@ -96,16 +97,25 @@ private class RawOnlyStorage(private val delegate: KodexAgentStorage) : KodexAge
 
     override suspend fun getFirstCommitsIn(
         range: LongRange, types: Set<CommitType>, limit: Int, expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        if (types == CommitType.WorkCommitTypes) workReadRanges += range
-        return delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-    }
+    ): List<IndexedAgentCommit> = delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
 
     override suspend fun getLastCommitsIn(
         range: LongRange, types: Set<CommitType>, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> = delegate.getLastCommitsIn(range, types, limit, expectedRevertClock)
+
+    // WorkSpan summaries and WorkItems now have the same coarse types; observe the requested scope.
+    override suspend fun getFirstHistoryCommitsIn(
+        span: PositionSpan, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
     ): List<IndexedAgentCommit> {
-        if (types == CommitType.WorkCommitTypes) workReadRanges += range
-        return delegate.getLastCommitsIn(range, types, limit, expectedRevertClock)
+        if (scope == HistoryProjectionScope.WorkItems) workReadRanges += span.firstInclusive.commitIndex..span.lastInclusive.commitIndex
+        return super.getFirstHistoryCommitsIn(span, scope, limit, expectedRevertClock)
+    }
+
+    override suspend fun getLastHistoryCommitsIn(
+        span: PositionSpan, scope: HistoryProjectionScope, limit: Int, expectedRevertClock: RevertClock?,
+    ): List<IndexedAgentCommit> {
+        if (scope == HistoryProjectionScope.WorkItems) workReadRanges += span.firstInclusive.commitIndex..span.lastInclusive.commitIndex
+        return super.getLastHistoryCommitsIn(span, scope, limit, expectedRevertClock)
     }
 }
 
@@ -192,14 +202,13 @@ private class CountingHistoryStorage(private val delegate: KodexAgentStorage) : 
 }
 
 val historyProjectionTest by testSuite {
-    test("all four non-progress IndexEvent.NoSteer subtypes still seal outer WorkGroups") {
+    test("ordinary non-progress IndexEvent.NoSteer subtypes still seal outer WorkGroups") {
         val otherNoSteerAnchors: List<IndexEvent.NoSteer> = listOf(
             IndexEvent.NoSteer.FailureNotice("boom"),
             IndexEvent.NoSteer.CompactionRejected(
                 "rejected",
                 ManualCompactionResult("cmd-1", ManualCompactionResult.Status.Rejected, "busy"),
             ),
-            IndexEvent.NoSteer.SubagentCreated(AgentId(42), "helper", "do work"),
             IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("dev"))),
         )
         for ((idx, anchorEvent) in otherNoSteerAnchors.withIndex()) {
@@ -226,6 +235,104 @@ val historyProjectionTest by testSuite {
             assertEquals(HistoryPosition(anchorIdx, 0), group.anchorPosition)
             assertEquals(5.seconds, group.elapsed)
             assertEquals(5.seconds, stables.first().elapsed)
+        }
+    }
+
+    test("anchor, note and work partition preserves the indexed subagent rows without making them boundaries") {
+        val child = AgentId(42)
+        val anchors = listOf(
+            userMsg("from child").copy(authorAgentId = child),
+            StableAgentMessage("a", "b", listOf(AgentMessageInputContent.InputText("message"))),
+            IndexEvent.NoSteer.ProgressNote("notice", systemNotice = true),
+        )
+        val notes = listOf(noteCommit("note"))
+        val events = listOf<AgentCommit>(
+            IndexEvent.NoSteer.SubagentCreated(child),
+            StableSubagentCompletedEvent(child),
+            StableSubagentAskEvent(child, AskId(1), RevertClock(0)),
+        )
+        val work = events + toolWork("t")
+        for (row in anchors + notes + work) {
+            assertEquals(row in anchors, HistoryProjectionScope.OuterAnchors.matches(row))
+            assertEquals(row in notes, HistoryProjectionScope.ProgressNotes.matches(row))
+            assertEquals(row in work, HistoryProjectionScope.WorkItems.matches(row))
+            assertEquals(row in work || row in notes, HistoryProjectionScope.WorkSpan.matches(row))
+            assertEquals(row in anchors || row in notes, HistoryProjectionScope.HistoryBoundaries.matches(row))
+        }
+    }
+
+    test("multipart subagent work has one ordered owner and exact row after revealing only its ancestors") {
+        val child = AgentId(42)
+        val created = IndexEvent.NoSteer.SubagentCreated(child, "helper", "work")
+        val ask = StableSubagentAskEvent(child, AskId(1), RevertClock(0))
+        val completed = StableSubagentCompletedEvent(child)
+        for (sealed in listOf(false, true)) for (nested in listOf(false, true)) {
+            val db = historyStorage()
+            db.appendFixture(listOf(userMsg("start")), ts(10))
+            val first = db.appendFixture(listOf(created), ts(12))
+            val batch = db.appendFixture(buildList {
+                add(toolWork("t"))
+                add(ask)
+                add(completed)
+                if (nested) {
+                    add(noteCommit("covers four actions"))
+                    add(noteCommit("empty"))
+                }
+                if (sealed) {
+                    add(commentaryMsg("seal"))
+                    add(finalMsg("end"))
+                }
+            }, ts(15))
+            val head = db.currentHead()
+            val actions = listOf(Row(first, 0), Row(batch, 0), Row(batch, 1), Row(batch, 2))
+            val anchor = if (sealed) HistoryPosition(batch, if (nested) 5 else 3) else null
+            val note = if (nested) Row(batch, 3) else null
+            val expectedSummary = WorkIntervalSummary(
+                HistoryPosition(first, 0), HistoryPosition(batch, if (nested) 4 else 2),
+                itemCount = 4, lastCreatedAt = ts(15), progressNoteCount = if (nested) 2 else 0,
+            )
+            val range = PositionSpan.ofCommits(first, batch)
+            for (source in listOf(db, RawOnlyStorage(db))) {
+                assertEquals(listOf(expectedSummary), source.summarizeWorkIntervals(listOf(range), head.revertClock))
+            }
+            val full = db.readHistoryWindow(InitialWindow.Latest(16), head)
+            assertEquals(full.items, db.readAllBackward(head, 1))
+            assertEquals(full.items, db.readAllForward(head, 1))
+            if (sealed) {
+                val group = full.items.filterIsInstance<UnitRow.WorkGroup>().single()
+                assertEquals(anchor, group.anchorPosition)
+                assertEquals(4, group.itemCount)
+                assertEquals(5.seconds, group.elapsed)
+            } else {
+                val group = assertNotNull(full.openBoundary.openWorkGroupSummary)
+                assertEquals(4, group.itemCount)
+                assertEquals(5.seconds, group.elapsed)
+            }
+            val targets = listOf(
+                Target.ByRow(first, 0, true) to actions[0],
+                Target.ByRow(batch, 1, true) to actions[2],
+                Target.ByRow(batch, 2, true) to actions[3],
+                Target.ByChild(child, ChildKind.Creation, null, true) to actions[0],
+                Target.ByChild(child, ChildKind.Completion, null, true) to actions[3],
+            )
+            for ((target, key) in targets) {
+                val view = db.readHistoryWindow(InitialWindow.Around(head.revertClock, target, 2, 1), head)
+                assertEquals(TargetResolution.Found(key), view.targetResolution)
+                assertEquals(listOfNotNull(anchor), view.expandedGroups.map { it.anchorPosition })
+                val group = view.expandedGroups.singleOrNull()
+                val expanded = view.expandedProgressNotes + group?.expandedProgressNotes.orEmpty()
+                assertEquals(listOfNotNull(note), expanded.map { it.row })
+                if (nested) {
+                    val notes = group?.group?.progressNotes ?: view.items.filterIsInstance<UnitRow.ProgressNote>().asReversed()
+                    assertEquals(listOf(4, 0), notes.map { it.itemCount })
+                    assertEquals(listOf(5.seconds, Duration.ZERO), notes.map { it.elapsed })
+                }
+                val visibleWork = expanded.flatMap { it.items } + group?.group?.items.orEmpty() +
+                    view.items.filterIsInstance<UnitRow.Stable>().asReversed().filter { it.row.commitIndex in first..batch && !sealed }
+                        .map { WorkItem(it.row, it.elapsed) }
+                assertEquals(actions, visibleWork.map { Row(it.row.commitIndex, it.row.partIndex) })
+                assertEquals(listOf(2.seconds, 3.seconds, Duration.ZERO, Duration.ZERO), visibleWork.map { it.elapsed })
+            }
         }
     }
 
@@ -513,6 +620,42 @@ val historyProjectionTest by testSuite {
         assertEquals(listOf(2.seconds), expandedNote.items.map { it.elapsed })
     }
 
+    test("sealed expansion selects complete disjoint note intervals in position order with independent time origins") {
+        val db = historyStorage()
+        db.appendFixture(listOf(userMsg("start")), ts(10))
+        db.appendFixture(listOf(toolWork("skip"), noteCommit("unselected")), ts(11))
+        db.appendFixture(listOf(noteCommit("empty")), ts(13))
+        val other = db.appendFixture(listOf(toolWork("other")), ts(15))
+        val hit = db.appendFixture(listOf(acpToolWork("first")), ts(18))
+        val firstNote = db.appendFixture(listOf(noteCommit("first")), ts(20))
+        val batch = db.appendFixture(
+            listOf(IndexEvent.NoSteer.SubagentCreated(AgentId(42)), toolWork("second"), noteCommit("second"), toolWork("tail")),
+            ts(25),
+        )
+        val anchor = HistoryPosition(db.appendFixture(listOf(finalMsg("done")), ts(26)), 0)
+        val head = db.currentHead()
+        val view = db.readHistoryWindow(
+            WindowQuery.Tail(head, 0L, size = 16, expandCallIds = listOf("second", "first")), head,
+        )
+        val target = Row(batch, 2)
+        val first = Row(firstNote, 0) to listOf(HistoryPosition(other, 0) to 2.seconds, HistoryPosition(hit, 0) to 3.seconds)
+        val second = target to listOf(HistoryPosition(batch, 0) to 5.seconds, HistoryPosition(batch, 1) to Duration.ZERO)
+
+        val byCall = view.expandedGroups.single()
+        val mixed = db.expandedGroups(head, view.items, listOf("first"), anchor, target).single()
+        val byTarget = db.expandedGroups(head, view.items, listOf("absent"), anchor, target).single()
+        for ((expanded, expected) in listOf(
+            byCall to listOf(first, second),
+            mixed to listOf(first, second),
+            byTarget to listOf(second),
+        )) {
+            assertEquals(expected, expanded.expandedProgressNotes.map { note ->
+                note.row to note.items.map { it.row.position to it.elapsed }
+            })
+            assertEquals(listOf(HistoryPosition(batch, 3) to Duration.ZERO), expanded.group.items.map { it.row.position to it.elapsed })
+        }
+    }
+
     test("KodexAgentStorage default fallback skips more than PageSize consecutive ProgressNotes without truncation") {
         val raw = historyStorage()
         val fallback = RawOnlyStorage(raw)
@@ -753,7 +896,6 @@ val historyProjectionTest by testSuite {
                 openPendingCount = 2,
             ),
             targetResolution = TargetResolution.Found(Row(6, 1)),
-            subagentCreations = emptyList(),
             expandedGroups = listOf(
                 ExpandedGroup(anchorPos, groupResult, listOf(expandedNote)),
             ),

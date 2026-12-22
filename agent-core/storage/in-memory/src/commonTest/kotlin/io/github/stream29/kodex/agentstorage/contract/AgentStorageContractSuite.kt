@@ -90,20 +90,91 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             db.commitInitial(RevertClock(0), listOf(contractSettings()), Clock.System.now())
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
             val (_, f) = db.beginTurn()
-            val a = db.createAskUser(questions)
+            val sourceA = AskUserSource.AcpNative("contract-session", "ask-a")
+            val invalidForm = RequestUserInputArgs(emptyList())
+            val beforeCreate = db.currentHead()
+            assertFailsWith<InvalidAskUserException> { db.createAskUser(invalidForm) }
+            assertEquals(beforeCreate, db.currentHead())
+            val createdA = db.createAskUser(
+                questions,
+                Clock.System.now(),
+                AskUserDeliveryMode.SteerTurn,
+                expectedRevertClock = null,
+                source = sourceA,
+            )
+            assertTrue(createdA.created)
+            assertEquals(f.revertClock, createdA.revertClock)
+            val a = createdA.entry
+            assertEquals(1L, a.askId.value)
+            val replay = db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA)
+            assertFalse(replay.created)
+            assertEquals(a, replay.entry)
             val b = db.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
             val cut = db.latestIndex()
             assertTrue(db.removePendingAskUser(b.askId, f.revertClock))
+            val afterWithdraw = db.latestIndex()
             assertFalse(db.removePendingAskUser(b.askId, f.revertClock))
+            assertFalse(db.removePendingAskUser(a.askId, f.revertClock))
+            assertEquals(afterWithdraw, db.latestIndex())
             assertFailsWith<AskUserUnavailable> { db.answerAskUser(b.askId, contractAnswer("no")) }
+            val invalidAnswer = contractAnswer(" ")
+            val beforeAnswer = db.currentHead()
+            assertFailsWith<AskUserUnavailable> { db.answerAskUser(b.askId, invalidAnswer) }
+            assertFailsWith<InvalidAskUserException> { db.answerAskUser(a.askId, invalidAnswer) }
+            assertEquals(beforeAnswer, db.currentHead())
+            assertEquals(listOf(a), db.getAskUsersAt(beforeAnswer.headIndex))
             val answered = db.answerAskUser(a.askId, contractAnswer("yes"))
             assertNotNull(answered.answer)
             assertFalse(db.removePendingAskUser(a.askId, f.revertClock))
             assertFailsWith<AskUserAlreadyAnswered> { db.answerAskUser(a.askId, contractAnswer("no")) }
+            assertFailsWith<AskUserAlreadyAnswered> { db.answerAskUser(a.askId, invalidAnswer) }
             assertEquals(f, db.currentMainTrackFrontier())
             val head = db.revertTo(f.revertClock, f.turnClock, cut, resume = false)
+            assertNotEquals(f.revertClock, head.revertClock)
             assertEquals(listOf(a), db.getAskUsersAt(head.headIndex))
-            assertTrue(db.createAskUser(questions).askId > b.askId)
+            assertFailsWith<RevertClockMismatchException> {
+                db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA)
+            }
+            assertFailsWith<RevertClockMismatchException> {
+                db.answerAskUser(b.askId, invalidAnswer, expectedRevertClock = f.revertClock)
+            }
+            val replayedA = db.createAskUser(
+                questions,
+                Clock.System.now(),
+                AskUserDeliveryMode.SteerTurn,
+                expectedRevertClock = null,
+                source = sourceA,
+            )
+            assertFalse(replayedA.created)
+            assertEquals(a, replayedA.entry)
+            assertEquals(head.revertClock, replayedA.revertClock)
+            assertFailsWith<RevertClockMismatchException> {
+                db.createAskUser(
+                    questions,
+                    Clock.System.now(),
+                    AskUserDeliveryMode.SteerTurn,
+                    expectedRevertClock = f.revertClock,
+                    source = sourceA,
+                )
+            }
+            val afterRevert = db.createAskUser(
+                questions,
+                Clock.System.now(),
+                AskUserDeliveryMode.SteerTurn,
+                expectedRevertClock = null,
+                source = null,
+            )
+            assertTrue(afterRevert.created)
+            assertTrue(afterRevert.entry.askId > b.askId)
+            assertEquals(head.revertClock, afterRevert.revertClock)
+            assertFailsWith<RevertClockMismatchException> {
+                db.removePendingAskUser(b.askId, f.revertClock)
+            }
+            val c = db.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+            db.answerAskUser(c.askId, contractAnswer("done"))
+            val afterAnsweredSync = db.latestIndex()
+            assertFalse(db.removePendingAskUser(c.askId, head.revertClock))
+            assertEquals(afterAnsweredSync, db.latestIndex())
             assertFailsWith<RevertClockMismatchException> {
                 db.appendProgressNoteIfAt(f.revertClock, f.turnClock, "late", "control:late")
             }

@@ -45,13 +45,16 @@ class AcpRecoveryModelTest {
             "⚠ NOT_FOUND (code 404): Requested entity was not found." to true,
             "⚠ Individual quota reached." to false,
         )
+        val alertCases = alerts.flatMap { (message, transient) ->
+            listOf(null, "duplicate label").map { reason -> Triple(message, transient, reason) }
+        }
         for (stopReason in stopReasons) {
             for (cooperativeCancelled in listOf(false, true)) {
                 for (allowAlertResume in listOf(false, true)) {
                     for (retiredPending in listOf(0, 1, 2)) {
                         for (hasFinalText in listOf(false, true)) {
                             for (awaitingNativeAsk in listOf(false, true)) {
-                                for ((segmentAlert, isTransient) in alerts) {
+                                for ((segmentAlert, isTransient, invalidReason) in alertCases) {
                                     val input = AcpPromptTerminationInput(
                                         stopReason = stopReason,
                                         cooperativeCancelled = cooperativeCancelled,
@@ -61,6 +64,7 @@ class AcpRecoveryModelTest {
                                         awaitingNativeAsk = awaitingNativeAsk,
                                         segmentAlert = segmentAlert,
                                         isTransientSegmentAlert = isTransient,
+                                        invalidNativeAskReason = invalidReason,
                                     )
                                     val actual = classifyAcpPromptTermination(input)
                                     when {
@@ -74,6 +78,11 @@ class AcpRecoveryModelTest {
                                             assertIs<AcpPromptTerminationDecision.TerminalFailure>(actual, "$input")
                                         awaitingNativeAsk ->
                                             assertEquals(AcpPromptTerminationDecision.AwaitingNativeAsk, actual, "$input")
+                                        invalidReason != null ->
+                                            assertEquals(
+                                                AcpPromptTerminationDecision.TerminalFailure("ACP native ask_question rejected: $invalidReason"),
+                                                actual, "$input",
+                                            )
                                         retiredPending > 0 -> {
                                             val interruption = assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(actual, "$input")
                                             assertTrue(interruption.reason.contains("$retiredPending"), "$input -> $interruption")

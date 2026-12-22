@@ -18,26 +18,24 @@ import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
+import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
-import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 
 /** The transactional event store enqueues its own heads. Local stores have no repository callback. */
 internal suspend fun TimelineHeadBus.notifyLocalWrite(
     agentId: AgentId,
     storage: MutableKodexAgentStorage,
-    previous: TimelineHead? = null,
 ) {
     if (storage is DynamicEventAgentStorage) return
-    if (previous == null || storage.currentHead() != previous) publishDurableHead(agentId, storage)
+    publishDurableHead(agentId, storage)
 }
 
 public class AskOperations(
@@ -55,33 +53,35 @@ public class AskOperations(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
-    ): Pair<AskUserEntry, RevertClock> = createAskUserAndNotify(agentId) { storage, epoch ->
-        val entry = storage.createAskUser(arguments, deliveryMode = deliveryMode, expectedRevertClock = epoch)
-        entry to (entry to epoch)
-    }
-
-    /** Keep admission, epoch fencing and post-commit notification common to both creation transactions. */
-    public suspend fun <T> createAskUserAndNotify(
-        agentId: AgentId,
-        create: suspend (MutableKodexAgentStorage, RevertClock) -> Pair<AskUserEntry, T>,
-    ): T = mapRevertMismatch {
+    ): Pair<AskUserEntry, RevertClock> {
         val caller = verifiedCaller()
         val record = access.record(agentId)
         if (if (caller == null) record.parentAgentId != null else caller != record.agentId) {
             forbidden("An Agent may only create questions for itself; users may only target a root Agent.")
         }
         val storage = access.mutableStorage(agentId)
-        val head = storage.currentHead()
-        val (entry, result) = create(storage, head.revertClock)
-        headBus.notifyLocalWrite(agentId, storage, head)
+        val creation = try {
+            storage.createAskUser(
+                questions = arguments,
+                timestamp = clock.now(),
+                deliveryMode = deliveryMode,
+                expectedRevertClock = null,
+                source = null,
+            )
+        } catch (failure: InvalidAskUserException) {
+            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
+        }
+        headBus.notifyLocalWrite(agentId, storage)
+        val entry = creation.entry
+        val epoch = creation.revertClock
         if (record.parentAgentId == null && entry.isPending) {
             try {
-                onRootAskCreated(BackendAskReceipt(agentId, entry, head.revertClock))
+                onRootAskCreated(BackendAskReceipt(agentId, entry, epoch))
             } catch (failure: Exception) {
                 AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
             }
         }
-        result
+        return entry to epoch
     }
 
     public override suspend fun create(
@@ -105,19 +105,18 @@ public class AskOperations(
     public suspend fun awaitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        epoch: RevertClock,
-        reconcileInterval: Duration = 30.seconds,
+        expectedEpoch: RevertClock? = null,
     ): AskUserEntry {
-        suspend fun current(): AskUserEntry? {
-            val (entry, clock) = readAskEntry(agentId, askId)
-            if (clock != epoch) unavailable()
-            return (entry ?: unavailable()).takeUnless { it.isPending }
-        }
-        val (_, currentEpoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
-        if (currentEpoch != epoch) unavailable()
+        val (initialEntry, epoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
+        if (expectedEpoch != null && epoch != expectedEpoch) unavailable()
+        if (!initialEntry.isPending) return initialEntry
         return headBus.headInvalidations(agentId)
-            .withPeriodicReconcile(reconcileInterval)
-            .mapNotNull { current() }
+            .withPeriodicReconcile()
+            .mapNotNull {
+                val (entry, clock) = readAskEntry(agentId, askId)
+                if (clock != epoch) unavailable()
+                (entry ?: unavailable()).takeUnless { it.isPending }
+            }
             .first()
     }
 
@@ -158,6 +157,8 @@ public class AskOperations(
             unavailable()
         } catch (_: AskUserAlreadyAnswered) {
             throw AgentOperationRejected(BusinessErrorCode.ASK_ALREADY_ANSWERED, "Question already answered.")
+        } catch (failure: InvalidAskUserException) {
+            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
         }
         headBus.notifyLocalWrite(agentId, storage)
         answered
@@ -172,12 +173,20 @@ public class AskOperations(
 
     public suspend fun disconnectSynchronousAsk(agentId: AgentId, askId: AskId, epoch: RevertClock) {
         withContext(NonCancellable) {
-            val storage = access.mutableStorage(agentId)
-            val snapshot = storage.currentHead()
-            if (snapshot.revertClock == epoch && storage.readAskUserAt(askId, snapshot)?.let {
-                    it.deliveryMode == AskUserDeliveryMode.SynchronousCli && it.isPending
-                } == true && storage.removePendingAskUser(askId, epoch, clock.now())) {
-                headBus.notifyLocalWrite(agentId, storage)
+            val storage = sessions.getAgentStorage(agentId) ?: return@withContext
+            val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {
+                "Agent $agentId storage is read-only."
+            }
+            val now = clock.now()
+            val removed = try {
+                mutable.removePendingAskUser(askId, epoch, now)
+            } catch (_: RevertClockMismatchException) {
+                false
+            } catch (_: NoSuchElementException) {
+                false
+            }
+            if (removed) {
+                headBus.notifyLocalWrite(agentId, mutable)
             }
         }
     }

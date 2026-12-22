@@ -28,6 +28,29 @@ public data class DirectWakeup(
     public val createdAt: Instant? = null,
 )
 
+/** Emit and immediate registration must deliver the same frozen fact, even for a reusable address. */
+public fun PendingEvent.directWakeups(recipients: Set<AgentId>, createdAt: Instant?): List<DirectWakeup> {
+    if (recipients.isEmpty()) return emptyList()
+    val stored = checkNotNull(payload)
+    val occurred = checkNotNull(toOccurredOrNull())
+    val observed by lazy(LazyThreadSafetyMode.NONE) { stored.toObservedSteerable(eventId) }
+    return recipients.sorted().map { agent ->
+        val id = stored.deliveryCommandId(eventId, agent)
+        val owner = if (agent == stored.ownerAgentId) stored.toOwnerSteerableOrNull() else null
+        val steer = TurnControl.Steer(
+            commandId = id,
+            targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
+            events = listOf(owner ?: observed),
+            sourceEventId = id,
+            ownerAgentId = stored.ownerAgentId,
+            occurredEvent = occurred,
+        )
+        DirectWakeup(agent, steer, createdAt)
+    }
+}
+
+private const val LIVE_OCCURRENCE = "deadline > pg_catalog.statement_timestamp()"
+
 /** The caller owns the transaction, including notification and relay writes. */
 public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String) : EventLedger {
     private val jdbc = tx.connection.connection as Connection
@@ -35,26 +58,59 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
     private fun ResultSet.event(eventId: String): PendingEvent {
         val ids = getArray(1)
         val listeners = try { (ids.array as Array<*>).map { AgentId(it as Int) } } finally { ids.free() }
-        return PendingEvent(
+        return event(eventId, listeners)
+    }
+
+    private fun ResultSet.event(eventId: String, listeners: List<AgentId>): PendingEvent =
+        PendingEvent(
             eventId, listeners,
             getString(2)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) },
             getObject(3, OffsetDateTime::class.java)?.toInstant()?.toKotlinInstant(),
         )
-    }
 
     override fun read(eventId: String): PendingEvent? = jdbc.prepareStatement(
-        "SELECT listeners, payload, deadline FROM pending_events WHERE event_id = ?",
+        """SELECT listeners, payload, deadline FROM pending_events
+           WHERE event_id = ? AND (payload IS NULL OR $LIVE_OCCURRENCE)""",
     ).use { stmt ->
         stmt.setString(1, eventId)
         stmt.executeQuery().use { if (it.next()) it.event(eventId) else null }
     }
 
+    /** Read retained facts without loading listeners or locking event rows. */
+    public fun readOccurred(eventIds: Collection<String>): Map<String, PendingEvent> {
+        if (eventIds.isEmpty()) return emptyMap()
+        val ids = jdbc.createArrayOf("text", eventIds.distinct().toTypedArray())
+        try {
+            return jdbc.prepareStatement(
+                """SELECT event_id, payload, deadline FROM pending_events
+                   WHERE event_id = ANY(?) AND payload IS NOT NULL AND $LIVE_OCCURRENCE""",
+            ).use { stmt ->
+                stmt.setArray(1, ids)
+                stmt.executeQuery().use { rows ->
+                    buildMap {
+                        while (rows.next()) {
+                            val id = rows.getString(1)
+                            put(id, rows.event(id, emptyList()))
+                        }
+                    }
+                }
+            }
+        } finally {
+            ids.free()
+        }
+    }
+
     override fun listen(eventId: String, agentId: AgentId): PendingEvent? = jdbc.prepareStatement(
-        """INSERT INTO pending_events AS p(event_id, listeners) VALUES (?, ARRAY[?]::integer[])
+        """INSERT INTO pending_events AS p(event_id, listeners, updated_at)
+           VALUES (?, ARRAY[?]::integer[], pg_catalog.statement_timestamp())
            ON CONFLICT (event_id) DO UPDATE SET
-             listeners = CASE WHEN p.payload IS NULL AND NOT p.listeners @> excluded.listeners
-                              THEN p.listeners || excluded.listeners ELSE p.listeners END,
-             updated_at = now()
+             listeners = CASE
+               WHEN p.payload IS NULL AND NOT p.listeners @> excluded.listeners THEN p.listeners || excluded.listeners
+               WHEN p.deadline <= excluded.updated_at THEN excluded.listeners
+               ELSE p.listeners END,
+             payload = CASE WHEN p.deadline <= excluded.updated_at THEN NULL ELSE p.payload END,
+             deadline = CASE WHEN p.deadline <= excluded.updated_at THEN NULL ELSE p.deadline END,
+             updated_at = CASE WHEN p.deadline > excluded.updated_at THEN p.updated_at ELSE excluded.updated_at END
            RETURNING payload, deadline""",
     ).use { stmt ->
         stmt.setString(1, eventId)
@@ -72,7 +128,7 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
 
     override fun unlisten(eventId: String, agentId: AgentId) {
         jdbc.prepareStatement(
-            """UPDATE pending_events SET listeners = array_remove(listeners, ?), updated_at = now()
+            """UPDATE pending_events SET listeners = array_remove(listeners, ?), updated_at = pg_catalog.statement_timestamp()
                WHERE event_id = ? AND payload IS NULL AND ? = ANY(listeners)""",
         ).use {
             it.setInt(1, agentId.value)
@@ -97,7 +153,7 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         // The upsert locks both a pre-existing subscription and a newly created address through commit.
         val pending = jdbc.prepareStatement(
             """INSERT INTO pending_events AS p(event_id) VALUES (?)
-               ON CONFLICT (event_id) DO UPDATE SET updated_at = now()
+               ON CONFLICT (event_id) DO UPDATE SET updated_at = pg_catalog.statement_timestamp()
                WHERE p.payload IS NULL
                   OR (?::text IS NOT NULL AND p.payload->'body'->>'source_event_id' IS DISTINCT FROM ?::text)
                RETURNING listeners, payload, deadline""",
@@ -152,12 +208,14 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         now: Instant,
     ): List<DirectWakeup> {
         val eventId = pending.eventId
+        val occurredAt = now.normalizeToPostgresMicros()
+        val deadline = (occurredAt + DefaultOccurredEventRetention).normalizeToPostgresMicros()
         jdbc.prepareStatement(
             """UPDATE pending_events SET payload = ?::jsonb, listeners = '{}',
-               deadline = ?::timestamptz + interval '24 hours', updated_at = now() WHERE event_id = ?""",
+               deadline = ?::timestamptz, updated_at = pg_catalog.statement_timestamp() WHERE event_id = ?""",
         ).use {
             it.setString(1, encoded.toString())
-            it.setObject(2, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+            it.setObject(2, deadline.toJavaInstant().atOffset(ZoneOffset.UTC))
             it.setString(3, eventId)
             check(it.executeUpdate() == 1)
         }
@@ -168,18 +226,8 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
         }
         val recipients = pending.listeners.toMutableSet()
         stored.ownerAgentId?.let { recipients.add(it) }
-        return recipients.sorted().map { agent ->
-            val id = stored.deliveryCommandId(eventId, agent)
-            val owner = if (agent == stored.ownerAgentId) stored.toOwnerSteerableOrNull() else null
-            val steer = TurnControl.Steer(
-                commandId = id,
-                targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
-                events = listOf(owner ?: stored.toObservedSteerable(eventId)),
-                sourceEventId = id,
-                ownerAgentId = stored.ownerAgentId,
-            )
-            DirectWakeup(agent, steer, now)
-        }
+        return PendingEvent(eventId, payload = stored, deadline = deadline)
+            .directWakeups(recipients, createdAt = occurredAt)
     }
 
     override fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean {
@@ -210,7 +258,7 @@ public class PostgresEventLedger(tx: JdbcTransaction, private val schema: String
            USING victims v
            WHERE p.event_id = v.event_id""",
     ).use {
-        it.setObject(1, now.toJavaInstant().atOffset(ZoneOffset.UTC))
+        it.setObject(1, now.normalizeToPostgresMicros().toJavaInstant().atOffset(ZoneOffset.UTC))
         it.executeUpdate()
     }
 

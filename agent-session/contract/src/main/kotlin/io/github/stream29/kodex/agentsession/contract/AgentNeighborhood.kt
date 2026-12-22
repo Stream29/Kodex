@@ -30,6 +30,10 @@ public data class StoredAgentSummary(
     public val updatedAt: Instant?,
     public val createdAt: Instant? = null,
     public val state: AgentState,
+    /**
+     * Whether a pending `Snapshot.AskUser` entry exists at this summary's evaluated cut,
+     * unredacted for both root Agents and subagents (presentation layers redact subagents separately).
+     */
     public val hasPendingAsk: Boolean = false,
 ) {
     public val hasError: Boolean get() = state is AgentState.Completed.Failure

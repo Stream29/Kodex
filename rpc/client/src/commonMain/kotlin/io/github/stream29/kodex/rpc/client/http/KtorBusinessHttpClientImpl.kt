@@ -26,12 +26,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
 
 public actual suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,
@@ -51,23 +54,54 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
             install(HttpTimeout) { connectTimeoutMillis = BusinessHttpConnectTimeout.inWholeMilliseconds }
         }
     }
-    val shared = newClient()
-    try {
+    newClient().useOwnedHttpClient { shared ->
         val transport = KtorBusinessTransport(endpoint, token, shared, newClient)
         coroutineScope { block(businessHttpClient(protocolVersion, transport)) }
-    } finally {
-        closeAndJoinHttpClient(shared)
     }
 }
 
-private suspend fun closeAndJoinHttpClient(client: HttpClient) {
-    withContext(NonCancellable) {
-        client.close()
-        client.coroutineContext[Job]?.join()
-        val engineJob = client.engine.coroutineContext[Job]
-        if (engineJob != null && (engineJob.isCancelled || engineJob.isCompleted)) {
-            engineJob.join()
+private val OwnedHttpClientCloseTimeout = 2.seconds
+
+private suspend fun <R> HttpClient.useOwnedHttpClient(block: suspend (HttpClient) -> R): R {
+    var primaryFailure: Throwable? = null
+    try {
+        return block(this)
+    } catch (failure: Throwable) {
+        primaryFailure = failure
+        throw failure
+    } finally {
+        try {
+            closeOwnedHttpClient(this)
+        } catch (closeFailure: Throwable) {
+            val originalFailure = primaryFailure
+            if (originalFailure == null) throw closeFailure
+            if (originalFailure !== closeFailure) originalFailure.addSuppressed(closeFailure)
         }
+    }
+}
+
+private suspend fun closeOwnedHttpClient(client: HttpClient) {
+    val clientJob = client.coroutineContext[Job]
+    val engineJob = client.engine.coroutineContext[Job]
+    withContext(NonCancellable) {
+        var closeFailure: Throwable? = null
+        try {
+            client.close()
+        } catch (failure: Throwable) {
+            closeFailure = failure
+            client.cancel()
+            engineJob?.cancel()
+        }
+        val drained = withTimeoutOrNull(OwnedHttpClientCloseTimeout) {
+            clientJob?.join()
+            engineJob?.join()
+            Unit
+        }
+        if (drained == null) {
+            client.cancel()
+            engineJob?.cancel()
+        }
+        if (closeFailure != null) throw closeFailure
     }
 }
 
@@ -83,6 +117,8 @@ private class KtorBusinessTransport(
             // Curl can retry a stale socket below Ktor's send pipeline. Only NeverReplay
             // needs a fresh engine; turn controls are deduplicated by their command ID.
             val client = if (request.nonReplayable) newClient() else shared
+            val readerJob = coroutineContext.job
+            var primaryFailure: Throwable? = null
             try {
                 client.prepareRequest(baseUrl + request.target) {
                     method = when (request.method) {
@@ -102,19 +138,37 @@ private class KtorBusinessTransport(
                     headers.complete(KtorBusinessReply(
                         response.status.value, response.headers.getAll(HttpHeaders.ContentType)?.singleOrNull(),
                         response.headers.getAll(HttpHeaders.XRequestId)?.singleOrNull(), response.bodyAsChannel(),
-                        coroutineContext.job,
+                        readerJob,
                     ))
                     // HttpStatement owns the engine response. The caller consumes the shared channel
                     // in its own context (important for Flow invariants), then closes just this call.
                     awaitCancellation()
                 }
             } catch (failure: Exception) {
-                if (failure is CancellationException) headers.completeExceptionally(failure)
-                else headers.completeExceptionally(BusinessTransportUnavailable("${request.method} ${request.target} failed", failure))
-                currentCoroutineContext().ensureActive()
-                if (failure is CancellationException) throw failure
+                if (failure is CancellationException) {
+                    primaryFailure = failure
+                    headers.completeExceptionally(failure)
+                    currentCoroutineContext().ensureActive()
+                    throw failure
+                } else {
+                    val transportFailure = BusinessTransportUnavailable("${request.method} ${request.target} failed", failure)
+                    primaryFailure = transportFailure
+                    headers.completeExceptionally(transportFailure)
+                    currentCoroutineContext().ensureActive()
+                }
+            } catch (failure: Throwable) {
+                primaryFailure = failure
+                throw failure
             } finally {
-                if (request.nonReplayable) closeAndJoinHttpClient(client)
+                if (request.nonReplayable) {
+                    try {
+                        closeOwnedHttpClient(client)
+                    } catch (closeFailure: Throwable) {
+                        val originalFailure = primaryFailure
+                        if (originalFailure == null) throw closeFailure
+                        if (originalFailure !== closeFailure) originalFailure.addSuppressed(closeFailure)
+                    }
+                }
             }
         }
         return try {

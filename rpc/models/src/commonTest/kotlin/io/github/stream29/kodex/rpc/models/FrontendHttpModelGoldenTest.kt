@@ -1,11 +1,18 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -234,7 +241,7 @@ class FrontendHttpModelGoldenTest {
             ),
             settingsCommitIndex = 1L,
             previousSettingsCwd = null,
-            ask = null,
+            pendingAsk = null,
             llmRequestMeta = null,
             latestResponseTpsSample = null,
             lastStreamInvalidatingIndex = null,
@@ -246,11 +253,50 @@ class FrontendHttpModelGoldenTest {
         val wire = BusinessJson.encode(serializer, core)
         val root = Json.parseToJsonElement(wire).jsonObject
         assertFalse("pending" in root, "AgentCoreView must not duplicate top-level pending: $wire")
+        assertFalse("ask" in root, "AgentCoreView must not carry legacy ask field: $wire")
+        assertTrue("pendingAsk" in root, "AgentCoreView must explicitly emit pendingAsk: $wire")
         assertTrue("pending" in root.getValue("state").jsonObject)
         assertNull(core.pendingSnapshotIndex)
         assertEquals(core, BusinessJson.decode(serializer, wire))
         assertFailsWith<SerializationException> {
             BusinessJson.decode(serializer, wire.dropLast(1) + ""","pending":[]}""")
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, wire.replace(""""pendingAsk":null,""", ""))
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, wire.replace(""""pendingAsk":null""", """"ask":null"""))
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, wire.dropLast(1) + ""","ask":null}""")
+        }
+
+        val largeAskId = AskId(9_007_199_254_740_993L)
+        val pendingEntry = AskUserEntry(
+            askId = largeAskId,
+            questions = RequestUserInputArgs(
+                listOf(RequestUserInputQuestion("q1", "Header", "Question?")),
+            ),
+            createdAt = Instant.parse("2026-12-13T09:31:00Z"),
+        )
+        val pendingCore = core.copy(pendingAsk = pendingEntry)
+        val pendingWire = BusinessJson.encode(serializer, pendingCore)
+        assertTrue(""""ask_id":"9007199254740993"""" in pendingWire, pendingWire)
+        assertEquals(pendingCore, BusinessJson.decode(serializer, pendingWire))
+
+        val answeredEntry = pendingEntry.copy(
+            answer = AskUserAnswer(
+                response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes")))),
+                answeredAt = Instant.parse("2026-12-13T09:32:00Z"),
+            ),
+        )
+        assertFailsWith<IllegalArgumentException> {
+            core.copy(pendingAsk = answeredEntry)
+        }
+        val answeredEntryWire = BusinessJson.encode(AskUserEntry.serializer(), answeredEntry)
+        val answeredCoreWire = wire.replace(""""pendingAsk":null""", """"pendingAsk":$answeredEntryWire""")
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, answeredCoreWire)
         }
 
         val parkedCore = core.copy(

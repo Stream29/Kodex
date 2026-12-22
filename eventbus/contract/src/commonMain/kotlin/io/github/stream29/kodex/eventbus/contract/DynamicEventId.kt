@@ -13,6 +13,9 @@ public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"
 }
 
+public actual fun dynamicEventDeliveryCommandId(eventKey: String, recipient: AgentId): String =
+    "event:$eventKey:$recipient"
+
 public actual fun parseDynamicEventId(text: String): DynamicEventId =
     parseDynamicEventIdOrNull(text) ?: throw IllegalArgumentException("Invalid dynamic event id: '$text'")
 

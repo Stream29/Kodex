@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.eventbus.contract.EventLedger
+import io.github.stream29.kodex.eventbus.contract.publicPayloadElement
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
@@ -108,13 +108,17 @@ import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.settlementMessage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.responsesPatchOrNull
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.OpenAiFailureReason
+import io.github.stream29.kodex.openai.client.contract.OpenAiSelfFormattedFailure
+import io.github.stream29.kodex.openai.client.contract.formatOpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.compactionThreshold
+import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.spawnterminal.BoundTerminalRecoveryResult
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -139,6 +143,8 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
+import java.util.Collections
+import java.util.IdentityHashMap
 
 private val logger = KotlinLogging.logger {}
 
@@ -154,7 +160,7 @@ private fun TurnStopReason.abortReason(): TurnAbortReason = when (this) {
 
 internal fun EventOutcome?.awaitOutput(now: Instant): AwaitEventOutput = when (this) {
     is EventOutcome.Occurred -> AwaitEventOutput(
-        now, eventId = eventId, occurredAt = occurredAt, payload = TurnControlJson.parseToJsonElement(payloadJson),
+        now, eventId = eventId, occurredAt = occurredAt, payload = publicPayloadElement(),
     )
     is EventOutcome.TimedOut -> AwaitEventOutput(now, timedOut = true, eventId = eventId, occurredAt = occurredAt)
     is EventOutcome.Retired -> AwaitEventOutput(now, eventId = eventId, retiredReason = reason)
@@ -229,8 +235,10 @@ private class ComposedRuntime(
             toolSpecs = fixedTools.specs,
             providerResolver = dependencies.providerResolver,
             contextBudgetTokens = { config, sessionLimit ->
-                (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
-                    .compactionThreshold(sessionLimit)
+                val model = dependencies.modelResolver?.invoke(config.providerId, config.model)
+                    ?: dependencies.modelCatalog?.resolve(config.model)
+                    ?: resolveModelInfo(BuiltInModelCatalog, config.model)
+                model.compactionThreshold(sessionLimit)
             },
             clock = dependencies.clock,
         )
@@ -284,10 +292,8 @@ private class ComposedRuntime(
         var ranTurn = false
         var failure: Throwable? = null
         val worker = async(start = CoroutineStart.LAZY) {
-            // Fast path before beginTurn: silently drain pure ProgressNotes, stale ProgressNotes,
-            // corrupted entries, stale pure-listener wakeups, or park cleanly when only deferred
-            // ProgressNotes sit behind a PendingSpawnTerminalAwait — without advancing turn_clock
-            // or emitting Stopped / turn completion notifications.
+            // Drain notes, corrupted entries and stale listener/timeout wakeups before beginTurn
+            // resets Completed. Deferred terminal notes alone can park without advancing turn_clock.
             var fastPathHandled = false
             while (true) {
                 val live = store.getTurnState(agentId) as? TurnState.Active
@@ -323,13 +329,10 @@ private class ComposedRuntime(
                     }
                     continue
                 }
-                when (val entry = selected.entry) {
+                val entry = selected.entry
+                when (entry) {
                     is QueuedControlEntry.Corrupted -> {
                         logger.warn { "Isolating malformed control: ${entry.errorMessage}" }
-                        if (controls.ackControl(entry.rawToken, expectedVersion = snapshot.version, expectedIndex = selected.index)) {
-                            fastPathHandled = true
-                        }
-                        continue
                     }
                     is QueuedControlEntry.Valid -> {
                         when (val command = entry.control) {
@@ -360,17 +363,18 @@ private class ComposedRuntime(
                             is TurnControl.Steer -> {
                                 val validEpoch = command.targetEpoch == null || command.targetEpoch == preFrontier.revertClock
                                 val observedEventId = if (validEpoch) command.pureListenerObservedEventIdOrNull(agentId) else null
-                                if (observedEventId != null && !prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) {
-                                    if (controls.ackControl(entry.rawToken, expectedVersion = snapshot.version, expectedIndex = selected.index)) {
-                                        fastPathHandled = true
-                                    }
-                                    continue
-                                }
-                                break
+                                if (observedEventId == null || prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) break
+                            }
+                            is TurnControl.AwaitTimeout -> {
+                                if (command.matchesActiveAwait(prePosition.state, preFrontier)) break
                             }
                             else -> break
                         }
                     }
+                }
+                // A CAS miss must reselect against a fresh lease, frontier and queue snapshot.
+                if (controls.ackControl(entry.rawToken, expectedVersion = snapshot.version, expectedIndex = selected.index)) {
+                    fastPathHandled = true
                 }
             }
             val initial = TurnState.Active(leaseId)
@@ -971,8 +975,25 @@ private class ComposedRuntime(
         )
     }
 
-    private fun Throwable.failureMessage(): String =
-        message?.takeIf { it.isNotEmpty() } ?: openAiFailureSummary(this)
+    private fun Throwable.failureMessage(): String {
+        val raw = message?.takeIf(String::isNotBlank)
+        if (this is OpenAiSelfFormattedFailure && raw != null) return raw
+        val diagnostic = (this as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+        if (this is OpenAiFailureDiagnosticCarrier && diagnostic != null) {
+            if (raw == null) return openAiFailureSummary(this)
+            return buildString {
+                append(raw)
+                append(' ')
+                append(formatOpenAiFailureDiagnostic(diagnostic, retries, operationId))
+                if (diagnostic.errorMessage.isNullOrBlank() && cause != null) {
+                    append(" (")
+                    append(openAiFailureSummary(cause!!, includeDiagnostics = false))
+                    append(')')
+                }
+            }
+        }
+        return raw ?: openAiFailureSummary(this)
+    }
 
     private inner class TurnRunner(
         private val host: RuntimeProviderHost,
@@ -1070,7 +1091,7 @@ private class ComposedRuntime(
                                     itemId = record.itemId,
                                     arguments = record.arguments,
                                     result = StableAwaitEventResult.Output(
-                                        AwaitEventOutput(now, interrupted = true),
+                                        record.immediateOutcome.awaitOutput(now),
                                     ),
                                 )
                             }
@@ -1200,7 +1221,9 @@ private class ComposedRuntime(
                             "Compaction ${command.commandId} has no confirmed receipt; retaining the command.", failure,
                         )
                     }
+                    val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
                     val diagnostic = generateSequence<Throwable>(failure) { it.cause }
+                        .takeWhile(seen::add)
                         .firstNotNullOfOrNull { (it as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic }
                     val reason = when {
                         failure is MainTrackFrontierMismatchException -> "FrontierChanged"
@@ -1216,8 +1239,8 @@ private class ComposedRuntime(
                         diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
                             diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded ->
                             "Compaction provider quota exhausted. Switch to an available provider."
-                        else -> failure.message?.takeIf(String::isNotBlank)
-                            ?: "Could not generate a compaction checkpoint. Check the provider and compaction settings."
+                        !failure.message.isNullOrBlank() || diagnostic != null -> failure.failureMessage()
+                        else -> "Could not generate a compaction checkpoint. Check the provider and compaction settings."
                     }
                     val status = if (committing) ManualCompactionResult.Status.CommitFailed
                         else ManualCompactionResult.Status.GenerationFailed
@@ -1239,20 +1262,6 @@ private class ComposedRuntime(
                     failure is TurnCancellingException || failure is MainTrackFrontierMismatchException
                 ) throw failure
                 logger.warn { "Could not record compaction ${result.commandId} on agent $agentId (${result.status})." }
-            }
-        }
-
-        private suspend fun consumeAcpTimeout(command: TurnControl.AwaitTimeout, anchor: AwaitTimeoutAnchor.Acp) {
-            val epoch = command.targetEpoch
-            var facts = emptyMap<String, AgentCommit.Steerable>()
-            if (anchor.eventIds.isNotEmpty()) {
-                val transaction = checkNotNull(dependencies.withEventLedger) { "ACP waits require an event ledger" }
-                transaction { facts = it.resolveAcpEvents(agentId, anchor.eventIds) }
-            }
-            if (facts.isEmpty()) facts = mapOf("control:${command.commandId}" to Work.Event.AwaitTimedOut(eventIds = anchor.eventIds))
-            val delivered = storage.findCommittedSourceEventIds(facts.keys, epoch)
-            for ((id, event) in facts) if (id !in delivered) {
-                host.withSteerSourceEventId(id) { host.consumeSteer(listOf(event)) }
             }
         }
 
@@ -1294,7 +1303,7 @@ private class ComposedRuntime(
                     RequestFinish.Deferred ->
                         selectRunnable(afterPhase, afterPending, refreshedAfter, afterFrontier.revertClock) != null
                     RequestFinish.Continue ->
-                        storage.hasValidPreemptingHead(refreshedAfter.commands, afterFrontier, promptSeq = host.promptSeq())
+                        storage.hasValidPreemptingHead(refreshedAfter.commands, afterFrontier)
                     RequestFinish.Finish, RequestFinish.Skipped, RequestFinish.YieldedAfterWait -> false
                 }
                 if (hasActionable && fact != lastNoProgressFact) {
@@ -1382,12 +1391,10 @@ private class ComposedRuntime(
                         }
                         continue
                     }
-                    val stalePureListenerEventId = if (validEpoch && command is TurnControl.Steer) {
-                        command.pureListenerObservedEventIdOrNull(agentId)?.takeUnless { eventId ->
-                            host.promptSeq() > 0L || position.pending.hasActiveBuiltinAwaitFor(eventId)
-                        }
+                    val builtinListenerEventId = if (validEpoch && command is TurnControl.Steer) {
+                        command.pureListenerObservedEventIdOrNull(agentId)
                     } else null
-                    if (stalePureListenerEventId != null) {
+                    if (builtinListenerEventId != null && !position.pending.hasActiveBuiltinAwaitFor(builtinListenerEventId)) {
                         // Drop unmatched in-flight pure-listener DynamicEventObserved without invoking provider
                         // or writing source_event_id, preserving future await_event subscriptions on the same event.
                         controls.ackExact(entry, snapshot.version) {}
@@ -1453,11 +1460,7 @@ private class ComposedRuntime(
                     noProgress = 0
                     lastNoProgressFact = null
                     if (command is TurnControl.AwaitTimeout) {
-                        val matches = when (val anchor = command.anchor) {
-                            is AwaitTimeoutAnchor.Builtin -> phase is AgentState.AwaitPending && phase.events.any { it.callId == anchor.callId }
-                            is AwaitTimeoutAnchor.Acp -> anchor.matches(frontier, host.promptSeq())
-                        }
-                        if (!validEpoch || !matches) {
+                        if (!command.matchesActiveAwait(phase, frontier)) {
                             controls.ackExact(entry, snapshot.version) {}
                             continue
                         }
@@ -1511,22 +1514,20 @@ private class ComposedRuntime(
                                         val note = (queued as? QueuedControlEntry.Valid)?.control as? TurnControl.ProgressNote
                                         note != null && note.targetEpoch == frontier.revertClock
                                     }
-                                if (hasDeferredProgressNote) {
-                                    // Step 1: settle PendingSpawnTerminalAwait without trailing Steer so deferred
-                                    // ProgressNotes land at K+1 before non-absorbed Steer(UserMessage) at K+2.
+                                val isPureListenerWakeup = builtinListenerEventId != null
+                                if (phase is AgentState.AwaitPending && (isPureListenerWakeup || hasDeferredProgressNote)) {
+                                    // StableAwait alone delivers a listener event. Keep other unabsorbed inputs
+                                    // queued so deferred ProgressNotes land at K+1 before the input at K+2.
                                     val settledTerminalIds = settleAwaits(
                                         events = phase.events,
                                         now = dependencies.clock.now(),
-                                        trailingCommits = emptyList(),
+                                        inboundOccurred = command.occurredEvent,
                                         preserveInterruptedTargets = interruptedBySubagentAsk,
                                     ) { false }
-                                    val remainingEvents = liveEvents.filterNot {
-                                        it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
-                                    }
                                     dispatchTools = false
                                     obligation = ContinuationObligation.SettledWork
-                                    if (remainingEvents.isNotEmpty()) {
-                                        acknowledge = false
+                                    acknowledge = isPureListenerWakeup || liveEvents.all {
+                                        it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
                                     }
                                     continue
                                 }
@@ -1538,6 +1539,7 @@ private class ComposedRuntime(
                                         now = dependencies.clock.now(),
                                         trailingCommits = liveEvents,
                                         trailingSourceEventIds = steerSourceIds,
+                                        inboundOccurred = command.occurredEvent,
                                         preserveInterruptedTargets = interruptedBySubagentAsk,
                                     ) { false }
                                     dispatchTools = false
@@ -1547,7 +1549,9 @@ private class ComposedRuntime(
                                 }
                                 var settledAwait = false
                                 val remainingEvents = if (phase is AgentState.AwaitPending) {
-                                    val settledTerminalIds = settleAwaits(phase.events, dependencies.clock.now()) { false }
+                                    val settledTerminalIds = settleAwaits(
+                                        phase.events, dependencies.clock.now(), inboundOccurred = command.occurredEvent,
+                                    ) { false }
                                     settledAwait = true
                                     preWriteIndex = host.currentFrontier().mainTrackIndex
                                     liveEvents.filterNot {
@@ -1573,7 +1577,7 @@ private class ComposedRuntime(
                                         check(phase is AgentState.AwaitPending)
                                         settleAwaits(phase.events.filter { it.callId == anchor.callId }, dependencies.clock.now()) { true }
                                     }
-                                    is AwaitTimeoutAnchor.Acp -> consumeAcpTimeout(command, anchor)
+                                    is AwaitTimeoutAnchor.Acp -> error("Legacy ACP timeouts never match an active wait.")
                                 }
                                 dispatchTools = false
                                 obligation = ContinuationObligation.SettledWork
@@ -1877,6 +1881,7 @@ private class ComposedRuntime(
             now: Instant,
             trailingCommits: List<AgentCommit> = emptyList(),
             trailingSourceEventIds: Map<Int, String> = emptyMap(),
+            inboundOccurred: EventOutcome.Occurred? = null,
             preserveInterruptedTargets: Boolean = false,
             timedOut: (PendingAwaitRecord) -> Boolean,
         ): Set<EnvironmentTerminalRef> {
@@ -1894,6 +1899,7 @@ private class ComposedRuntime(
                     targets = events,
                     trailingCommits = trailingCommits,
                     trailingSourceEventIds = trailingSourceEventIds,
+                    inboundOccurred = inboundOccurred,
                     buildCompletedCommit = { record, outcome, pgNow ->
                         when (record) {
                             is PendingAwait -> {
@@ -1951,7 +1957,9 @@ private class ComposedRuntime(
                             pending.itemId,
                             pending.arguments,
                             StableAwaitEventResult.Output(
-                                pending.immediateOutcome?.awaitOutput(now) ?: when {
+                                (pending.immediateOutcome ?: inboundOccurred?.takeIf {
+                                    it.eventId in pending.arguments.eventIds.orEmpty()
+                                })?.awaitOutput(now) ?: when {
                                     timedOut(pending) -> AwaitEventOutput(now, timedOut = true)
                                     else -> AwaitEventOutput(now, interrupted = true)
                                 },
@@ -2200,21 +2208,4 @@ private class ComposedRuntime(
         val revertClock: RevertClock,
         val mainTrackIndex: Long,
     )
-
-}
-
-internal fun EventLedger.resolveAcpEvents(agentId: AgentId, eventIds: List<String>): Map<String, AgentCommit.Steerable> {
-    val ids = eventIds.distinct().sorted()
-    fun occurred(): Map<String, AgentCommit.Steerable> = buildMap {
-        for (id in ids) {
-            val payload = read(id)?.payload ?: continue
-            val owner = if (payload.ownerAgentId == agentId) payload.toOwnerSteerableOrNull() else null
-            put(payload.deliveryCommandId(id, agentId), owner ?: payload.toObservedSteerable(id))
-        }
-    }
-    val first = occurred()
-    if (first.isNotEmpty()) return first
-    ids.forEach { unlisten(it, agentId) }
-    // A concurrent emit may have won while unlisten acquired the row locks.
-    return occurred()
 }

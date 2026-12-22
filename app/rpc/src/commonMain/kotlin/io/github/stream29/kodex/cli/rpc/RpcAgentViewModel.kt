@@ -160,6 +160,7 @@ internal class RpcAgentViewModel(
         return null
     }
     override val state = binding.state
+    override val pendingSnapshotIndex = binding.pendingSnapshotIndex
     override val turnState = binding.turnState
     override val head = binding.head
     override val timelineCommandInProgress = binding.timelineControls.inProgress

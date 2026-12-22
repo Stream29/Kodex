@@ -648,8 +648,11 @@ private fun parseModelOverrideRuleSpec(raw: String): ProviderModelOverrideRule {
             }
             "pct", "effective_context_window_percent", "usable_pct" -> {
                 if (effectivePercent != null) cliUsage("Duplicate pct field in --model-override '$raw'.")
-                effectivePercent = value.removeSuffix("%").trim().toLongOrNull()?.takeIf { it in 1L..100L }
-                    ?: cliUsage("Invalid pct '$value' in --model-override '$raw': expected integer 1..100.")
+                effectivePercent = parseEffectiveContextWindowPercent(value)
+                    ?: cliUsage(
+                        "Invalid pct '$value' in --model-override '$raw': expected integer " +
+                            "$MinEffectiveContextWindowPercent..$MaxEffectiveContextWindowPercent.",
+                    )
             }
             "auto_compact", "auto-compact", "auto_compaction_token_limit", "autocompact" -> {
                 if (autoCompactionLimit != null) cliUsage("Duplicate auto_compact field in --model-override '$raw'.")

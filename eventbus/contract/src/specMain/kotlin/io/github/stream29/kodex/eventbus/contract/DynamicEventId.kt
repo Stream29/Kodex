@@ -35,6 +35,9 @@ public sealed interface DynamicEventId {
 /** Encodes this identity into its unique canonical ASCII wire representation. */
 public expect fun DynamicEventId.encode(): String
 
+/** Canonical command and `source_event_id` key for delivering [eventKey] to [recipient]. */
+public expect fun dynamicEventDeliveryCommandId(eventKey: String, recipient: AgentId): String
+
 /**
  * Parses a canonical ASCII dynamic event string strictly according to the EBNF grammar.
  *

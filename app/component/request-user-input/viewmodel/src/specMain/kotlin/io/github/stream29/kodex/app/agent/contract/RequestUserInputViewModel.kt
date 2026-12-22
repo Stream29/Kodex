@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.agent.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -14,7 +13,7 @@ import kotlinx.coroutines.flow.StateFlow
 /** Atomic AskUser track snapshot paired with the branch [RevertClock] it was read from. */
 public data class AskUserTrackSnapshot(
     public val revertClock: RevertClock,
-    public val snapshot: Snapshot.AskUser?,
+    public val pendingAsk: AskUserEntry?,
 )
 
 /** One draft answer for a pending `ask_user` question. */

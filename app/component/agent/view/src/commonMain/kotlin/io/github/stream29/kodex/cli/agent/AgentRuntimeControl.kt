@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.agent
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
@@ -35,7 +34,7 @@ public actual fun canStopParkedAwait(
     turnState = turnState,
     state = core.state.value,
     pendingSnapshotIndex = core.pendingSnapshotIndex,
-    hasPendingAsk = core.ask?.entries?.any(AskUserEntry::isPending) == true,
+    hasPendingAsk = core.pendingAsk != null,
 )
 
 public actual fun canStopParkedAwait(

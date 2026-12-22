@@ -15,6 +15,8 @@ public data class PendingEvent(
     public val payload: DynamicEventRecordPayload? = null,
     public val deadline: Instant? = null,
 ) {
+    public val occurredAt: Instant? get() = deadline?.minus(DefaultOccurredEventRetention)
+
     init {
         require(eventId.isNotBlank())
         require((payload == null) == (deadline == null))
@@ -25,14 +27,18 @@ public data class PendingEvent(
 
 /** One write transaction. Listener registration and occurrence serialize on the same event row. */
 public interface EventLedger {
+    /** Return pending rows and occurrences whose deadline is strictly after the database statement time. */
     public fun read(eventId: String): PendingEvent?
 
-    /** Return an existing occurred event immediately; otherwise add the agent once and return null. */
+    /**
+     * Return a still-live occurrence immediately. Otherwise reset any expired occurrence and register
+     * the agent once under the same row lock, returning null.
+     */
     public fun listen(eventId: String, agentId: AgentId): PendingEvent?
 
     public fun unlisten(eventId: String, agentId: AgentId)
 
-    /** First occurrence stores the result for 24 hours, clears and wakes listeners, and calls pg_notify. */
+    /** Store each new occurrence until [now] + [DefaultOccurredEventRetention], clear and wake listeners, and notify. */
     public fun emit(eventId: String, payload: DynamicEventRecordPayload, now: Instant): Boolean
 
     /** Reset the completion event when the next turn starts. */

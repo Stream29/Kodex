@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -58,7 +58,7 @@ public data class AgentCoreView(
     public val settings: KodexAgentSettings,
     public val settingsCommitIndex: Long,
     public val previousSettingsCwd: AgentCwd?,
-    public val ask: AskUserSnapshot?,
+    public val pendingAsk: AskUserEntry?,
     public val llmRequestMeta: LlmRequestMeta?,
     public val latestResponseTpsSample: Tps?,
     public val lastStreamInvalidatingIndex: Long?,
@@ -69,7 +69,13 @@ public data class AgentCoreView(
     public val acpConfigOptions: List<AcpConfigOption> = emptyList(),
     /** Effective pending snapshot commit index when parked in stoppable AwaitPending (excluding pending AskUser). */
     public val pendingSnapshotIndex: Long? = null,
-)
+) {
+    init {
+        require(pendingAsk == null || pendingAsk.isPending) {
+            "AgentCoreView.pendingAsk must be unanswered."
+        }
+    }
+}
 
 @Serializable
 public data class Metadata(

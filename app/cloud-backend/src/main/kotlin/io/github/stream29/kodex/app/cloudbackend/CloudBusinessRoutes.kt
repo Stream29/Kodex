@@ -33,7 +33,6 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -815,10 +814,6 @@ internal fun classifyBusinessException(
         is BusinessRejected -> failure.code to failure.effect
         is BusinessSubscriptionStopped -> failure.reason.code to null
         is PostgresFailure -> BusinessErrorCode.UNAVAILABLE to null
-        is AskAnswerRejected -> when {
-            failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
-            else -> BusinessErrorCode.ASK_UNAVAILABLE
-        } to BusinessEffect.NotApplied
         is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE to BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
         is DynamicEventException -> if (failure.code == DynamicEventErrorCode.GenerationExhausted) {

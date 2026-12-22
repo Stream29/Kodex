@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -100,10 +99,6 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
-        is AskAnswerRejected -> when {
-            alreadyAnswered -> ASK_ALREADY_ANSWERED
-            else -> ASK_UNAVAILABLE
-        } to BusinessEffect.NotApplied
         is AskUserUnavailable -> ASK_UNAVAILABLE to BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
         is DynamicEventException -> if (this.code == DynamicEventErrorCode.GenerationExhausted) {
@@ -119,7 +114,8 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         else -> return this
     }
     return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE || code == GENERATION_EXHAUSTED) {
-        BusinessRejected(code, effect, cause = this)
+        val diagnostic = if (this is AgentOperationRejected && code == INVALID_REQUEST) message else null
+        BusinessRejected(code, effect, message = diagnostic, cause = this)
     } else {
         this
     }

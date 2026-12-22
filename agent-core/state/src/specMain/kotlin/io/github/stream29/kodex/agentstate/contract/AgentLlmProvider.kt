@@ -1,14 +1,11 @@
 package io.github.stream29.kodex.agentstate.contract
 
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.eventbus.contract.DynamicEventId
-import io.github.stream29.kodex.eventbus.contract.encode
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSource
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -20,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
@@ -32,23 +30,24 @@ public enum class ContinuationObligation {
     InterruptedWork,
 }
 
-public suspend fun KodexAgentStorage.hasPendingAcpNativeAsk(
+/**
+ * Returns whether the latest `Snapshot.AskUser` at [expectedRevertClock] contains an unanswered
+ * `SteerTurn` `AcpNative` ask or a current-epoch answer not yet delivered to the owner's main track.
+ * Either the recipient delivery key or the legacy bare event ID proves consumption for that ask.
+ * Answers with no `resolvedEpoch`, a different epoch, or no [KodexAgentStorage.agentId] do not wait.
+ *
+ * [externalSessionId] restricts matching to one ACP session when non-null. [askIds] restricts
+ * matching to agent-local [AskId]s; `null` includes all matching asks, and an empty set returns
+ * `false` without reading storage.
+ *
+ * @throws io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException if a fenced
+ *   storage read observes a revert clock different from [expectedRevertClock].
+ */
+public expect suspend fun KodexAgentStorage.hasPendingAcpNativeAsk(
     expectedRevertClock: RevertClock,
     externalSessionId: String? = null,
-): Boolean {
-    val asks = (getLastCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.SnapshotAskUser), 1, expectedRevertClock)
-        .lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty().filter { ask ->
-        val source = ask.source as? AskUserSource.AcpNative
-        ask.deliveryMode == AskUserDeliveryMode.SteerTurn &&
-            source != null && (externalSessionId == null || externalSessionId == source.externalSessionId)
-    }
-    if (asks.any { it.isPending }) return true
-    val owner = agentId ?: return false
-    val answers = asks.filter { it.answer != null }.mapTo(mutableSetOf()) {
-        DynamicEventId.Resolved(owner, it.answer?.resolvedEpoch ?: expectedRevertClock, it.askId).encode()
-    }
-    return answers.isNotEmpty() && findCommittedSourceEventIds(answers, expectedRevertClock) != answers
-}
+    askIds: Set<AskId>? = null,
+): Boolean
 
 /** PostgreSQL can fetch the last row of each ACP leaf in one snapshot without materializing the timeline. */
 public fun interface AcpHistoryBounds {
@@ -142,8 +141,6 @@ public interface ProviderHost {
 
     public fun observeControlsVersion(): Flow<Long> = emptyFlow()
 
-    public suspend fun advancePromptSeq(): Long
-
     public suspend fun <T> withStreamingOutput(
         block: suspend ProviderStreamSink.() -> T,
     ): T
@@ -188,6 +185,7 @@ public interface ProviderHost {
 
     public suspend fun drainDeferredProgressNotes() {}
 
+    /** @throws InvalidAskUserException if a new form is invalid after checking the epoch and [source]. */
     public suspend fun createAskUser(
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,

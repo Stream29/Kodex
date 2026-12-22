@@ -4,7 +4,6 @@ import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.*
 import kotlinx.serialization.json.*
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -317,7 +316,7 @@ public class InMemoryTurnStore(
     ): Boolean = access {
         if (liveState(agentId, nowMs()) != expected ||
             expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling ||
-            expected.leaseId != next.leaseId || expected.promptSeq != next.promptSeq ||
+            expected.leaseId != next.leaseId ||
             (expected.turnClock != null && expected.turnClock != next.turnClock)
         ) return@access false
 
@@ -360,20 +359,6 @@ public class InMemoryTurnStore(
         slot.retainedState = cancelling
         slot.states.publish(cancelling)
         StopResult.Requested
-    }
-
-    override suspend fun advancePromptSeq(
-        agentId: AgentId, leaseId: TurnLeaseId, turnClock: TurnClock, expectedVersion: Long,
-    ): Long? = access {
-        val state = liveState(agentId, nowMs()) ?: return@access null
-        val slot = agents.getValue(agentId)
-        if (state.leaseId != leaseId || state.turnClock != turnClock || state.phase is TurnPhase.Cancelling ||
-            slot.version != expectedVersion || state.promptSeq == Long.MAX_VALUE) return@access null
-        val next = state.copy(promptSeq = state.promptSeq + 1)
-        slot.active = next
-        slot.retainedState = next
-        slot.states.publish(next)
-        next.promptSeq
     }
 
     override suspend fun enqueueControl(

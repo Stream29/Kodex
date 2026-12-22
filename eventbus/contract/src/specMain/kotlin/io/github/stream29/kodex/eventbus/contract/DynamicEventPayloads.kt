@@ -2,6 +2,7 @@ package io.github.stream29.kodex.eventbus.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -11,6 +12,8 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Instant
 
 public val DynamicEventJson: Json = Json {
@@ -36,37 +39,35 @@ public class DynamicEventException(
     message: String,
 ) : IllegalStateException("${code.wireCode}: $message")
 
-/** Minimal frozen authorization scope carried inside an occurred `pending_events.payload`. */
-@Serializable
-public data class DynamicEventAuthScope(
-    @SerialName("root_agent_id") public val rootAgentId: AgentId? = null,
-    @SerialName("agent_id") public val agentId: AgentId? = null,
-    @SerialName("parent_agent_id") public val parentAgentId: AgentId? = null,
-    @SerialName("creator_principal") public val creatorPrincipal: String? = null,
-    @SerialName("environment_id") public val environmentId: String? = null,
-)
-
 /** Freeze the owner before clearing listeners; only events with an owner body carry its ID. */
 @Serializable
 public data class DynamicEventRecordPayload(
     @SerialName("owner_agent_id") public val ownerAgentId: AgentId? = null,
-    @SerialName("auth_scope") public val authScope: DynamicEventAuthScope,
     public val body: DynamicEventBody,
 ) {
+    public fun deliveryEventKey(eventId: String): String = body.deliveryEventKey(eventId)
+    public fun deliveryCommandId(eventId: String, recipient: AgentId): String = body.deliveryCommandId(eventId, recipient)
+    public fun toObservedSteerable(eventId: String): Work.Event.DynamicEventObserved = body.toObservedSteerable(eventId)
+    public fun toOwnerSteerableOrNull(): AgentCommit.Steerable? =
+        if (ownerAgentId == null) null else body.toOwnerSteerableOrNull()
+}
+
+@Serializable
+public sealed interface DynamicEventBody {
     /**
      * Per-occurrence delivery identity: uses [DynamicEventBody.SubagentCompleted.sourceEventId]
      * when present and non-blank so distinct completion commits never collide on the wait address.
      */
     public fun deliveryEventKey(eventId: String): String =
-        (body as? DynamicEventBody.SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank) ?: eventId
+        (this as? SubagentCompleted)?.sourceEventId?.takeIf(String::isNotBlank) ?: eventId
 
     /** Command and `source_event_id` key for delivering this event to [recipient]. */
     public fun deliveryCommandId(eventId: String, recipient: AgentId): String =
-        "event:${deliveryEventKey(eventId)}:$recipient"
+        dynamicEventDeliveryCommandId(deliveryEventKey(eventId), recipient)
 
-    /** Non-owner and stopped-turn delivery. Keep authorization metadata out of listener history. */
+    /** Non-owner and stopped-turn delivery. Only the body belongs in listener history. */
     public fun toObservedSteerable(eventId: String): Work.Event.DynamicEventObserved {
-        val detail = when (val event = body) {
+        val detail = when (val event = this) {
             is DynamicEventBody.TerminalExited -> "Terminal ${event.name} ${event.status.name.lowercase()}" +
                 (event.exitCode?.let { " with code $it" } ?: "")
             is DynamicEventBody.AskAnswered -> "Ask ${event.agentId}:${event.askId} answered: " +
@@ -78,17 +79,13 @@ public data class DynamicEventRecordPayload(
         return Work.Event.DynamicEventObserved(
             eventId = eventId,
             notice = "[$eventId] $detail",
-            payload = DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body),
+            payload = publicPayloadElement(),
         )
     }
 
-    /**
-     * Converts this occurred event's body into the Owner's main-track steerable commit when
-     * [ownerAgentId] is non-null, or `null` for events that never produce an Owner body.
-     */
+    /** The caller checks the frozen owner before projecting a main-track commit. */
     public fun toOwnerSteerableOrNull(): AgentCommit.Steerable? {
-        if (ownerAgentId == null) return null
-        return when (val b = body) {
+        return when (val b = this) {
             is DynamicEventBody.TerminalExited -> StableTerminalExitedEvent(
                 terminalId = b.terminalId,
                 name = b.name,
@@ -111,10 +108,7 @@ public data class DynamicEventRecordPayload(
             -> null
         }
     }
-}
 
-@Serializable
-public sealed interface DynamicEventBody {
     @Serializable
     @SerialName("terminal_exited")
     public data class TerminalExited(
@@ -155,7 +149,25 @@ public sealed interface DynamicEventBody {
 
 }
 
-public fun io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome.Occurred.ownerSourceEventId(): String {
-    val payload = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), payloadJson)
-    return payload.deliveryEventKey(eventId)
+private fun DynamicEventBody.publicPayloadElement(): JsonElement =
+    DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), this)
+
+public fun DynamicEventBody.toOccurred(
+    eventId: String,
+    occurredAt: Instant? = null,
+    ownerAgentId: AgentId? = null,
+): EventOutcome.Occurred = EventOutcome.Occurred(eventId, occurredAt, publicPayloadElement().toString(), ownerAgentId)
+
+public fun PendingEvent.toOccurredOrNull(): EventOutcome.Occurred? =
+    payload?.let { it.body.toOccurred(eventId, occurredAt, it.ownerAgentId) }
+
+/** Unwrap legacy frozen outcomes without decoding and re-encoding their public JSON value. */
+public fun EventOutcome.Occurred.publicPayloadElement(): JsonElement {
+    val value = DynamicEventJson.parseToJsonElement(payloadJson)
+    return (value as? JsonObject)?.get("body") ?: value
 }
+
+public fun EventOutcome.Occurred.decodeBody(): DynamicEventBody =
+    DynamicEventJson.decodeFromJsonElement(DynamicEventBody.serializer(), publicPayloadElement())
+
+public fun EventOutcome.Occurred.ownerSourceEventId(): String = decodeBody().deliveryEventKey(eventId)

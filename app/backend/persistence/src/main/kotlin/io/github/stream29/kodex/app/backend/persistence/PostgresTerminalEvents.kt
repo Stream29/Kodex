@@ -53,7 +53,7 @@ public class PostgresTerminalEvents(
         val result = waits.await(listOf(DynamicEventId.Exited(ref)), timeoutSeconds.seconds)
         if (result is EventOutcome.TimedOut) return TerminalLifecycle.Running
         if (result !is EventOutcome.Occurred) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-        val exit = DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), result.payloadJson).body
+        val exit = result.decodeBody()
         check(exit is DynamicEventBody.TerminalExited && exit.terminalId == ref)
         return when (exit.status) {
             StableTerminalExitedEvent.Status.Exited -> TerminalLifecycle.Exited(checkNotNull(exit.exitCode))
@@ -67,9 +67,6 @@ public class PostgresTerminalEvents(
         val creator = event.ownerAgentId?.let(::AgentId)
         val payload = DynamicEventRecordPayload(
             ownerAgentId = creator?.takeIf { event.notifyOnExit },
-            authScope = DynamicEventAuthScope(
-                rootAgentId = event.rootAgentId?.let(::AgentId), agentId = creator, environmentId = event.environmentId,
-            ),
             body = DynamicEventBody.TerminalExited(event.ref, event.name, event.command, event.status, event.exitCode),
         )
         database.suspendTransaction {

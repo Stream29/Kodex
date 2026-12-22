@@ -26,7 +26,9 @@ private const val eventAwaitHelp =
         "background terminal exited_event_id, asynchronous ask resolved_event_id, and cross-session events); " +
         "explicit --event targets do not block mailbox notifications and do not cause duplicate delivery. " +
         "Omit --event only for a pure timed delay/recheck or when waiting for unknown mailbox notifications. " +
-        "The host can interrupt the wait and deliver the event in the next prompt.\n\n" +
+        "A retained hit at startup, a new non-mailbox hit, or timeout returns JSON on stdout (exit 0); " +
+        "continue in this prompt. A timeout includes --message if supplied. New mailbox notifications " +
+        "trigger session/cancel and are delivered in the next prompt.\n\n" +
         "External scripts and spawned terminals require at least one --event. Omit --timeout to wait indefinitely. " +
         "Read the single JSON result even on exit 0: occurred, timed_out, retired or delivery_failed. " +
         "Retired is returned only for external CLI waits and means the target can no longer occur; inspect event_id and reason " +
@@ -46,9 +48,9 @@ private val askCreateHelp = """
 
     Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. The same input works with --wait.
 
-    Required: questions is an array of objects. Each question needs string fields id, header, and question. Use a distinct, non-empty id for each question; the answer uses it as a key.
+    Required: questions is a non-empty array of objects with string fields id, header, and question. Use a distinct, non-blank id for each question; the answer uses it as a key. The question text must not be blank. No form string may contain NUL (\u0000).
 
-    Optional per question: options is an array of objects with string fields label and description. Omit options or set it to null for free text. Do not add an Other choice yourself. isOther, isSecret, and isMultiSelect are booleans and default to false.
+    Optional per question: options is an array of objects with string fields label and description. Labels must be non-blank and distinct within each question. Omit options or set it to null or [] for free text. Do not add an Other choice yourself. isOther, isSecret, and isMultiSelect are booleans and default to false.
 
     Omit the optional top-level autoResolutionMs (nullable integer in the signed 64-bit range). It is accepted for compatibility but does not automatically answer a question.
 
@@ -64,7 +66,7 @@ private val askAnswerHelp = """
 
     Use the full ASK-ID (AGENT:LOCAL) from ask_id and the non-negative --expected-epoch from expected_epoch in the same question receipt or kodex ask list/get result.
 
-    Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. Its required answers object is keyed by the question IDs (questions[].id), not ASK-ID. Each value is an object with a required answers array of strings.
+    Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. Its required answers object must contain exactly the question IDs (questions[].id) as keys, not ASK-ID. Each value is an object with a non-empty answers array. Every item must be a non-blank string without NUL (\u0000). Free text needs no prefix, even for questions with options.
 
     Example for question id q (see kodex ask create --help). Replace 3483:7 and 0 with values from the same question, and Atlas with the answer:
 
@@ -357,8 +359,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             }
         }
         option("--message")?.let { text ->
-            requireSyntax(text.isNotBlank() && '\n' !in text && '\r' !in text) {
-                "--message must be a non-blank single line."
+            requireSyntax(text.isNotBlank() && '\n' !in text && '\r' !in text && '\u0000' !in text) {
+                "--message must be a non-blank single line without NUL."
             }
         }
     },

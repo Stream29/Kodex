@@ -1,0 +1,25 @@
+package io.github.stream29.kodex.tool.requestuserinput
+
+/** A new form or first answer failed admission. Diagnostics never include submitted answer values. */
+public class InvalidAskUserException(message: String) : IllegalArgumentException(message)
+
+/**
+ * Checks a new form, not a historical snapshot. Question IDs are unique within the form and
+ * option labels within each question, compared verbatim. Absent or empty options allow free text.
+ *
+ * @throws InvalidAskUserException for an empty form, blank ID, question or label, duplicate ID
+ * or label, or NUL in any form string. Headers and descriptions may be blank.
+ */
+public expect fun requireValidRequestUserInputArgs(args: RequestUserInputArgs): Unit
+
+/**
+ * Matches [response] against the distinct IDs in [questions] without revalidating a historical
+ * form. Values may be free text regardless of the declared options or selection mode.
+ *
+ * @throws InvalidAskUserException if the keys differ, an answer list is empty, or any value is
+ * blank or contains NUL.
+ */
+public expect fun requireValidRequestUserInputResponse(
+    questions: RequestUserInputArgs,
+    response: RequestUserInputResponse,
+): Unit

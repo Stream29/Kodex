@@ -536,9 +536,6 @@ public class PostgresKodexSessionRepository internal constructor(
                 }
             }
         },
-        withEventLedger = { action ->
-            database.suspendTransaction(dispatcher) { action(PostgresEventLedger(this, database.config.schema)) }
-        },
     )
 
     private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(

@@ -59,5 +59,6 @@ public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
         trailingSourceEventIds: Map<Int, String> = emptyMap(),
         buildCompletedCommit: (PendingRecord, EventOutcome?, Instant) -> AgentCommit.CompletedTool,
         timestamp: Instant,
+        inboundOccurred: EventOutcome.Occurred? = null,
     ): BuiltinAwaitBatchSettlementResult
 }

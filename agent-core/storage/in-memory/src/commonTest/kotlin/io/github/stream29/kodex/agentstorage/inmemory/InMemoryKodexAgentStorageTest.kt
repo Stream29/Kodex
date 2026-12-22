@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.agentstorage.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -294,6 +296,9 @@ val inMemoryKodexAgentStorageTest by testSuite {
             listOf(
                 AssistantMessage.Commentary(listOf(ContentItem.OutputText("A"))),
                 StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")),
+                IndexEvent.NoSteer.SubagentCreated(AgentId(42)),
+                StableSubagentAskEvent(AgentId(42), AskId(1), f1.revertClock),
+                StableSubagentCompletedEvent(AgentId(42)),
                 IndexEvent.NoSteer.ProgressNote("mid-note"),
                 AssistantMessage.Commentary(listOf(ContentItem.OutputText("B"))),
             ),
@@ -301,18 +306,18 @@ val inMemoryKodexAgentStorageTest by testSuite {
         )
         val head2 = db.currentHead()
         assertEquals(
-            listOf(HistoryPosition(mixedIdx, 1)),
+            (1..4).map { HistoryPosition(mixedIdx, it) },
             db.getFirstHistoryCommitsIn(
-                PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 2)),
+                PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 5)),
                 HistoryProjectionScope.WorkItems,
                 expectedRevertClock = head2.revertClock,
             ).map { it.position },
         )
         assertEquals(
-            listOf(HistoryPosition(mixedIdx, 0), HistoryPosition(mixedIdx, 2)),
+            listOf(HistoryPosition(mixedIdx, 0), HistoryPosition(mixedIdx, 5)),
             db.getLastHistoryCommitsIn(
-                PositionSpan(HistoryPosition(1L, 0), HistoryPosition(mixedIdx, 2)),
-                HistoryProjectionScope.IndexCommits,
+                PositionSpan(HistoryPosition(1L, 0), HistoryPosition(mixedIdx, 5)),
+                HistoryProjectionScope.HistoryBoundaries,
                 limit = 1,
                 expectedRevertClock = head2.revertClock,
             ).map { it.position },
@@ -321,14 +326,14 @@ val inMemoryKodexAgentStorageTest by testSuite {
             listOf(
                 WorkIntervalSummary(
                     firstPosition = HistoryPosition(mixedIdx, 1),
-                    lastPosition = HistoryPosition(mixedIdx, 2),
-                    itemCount = 1,
+                    lastPosition = HistoryPosition(mixedIdx, 5),
+                    itemCount = 4,
                     lastCreatedAt = timestamp(95),
                     progressNoteCount = 1,
                 ),
             ),
             db.summarizeWorkIntervals(
-                listOf(PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 2))),
+                listOf(PositionSpan(HistoryPosition(mixedIdx, 1), HistoryPosition(mixedIdx, 5))),
                 expectedRevertClock = head2.revertClock,
             ),
         )
@@ -441,7 +446,16 @@ val inMemoryKodexAgentStorageTest by testSuite {
             listOf(Snapshot.PendingTools(listOf(awaitCall, termAwait))),
             timestamp(10),
         )
+        assertNull(db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock) {
+            fail("An open turn must be rejected before checking the lease")
+        })
+        assertEquals(pendingIdx, db.latestIndex())
         assertTrue(db.stopTurn(f.turnClock))
+        val lostLease = IllegalStateException("Lease lost")
+        assertSame(lostLease, assertFailsWith<IllegalStateException> {
+            db.settleParkedAwaitStopIfAt(f.revertClock, pendingIdx, f.turnClock) { throw lostLease }
+        })
+        assertEquals(pendingIdx, db.latestIndex())
 
         // Mismatched epoch, pendingSnapshotIndex, expectedTurnClock, or non-positive index all return null.
         assertNull(db.settleParkedAwaitStopIfAt(RevertClock(f.revertClock.value + 1), pendingIdx, f.turnClock))
@@ -536,6 +550,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
             listOf(Snapshot.PendingTools(listOf(PendingAcpToolCall("acp-1", "read"), awaitCall))),
             timestamp(20),
         )
+        assertTrue(db.stopTurn(f2.turnClock))
         assertNull(db.settleParkedAwaitStopIfAt(f2.revertClock, mixedIdx, f2.turnClock))
         assertEquals(mixedIdx, db.latestIndex())
     }

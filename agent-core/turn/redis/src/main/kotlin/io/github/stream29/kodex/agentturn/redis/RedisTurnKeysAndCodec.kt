@@ -53,7 +53,6 @@ private fun JsonObject.mapInt64Field(field: String, convert: (String) -> JsonPri
 internal fun encodeTurn(state: TurnState.Active): String =
     TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject
         .mapInt64Field("turnClock", ::JsonPrimitive)
-        .mapInt64Field("promptSeq", ::JsonPrimitive)
         .toString()
 
 internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.Active =
@@ -61,8 +60,7 @@ internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.A
         val state = TurnControlJson.decodeFromJsonElement(
             TurnState.serializer(),
             TurnControlJson.parseToJsonElement(raw).jsonObject
-                .mapInt64Field("turnClock") { JsonPrimitive(it.toLong()) }
-                .mapInt64Field("promptSeq") { JsonPrimitive(it.toLong()) },
+                .mapInt64Field("turnClock") { JsonPrimitive(it.toLong()) },
         )
         state as? TurnState.Active ?: throw SerializationException("Expected an active turn lease.")
     }

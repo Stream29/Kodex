@@ -21,8 +21,13 @@ public enum class AskUserDeliveryMode {
     SteerTurn,
 
     /**
-     * Answer persists `AskUserSnapshot` + `StableAskUserEvent` and wakes any waiting
-     * `kodex ask create --wait` caller without preempting or starting a turn.
+     * Answer persists the updated [AskUserSnapshot], waking waiting `kodex ask create --wait` /
+     * `kodex ask wait` callers via timeline-head invalidation without enqueueing
+     * [StableAskUserEvent] or preempting/starting a turn for the asking Agent.
+     *
+     * PostgreSQL also emits `DynamicEventId.Resolved` with `ownerAgentId = null` in the event
+     * ledger for non-owner observers (never writing the Owner outbox); in-memory storage only
+     * updates the snapshot.
      */
     @SerialName("synchronous_cli")
     SynchronousCli,
@@ -56,9 +61,11 @@ public sealed interface AskUserSource {
 /**
  * One agent-local `ask_user` interaction stored on the `ask_user` snapshot timeline in `agent_commits`.
  *
- * Because `AskUserSnapshot` lives directly in `agent_commits`, `createFork` naturally copies pending
- * and completed entries as an independent snapshot on the target Agent, and `revert` restores the
- * interaction state to the target history boundary.
+ * Fork copies only answered entries and strips `answer.resolved_epoch` (pending entries are
+ * omitted and the source branch's answer event identity is not inherited). `revert` restores the
+ * [AskUserSnapshot] at the target history boundary, drops retained pending
+ * [AskUserDeliveryMode.SynchronousCli] entries, and preserves answered entries as well as pending
+ * [AskUserDeliveryMode.SteerTurn] entries.
  */
 @Serializable
 public data class AskUserEntry(

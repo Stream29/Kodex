@@ -18,18 +18,12 @@ import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canResume
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
 import io.github.stream29.kodex.agentstorage.contract.CommitGroupPageDirection
@@ -41,10 +35,12 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.findTurnStartCommit
+import io.github.stream29.kodex.agentstorage.contract.isExecutionCompletion
 import io.github.stream29.kodex.agentstorage.contract.lastStreamInvalidatingIndex
 import io.github.stream29.kodex.agentstorage.contract.readHistory
 import io.github.stream29.kodex.agentstorage.contract.readHistoryWindow
 import io.github.stream29.kodex.agentstorage.contract.requireHistoryBoundary
+import io.github.stream29.kodex.agentstorage.contract.stoppableParkedAwaitSnapshotIndex
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -80,13 +76,17 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
 private val agentControlLogger = KotlinLogging.logger {}
+
+private class ParkedStopLeaseLostException : RuntimeException()
 
 /** Point-in-time durable status snapshot for one Agent, including discoverable dynamic event IDs. */
 public data class AgentStatusSnapshot(
@@ -138,8 +138,7 @@ public class AgentControlOperations(
                     val head = query.atHead
                     current.requireHistoryBoundary(head)
                     if (head.headIndex == 0L) notInitialized()
-                    val updatedAt = storage.getLastCommitsIn(1L..head.headIndex, CommitType.entries.toSet(), 1, head.revertClock)
-                        .lastOrNull()?.createdAt
+                    val updatedAt = storage.readLatestCommitTimestampAt(head)
                     AgentSnapshotResult.Core(head, storage.readCore(head, updatedAt, userAnswers))
                 }
             }
@@ -152,9 +151,13 @@ public class AgentControlOperations(
                         ?: throw AgentNotFound()
                     val summary = checkNotNull(neighbors.selected)
                     val selected = summary.toSubagentSummary(active, online)
+                    // Pass raw summary.hasPendingAsk from the same cut; never pass selected.hasPendingAsk (redacted for subagents).
                     val core = storage.readCore(
-                        head, selected.updatedAt, userAnswers = summary.identity.parentAgentId == null,
+                        head,
+                        selected.updatedAt,
+                        userAnswers = summary.identity.parentAgentId == null,
                         running = agentId in active,
+                        sameCutHasPendingAsk = summary.hasPendingAsk,
                     )
                     AgentSnapshotResult.Open(
                         head = head,
@@ -299,6 +302,12 @@ public class AgentControlOperations(
                 checkLiveStore = true,
             )
         }
+        // A replacement turn can keep the same pending snapshot after this short lease expires.
+        val turnStop = storage.currentTurnStop()
+        if (turnStop.lastStopped != turnStop.turnClock) {
+            return classifyParkedStopMiss(agentId, storage, epoch, checkLiveStore = true)
+        }
+        val expectedTurnClock = turnStop.turnClock
         val leaseId = TurnLeaseId("$ParkedStopLeasePrefix${Uuid.random()}")
         val lease = turnStore.acquireParkedStopLease(
             agentId = agentId,
@@ -310,24 +319,35 @@ public class AgentControlOperations(
             targetEpoch = epoch,
             checkLiveStore = true,
         )
-        val progressEntries = snapshot.entries.map { it as QueuedControlEntry.Valid }
-        val deferredNotes = progressEntries.mapNotNull { entry ->
-            val note = entry.control as TurnControl.ProgressNote
-            if (note.targetEpoch == epoch) {
-                DeferredProgressNote(note.message, "control:${note.commandId}")
-            } else {
-                null
-            }
-        }
+        var leaseLost = false
         var settledCommitIndex: Long? = null
         var settlementError: Throwable? = null
         try {
-            val currentTurnClock = storage.currentMainTrackFrontier().turnClock
+            val progressEntries = snapshot.entries.map { it as QueuedControlEntry.Valid }
+            val deferredNotes = progressEntries.mapNotNull { entry ->
+                val note = entry.control as TurnControl.ProgressNote
+                if (note.targetEpoch == epoch) {
+                    DeferredProgressNote(note.message, "control:${note.commandId}")
+                } else {
+                    null
+                }
+            }
             val settled = storage.settleParkedAwaitStopIfAt(
                 epoch = epoch,
                 pendingSnapshotIndex = pendingSnapshotIndex,
-                expectedTurnClock = currentTurnClock,
+                expectedTurnClock = expectedTurnClock,
                 deferredProgressNotes = deferredNotes,
+                verifyLease = {
+                    val live = runBlocking {
+                        withTimeoutOrNull(2_000) { turnStore.getTurnState(agentId) }
+                    } ?: throw AgentOperationRejected(
+                        BusinessErrorCode.UNAVAILABLE,
+                        "Timed out verifying parked stop lease for agent $agentId.",
+                    )
+                    if ((live as? TurnState.Active)?.leaseId != lease.leaseId) {
+                        throw ParkedStopLeaseLostException()
+                    }
+                },
             )
             settledCommitIndex = settled
             if (settled != null) {
@@ -354,12 +374,8 @@ public class AgentControlOperations(
                 }
                 return StopResult.SettledParked
             }
-            return classifyParkedStopMiss(
-                agentId = agentId,
-                storage = storage,
-                targetEpoch = epoch,
-                checkLiveStore = false,
-            )
+        } catch (_: ParkedStopLeaseLostException) {
+            leaseLost = true
         } catch (failure: Throwable) {
             settlementError = failure
             throw failure
@@ -367,6 +383,7 @@ public class AgentControlOperations(
             val settled = settledCommitIndex
             val primaryError = settlementError
             withContext(NonCancellable) {
+                if (leaseLost) return@withContext
                 runCatching {
                     turnStore.releaseAndWake(agentId, lease.leaseId)
                 }.onFailure { releaseFailure ->
@@ -386,6 +403,7 @@ public class AgentControlOperations(
                 }
             }
         }
+        return classifyParkedStopMiss(agentId, storage, epoch, checkLiveStore = true)
     }
 
     private suspend fun classifyParkedStopMiss(
@@ -409,7 +427,7 @@ public class AgentControlOperations(
                 return StopResult.TargetChanged
             }
             val frontier = storage.getStateAndPendingAt(head.revertClock, head.headIndex)
-            if (storage.hasPendingAskAt(head)) {
+            if (storage.hasPendingAskUserAt(head)) {
                 return StopResult.NoActiveWork
             }
             when (frontier.state) {
@@ -555,23 +573,6 @@ private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: In
     getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotLlmSettings), limit, head.revertClock)
         .ifEmpty { notInitialized() }
 
-private fun AgentCommit.isExecutionCompletion(): Boolean = when (this) {
-    is Completed.Success,
-    is Completed.Failure,
-    is AssistantMessage.Final,
-    is CompactionPoint.Native,
-    is CompactionPoint.Summary,
-    -> true
-    else -> false
-}
-
-private suspend fun KodexAgentStorage.hasPendingAskAt(head: TimelineHead): Boolean {
-    if (head.headIndex <= 0L) return false
-    val latestAsk = getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotAskUser), 1, head.revertClock)
-        .lastOrNull()?.commit as? Snapshot.AskUser
-    return latestAsk?.entries?.any(AskUserEntry::isPending) == true
-}
-
 private suspend fun KodexAgentStorage.stoppablePendingSnapshotIndexAt(
     head: TimelineHead,
     frontier: AgentStateAndPending,
@@ -579,17 +580,14 @@ private suspend fun KodexAgentStorage.stoppablePendingSnapshotIndexAt(
 ): Long? {
     if (head.headIndex <= 0L || hasPendingAsk || frontier.state !is AgentState.AwaitPending) return null
     val pendingCommit = getEffectivePendingCommitAt(head.headIndex, head.revertClock) ?: return null
-    if (pendingCommit.commitIndex <= 0L) return null
-    val pendingItems = (pendingCommit.commit as? Snapshot.PendingTools)?.items.orEmpty()
-    if (pendingItems.isEmpty() || pendingItems.any { it !is PendingAwaitRecord }) return null
     val stateCommit = frontier.stateCommit
-    if (stateCommit != null &&
-        stateCommit.commitIndex >= pendingCommit.commitIndex &&
-        stateCommit.commit.isExecutionCompletion()
-    ) {
-        return null
-    }
-    return pendingCommit.commitIndex
+    return stoppableParkedAwaitSnapshotIndex(
+        pendingSnapshotIndex = pendingCommit.commitIndex,
+        pendingItems = (pendingCommit.commit as? Snapshot.PendingTools)?.items.orEmpty(),
+        stateCommitIndex = stateCommit?.commitIndex,
+        stateIsExecutionCompletion = stateCommit?.commit?.isExecutionCompletion() == true,
+        hasPendingAsk = hasPendingAsk,
+    )
 }
 
 private suspend fun KodexAgentStorage.readCore(
@@ -597,6 +595,7 @@ private suspend fun KodexAgentStorage.readCore(
     updatedAt: Instant?,
     userAnswers: Boolean,
     running: Boolean = false,
+    sameCutHasPendingAsk: Boolean? = null,
 ): AgentCoreView {
     val clock = head.revertClock
     val index = head.headIndex
@@ -605,8 +604,17 @@ private suspend fun KodexAgentStorage.readCore(
     val settings = readSettings(head, limit = 2)
     val current = settings.last()
     val frontier = getStateAndPendingAt(clock, index)
-    val latestAsk = latest(setOf(CommitType.SnapshotAskUser))?.commit as? Snapshot.AskUser
-    val hasPendingAsk = latestAsk?.entries?.any(AskUserEntry::isPending) == true
+    val earliestPendingAsk = if (userAnswers && sameCutHasPendingAsk != false) {
+        readEarliestPendingAskUserAt(head)
+    } else {
+        null
+    }
+    val hasPendingAsk = when {
+        userAnswers -> earliestPendingAsk != null
+        sameCutHasPendingAsk != null -> sameCutHasPendingAsk
+        frontier.state is AgentState.AwaitPending -> hasPendingAskUserAt(head)
+        else -> false
+    }
     val pendingSnapshotIndex = stoppablePendingSnapshotIndexAt(head, frontier, hasPendingAsk)
     val checkpoint = latest(setOf(CommitType.CompactionPoint))
     val latestMeta = latest(setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
@@ -671,7 +679,7 @@ private suspend fun KodexAgentStorage.readCore(
         settings = current.commit as KodexAgentSettings,
         settingsCommitIndex = current.commitIndex,
         previousSettingsCwd = (settings.lastOrNull { it.commitIndex < current.commitIndex }?.commit as? KodexAgentSettings)?.cwd,
-        ask = if (userAnswers) latestAsk else null,
+        pendingAsk = if (userAnswers) earliestPendingAsk else null,
         llmRequestMeta = meta,
         latestResponseTpsSample = response?.let { Tps(it.outputTokens, it.elapsedNanoseconds, it.timingScope) },
         lastStreamInvalidatingIndex = lastStreamInvalidatingIndex(head),

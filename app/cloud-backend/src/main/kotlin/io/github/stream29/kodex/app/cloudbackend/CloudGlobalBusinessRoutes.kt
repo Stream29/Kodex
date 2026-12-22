@@ -42,7 +42,6 @@ import io.github.stream29.kodex.rpc.models.IssuedAccessDeviceToken
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
 import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -284,12 +283,6 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.SESSION_NOT_FOUND, cause = failure)
 } catch (failure: RevertClockMismatchException) {
     rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = failure)
-} catch (failure: AskAnswerRejected) {
-    val code = when {
-        failure.alreadyAnswered -> BusinessErrorCode.ASK_ALREADY_ANSWERED
-        else -> BusinessErrorCode.ASK_UNAVAILABLE
-    }
-    rejectBusiness(code, cause = failure)
 } catch (failure: AskUserUnavailable) {
     rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE, cause = failure)
 } catch (failure: AskUserAlreadyAnswered) {
@@ -304,7 +297,7 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
 } catch (failure: SessionHasSchedules) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_SCHEDULES, cause = failure)
 } catch (failure: AgentOperationRejected) {
-    rejectBusiness(failure.code, cause = failure)
+    rejectBusiness(failure.code, failure.message, failure)
 } catch (failure: IllegalArgumentException) {
     throw classifyGlobalIllegalArgument(failure)
 }

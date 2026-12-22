@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.
 import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentControlOperations
-import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
 import io.github.stream29.kodex.agentsession.AskOperations
 import io.github.stream29.kodex.agentsession.SessionOperations
@@ -22,7 +21,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
@@ -176,23 +174,17 @@ internal class CloudCliBackend(
     override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) =
         terminals.kill(host, ref)
 
-    private suspend inline fun <T> askOutcome(call: () -> T): T = try {
-        globalOutcome { call() }
-    } catch (failure: AgentOperationRejected) {
-        rejectBusiness(failure.code, failure.message, failure)
-    }
-
     override suspend fun createAskUserWithEpoch(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
-    ) = askOutcome { asks.createAskUserWithRevertClock(agentId, arguments, deliveryMode) }
+    ) = globalOutcome { asks.createAskUserWithRevertClock(agentId, arguments, deliveryMode) }
     override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId) =
-        askOutcome { asks.readAskUserAtCurrentEpoch(agentId, askId) }
-    override suspend fun listAskUsers(agentId: AgentId?) = askOutcome { asks.listAskUsers(agentId) }
+        globalOutcome { asks.readAskUserAtCurrentEpoch(agentId, askId) }
+    override suspend fun listAskUsers(agentId: AgentId?) = globalOutcome { asks.listAskUsers(agentId) }
     override suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse,
-    ): AskUserEntry = askOutcome { asks.submitAskUserAnswer(agentId, askId, expectedEpoch, response) }
+    ): AskUserEntry = globalOutcome { asks.submitAskUserAnswer(agentId, askId, expectedEpoch, response) }
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
         globalOutcome { admission.run { schedules.create(agentId, trigger, description, message) } }
@@ -237,16 +229,6 @@ internal class CloudCliBackend(
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
         val lifecycle = if (isRoot) repository.getEntry(agentId).lifecycle else null
-        val hasPendingAsk = if (isRoot) {
-            core.ask?.entries?.any(AskUserEntry::isPending) == true
-        } else {
-            (storage.getLastCommitsIn(
-                1L..head.headIndex,
-                setOf(CommitType.SnapshotAskUser),
-                limit = 1,
-                expectedRevertClock = head.revertClock,
-            ).lastOrNull()?.commit as? Snapshot.AskUser)?.entries?.any(AskUserEntry::isPending) == true
-        }
         val position = core.state.value.durablePosition
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
@@ -262,7 +244,6 @@ internal class CloudCliBackend(
             nextStopEventId = status.nextStopEventId,
             completionEventId = status.completionEventId,
             pendingSnapshotIndex = core.pendingSnapshotIndex,
-            hasPendingAsk = hasPendingAsk,
         )
     }
 

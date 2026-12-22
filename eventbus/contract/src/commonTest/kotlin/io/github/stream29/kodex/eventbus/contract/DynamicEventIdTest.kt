@@ -13,6 +13,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -73,7 +74,7 @@ val dynamicEventIdTest by testSuite {
         }
     }
 
-    test("every body can be observed without sharing the owner's authorization scope") {
+    test("observed, flat and legacy wrapped outcomes expose the same body independently of ownership") {
         val agent = AgentId(7)
         val ref = EnvironmentTerminalRef.fromSequence(42L)
         val events = listOf(
@@ -88,12 +89,25 @@ val dynamicEventIdTest by testSuite {
             DynamicEventId.Stopped(agent, TurnClock(4)) to DynamicEventBody.AgentStopped(agent, TurnClock(4)),
         )
         for ((id, body) in events) {
-            val record = DynamicEventRecordPayload(agent, DynamicEventAuthScope(creatorPrincipal = "internal"), body)
+            val record = DynamicEventRecordPayload(agent, body)
+            val expected = DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body)
+            val legacy = """{"owner_agent_id":7,"auth_scope":{"creator_principal":"internal"},"body":$expected}"""
+            assertEquals(record, DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), legacy))
+            assertFalse("auth_scope" in DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), record).jsonObject)
+            val row = PendingEvent(id.encode(), payload = record, deadline = Instant.fromEpochSeconds(100_000))
+            val occurred = checkNotNull(row.toOccurredOrNull())
+            assertEquals(agent, occurred.ownerAgentId)
+            assertEquals(expected.toString(), occurred.payloadJson)
+            for (value in listOf(occurred, occurred.copy(payloadJson = legacy))) {
+                assertEquals(expected, value.publicPayloadElement())
+                assertEquals(body, value.decodeBody())
+                assertEquals(id.encode(), value.ownerSourceEventId())
+            }
             val observed = record.toObservedSteerable(id.encode())
             assertEquals(id.encode(), observed.eventId)
             assertTrue(id.encode() in observed.notice)
             assertEquals(CommitType.WorkEvent, observed.commitType)
-            assertEquals(DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body), observed.payload)
+            assertEquals(expected, observed.payload)
             assertEquals(observed, record.copy(ownerAgentId = null).toObservedSteerable(id.encode()))
             assertEquals(body is DynamicEventBody.AgentStopped, record.toOwnerSteerableOrNull() == null)
             assertNull(record.copy(ownerAgentId = null).toOwnerSteerableOrNull())
@@ -103,12 +117,16 @@ val dynamicEventIdTest by testSuite {
     test("a pending event has listeners or an expiring payload") {
         val id = DynamicEventId.Completed(AgentId(7)).encode()
         val pending = PendingEvent(id, listOf(AgentId(0)))
-        val payload = DynamicEventRecordPayload(authScope = DynamicEventAuthScope(),
-            body = DynamicEventBody.AgentStopped(AgentId(7), TurnClock(1)))
+        val payload = DynamicEventRecordPayload(body = DynamicEventBody.AgentStopped(AgentId(7), TurnClock(1)))
         val deadline = Instant.fromEpochMilliseconds(0) + DefaultOccurredEventRetention
+        assertNull(pending.occurredAt)
+        assertNull(pending.toOccurredOrNull())
         assertFailsWith<IllegalArgumentException> { pending.copy(payload = payload) }
         assertFailsWith<IllegalArgumentException> { pending.copy(payload = payload, deadline = deadline) }
-        assertEquals(payload, PendingEvent(id, payload = payload, deadline = deadline).payload)
+        val occurred = PendingEvent(id, payload = payload, deadline = deadline)
+        assertEquals(payload, occurred.payload)
+        assertEquals(Instant.fromEpochMilliseconds(0), occurred.occurredAt)
+        assertEquals(occurred.occurredAt, occurred.toOccurredOrNull()?.occurredAt)
         assertFailsWith<IllegalArgumentException> { parseDynamicEventId("await:901:timeout") }
     }
 
@@ -121,7 +139,6 @@ val dynamicEventIdTest by testSuite {
 
         val completedWithSource = DynamicEventRecordPayload(
             ownerAgentId = parent,
-            authScope = DynamicEventAuthScope(rootAgentId = parent, agentId = child, parentAgentId = parent),
             body = DynamicEventBody.SubagentCompleted(
                 childAgentId = child,
                 parentAgentId = parent,
@@ -142,6 +159,9 @@ val dynamicEventIdTest by testSuite {
             ownerAgentId = parent,
         )
         assertEquals("completion-commit:42", occurredWithSource.ownerSourceEventId())
+        val flat = completedWithSource.body.toOccurred(completedId, occurredWithSource.occurredAt, parent)
+        assertEquals("completion-commit:42", flat.ownerSourceEventId())
+        assertEquals(occurredWithSource.publicPayloadElement(), flat.publicPayloadElement())
 
         for (missingSource in listOf(null, "", "   ")) {
             val fallback = completedWithSource.copy(
@@ -172,7 +192,6 @@ val dynamicEventIdTest by testSuite {
         for ((eventId, body) in otherCases) {
             val payload = DynamicEventRecordPayload(
                 ownerAgentId = parent.takeUnless { body is DynamicEventBody.AgentStopped },
-                authScope = DynamicEventAuthScope(rootAgentId = parent, agentId = child),
                 body = body,
             )
             assertEquals(eventId, payload.deliveryEventKey(eventId))

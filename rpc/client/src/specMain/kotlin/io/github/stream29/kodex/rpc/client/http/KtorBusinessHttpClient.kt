@@ -5,10 +5,12 @@ import io.ktor.client.HttpClientConfig
 import kotlinx.coroutines.CoroutineScope
 
 /**
- * Native host entry. [createClient] must create a dedicated engine for each invocation and honor
- * the supplied configuration (use the existing platform factory). Never supply a pooled client,
- * auth, request retries or logging. [baseUrl] is the normalized backend endpoint, without secrets.
- * The client and all uses belong to [block]; no connection or global availability is exposed.
+ * Native host entry. [createClient] must return an exclusively owned [HttpClient] that manages
+ * its own dedicated engine (`manageEngine = true` with no active `config {}` shared views) for
+ * each invocation and honors the supplied configuration (use the existing platform factory).
+ * Never supply a pooled client, borrowed engine, `config {}` view, auth, request retries or
+ * logging. [baseUrl] is the normalized backend endpoint, without secrets. The client and all
+ * uses belong to [block]; no connection or global availability is exposed.
  */
 public expect suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,

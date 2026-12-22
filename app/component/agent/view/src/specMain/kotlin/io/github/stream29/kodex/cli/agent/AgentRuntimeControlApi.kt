@@ -44,8 +44,13 @@ public expect fun canStopParkedAwait(
 ): Boolean
 
 /**
- * View-layer predicate over [AgentStateSnapshot] where `pendingSnapshotIndex` lives on the
- * binding: requires no active turn, durable `AwaitPending`, and no pending `AskUser`.
+ * Partial view-layer predicate over [AgentStateSnapshot] without `pendingSnapshotIndex`:
+ * checks only that there is no active turn, durable `AwaitPending`, and no pending `AskUser`.
+ *
+ * Because this overload omits the authoritative `pendingSnapshotIndex` (for example, child agents
+ * do not expose `AskUser` entries to the user), it is insufficient to authorize parked Stop on its
+ * own. Prefer the 4-parameter `canStopParkedAwait(turnState, state, pendingSnapshotIndex, hasPendingAsk)`
+ * overload (or the `AgentCoreView?` overload).
  */
 public expect fun canStopParkedAwait(
     turnState: TurnState,

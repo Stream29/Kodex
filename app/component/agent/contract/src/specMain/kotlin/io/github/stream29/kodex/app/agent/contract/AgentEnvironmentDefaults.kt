@@ -28,3 +28,6 @@ public expect fun defaultAgentProviderCatalogState(): StateFlow<List<ProviderCat
 
 /** Shared constant state flow carrying an empty list of [AcpConfigOption]. */
 public expect fun defaultAgentAcpConfigOptionsState(): StateFlow<List<AcpConfigOption>>
+
+/** Shared constant state flow carrying `null` when no stoppable parked snapshot index is published. */
+internal expect fun defaultAgentPendingSnapshotIndexState(): StateFlow<Long?>

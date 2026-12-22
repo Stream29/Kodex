@@ -31,6 +31,9 @@ public sealed interface EventOutcome {
         public val eventId: String,
         @SerialName("occurred_at")
         public val occurredAt: Instant,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val message: String? = null,
     ) : EventOutcome
 
     @Serializable

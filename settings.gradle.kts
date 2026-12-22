@@ -359,9 +359,7 @@ moduleTree("tool") {
     moduleTree("read-media") {
         module("contract")
     }
-    moduleTree("request-user-input") {
-        module("backend")
-    }
+    module("request-user-input")
     moduleTree("spawn-terminal") {
         module("contract")
         module("backend")

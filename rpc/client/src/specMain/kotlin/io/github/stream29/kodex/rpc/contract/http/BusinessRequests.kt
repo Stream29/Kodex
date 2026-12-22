@@ -4,13 +4,11 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.Serializable
 
@@ -51,10 +49,6 @@ public object BusinessRequests {
     @Serializable public data class SubmitAnswer(
         public val expectedEpoch: RevertClock,
         public val response: RequestUserInputResponse,
-    )
-    @Serializable public data class CreateAsk(
-        public val arguments: RequestUserInputArgs,
-        public val deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
     )
     @Serializable public data class EnvironmentTerminalList(
         public val environmentName: String? = null,

@@ -18,7 +18,6 @@ dependencies {
     api(project(":terminal"))
     api(project(":auth"))
     api(project(":eventbus-postgres"))
-    api(project(":tool-request-user-input-backend"))
     implementation(project(":utils-images"))
     implementation(project(":utils-rpc-exception"))
     implementation(project(":openai-model-catalog"))

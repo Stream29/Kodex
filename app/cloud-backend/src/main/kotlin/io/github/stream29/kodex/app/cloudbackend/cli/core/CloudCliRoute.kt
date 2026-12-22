@@ -384,6 +384,7 @@ private suspend fun OutputStream.writeCliStream(
                     terminal = frame is CliStreamFrame.Exit || frame is CliStreamFrame.TerminalResult
                     true
                 }
+                if (!resumable && stream.cancelOnDrain) draining.onAwait { false }
                 onTimeout(keepaliveInterval) {
                     sendFrame(BusinessSseKeepalive)
                     true

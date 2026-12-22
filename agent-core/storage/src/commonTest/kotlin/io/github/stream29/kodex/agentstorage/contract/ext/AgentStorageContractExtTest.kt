@@ -381,4 +381,120 @@ val agentStorageContractExtTest by testSuite {
             wrapper.readAskUserAt(AskId(1), TimelineHead(wrongClock, 5L))
         }
     }
+
+    test("default readEarliestPendingAskUserAt, hasPendingAskUserAt, and readLatestCommitTimestampAt follow latest snapshot and check revertClock at headIndex 0") {
+        val emptyBacking = InMemoryKodexAgentStorage.empty(AgentId(10))
+        val emptyWrapper = DefaultPageDelegatingStorage(emptyBacking)
+        val emptyHead = emptyWrapper.currentHead()
+        assertEquals(0L, emptyHead.headIndex)
+
+        assertNull(emptyWrapper.readEarliestPendingAskUserAt(emptyHead))
+        assertEquals(false, emptyWrapper.hasPendingAskUserAt(emptyHead))
+        assertNull(emptyWrapper.readLatestCommitTimestampAt(emptyHead))
+        assertEquals(
+            listOf(
+                RecordedLastCommitCall(1L..0L, setOf(CommitType.SnapshotAskUser), 1, emptyHead.revertClock),
+                RecordedLastCommitCall(1L..0L, setOf(CommitType.SnapshotAskUser), 1, emptyHead.revertClock),
+                RecordedLastCommitCall(1L..0L, CommitType.entries.toSet(), 1, emptyHead.revertClock),
+            ),
+            emptyWrapper.recordedLastCalls,
+        )
+        val emptyWrongHead = TimelineHead(RevertClock(emptyHead.revertClock.value + 1), 0L)
+        assertFailsWith<RevertClockMismatchException> { emptyWrapper.readEarliestPendingAskUserAt(emptyWrongHead) }
+        assertFailsWith<RevertClockMismatchException> { emptyWrapper.hasPendingAskUserAt(emptyWrongHead) }
+        assertFailsWith<RevertClockMismatchException> { emptyWrapper.readLatestCommitTimestampAt(emptyWrongHead) }
+
+        val t0 = Instant.fromEpochSeconds(1_700_000_000L)
+        val t2 = Instant.fromEpochSeconds(1_700_000_006L)
+        val t3 = Instant.fromEpochSeconds(1_700_000_016L)
+        val t4 = Instant.fromEpochSeconds(1_700_000_022L)
+        val t5 = Instant.fromEpochSeconds(1_700_000_030L)
+        val t6 = Instant.fromEpochSeconds(1_700_000_040L)
+        val initialSettings = KodexAgentSettings(
+            cwd = AgentCwd("test-env", "."),
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+        )
+        val ask1Answered = AskUserEntry(
+            AskId(1),
+            askQuestion("q1"),
+            answer = askAnswer("q1", "done", Instant.fromEpochSeconds(1_700_000_004L), RevertClock(0)),
+            createdAt = t0,
+        )
+        val ask2First = AskUserEntry(AskId(2), askQuestion("q2-first"), createdAt = Instant.fromEpochSeconds(1_700_000_005L))
+        val ask2DupTail = AskUserEntry(AskId(2), askQuestion("q2-dup"), createdAt = Instant.fromEpochSeconds(1_700_000_007L))
+        val ask5Pending = AskUserEntry(AskId(5), askQuestion("q5"), createdAt = Instant.fromEpochSeconds(1_700_000_002L))
+        val ask2Answered = ask2First.copy(
+            answer = askAnswer("q2-first", "ok", Instant.fromEpochSeconds(1_700_000_014L), RevertClock(0)),
+        )
+        val ask5Answered = ask5Pending.copy(
+            answer = askAnswer("q5", "ok", Instant.fromEpochSeconds(1_700_000_020L), RevertClock(0)),
+        )
+
+        val rows = listOf(
+            IndexedAgentCommit(1L, initialSettings, t0, 0),
+            // Out-of-order pending askIds with a duplicate key: smallest askId and first occurrence wins.
+            IndexedAgentCommit(2L, AskUserSnapshot(listOf(ask5Pending, ask1Answered, ask2First, ask2DupTail)), t2, 0),
+            // Answering ask2 advances earliest pending to ask5 (does not return answered ask1/ask2).
+            IndexedAgentCommit(3L, AskUserSnapshot(listOf(ask5Pending, ask1Answered, ask2Answered)), t3, 0),
+            // All entries answered -> null (never falls back to commit 2/3).
+            IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask5Answered, ask1Answered, ask2Answered)), t4, 0),
+            // Empty withdrawal snapshot -> null (never falls back to earlier snapshots).
+            IndexedAgentCommit(5L, AskUserSnapshot(emptyList()), t5, 0),
+            // Trailing non-Ask snapshot updates latest timestamp without reviving old asks.
+            IndexedAgentCommit(6L, note("tail"), t6, 0),
+        )
+        val wrapper = DefaultPageDelegatingStorage(InMemoryKodexAgentStorage.importCommits(AgentId(11), rows))
+        val clock = wrapper.currentHead().revertClock
+
+        val expectedByHead = mapOf(
+            0L to (null to null),
+            1L to (null to t0),
+            2L to (ask2First to t2),
+            3L to (ask5Pending to t3),
+            4L to (null to t4),
+            5L to (null to t5),
+            6L to (null to t6),
+        )
+        for ((headIndex, expected) in expectedByHead) {
+            val h = TimelineHead(clock, headIndex)
+            val earliest = wrapper.readEarliestPendingAskUserAt(h)
+            assertEquals(expected.first, earliest, "headIndex=$headIndex")
+            assertEquals(earliest != null, wrapper.hasPendingAskUserAt(h), "headIndex=$headIndex")
+            assertEquals(expected.second, wrapper.readLatestCommitTimestampAt(h), "headIndex=$headIndex")
+        }
+
+        // Same-commit multi-part Snapshot.AskUser picks last part for both pending ask and timestamp.
+        val tPart0 = Instant.fromEpochSeconds(1_700_000_050L)
+        val tPart1 = Instant.fromEpochSeconds(1_700_000_051L)
+        val multiPartStorage = object : KodexAgentStorage {
+            override suspend fun currentHead(): TimelineHead = TimelineHead(clock, 4L)
+            override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("unused")
+            override suspend fun countCommitsIn(range: LongRange, types: Set<CommitType>, expectedRevertClock: RevertClock?): Int = error("unused")
+            override suspend fun getFirstCommitsIn(
+                range: LongRange,
+                types: Set<CommitType>,
+                limit: Int,
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> = error("unused")
+
+            override suspend fun getLastCommitsIn(
+                range: LongRange,
+                types: Set<CommitType>,
+                limit: Int,
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> = listOf(
+                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask2First)), tPart0, 0),
+                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask5Pending)), tPart1, 1),
+            )
+        }
+        val multiHead = TimelineHead(clock, 4L)
+        assertEquals(ask5Pending, multiPartStorage.readEarliestPendingAskUserAt(multiHead))
+        assertEquals(true, multiPartStorage.hasPendingAskUserAt(multiHead))
+        assertEquals(tPart1, multiPartStorage.readLatestCommitTimestampAt(multiHead))
+
+        val wrongHead = TimelineHead(RevertClock(clock.value + 1), 6L)
+        assertFailsWith<RevertClockMismatchException> { wrapper.readEarliestPendingAskUserAt(wrongHead) }
+        assertFailsWith<RevertClockMismatchException> { wrapper.hasPendingAskUserAt(wrongHead) }
+        assertFailsWith<RevertClockMismatchException> { wrapper.readLatestCommitTimestampAt(wrongHead) }
+    }
 }

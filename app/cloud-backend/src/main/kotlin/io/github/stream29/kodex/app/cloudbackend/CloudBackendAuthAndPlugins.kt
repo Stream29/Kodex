@@ -116,7 +116,7 @@ internal data class ReadyzResponse(
 internal data class LoginRequest(val token: String? = null)
 
 internal val AgentPrincipal.tokenContext: AuthenticatedTokenContext
-    get() = AuthenticatedTokenContext(record.tokenId, record.role, record.boundEnvironmentId, record.revokedAt != null)
+    get() = AuthenticatedTokenContext(record.tokenId, record.boundEnvironmentId)
 
 internal val AuthenticatedPrincipal.role: TokenRole
     get() = if (agentCliCredential != null) TokenRole.AgentCli else device?.role ?: TokenRole.FrontendClient

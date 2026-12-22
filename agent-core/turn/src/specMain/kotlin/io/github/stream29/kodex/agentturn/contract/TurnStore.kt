@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentturn.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -112,14 +111,6 @@ public interface TurnStore : AutoCloseable {
         expectedLeaseId: TurnLeaseId?,
         reason: TurnStopReason = TurnStopReason.Cancelled,
     ): StopResult
-
-    /** Advance the active turn's prompt sequence only while its lease and queue version match. */
-    public suspend fun advancePromptSeq(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        turnClock: TurnClock,
-        expectedVersion: Long,
-    ): Long?
 
     public suspend fun enqueueControl(
         agentId: AgentId,

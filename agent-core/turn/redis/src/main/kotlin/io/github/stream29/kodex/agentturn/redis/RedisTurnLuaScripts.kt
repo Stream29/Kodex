@@ -214,7 +214,6 @@ internal val LUA_LIST_ACTIVE_AGENTS = RedisLuaScript("""
 internal val LUA_TRANSITION_TURN = turnScript("""
     local current = liveTurn()
     if not current or current ~= ARGV[7] then return 0 end
-    if ARGV[9] and (redis.call('GET', version) or '0') ~= ARGV[9] then return 0 end
     if current ~= ARGV[8] then saveState(ARGV[8]) end
     return 1
 """)
@@ -228,7 +227,6 @@ internal val LUA_SIGNAL_CANCEL = turnScript("""
     if state.leaseId ~= ARGV[7] then return 'LeaseChanged' end
     if state.phase.type == 'cancelling' then return 'AlreadyRequested' end
     state.phase = {type = 'cancelling', reason = decodeRecord(ARGV[8], turn)}
-    state.promptSeq = state.promptSeq or '0'
     saveState(cjson.encode(state))
     return 'Requested'
 """)

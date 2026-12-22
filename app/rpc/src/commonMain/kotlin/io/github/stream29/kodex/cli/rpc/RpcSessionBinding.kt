@@ -93,10 +93,9 @@ internal class RpcSessionBinding private constructor(
     val head: StateFlow<TimelineHead> = agent.subscriptions.head
     val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
     val state: StateFlow<AgentStateSnapshot> = agent.state
+    val pendingSnapshotIndex: StateFlow<Long?> = core.parkedStopSnapshot.projectState { it?.core?.pendingSnapshotIndex }
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
-    internal val askUserUpdates = core.askUserUpdates
     internal val askUserTrackUpdates = core.askUserTrackUpdates
-    internal val pendingAskUser = core.pendingAskUser
     val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>> =
         terminalSnapshot.projectState { it.sessions }
     internal fun observeStreamingContent(cursor: StreamingCursor) = agent.subscriptions.observeStreamingContent(cursor)

@@ -13,7 +13,6 @@ import io.github.stream29.kodex.app.agent.contract.createAgentTimelineControls
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -92,15 +91,10 @@ internal class HttpBoundAgent(
     fun captureStopTarget(): AgentControlStopRequest? {
         val active = subscriptions.turnState.value as? TurnState.Active
         if (active != null) return AgentControlStopRequest(expectedLeaseId = active.leaseId)
-        val snapshot = publishedCore.value ?: return null
-        if (snapshot.head.revertClock != subscriptions.head.value.revertClock) return null
-        val coreView = snapshot.core
-        if (coreView.state.value.durablePosition !is AgentStateValue.AwaitPending) return null
-        val pendingIndex = coreView.pendingSnapshotIndex?.takeIf { it > 0L } ?: return null
-        if (coreView.ask?.entries?.any(AskUserEntry::isPending) == true) return null
+        val snapshot = core.parkedStopSnapshot.value ?: return null
         return AgentControlStopRequest(
             epoch = snapshot.head.revertClock,
-            pendingSnapshotIndex = pendingIndex,
+            pendingSnapshotIndex = checkNotNull(snapshot.core.pendingSnapshotIndex),
         )
     }
 

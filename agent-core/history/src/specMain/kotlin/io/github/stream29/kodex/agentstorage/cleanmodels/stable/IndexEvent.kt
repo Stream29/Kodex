@@ -45,14 +45,14 @@ public sealed interface IndexEvent : IndexCommit {
             init { require(compaction.status != ManualCompactionResult.Status.Committed) }
         }
 
-        /** Parent History Index anchor. Creation alone does not start or steer a parent turn. */
+        /** Indexed work item. Creation alone does not start or steer a parent turn. */
         @Serializable
         @SerialName("IndexEvent.NoSteer.SubagentCreated")
         public data class SubagentCreated(
-            @SerialName("child_agent_id") public val childAgentId: AgentId,
+            @SerialName("child_agent_id") override val childAgentId: AgentId,
             @SerialName("child_name") public val childName: String = "",
             public val prompt: String = "",
-        ) : NoSteer, CompactionRetainedItem {
+        ) : NoSteer, CompactionRetainedItem, SubagentHistoryCommit {
             public val notice: String get() = if (childName.isEmpty()) modelNotice else "Subagent $childName created"
             private val modelNotice: String get() = "Subagent #$childAgentId created"
 

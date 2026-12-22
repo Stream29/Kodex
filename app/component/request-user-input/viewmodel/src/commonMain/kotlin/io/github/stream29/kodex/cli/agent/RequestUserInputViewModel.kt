@@ -194,7 +194,7 @@ internal class RequestUserInputViewModelImpl(
 
     internal fun synchronize(update: AskUserTrackSnapshot) {
         if (closed) return
-        val pending = update.snapshot?.entries?.asSequence()?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
+        val pending = update.pendingAsk
         val nextEpoch = if (pending != null) update.revertClock else null
         if (pendingEntry?.askId == pending?.askId &&
             pendingEntry?.createdAt == pending?.createdAt &&

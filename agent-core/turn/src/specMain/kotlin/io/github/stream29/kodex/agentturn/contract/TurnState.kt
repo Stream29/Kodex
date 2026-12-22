@@ -20,12 +20,8 @@ public sealed interface TurnState {
         /** Null only before the lease is bound to the durable clock allocated by beginTurn. */
         public val turnClock: TurnClock? = null,
         public val phase: TurnPhase = TurnPhase.Running,
-        public val promptSeq: Long = 0L,
     ) : TurnState {
         init {
-            require(promptSeq >= 0L && (turnClock != null || promptSeq == 0L)) {
-                "TurnState.Active promptSeq must be non-negative and zero while turnClock is unbound."
-            }
             require(turnClock != null || phase == TurnPhase.Running || phase is TurnPhase.Cancelling)
             if (phase is TurnPhase.RequestLlm && phase.stream != null) {
                 require(phase.stream.turnClock == turnClock)

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentturn.redis
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -146,7 +145,7 @@ internal class RedisTurnStoreImpl(
 
     override suspend fun transitionTurnState(agentId: AgentId, expected: TurnState.Active, next: TurnState.Active): Boolean {
         checkOpen()
-        if (expected.leaseId != next.leaseId || expected.promptSeq != next.promptSeq ||
+        if (expected.leaseId != next.leaseId ||
             expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling ||
             (expected.turnClock != null && expected.turnClock != next.turnClock)
         ) return false
@@ -207,21 +206,6 @@ internal class RedisTurnStoreImpl(
             TurnControlJson.encodeToString(TurnStopReason.serializer(), reason),
         ),
     )
-
-    override suspend fun advancePromptSeq(
-        agentId: AgentId, leaseId: TurnLeaseId, turnClock: TurnClock, expectedVersion: Long,
-    ): Long? {
-        val current = getTurnState(agentId) as? TurnState.Active ?: return null
-        if (current.leaseId != leaseId || current.turnClock != turnClock || current.phase is TurnPhase.Cancelling ||
-            current.promptSeq == Long.MAX_VALUE) return null
-        val next = current.copy(promptSeq = current.promptSeq + 1)
-        return next.promptSeq.takeIf {
-            runTurnScript<Long>(
-                agentId, LUA_TRANSITION_TURN, ScriptOutputType.INTEGER,
-                encodeTurn(current), encodeTurn(next), expectedVersion.toString(),
-            ) == 1L
-        }
-    }
 
     private suspend fun ackEntries(
         agentId: AgentId, leaseId: TurnLeaseId, expectedVersion: Long?, vararg pairs: String,

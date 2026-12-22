@@ -4,7 +4,6 @@ package io.github.stream29.kodex.agentstorage.inmemory
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -15,6 +14,8 @@ import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.requireValidRequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -27,18 +28,6 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
-
-private const val ParkedAwaitStopMessage: String = "Turn cancelled."
-
-private fun AgentCommit.isExecutionCompletion(): Boolean = when (this) {
-    is Completed.Success,
-    is Completed.Failure,
-    is AssistantMessage.Final,
-    is CompactionPoint.Native,
-    is CompactionPoint.Summary,
-    -> true
-    else -> false
-}
 
 private class CommitGroup(
     val index: Long,
@@ -526,7 +515,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
                 for (position in positionsIn(range.firstInclusive.commitIndex..range.lastInclusive.commitIndex)) {
                     for (record in groups[position].records) {
                         if (record.position !in range) continue
-                        val isWork = record.commit.commitType in CommitType.WorkCommitTypes
+                        val isWork = HistoryProjectionScope.WorkItems.matches(record.commit)
                         val isNote = HistoryProjectionScope.ProgressNotes.matches(record.commit)
                         if (!isWork && !isNote) continue
                         if (firstPosition == null) firstPosition = record.position
@@ -710,9 +699,11 @@ public actual class InMemoryKodexAgentStorage private constructor(
         pendingSnapshotIndex: Long,
         expectedTurnClock: TurnClock,
         deferredProgressNotes: List<DeferredProgressNote>,
+        verifyLease: (() -> Unit)?,
     ): Long? {
         if (pendingSnapshotIndex <= 0L) return null
         return access {
+            if (turn.value > 0L && lastStopped != turn) return@access null
             try {
                 requireFrontier(epoch, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = null)
             } catch (_: RevertClockMismatchException) {
@@ -722,37 +713,24 @@ public actual class InMemoryKodexAgentStorage private constructor(
             }
             if (askUsers().any(AskUserEntry::isPending)) return@access null
             val pendingCommit = latestPendingCommit() ?: return@access null
-            if (pendingCommit.commitIndex != pendingSnapshotIndex) return@access null
             val items = (pendingCommit.commit as? Snapshot.PendingTools)?.items.orEmpty()
-            if (items.isEmpty() || items.any { it !is PendingAwaitRecord }) return@access null
             val latestState = latestStateRecord()
-            if (latestState != null &&
-                latestState.commitIndex >= pendingCommit.commitIndex &&
-                latestState.commit.isExecutionCompletion()
-            ) {
-                return@access null
-            }
-            val message = ParkedAwaitStopMessage
-            val failedTools = items.mapNotNull { it.toFailedCommitOrNull(message) }
-            val uniqueNotes = deferredProgressNotes.distinctBy { it.sourceEventId }
-            val committedNoteIds = if (uniqueNotes.isEmpty()) {
+            val stoppableIndex = stoppableParkedAwaitSnapshotIndex(
+                pendingSnapshotIndex = pendingCommit.commitIndex,
+                pendingItems = items,
+                stateCommitIndex = latestState?.commitIndex,
+                stateIsExecutionCompletion = latestState?.commit?.isExecutionCompletion() == true,
+                hasPendingAsk = false,
+            )
+            if (stoppableIndex != pendingSnapshotIndex) return@access null
+            val committedNoteIds = if (deferredProgressNotes.isEmpty()) {
                 emptySet()
             } else {
-                committedSourceEventIds(uniqueNotes.mapTo(mutableSetOf()) { it.sourceEventId })
+                committedSourceEventIds(deferredProgressNotes.mapTo(mutableSetOf()) { it.sourceEventId })
             }
-            val notesToFlush = uniqueNotes.filterNot { it.sourceEventId in committedNoteIds }
-            val explicitSourceEventIds = LinkedHashMap<Int, String>()
-            val commits = buildList<AgentCommit> {
-                addAll(failedTools)
-                add(Snapshot.PendingTools(emptyList()))
-                for (note in notesToFlush) {
-                    explicitSourceEventIds[size] = note.sourceEventId
-                    add(IndexEvent.NoSteer.ProgressNote(note.message))
-                }
-                add(IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, message))
-                add(Completed.Failure(message, TurnAbortReason.Cancelled))
-            }
-            appendNotifying(commits, Clock.System.now(), explicitSourceEventIds = explicitSourceEventIds)
+            val batch = buildParkedAwaitStopBatch(items.map { it as PendingAwaitRecord }, deferredProgressNotes, committedNoteIds)
+            verifyLease?.invoke()
+            appendNotifying(batch.commits, Clock.System.now(), explicitSourceEventIds = batch.explicitSourceEventIds)
         }
     }
 
@@ -843,14 +821,18 @@ public actual class InMemoryKodexAgentStorage private constructor(
         source: AskUserSource?,
     ): AskUserCreation = access {
         requireRevertClock(expectedRevertClock)
+        val currentEpoch = RevertClock(nonce.value)
         val entries = askUsers()
         if (source != null) {
-            entries.firstOrNull { it.source == source }?.let { return@access AskUserCreation(it, created = false) }
+            entries.firstOrNull { it.source == source }?.let {
+                return@access AskUserCreation(it, created = false, revertClock = currentEpoch)
+            }
         }
+        requireValidRequestUserInputArgs(questions)
         check(askClock < Long.MAX_VALUE) { "Agent storage AskId is exhausted." }
         val entry = AskUserEntry(AskId(askClock + 1), questions, createdAt = timestamp, deliveryMode = deliveryMode, source = source)
         append(listOf(AskUserSnapshot(entries + entry)), timestamp)
-        AskUserCreation(entry, created = true)
+        AskUserCreation(entry, created = true, revertClock = currentEpoch)
     }
 
     public actual override suspend fun answerAskUser(
@@ -866,6 +848,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         if (position < 0) throw AskUserUnavailable(askId)
         val entry = entries[position]
         if (entry.answer != null) throw AskUserAlreadyAnswered(askId)
+        requireValidRequestUserInputResponse(entry.questions, response)
         val answered = entry.copy(answer = AskUserAnswer(response, timestamp, resolvedEpoch = currentEpoch))
         append(listOf(AskUserSnapshot(entries.toMutableList().apply { set(position, answered) })), timestamp)
         answered
@@ -876,8 +859,11 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): Boolean = access {
         requireRevertClock(expectedRevertClock)
         val entries = askUsers()
-        if (entries.none { it.askId == askId && it.isPending }) return@access false
-        append(listOf(AskUserSnapshot(entries.filterNot { it.askId == askId })), timestamp)
+        val position = entries.indexOfFirst { it.askId == askId }
+        if (position < 0) return@access false
+        val entry = entries[position]
+        if (!entry.isPending || entry.deliveryMode != AskUserDeliveryMode.SynchronousCli) return@access false
+        append(listOf(AskUserSnapshot(entries.toMutableList().apply { removeAt(position) })), timestamp)
         true
     }
 

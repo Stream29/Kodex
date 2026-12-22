@@ -3,13 +3,14 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.atSafePoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
+import io.github.stream29.kodex.agentstorage.contract.isEffectiveExecutionCompletion
+import io.github.stream29.kodex.agentstorage.contract.isExecutionCompletion
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -34,15 +35,13 @@ private fun completionPayload(
     owner: AgentId?,
 ) = DynamicEventRecordPayload(
     ownerAgentId = owner,
-    authScope = DynamicEventAuthScope(source.rootAgentId, source.agentId, source.parentAgentId),
     body = DynamicEventBody.SubagentCompleted(source.agentId, source.parentAgentId, outcome, reason, sourceEventId = eventId),
 )
 
 internal fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
     this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
 
-internal fun AgentCommit.isExecutionResult(): Boolean =
-    !isTransparentSwitchCheckpoint() && commitType.isExecutionResult()
+internal fun AgentCommit.isExecutionResult(): Boolean = isExecutionCompletion()
 
 internal data class PreparedCompletionEmission(
     val eventId: String,
@@ -73,8 +72,7 @@ internal fun JdbcTransaction.resolveBatchCompletionInTx(
     )
 }
 
-internal fun CommitType.isExecutionResult(): Boolean =
-    atSafePoint() == CommitType.CompletedSuccess || this == CommitType.CompletedFailure
+internal fun CommitType.isExecutionResult(): Boolean = isEffectiveExecutionCompletion()
 
 public fun JdbcTransaction.enqueueAgentTurnWakeup(
     agent: AgentId,

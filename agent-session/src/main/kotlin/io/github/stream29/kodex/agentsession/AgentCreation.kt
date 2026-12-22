@@ -13,13 +13,13 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
+import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -81,15 +81,14 @@ public fun resolveAgentCreation(
                 )?.bind(entry.provider.id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
             } else {
                 val effort = protocol.normalizeEffort(config.reasoningEffort)
-                val models = entry.models
-                val model = models.firstOrNull { it.slug == config.model }
-                val availableEfforts = model?.availableReasoningEfforts().orEmpty()
+                val models = entry.baseModels
+                val model = exactModelOrNull(models, config.model)
                 if (config.model.value.isBlank() ||
                     effort !is ReasoningEffort.Known ||
                     (model == null && requestedProvider != null && models.isNotEmpty()) ||
                     (model != null && (
-                        (availableEfforts.isNotEmpty() && effort !in availableEfforts) ||
-                            config.serviceTier !in model.availableServiceTiers()
+                        effort !in model.availableReasoningEfforts(protocol) ||
+                            config.serviceTier !in model.availableServiceTiers(protocol)
                         ))
                 ) {
                     return AgentCreation.Rejected(Rejection.InvalidConfiguration)

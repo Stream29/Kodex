@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.app.settings.contract.builtInModels
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
@@ -306,8 +305,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
                     snapshot.state is AgentStateValue.AwaitPending &&
                         snapshot.pendingSnapshotIndex != null &&
-                        snapshot.pendingSnapshotIndex > 0L &&
-                        !snapshot.hasPendingAsk
+                        snapshot.pendingSnapshotIndex > 0L
                     -> AgentControlStopRequest(
                         epoch = snapshot.revertClock,
                         pendingSnapshotIndex = snapshot.pendingSnapshotIndex,
@@ -441,11 +439,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
     val providerId = responses?.providerId ?: gemini?.providerId
     val model = responses?.model ?: gemini?.model
     val contextWindow = if (providerId != null && model != null) {
-        val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
-        val modelInfo = entry?.resolveModel(model)
-            ?: backend.listProviders().firstOrNull { it.id == providerId }?.let {
-                resolveModelInfo(it.protocol.builtInModels(), model, it.modelOverrides)
-            }
+        val modelInfo = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }?.resolveModel(model)
         val effective = modelInfo?.effectiveContextWindow()
         if (effective != null && effective > 0L) {
             val used = snapshot.tokenMeta?.totalTokens

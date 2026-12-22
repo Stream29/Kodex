@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.assertTrue
 import io.github.stream29.kodex.openai.ContentItem
@@ -15,6 +17,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.time.Instant
 
 private val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 private val terminalType = CommitType.WorkEvent
@@ -53,7 +56,18 @@ val stableTerminalExitedEventTest by testSuite {
         }
     }
 
-    test("ACP timeout preserves ordered targets and defaults to a mailbox-only wait") {
+    test("timeout outcomes round-trip with a message and omit it when absent") {
+        val json = Json { encodeDefaults = true }
+        val serializer = EventOutcome.serializer()
+        for (message in listOf(null, "Wait for build")) {
+            val timeout = EventOutcome.TimedOut("await.timeout", Instant.fromEpochSeconds(123), message)
+            val wire = json.encodeToJsonElement(serializer, timeout).jsonObject
+            assertEquals(message?.let(::JsonPrimitive), wire["message"])
+            assertEquals(timeout, json.decodeFromJsonElement(serializer, wire))
+        }
+    }
+
+    test("legacy ACP timeout anchors retain ordered targets and decode missing targets") {
         val serializer = AwaitTimeoutAnchor.serializer()
         val anchor = AwaitTimeoutAnchor.Acp(0, 4, 1, listOf("agent:7:stopped:1", "agent:8:completed"))
         val encoded = OpenAiJsonCodec.encodeToString(serializer, anchor)

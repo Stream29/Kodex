@@ -139,7 +139,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         SELECT ?, commit_index, part_index, commit_type, created_at,
             CASE commit_type
                 WHEN 'Snapshot.AskUser' THEN jsonb_set(payload, '{entries}', COALESCE((
-                    SELECT jsonb_agg(entry #- '{answer,resolved_epoch}' ORDER BY pos)
+                    SELECT jsonb_agg(entry #- '{answer,resolved_epoch}' #- '{source}' ORDER BY pos)
                     FROM jsonb_array_elements(payload->'entries') WITH ORDINALITY AS e(entry,pos)
                     WHERE jsonb_typeof(entry->'answer') = 'object'
                 ), '[]'::jsonb))

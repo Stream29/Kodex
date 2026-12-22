@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.eventbus.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -11,12 +10,11 @@ import javax.sql.DataSource
 
 /** All locks and projections use the caller's transaction, including outbox delivery. */
 public interface AgentTxLockPort {
-    public fun lockSingleAgentInTree(tx: JdbcTransaction, agent: AgentId): LockedAgentMetadata?
-    public fun latestAsks(tx: JdbcTransaction, agent: AgentId): List<AskUserEntry>
+    /** Null if absent. At stream entry also check that the observed turn is still open. */
+    public fun isAcpRunner(tx: JdbcTransaction, agent: AgentId, expectedTurn: TurnClock? = null): Boolean?
     public fun isPendingSubagentAsk(tx: JdbcTransaction, parent: AgentId, event: StableSubagentAskEvent): Boolean
 
     public fun allocateTerminalSequence(tx: JdbcTransaction, creator: AgentId): Long
-    public fun currentEpoch(tx: JdbcTransaction, agent: AgentId): RevertClock?
 }
 
 public interface EventDatabase {

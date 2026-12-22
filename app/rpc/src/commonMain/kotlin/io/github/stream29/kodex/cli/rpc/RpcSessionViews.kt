@@ -58,6 +58,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -590,14 +591,23 @@ internal class RpcAgentTab internal constructor(
             next.summaryName = store.summaries.projectState { (it[agentId] ?: AgentSummary(agentId)).displayTitle() }
             store.bind(this, next)
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                combine(next.observedRunning, next.publishedCore, next.pendingAskUser) { running, snapshot, pending ->
-                    val core = checkNotNull(snapshot).core
-                    val provider = core.settings.runner.providerConfig
-                    AgentSummary(agentId, cwd = Known(core.settings.cwd), running = running,
-                        runnerKind = provider.runnerKind(), clientConfigId = Known((provider as? AgentProviderConfig.Acp)?.clientConfigId),
-                        durablePosition = core.state.value.durablePosition, updatedAt = Known(core.updatedAt),
-                        hasPendingAsk = pending != null)
-                }.collect { store.live(this@RpcAgentTab, next, it) }
+                combine(
+                    next.observedRunning,
+                    next.publishedCore.map { snapshot ->
+                        val core = checkNotNull(snapshot).core
+                        val provider = core.settings.runner.providerConfig
+                        AgentSummary(
+                            agentId,
+                            cwd = Known(core.settings.cwd),
+                            runnerKind = provider.runnerKind(),
+                            clientConfigId = Known((provider as? AgentProviderConfig.Acp)?.clientConfigId),
+                            durablePosition = core.state.value.durablePosition,
+                            updatedAt = Known(core.updatedAt),
+                            hasPendingAsk = core.pendingAsk != null,
+                        )
+                    },
+                ) { running, durable -> durable.copy(running = running) }
+                    .collect { store.live(this@RpcAgentTab, next, it) }
             }
             return next
         } finally { read.close() }

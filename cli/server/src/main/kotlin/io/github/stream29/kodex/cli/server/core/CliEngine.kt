@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.backend.http.*
@@ -10,8 +13,11 @@ import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.cli.contract.CliParseResult
+import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
@@ -59,6 +65,7 @@ public sealed interface CliResult {
     public data class Stream(
         public val frames: Flow<CliStreamFrame>,
         public val onDisconnect: suspend () -> Unit = {},
+        public val cancelOnDrain: Boolean = false,
     ) : CliResult
 }
 
@@ -156,6 +163,16 @@ public class CliHandlers {
         } ?: cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
 }
 
+internal fun Exception.cliDomainBusinessErrorCodeOrNull(): BusinessErrorCode? = when (this) {
+    is BusinessRejected -> code
+    is AgentOperationRejected -> code
+    is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE
+    is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
+    is RevertClockMismatchException -> BusinessErrorCode.REVERT_CLOCK_MISMATCH
+    is DynamicEventException -> BusinessErrorCode.valueOf(code.wireCode)
+    else -> null
+}
+
 public class CliEngine internal constructor(
     private val handlers: CliHandlers,
     private val dynamic: CliDynamicMcpCommands?,
@@ -170,12 +187,20 @@ public class CliEngine internal constructor(
                 is CliInvocation.Resume -> handlers.resume(context, invocation.cursor)
             }
         }
+    } catch (failure: CancellationException) {
+        throw failure
     } catch (failure: CliUsageException) {
         CliResult.Text("${failure.message}\n", exitCode = 2)
     } catch (failure: CliMediaFailure) {
         failure.toResult()
     } catch (failure: BusinessRejected) {
         cliBusinessFailure(failure, describe = context.describe)
+    } catch (failure: Exception) {
+        val code = failure.cliDomainBusinessErrorCodeOrNull() ?: throw failure
+        cliBusinessFailure(
+            BusinessRejected(code, BusinessEffect.NotApplied, message = failure.message, cause = failure),
+            describe = context.describe,
+        )
     }
 
     private suspend fun executeCommand(context: CliContext, invocation: CliInvocation.Command): CliResult {
