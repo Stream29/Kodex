@@ -42,19 +42,14 @@ public actual class FrontendToastHost actual constructor(
     }
 
     public actual fun show(message: String, severity: FrontendToastSeverity, persistent: Boolean, key: String) {
-        val normalized = key.trim().replace(Whitespace, " ").lowercase()
+        val normalized = normalizeKey(key)
         while (true) {
             val previous = state.value
-            if (previous.recent[normalized]?.elapsedNow()?.let { it < 4.seconds } == true ||
-                previous.visible.any { it.key == normalized && it.toast.persistent }
-            ) return
-            val id = previous.lastId + 1
-            val visible = previous.visible.filterNot { it.key == normalized }.toMutableList()
-            if (visible.size == 3) {
-                val temporary = visible.indexOfFirst { !it.toast.persistent }
-                visible.removeAt(temporary.coerceAtLeast(0))
-            }
-            visible += Notice(normalized, FrontendToast(id, message, severity, persistent))
+            if (previous.recent[normalized]?.elapsedNow()?.let { it < 4.seconds } == true) return
+            val index = previous.visible.indexOfFirst { it.key == normalized }
+            if (index >= 0 && previous.visible[index].toast.persistent) return
+            val visible = previous.visible.toMutableList()
+            val id = visible.appendNotice(index, previous.lastId, normalized, message, severity, persistent)
             val recent = previous.recent.filterValues { it.elapsedNow() < 4.seconds }.toMutableMap()
             if (recent.size >= 64) recent.remove(recent.keys.first())
             recent[normalized] = clock.markNow()
@@ -75,7 +70,7 @@ public actual class FrontendToastHost actual constructor(
     }
 
     public actual fun updatePersistent(key: String, message: String?, severity: FrontendToastSeverity) {
-        val normalized = key.trim().replace(Whitespace, " ").lowercase()
+        val normalized = normalizeKey(key)
         state.update { current ->
             val index = current.visible.indexOfFirst { it.key == normalized }
             val visible = current.visible.toMutableList()
@@ -86,12 +81,30 @@ public actual class FrontendToastHost actual constructor(
                 val notice = visible[index]
                 visible[index] = notice.copy(toast = notice.toast.copy(message = message, severity = severity))
             } else {
-                if (index >= 0) visible.removeAt(index)
-                if (visible.size == 3) visible.removeAt(visible.indexOfFirst { !it.toast.persistent }.coerceAtLeast(0))
-                visible += Notice(normalized, FrontendToast(++lastId, message, severity, persistent = true))
+                lastId = visible.appendNotice(index, current.lastId, normalized, message, severity, persistent = true)
             }
             current.copy(lastId = lastId, visible = visible, recent = current.recent - normalized)
         }
+    }
+
+    private fun normalizeKey(key: String) = key.trim().replace(Whitespace, " ").lowercase()
+
+    private fun MutableList<Notice>.appendNotice(
+        index: Int,
+        lastId: Long,
+        key: String,
+        message: String,
+        severity: FrontendToastSeverity,
+        persistent: Boolean,
+    ): Long {
+        if (index >= 0) removeAt(index)
+        if (size == 3) {
+            val temporary = indexOfFirst { !it.toast.persistent }
+            removeAt(temporary.coerceAtLeast(0))
+        }
+        val id = lastId + 1
+        add(Notice(key, FrontendToast(id, message, severity, persistent)))
+        return id
     }
 }
 

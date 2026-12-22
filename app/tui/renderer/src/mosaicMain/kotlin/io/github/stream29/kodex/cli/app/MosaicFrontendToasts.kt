@@ -16,8 +16,9 @@ import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.appendWrappedTerminalLine
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
-import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
+import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
@@ -29,7 +30,8 @@ public actual fun BoxScope.MosaicFrontendToasts(
     val width = if (columns < 32) columns else (columns - 4).coerceIn(24, 96)
     val rowBudget = (rows * 2 / 3).coerceAtLeast(2).coerceAtMost(rows)
     val cards = toasts.sortedByDescending { it.persistent }.take(minOf(toasts.size, rowBudget))
-    val prepared = cards.map { prepareToastCard(it, width) }
+    val maxContinuations = rowBudget - cards.size
+    val prepared = cards.map { prepareToastCard(it, width, maxContinuations) }
     val allocatedRows = distributeToastRows(prepared.map { it.totalLines }, rowBudget)
     val colors = TuiTheme.colorScheme
     Column(Modifier.align(Alignment.TopEnd).width(width)) {
@@ -43,8 +45,8 @@ public actual fun BoxScope.MosaicFrontendToasts(
                     FrontendToastSeverity.Error -> colors.error
                 }
                 val continuationBudget = (budget - 1).coerceAtLeast(0)
-                val firstTruncated = continuationBudget == 0 && card.continuationLines.isNotEmpty()
-                val headerText = if (firstTruncated) {
+                val overflowed = card.continuationLines.size > continuationBudget || card.hasMore
+                val headerText = if (continuationBudget == 0 && overflowed) {
                     truncateToastLine(card.firstRowText, card.firstLineBudget)
                 } else {
                     card.firstRowText
@@ -62,21 +64,18 @@ public actual fun BoxScope.MosaicFrontendToasts(
                         onClick = { dismiss(toast.id) },
                     )
                 }
-                if (continuationBudget > 0 && card.continuationLines.isNotEmpty()) {
-                    val visibleLines = card.continuationLines.take(continuationBudget)
-                    val overflowed = card.continuationLines.size > continuationBudget
-                    visibleLines.forEachIndexed { index, line ->
-                        val rendered = if (overflowed && index == visibleLines.lastIndex) {
-                            truncateToastLine(line, width)
-                        } else {
-                            line
-                        }
-                        Text(
-                            rendered,
-                            Modifier.fillMaxWidth().background(colors.surfaceContainerHigh),
-                            color = colors.onSurface,
-                        )
+                for (index in 0 until continuationBudget) {
+                    val line = card.continuationLines[index]
+                    val rendered = if (overflowed && index == continuationBudget - 1) {
+                        truncateToastLine(line, width)
+                    } else {
+                        line
                     }
+                    Text(
+                        rendered,
+                        Modifier.fillMaxWidth().background(colors.surfaceContainerHigh),
+                        color = colors.onSurface,
+                    )
                 }
             }
         }
@@ -89,41 +88,44 @@ private data class PreparedToastCard(
     val firstLineBudget: Int,
     val firstRowText: String,
     val continuationLines: List<String>,
+    val hasMore: Boolean,
 ) {
     val totalLines: Int get() = 1 + continuationLines.size
 }
 
-private fun prepareToastCard(toast: FrontendToast, width: Int): PreparedToastCard {
+private fun prepareToastCard(toast: FrontendToast, width: Int, maxContinuations: Int): PreparedToastCard {
     val rawPrefix = "${toast.severity.name}: "
     val dismissWidth = ToastDismissButtonWidth
     val prefixWidth = rawPrefix.terminalCellWidth()
     val firstLineBudget = (width - prefixWidth - dismissWidth - 1).coerceAtLeast(0)
-    if (firstLineBudget == 0) {
-        val compactPrefix = toast.severity.name.ellipsizeToTerminalWidth((width - dismissWidth).coerceAtLeast(0))
-        return PreparedToastCard(
-            toast = toast,
-            prefix = compactPrefix,
-            firstLineBudget = 0,
-            firstRowText = "",
-            continuationLines = toast.message.wrapToTerminalWidth(width),
-        )
-    }
-    val rawLines = toast.message.lines()
-    val firstLine = rawLines.firstOrNull().orEmpty()
+    val compact = firstLineBudget == 0
+    val prefix = if (compact) {
+        toast.severity.name.ellipsizeToTerminalWidth((width - dismissWidth).coerceAtLeast(0))
+    } else rawPrefix
+    val lines = toast.message.lineSequence().iterator()
+    val rawFirstLine = if (compact) "" else lines.next()
+    val firstLine = rawFirstLine.terminalDiagnosticText()
     val firstRowText = firstLine.takeFirstFittingTerminalWidth(firstLineBudget)
-    val remainder = firstLine.substring(firstRowText.length)
-    val continuationLines = buildList {
-        if (remainder.isNotEmpty()) addAll(remainder.wrapToTerminalWidth(width))
-        for (index in 1 until rawLines.size) {
-            addAll(rawLines[index].wrapToTerminalWidth(width))
+    val hasRemainder = firstRowText.length < firstLine.length
+    val continuationLines = mutableListOf<String>()
+    val hasMore = if (maxContinuations == 0) {
+        compact || hasRemainder || rawFirstLine.length < toast.message.length
+    } else {
+        var unfinished = hasRemainder && firstLine.substring(firstRowText.length)
+            .appendWrappedTerminalLine(width, continuationLines, maxContinuations)
+        while (!unfinished && continuationLines.size < maxContinuations && lines.hasNext()) {
+            unfinished = lines.next().terminalDiagnosticText()
+                .appendWrappedTerminalLine(width, continuationLines, maxContinuations)
         }
+        unfinished || lines.hasNext()
     }
     return PreparedToastCard(
         toast = toast,
-        prefix = rawPrefix,
+        prefix = prefix,
         firstLineBudget = firstLineBudget,
         firstRowText = firstRowText,
         continuationLines = continuationLines,
+        hasMore = hasMore,
     )
 }
 
