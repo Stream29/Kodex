@@ -33,19 +33,29 @@ public actual fun HistoryIndexContent(
     val currentNavigation = rememberUpdatedState(supplied)
     val owned = supplied?.takeIf { it.owner === viewModel }
     val hasParent = owned?.returnToParent != null
-    val hasCompletion = owned?.let { it.returnToParent != null && it.hasCompletionAnchor() } == true
-    var mounted by remember(viewModel) { mutableStateOf(false) }
-    DisposableEffect(viewModel) {
+    val completion = owned?.takeIf { it.returnToParent != null }?.completion
+    val completionAvailable = if (completion != null) {
+        key(owned) { completion.available.collectAsState(initial = false) }
+    } else null
+    fun canShowCompletion(): Boolean =
+        completion != null && completionAvailable?.value == true && completion.isCurrent()
+    val hasCompletion = canShowCompletion()
+    var mounted by remember(viewModel, owned) { mutableStateOf(false) }
+    DisposableEffect(viewModel, owned) {
         mounted = true
         onDispose { mounted = false }
     }
-    renderer.List(viewModel, window, parentRowCount = if (hasCompletion) 2 else if (hasParent) 1 else 0) { list ->
+    renderer.List(
+        viewModel, window,
+        parentRowCount = if (hasCompletion) 2 else if (hasParent) 1 else 0,
+        loadFailure = loadFailure,
+    ) { list ->
         fun addParentAction(anchor: HistoryIndexParentAnchor) {
             if (owned == null) return
             list.ParentRow(anchor) {
                 renderer.ParentAction(anchor) {
                     if (mounted && currentNavigation.value === owned && viewModel.isActive &&
-                        (anchor != HistoryIndexParentAnchor.Completion || owned.hasCompletionAnchor())
+                        (anchor != HistoryIndexParentAnchor.Completion || canShowCompletion())
                     ) {
                         owned.returnToParent?.invoke(anchor)
                     }

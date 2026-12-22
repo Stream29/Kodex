@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -8,7 +9,6 @@ import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
@@ -114,8 +114,17 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /** Validates the selected binding and exact history row under admission, then selects the child tab immediately. */
     public suspend fun enterChild(source: AgentPageActionTarget, childAgentId: AgentId, origin: ChildNavigationOrigin): Unit
-    /** Selects the parent tab immediately under admission; if [anchor] is non-null, locates it once the binding is ready while still selected. */
-    public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor? = null): Unit
+    /**
+     * Selects the parent tab immediately under admission.
+     *
+     * @param anchor `null` only selects the parent tab; non-null requests exact locating for that
+     * child event once the parent binding is ready while still selected.
+     * @throws IllegalStateException if the Application is closed or the registry violates
+     * stable-handle reuse at admission.
+     * @throws kotlinx.coroutines.CancellationException if cancellation is observed during
+     * admission, while waiting for the parent binding, or before locating is requested.
+     */
+    public suspend fun returnToParent(source: AgentPageActionTarget, anchor: ChildKind? = null): Unit
 
     /**
      * Selects the captured [target] at its current position after acquiring admission.

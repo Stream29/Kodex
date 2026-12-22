@@ -180,7 +180,7 @@ internal class BuiltInSessionCore(
             currentCoroutineContext().ensureActive()
             page.coroutineContext.ensureActive()
             query.atHead?.let { check(result.head == it) { "History returned a different cut." } }
-            if (result is AgentHistoryResult.Window) {
+            if (result is AgentHistoryResult.Window || result is AgentHistoryResult.NoWindow) {
                 projections.update { it.acceptWindow(result.head) }
             } else {
                 projections.value.checkGeneration(result.head)

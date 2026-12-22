@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -22,7 +23,6 @@ import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryVie
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
-import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
@@ -301,7 +301,7 @@ internal class ApplicationViewModelImpl(
         }
     }
 
-    override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor?) {
+    override suspend fun returnToParent(source: AgentPageActionTarget, anchor: ChildKind?) {
         val snapshot = navigation.value
         val selected = commandMutex.withLock {
             ensureOpen()

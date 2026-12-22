@@ -6,6 +6,7 @@ import androidx.compose.runtime.compositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
+import kotlinx.coroutines.flow.Flow
 
 /** Placement only, not Agent identity. */
 public enum class HistoryIndexSide { Left, Right }
@@ -29,12 +30,23 @@ public enum class HistoryIndexParentAnchor(public val label: String) {
     Creation("Return to creation"), Completion("Return to completion"),
 }
 
+/**
+ * Read-only completion-anchor capability for one captured direct parent binding.
+ * [available] is a cold flow that provides display evidence only, never a navigation credential.
+ * [isCurrent] performs a synchronous, I/O-free check that the captured target bindings are still current.
+ * When omitted from [HistoryIndexNavigation], the completion return row is not shown.
+ */
+public class HistoryIndexCompletion(
+    public val available: Flow<Boolean>,
+    public val isCurrent: () -> Boolean,
+)
+
 /** Optional intent handlers bound to one exact Index VM; they do not resolve or activate Agents. */
 public class HistoryIndexNavigation(
     public val owner: HistoryIndexViewModel,
     public val enterChild: (HistoryIndexTarget, AgentId) -> Unit,
     public val returnToParent: ((HistoryIndexParentAnchor) -> Unit)? = null,
-    public val hasCompletionAnchor: () -> Boolean = { false },
+    public val completion: HistoryIndexCompletion? = null,
 )
 
 /** One host selection shared by the two sidebars and the root-level overlay. */
@@ -90,8 +102,15 @@ public interface HistoryIndexListScope {
 
 public interface HistoryIndexRenderer {
     public val canShowHover: Boolean
+    /**
+     * @param parentRowCount 0 without parent actions, 1 with creation before the index groups,
+     *   or 2 with creation before the groups and completion after them.
+     * @param loadFailure `null` when there is no failure row; an older-page failure is placed
+     *   before the index groups, and any other failure is placed after the index groups.
+     */
     @Composable public fun List(
-        viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int, content: (HistoryIndexListScope) -> Unit,
+        viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int,
+        loadFailure: HistoryIndexLoadFailure?, content: (HistoryIndexListScope) -> Unit,
     )
     @Composable public fun ParentAction(anchor: HistoryIndexParentAnchor, onReturn: () -> Unit)
     @Composable public fun Failure(message: String, onRetry: () -> Unit) {}

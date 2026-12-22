@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlin.time.Instant
-
-public enum class AgentParentAnchor { Creation, Completion }
 
 /**
  * One stable local handle per Agent across activation and binding recovery.
@@ -38,8 +37,14 @@ public interface AgentTabViewModel : AutoCloseable {
     /** Borrows this already-open page's current binding; never opens or renews another page. */
     public fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> = flowOf(false)
 
-    /** Uses only [source]'s binding and rechecks [isCurrent] before publishing an exact scroll. */
+    /**
+     * Uses only [source]'s binding and rechecks [isCurrent] before publishing an exact scroll.
+     *
+     * @throws kotlinx.coroutines.CancellationException if a locating implementation checks and
+     * observes caller cancellation before requesting the scroll; the default no-op implementation
+     * is not required to throw.
+     */
     public suspend fun locateChildEvent(
-        source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
+        source: AgentViewModel, childAgentId: AgentId, anchor: ChildKind, isCurrent: () -> Boolean,
     ): Unit = Unit
 }

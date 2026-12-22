@@ -2299,6 +2299,124 @@ private abstract class AgentReads(
         return CommitGroupPage(groups, hasMore)
     }
 
+    override suspend fun readChildEventPage(
+        span: PositionSpan,
+        childId: AgentId,
+        event: ChildKind,
+        expectedRevertClock: RevertClock,
+    ): ChildEventPage {
+        val callerContext = currentCoroutineContext()
+        val (rawRow, resumeCursor) = read(expectedRevertClock) {
+            callerContext.ensureActive()
+            val bounded = clampSpan(span) ?: return@read null to null
+            val (coarseType, leafType) = when (event) {
+                ChildKind.Creation -> IndexEventNoSteerWireType to SubagentCreatedLeafType
+                ChildKind.Completion -> IndexEventSteerWireType to SubagentCompletedLeafType
+            }
+            val budget = HistoryPaging.MaxSize.toLong()
+            val jdbc = connection.connection as Connection
+            val probeSql = """
+                WITH probed AS MATERIALIZED (
+                    SELECT DISTINCT commit_index
+                    FROM agent_commits
+                    WHERE agent_id = ?
+                      AND commit_index BETWEEN ? AND ?
+                      AND commit_type = ?
+                    ORDER BY commit_index DESC
+                    LIMIT ?
+                ),
+                visible AS (
+                    SELECT commit_index
+                    FROM probed
+                    ORDER BY commit_index DESC
+                    LIMIT ?
+                )
+                SELECT CASE WHEN (SELECT COUNT(*) FROM probed) > ? THEN (SELECT MIN(commit_index) FROM visible) ELSE NULL END AS resume_cursor,
+                       c.commit_index,
+                       c.part_index,
+                       (c.payload->'child_agent_id')::text AS child_agent_id_json
+                FROM (SELECT 1) AS anchor
+                LEFT JOIN (
+                    SELECT c.commit_index, c.part_index, c.payload
+                    FROM agent_commits c
+                    JOIN visible v ON v.commit_index = c.commit_index
+                    WHERE c.agent_id = ?
+                      AND (c.commit_index, c.part_index) >= (?, ?)
+                      AND (c.commit_index, c.part_index) <= (?, ?)
+                      AND c.commit_type = ?
+                      AND c.payload->>'type' = ?
+                ) c ON TRUE
+                ORDER BY c.commit_index DESC, c.part_index DESC
+            """.trimIndent()
+            var resume: Long? = null
+            var matchedKey: Row? = null
+            jdbc.prepareStatement(probeSql).use { stmt ->
+                var idx = 1
+                stmt.setInt(idx++, sqlAgentId)
+                stmt.setLong(idx++, bounded.firstInclusive.commitIndex)
+                stmt.setLong(idx++, bounded.lastInclusive.commitIndex)
+                stmt.setString(idx++, coarseType)
+                stmt.setLong(idx++, budget + 1L)
+                stmt.setLong(idx++, budget)
+                stmt.setLong(idx++, budget)
+                stmt.setInt(idx++, sqlAgentId)
+                stmt.setLong(idx++, bounded.firstInclusive.commitIndex)
+                stmt.setInt(idx++, bounded.firstInclusive.partIndex)
+                stmt.setLong(idx++, bounded.lastInclusive.commitIndex)
+                stmt.setInt(idx++, bounded.lastInclusive.partIndex)
+                stmt.setString(idx++, coarseType)
+                stmt.setString(idx, leafType)
+                stmt.executeQuery().use { rs ->
+                    var seenBoundary = false
+                    while (rs.next()) {
+                        if (!seenBoundary) {
+                            val rawResume = rs.getLong("resume_cursor")
+                            if (!rs.wasNull()) resume = rawResume
+                            seenBoundary = true
+                        }
+                        val commitIndex = rs.getLong("commit_index")
+                        if (rs.wasNull()) continue
+                        val partIndex = rs.getInt("part_index")
+                        check(!rs.wasNull()) { "Child event candidate at commit $commitIndex is missing part_index." }
+                        val childIdJson = rs.getString("child_agent_id_json")
+                            ?: error("Child event candidate at ($commitIndex, $partIndex) is missing child_agent_id.")
+                        if (OpenAiJsonCodec.decodeFromString(AgentId.serializer(), childIdJson) == childId) {
+                            matchedKey = Row(commitIndex, partIndex)
+                            break
+                        }
+                    }
+                }
+            }
+            val key = matchedKey ?: return@read null to resume
+            callerContext.ensureActive()
+            val rowSql = """
+                SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                FROM agent_commits c
+                WHERE c.agent_id = ?
+                  AND c.commit_index = ?
+                  AND c.part_index = ?
+            """.trimIndent()
+            val row = jdbc.prepareStatement(rowSql).use { stmt ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, key.commitIndex)
+                stmt.setInt(3, key.partIndex)
+                stmt.executeQuery().use { rs ->
+                    check(rs.next()) { "Matched child event row missing at (${key.commitIndex}, ${key.partIndex})." }
+                    RawIndexedCommitRow(
+                        index = rs.getLong("commit_index"),
+                        partIndex = rs.getInt("part_index"),
+                        wireType = rs.getString("commit_type"),
+                        payloadJson = rs.getString("payload"),
+                        createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
+                    )
+                }
+            }
+            row to resume
+        }
+        val row = rawRow?.let { decodeIndexedRows(listOf(it)).single() }
+        return ChildEventPage(row, resumeCursor)
+    }
+
     override suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
         scope: HistoryProjectionScope,

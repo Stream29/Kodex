@@ -36,12 +36,15 @@ public actual suspend fun KodexAgentStorage.readHistory(
     query: AgentHistoryQuery, currentHead: TimelineHead,
 ): AgentHistoryResult {
     val head = query.atHead ?: currentHead
-    if (query !is AgentHistoryQuery.Window) currentHead.requireHistoryBoundary(head)
+    if (query !is AgentHistoryQuery.Window && query !is InitialWindow.Around) {
+        currentHead.requireHistoryBoundary(head)
+    }
     val clock = head.revertClock
     return when (query) {
         is AgentHistoryQuery.Window -> AgentHistoryResult.Window(
             head, readHistoryWindow(query.query, currentHead), lastStreamInvalidatingIndex(head),
         )
+        is InitialWindow.Around -> readNavigationAround(query, currentHead)
         is AgentHistoryQuery.Group -> {
             head.checkIndex(query.groupRange.lastInclusive.commitIndex)
             readGroup(head, query.groupRange)
@@ -66,11 +69,11 @@ public actual suspend fun KodexAgentStorage.readHistory(
                 head.checkIndex(before.commitIndex)
                 require(before.commitIndex > query.afterExclusive) { "Invalid child event interval." }
             }
-            val page = childPage(head, query.event, query.afterExclusive, before)
+            val page = childPage(head, query.childId, query.event, query.afterExclusive, before)
             // A backwards suffix proves nothing about the unscanned prefix. A partial last
             // index (before.partIndex > 0) is never counted as a completely checked index.
             val checked = if (page.resume != null) query.afterExclusive else before?.commitIndex?.minus(1) ?: head.headIndex
-            AgentHistoryResult.ChildEvent(head, page.match(query.childId, before), checked)
+            AgentHistoryResult.ChildEvent(head, page.toChildMatch(), checked)
         }
         is AgentHistoryQuery.IndexPage -> {
             head.checkIndex(query.range.lastInclusive)
@@ -91,42 +94,67 @@ internal val AgentCommit.isProgressNote: Boolean
 internal val AgentCommit.isOuterAnchor: Boolean
     get() = HistoryProjectionScope.OuterAnchors.matches(this)
 
-internal class ChildPage(private val rows: List<IndexedAgentCommit>, val resume: Long?) {
-    fun match(id: AgentId, before: Row?): ChildMatch {
-        val row = rows.lastOrNull {
-            (before == null || it.commitIndex < before.commitIndex ||
-                it.commitIndex == before.commitIndex && it.partIndex < before.partIndex) &&
-                when (val commit = it.commit) {
-                    is SubagentCreated -> commit.childAgentId == id
-                    is StableSubagentCompletedEvent -> commit.childAgentId == id
-                    else -> false
-                }
+internal fun ChildKind.coarseCommitType(): CommitType = when (this) {
+    ChildKind.Creation -> CommitType.IndexEventNoSteer
+    ChildKind.Completion -> CommitType.IndexEventSteer
+}
+
+internal fun IndexedAgentCommit.matchesChildEvent(childId: AgentId, event: ChildKind): Boolean = when (event) {
+    ChildKind.Creation -> (commit as? SubagentCreated)?.childAgentId == childId
+    ChildKind.Completion -> (commit as? StableSubagentCompletedEvent)?.childAgentId == childId
+}
+
+internal fun ChildEventPage.toChildMatch(): ChildMatch = when {
+    row != null -> ChildMatch.Matched(row)
+    resume != null -> ChildMatch.ScanBudgetReached(resume)
+    else -> ChildMatch.NotFound
+}
+
+internal actual suspend fun KodexAgentStorage.readChildEventPageDefault(
+    span: PositionSpan,
+    childId: AgentId,
+    event: ChildKind,
+    expectedRevertClock: RevertClock,
+): ChildEventPage {
+    val page = readCommitGroupPage(
+        range = span.commitSpan.toLongRange(),
+        types = setOf(event.coarseCommitType()),
+        limit = HistoryPaging.MaxSize,
+        direction = CommitGroupPageDirection.Last,
+        expectedRevertClock = expectedRevertClock,
+    )
+    var matched: IndexedAgentCommit? = null
+    for (i in page.groups.indices.reversed()) {
+        val group = page.groups[i]
+        for (j in group.indices.reversed()) {
+            val candidate = group[j]
+            if (candidate.position in span && candidate.matchesChildEvent(childId, event)) {
+                matched = candidate
+                break
+            }
         }
-        return when {
-            row != null -> ChildMatch.Matched(row)
-            resume != null -> ChildMatch.ScanBudgetReached(resume)
-            else -> ChildMatch.NotFound
-        }
+        if (matched != null) break
     }
+    val resume = if (page.hasMore) page.groups.firstOrNull()?.firstOrNull()?.commitIndex else null
+    return ChildEventPage(matched, resume)
 }
 
 internal suspend fun KodexAgentStorage.childPage(
-    head: TimelineHead, event: ChildKind, after: Long, before: Row?,
-): ChildPage {
-    val type = when (event) {
-        ChildKind.Creation -> CommitType.IndexEventNoSteer
-        ChildKind.Completion -> CommitType.IndexEventSteer
+    head: TimelineHead,
+    childId: AgentId,
+    event: ChildKind,
+    after: Long,
+    before: Row?,
+): ChildEventPage {
+    if (head.headIndex <= 0L || after >= head.headIndex) return ChildEventPage(null, null)
+    val last = if (before == null) {
+        HistoryPosition(head.headIndex, Int.MAX_VALUE)
+    } else {
+        before.position.previousPositionOrNull() ?: return ChildEventPage(null, null)
     }
-    val last = when {
-        before == null -> head.headIndex
-        before.partIndex == 0 -> before.commitIndex - 1
-        else -> before.commitIndex
-    }
-    if (after >= last) return ChildPage(emptyList(), null)
-    val rows = getLastCommitsIn((after + 1)..last, setOf(type), HistoryPaging.MaxSize + 1, head.revertClock)
-    val indexes = rows.distinctBy { it.commitIndex }
-    if (indexes.size <= HistoryPaging.MaxSize) return ChildPage(rows, null)
-    return ChildPage(rows.dropWhile { it.commitIndex == indexes.first().commitIndex }, indexes[1].commitIndex)
+    if (after >= last.commitIndex) return ChildEventPage(null, null)
+    val span = PositionSpan(HistoryPosition(after + 1L, 0), last)
+    return readChildEventPage(span, childId, event, head.revertClock)
 }
 
 internal val HistoryStartPosition: HistoryPosition = HistoryPosition(1L, 0)

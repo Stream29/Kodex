@@ -507,26 +507,18 @@ internal class AgentHistoryViewModelImpl(
     }
 
     override fun requestScrollToStorageIndex(storageIndex: Long) =
-        seek(storageIndex, HistoryNavigationIntent(sourceGeneration))
+        seek(Target.ByRow(storageIndex, partIndex = null, exactAnchor = false), HistoryNavigationIntent(sourceGeneration))
 
     override fun requestScrollToRow(key: HistoryRowKey) =
-        seek(key.commitIndex, HistoryNavigationIntent(sourceGeneration, partIndex = key.partIndex))
-
-    override fun requestScrollToAnchor(storageIndex: Long, generation: Long, isCurrent: () -> Boolean) {
-        if (sourceGeneration != generation) return
-        seek(storageIndex, HistoryNavigationIntent(generation, exactAnchor = true, isTargetCurrent = isCurrent))
-    }
+        seek(Target.ByRow(key.commitIndex, partIndex = key.partIndex, exactAnchor = false), HistoryNavigationIntent(sourceGeneration))
 
     override fun requestScrollToChild(childId: AgentId, event: ChildKind, generation: Long, isCurrent: () -> Boolean) {
         if (sourceGeneration != generation) return
         seek(
             Target.ByChild(childId, event, null, exactAnchor = true),
-            HistoryNavigationIntent(generation, exactAnchor = true, isTargetCurrent = isCurrent),
+            HistoryNavigationIntent(generation, isTargetCurrent = isCurrent),
         )
     }
-
-    private fun seek(storageIndex: Long, intent: HistoryNavigationIntent) =
-        seek(Target.ByRow(storageIndex, intent.partIndex, intent.exactAnchor), intent)
 
     private fun seek(target: Target, intent: HistoryNavigationIntent) {
         if (closed || !intent.isTargetCurrent()) return
@@ -1023,10 +1015,6 @@ internal class AgentHistoryViewModelImpl(
                 is TargetResolution.ScanBudgetReached -> error("History target search requires continuation at ${resolution.resumeCursor}.")
                 TargetResolution.NotFound, null -> null
             }
-            if (intent?.exactAnchor == true && target == null) {
-                ready()
-                return
-            }
             val loaded = materializePages(result)
             val targetPos = target?.toPositionOrNull()
             val nextSeal = page.openBoundary.sealedThrough
@@ -1141,26 +1129,68 @@ internal class AgentHistoryViewModelImpl(
         suspend fun navigate(navigation: PendingNavigation) {
             val intent = navigation.intent
             if (!isCurrent(intent)) return
-            var query: InitialWindow = when (navigation) {
-                is PendingNavigation.JumpToLatest -> InitialWindow.Latest(HistoryPaging.InitialLoadSize)
-                is PendingNavigation.Seek -> InitialWindow.Around(
-                    RevertClock(generation), navigation.target, HistoryPaging.InitialLoadSize / 2, HistoryPaging.InitialLoadSize / 2,
-                )
-            }
-            while (isCurrent(intent)) {
-                val result = read(query) ?: return
-                // Intent identity is the request sequence, including repeated seeks to the same key.
-                if (!isCurrent(intent)) return
-                val resolution = result.window.targetResolution
-                if (resolution !is TargetResolution.ScanBudgetReached) {
+            when (navigation) {
+                is PendingNavigation.JumpToLatest -> {
+                    val result = read(InitialWindow.Latest(HistoryPaging.InitialLoadSize)) ?: return
+                    if (!isCurrent(intent)) return
                     install(result, intent)
-                    return
                 }
-                val around = query as InitialWindow.Around
-                val target = around.target as Target.ByChild
-                val previous = target.beforeRowExclusive
-                check(previous == null || resolution.resumeCursor < previous.commitIndex) { "Child cursor did not advance." }
-                query = around.copy(target = target.copy(beforeRowExclusive = Row(resolution.resumeCursor, 0)))
+                is PendingNavigation.Seek -> {
+                    var target = navigation.target
+                    while (isCurrent(intent)) {
+                        val query = InitialWindow.Around(
+                            RevertClock(generation),
+                            target,
+                            HistoryPaging.InitialLoadSize / 2,
+                            HistoryPaging.InitialLoadSize / 2,
+                        )
+                        val result = projection.read(query)
+                        // Intent identity is the request sequence, including repeated seeks to the same key.
+                        if (closed || !isCurrent(intent)) return
+                        check(result.head.revertClock.value == generation) { "History navigation returned a different generation." }
+                        when (result) {
+                            is AgentHistoryResult.NoWindow -> {
+                                val resume = result.resumeCursor
+                                if (resume != null) {
+                                    val child = target as? Target.ByChild
+                                        ?: error("Non-child history target returned continuation cursor $resume.")
+                                    val previous = child.beforeRowExclusive
+                                    check(resume > 0L && resume <= result.head.headIndex) {
+                                        "Invalid child continuation cursor $resume for head ${result.head.headIndex}."
+                                    }
+                                    check(previous == null || resume < previous.commitIndex) { "Child cursor did not advance." }
+                                    target = child.copy(beforeRowExclusive = Row(resume, 0))
+                                } else {
+                                    check(target.exactAnchor) {
+                                        "Non-exact history target returned no window without continuation."
+                                    }
+                                    ready()
+                                    return
+                                }
+                            }
+                            is AgentHistoryResult.Window -> {
+                                when (val resolution = result.window.targetResolution) {
+                                    is TargetResolution.Found -> {
+                                        install(result, intent)
+                                        return
+                                    }
+                                    TargetResolution.NotFound -> {
+                                        check(!target.exactAnchor) {
+                                            "Exact history target returned window on miss."
+                                        }
+                                        install(result, intent)
+                                        return
+                                    }
+                                    is TargetResolution.ScanBudgetReached -> error(
+                                        "Navigation window unexpectedly returned continuation cursor ${resolution.resumeCursor}.",
+                                    )
+                                    null -> error("Navigation window missing target resolution.")
+                                }
+                            }
+                            else -> error("Unexpected history result for navigation: $result.")
+                        }
+                    }
+                }
             }
         }
 
@@ -1528,9 +1558,7 @@ private sealed interface PendingNavigation {
 
 private class HistoryNavigationIntent(
     val generation: Long,
-    val exactAnchor: Boolean = false,
     val isTargetCurrent: () -> Boolean = { true },
-    val partIndex: Int? = null,
 )
 
 private class HistoryItemWindowImpl(

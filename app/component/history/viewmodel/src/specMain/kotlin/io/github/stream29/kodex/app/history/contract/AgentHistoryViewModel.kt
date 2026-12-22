@@ -454,11 +454,6 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Navigate to the exact partIndex within an index group. */
     public fun requestScrollToRow(key: HistoryRowKey): Unit = requestScrollToStorageIndex(key.commitIndex)
 
-    /** A borrowed cross-page anchor must never seek in a replacement generation or after leaving its selection. */
-    public fun requestScrollToAnchor(storageIndex: Long, generation: Long, isCurrent: () -> Boolean) {
-        if (historyItems.value.generation == generation && isCurrent()) requestScrollToStorageIndex(storageIndex)
-    }
-
     /** Locate and materialize a child event in the same read. Static histories can search their visible rows. */
     public fun requestScrollToChild(childId: AgentId, event: ChildKind, generation: Long, isCurrent: () -> Boolean) {
         val window = historyItems.value

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.application.contract.TrailingRefreshScheduler
@@ -13,7 +14,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import kotlinx.coroutines.flow.combine
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRegistry
@@ -53,13 +53,16 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -703,25 +706,43 @@ internal class RpcAgentTab internal constructor(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeCompletionAnchor(childAgentId: AgentId): Flow<Boolean> =
-        binding.flatMapLatest { captured -> flow {
-            emit(false)
-            if (captured != null) {
-                emitAll(captured.projection.observeSubagentCompletionAnchor(childAgentId) { isOpenBinding(captured) })
-            }
-        } }
+        combine(
+            binding,
+            reconnectNotifications.authenticationExpired,
+            reconnectNotifications.upgradeQuiesced,
+        ) { captured, expired, quiesced ->
+            captured?.takeIf { expired == null && !quiesced }
+        }.distinctUntilChanged { old, new -> old === new }
+            .flatMapLatest { captured ->
+                if (captured == null) flowOf(null)
+                else captured.head.map { CompletionAnchorTarget(captured, it.revertClock) }
+            }.distinctUntilChanged()
+            .transformLatest<CompletionAnchorTarget?, CompletionAnchorTarget?> { target ->
+                emit(null)
+                if (target != null) {
+                    val found = target.binding.projection.observeSubagentCompletionAnchor(
+                        childAgentId = childAgentId,
+                        targetClock = target.revertClock,
+                        recoveryEpoch = target.binding.recoveryEpoch,
+                        isBound = { isOpenBinding(target.binding) && !reconnectNotifications.isStopped },
+                    ).firstOrNull { it } ?: false
+                    if (found) emit(target)
+                }
+            }.map { hit ->
+                hit != null &&
+                    isOpenBinding(hit.binding) &&
+                    hit.binding.head.value.revertClock == hit.revertClock &&
+                    !reconnectNotifications.isStopped
+            }.distinctUntilChanged()
 
     override suspend fun locateChildEvent(
-        source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
+        source: AgentViewModel, childAgentId: AgentId, anchor: ChildKind, isCurrent: () -> Boolean,
     ) {
         val captured = (source as? RpcAgentViewModel)?.binding ?: return
         fun stillCurrent() = isCurrent() && isOpenBinding(captured) && agent.value === source
         if (!stillCurrent()) return
-        val type = when (anchor) {
-            AgentParentAnchor.Creation -> ChildKind.Creation
-            AgentParentAnchor.Completion -> ChildKind.Completion
-        }
         currentCoroutineContext().ensureActive()
-        source.history.requestScrollToChild(childAgentId, type, captured.head.value.revertClock.value, ::stillCurrent)
+        source.history.requestScrollToChild(childAgentId, anchor, captured.head.value.revertClock.value, ::stillCurrent)
     }
 
     fun current(): RpcSessionBinding {
@@ -766,6 +787,16 @@ internal class RpcAgentTab internal constructor(
     }
 
     suspend fun join(): Unit = owner.join()
+}
+
+private class CompletionAnchorTarget(
+    val binding: RpcSessionBinding,
+    val revertClock: RevertClock,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is CompletionAnchorTarget && binding === other.binding && revertClock == other.revertClock
+
+    override fun hashCode(): Int = 31 * binding.hashCode() + revertClock.hashCode()
 }
 
 private fun lifecycleStatus(

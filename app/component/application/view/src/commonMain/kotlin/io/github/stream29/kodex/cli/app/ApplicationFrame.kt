@@ -6,9 +6,9 @@ import io.github.stream29.kodex.app.ui.createAgentSummarySnapshotBridge
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
-import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.history.HistorySubagentNavigation
+import io.github.stream29.kodex.cli.historyindex.HistoryIndexCompletion
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexParentAnchor
 import kotlinx.coroutines.CancellationException
@@ -112,15 +113,9 @@ public actual fun rememberApplicationIndexNavigation(
     val parentId = (role as? AgentTabRole.Subagent)?.parentId
     val parent = frame.tabs.tabs.firstOrNull { it.target.agentId == parentId }
     val parentBinding = parent?.agent
-    val completion = if (parent != null && parentBinding != null) key(
-        ApplicationChildKey(parent.target), ApplicationChildKey(parentBinding),
-        ApplicationChildKey(tab), ApplicationChildKey(agent),
-    ) {
-        remember { parent.target.observeCompletionAnchor(tab.agentId) }.collectAsState(initial = false)
-    } else null
     val report = rememberUpdatedState(onOperationFailure)
     return remember(viewModel, ApplicationChildKey(tab), ApplicationChildKey(agent), role,
-        ApplicationChildKey(parent?.target), ApplicationChildKey(parentBinding), completion,
+        ApplicationChildKey(parent?.target), ApplicationChildKey(parentBinding),
     ) {
         fun command(block: suspend (AgentPageActionTarget) -> Unit) {
             val selection = viewModel.navigation.value
@@ -134,6 +129,18 @@ public actual fun rememberApplicationIndexNavigation(
                 catch (failure: Throwable) { if (source.isCurrent()) report.value(failure) }
             }
         }
+        val completion = if (parent != null && parentBinding != null) {
+            HistoryIndexCompletion(
+                available = parent.target.observeCompletionAnchor(tab.agentId),
+                isCurrent = {
+                    val selection = viewModel.navigation.value
+                    selection.selectedTab === tab && tab.agent.value === agent &&
+                        viewModel.summaries.value[tab.agentId]?.role == role &&
+                        parent.target.agent.value === parentBinding &&
+                        selection.tabs.any { it === parent.target }
+                },
+            )
+        } else null
         HistoryIndexNavigation(
             agent.historyIndex,
             enterChild = { target, child ->
@@ -146,19 +153,13 @@ public actual fun rememberApplicationIndexNavigation(
             returnToParent = if (parentId != null) { anchor ->
                 command { source ->
                     val type = when (anchor) {
-                        HistoryIndexParentAnchor.Creation -> AgentParentAnchor.Creation
-                        HistoryIndexParentAnchor.Completion -> AgentParentAnchor.Completion
+                        HistoryIndexParentAnchor.Creation -> ChildKind.Creation
+                        HistoryIndexParentAnchor.Completion -> ChildKind.Completion
                     }
                     viewModel.returnToParent(source, type)
                 }
             } else null,
-            hasCompletionAnchor = {
-                val selection = viewModel.navigation.value
-                completion?.value == true && selection.selectedTab === tab && tab.agent.value === agent &&
-                    viewModel.summaries.value[tab.agentId]?.role == role &&
-                    parent != null && parent.target.agent.value === parentBinding &&
-                    selection.tabs.any { it === parent.target }
-            },
+            completion = completion,
         )
     }
 }

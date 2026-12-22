@@ -18,6 +18,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexLoadFailure
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.cli.historyindex.*
@@ -68,55 +69,93 @@ private class ComposeHistoryIndexRenderer(
     override val canShowHover: Boolean get() = true
 
     @Composable override fun List(
-        viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int, content: (HistoryIndexListScope) -> Unit,
+        viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int,
+        loadFailure: HistoryIndexLoadFailure?, content: (HistoryIndexListScope) -> Unit,
     ) {
         val list = rememberLazyListState()
         val scope = rememberCoroutineScope()
         var follows by remember(viewModel) { mutableStateOf(true) }
         val prependTracker = remember(viewModel) { IndexPrependTracker() }
+        val followState = remember(viewModel) { IndexFollowState() }
+        val olderFailureMessage = loadFailure?.takeIf { it.isOlderPage }?.message
+        val followKey = IndexFollowKey(
+            generation = window.generation,
+            revision = window.revision,
+            lastIndex = window.indexes.lastOrNull(),
+            indexCount = window.indexes.size,
+            parentRowCount = parentRowCount,
+            isOlderPageFailure = loadFailure?.isOlderPage,
+            failureMessage = loadFailure?.message,
+        )
         SideEffect {
-            val prev = prependTracker.indexes
+            val previousFirstIndex = prependTracker.firstIndex
+            val previousOlderFailure = prependTracker.olderFailureMessage
             if (!follows &&
                 prependTracker.generation == window.generation &&
                 prependTracker.revision == window.revision &&
-                prev.isNotEmpty() &&
-                window.indexes.size > prev.size &&
-                window.indexes.firstOrNull() != prev.firstOrNull()
+                previousFirstIndex != null
             ) {
-                val prepended = window.indexes.indexOf(prev.first())
-                if (prepended > 0) {
+                val previousFirstPos = window.indexes.binarySearch(previousFirstIndex)
+                if (previousFirstPos >= 0) {
                     val visible = list.layoutInfo.visibleItemsInfo
-                    val anchorItem = visible.firstOrNull { it.key is HistoryIndexRowKey }
-                    if (anchorItem != null) {
-                        val anchorIndex = (anchorItem.key as HistoryIndexRowKey).index
-                        val newPos = window.indexes.indexOf(anchorIndex)
-                        if (newPos >= 0) {
-                            val targetIdx = if (anchorItem.index == list.firstVisibleItemIndex) {
-                                list.firstVisibleItemIndex + prepended
-                            } else {
-                                val prefix = visible.count { it.index < anchorItem.index && it.key !is HistoryIndexRowKey }
-                                prefix + newPos
+                    val firstVisible = visible.firstOrNull()
+                    val currentFirstIndex = list.firstVisibleItemIndex
+                    val currentFirstOffset = list.firstVisibleItemScrollOffset
+                    if (firstVisible != null &&
+                        firstVisible.index == currentFirstIndex &&
+                        firstVisible.offset == -currentFirstOffset
+                    ) {
+                        val hasPrepend = previousFirstPos > 0
+                        val firstIsOlderFailure = firstVisible.key == OlderPageFailureKey
+                        val olderFailureRemovedOrMoved = previousOlderFailure != null && olderFailureMessage == null
+                        val olderFailureMessageChangedWithOffset =
+                            previousOlderFailure != null &&
+                                olderFailureMessage != null &&
+                                olderFailureMessage != previousOlderFailure &&
+                                currentFirstOffset > 0
+                        if (hasPrepend ||
+                            (firstIsOlderFailure && (olderFailureRemovedOrMoved || olderFailureMessageChangedWithOffset))
+                        ) {
+                            val prefix = (if (parentRowCount > 0) 1 else 0) + (if (olderFailureMessage != null) 1 else 0)
+                            val anchor = visible.firstNotNullOfOrNull { item ->
+                                val rowKey = item.key as? HistoryIndexRowKey ?: return@firstNotNullOfOrNull null
+                                if (rowKey.generation != window.generation || rowKey.revision != window.revision) {
+                                    return@firstNotNullOfOrNull null
+                                }
+                                val newPos = window.indexes.binarySearch(rowKey.index)
+                                if (newPos < 0) null else item to newPos
                             }
-                            val targetOffset = if (anchorItem.index == list.firstVisibleItemIndex) {
-                                list.firstVisibleItemScrollOffset
-                            } else 0
-                            list.requestScrollToItem(targetIdx, targetOffset)
+                            if (anchor != null) {
+                                val (anchorItem, newPos) = anchor
+                                val targetOffset = if (anchorItem.index == currentFirstIndex) currentFirstOffset else 0
+                                list.requestScrollToItem(prefix + newPos, targetOffset)
+                            } else if (firstIsOlderFailure) {
+                                when {
+                                    olderFailureRemovedOrMoved -> list.requestScrollToItem(prefix + previousFirstPos, 0)
+                                    olderFailureMessageChangedWithOffset ->
+                                        list.requestScrollToItem(if (parentRowCount > 0) 1 else 0, 0)
+                                }
+                            }
                         }
-                    } else {
-                        list.requestScrollToItem(list.firstVisibleItemIndex + prepended, list.firstVisibleItemScrollOffset)
                     }
                 }
             }
             prependTracker.generation = window.generation
             prependTracker.revision = window.revision
-            prependTracker.indexes = window.indexes
+            prependTracker.firstIndex = window.indexes.firstOrNull()
+            prependTracker.olderFailureMessage = olderFailureMessage
         }
         LaunchedEffect(viewModel, list) {
             snapshotFlow { list.canScrollForward }.collect { if (!it) follows = true }
         }
-        LaunchedEffect(viewModel, window.generation, window.revision, window.indexes.lastOrNull(), parentRowCount, follows) {
-            val last = window.indexes.lastIndex + parentRowCount
-            if (follows && last >= 0) list.requestScrollToItem(last)
+        LaunchedEffect(viewModel, followKey, follows) {
+            val contentChanged = followState.lastContentKey != followKey
+            followState.lastContentKey = followKey
+            val tailIsFailure = loadFailure != null && !loadFailure.isOlderPage && parentRowCount < 2
+            val last = window.indexes.lastIndex + parentRowCount + if (loadFailure != null) 1 else 0
+            if (follows && last >= 0 && (contentChanged || !tailIsFailure)) {
+                list.requestScrollToItem(last)
+            }
         }
         val gesture = remember(viewModel, list) {
             object : NestedScrollConnection {
@@ -134,7 +173,7 @@ private class ComposeHistoryIndexRenderer(
             }
         }) {
             LazyColumn(state = list, modifier = Modifier.fillMaxSize().nestedScroll(gesture)) {
-                content(ComposeHistoryIndexListScope(this))
+                content(ComposeHistoryIndexListScope(this, olderFailureMessage != null))
             }
         }
     }
@@ -264,19 +303,40 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
     }
 }
 
+private const val OlderPageFailureKey = "history-index-failure-older"
+private const val LatestFailureKey = "history-index-failure-latest"
+
+private data class IndexFollowKey(
+    val generation: Long,
+    val revision: Long,
+    val lastIndex: Long?,
+    val indexCount: Int,
+    val parentRowCount: Int,
+    val isOlderPageFailure: Boolean?,
+    val failureMessage: String?,
+)
+
+private class IndexFollowState {
+    var lastContentKey: IndexFollowKey? = null
+}
+
 private class IndexPrependTracker {
     var generation: Long = Long.MIN_VALUE
     var revision: Long = Long.MIN_VALUE
-    var indexes: List<Long> = emptyList()
+    var firstIndex: Long? = null
+    var olderFailureMessage: String? = null
 }
 
-private class ComposeHistoryIndexListScope(private val original: androidx.compose.foundation.lazy.LazyListScope) : HistoryIndexListScope {
+private class ComposeHistoryIndexListScope(
+    private val original: androidx.compose.foundation.lazy.LazyListScope,
+    private val isOlderPageFailure: Boolean,
+) : HistoryIndexListScope {
     override fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit) {
         original.item(key = anchor.name) { content() }
     }
 
     override fun FailureRow(content: @Composable () -> Unit) {
-        original.item(key = "history-index-failure") { content() }
+        original.item(key = if (isOlderPageFailure) OlderPageFailureKey else LatestFailureKey) { content() }
     }
 
     override fun Rows(window: HistoryIndexWindow, content: @Composable (Long) -> Unit) {

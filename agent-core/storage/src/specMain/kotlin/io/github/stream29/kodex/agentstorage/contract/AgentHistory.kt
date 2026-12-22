@@ -141,6 +141,16 @@ public sealed interface AgentHistoryResult {
     public data class IndexPage(
         override val head: TimelineHead, public val commits: List<IndexedAgentCommit>,
     ) : AgentHistoryResult
+
+    /**
+     * Navigation-only result when an [InitialWindow.Around] request does not replace the window.
+     * [resumeCursor] is required on the wire (explicit `null` means an exact miss without further pages).
+     */
+    @Serializable @SerialName("no_window")
+    public data class NoWindow(
+        override val head: TimelineHead,
+        public val resumeCursor: Long?,
+    ) : AgentHistoryResult
 }
 
 @Serializable
@@ -182,7 +192,9 @@ public sealed interface InitialWindow : WindowQuery {
         public val target: Target,
         public val olderSize: Int,
         public val newerSize: Int,
-    ) : InitialWindow
+    ) : InitialWindow, AgentHistoryQuery {
+        override val atHead: TimelineHead? get() = null
+    }
 }
 
 @Serializable

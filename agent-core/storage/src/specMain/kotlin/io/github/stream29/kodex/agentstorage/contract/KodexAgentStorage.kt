@@ -99,6 +99,17 @@ public data class CommitGroupPage(
     public val hasMore: Boolean,
 )
 
+/**
+ * Result of scanning one bounded commit-group page for a child event.
+ * [row] is the newest matching commit inside the requested span, if any;
+ * [resume] is the oldest visible commit group index when another matching coarse group
+ * exists beyond the page budget, independent of whether [row] is non-null.
+ */
+public data class ChildEventPage(
+    public val row: IndexedAgentCommit?,
+    public val resume: Long?,
+)
+
 public interface KodexAgentStorage {
     public val agentId: AgentId?
         get() = null
@@ -170,6 +181,29 @@ public interface KodexAgentStorage {
         }
         return CommitGroupPage(visible, hasMore)
     }
+
+    /**
+     * Scans the newest coarse commit groups for [event] within [span.commitSpan] (at most
+     * [HistoryPaging.MaxSize] distinct commit indices) and returns the newest commit inside the
+     * closed interval [span] matching [childId] and [event], plus the oldest visible commit index
+     * when another coarse group exists beyond the budget.
+     *
+     * Group budgeting counts distinct commit indices matching the coarse type in [span.commitSpan]
+     * even when parts in those groups lie outside [span]; [ChildEventPage.resume] is independent
+     * of [ChildEventPage.row].
+     *
+     * The default implementation delegates to this module's [readCommitGroupPage] fallback.
+     * Read failures, scalar/payload decode failures, and coroutine cancellations propagate without
+     * turning into an empty page or continuation watermark.
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [expectedRevertClock].
+     */
+    public suspend fun readChildEventPage(
+        span: PositionSpan,
+        childId: AgentId,
+        event: ChildKind,
+        expectedRevertClock: RevertClock,
+    ): ChildEventPage = readChildEventPageDefault(span, childId, event, expectedRevertClock)
 
     public suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
@@ -697,3 +731,10 @@ public suspend fun KodexAgentStorage.getAskUsersAt(index: Long): List<AskUserEnt
     require(index >= 0) { "Index $index must be non-negative." }
     return (getCommitAtOrBefore(index, setOf(CommitType.SnapshotAskUser))?.commit as? AskUserSnapshot)?.entries ?: emptyList()
 }
+
+internal expect suspend fun KodexAgentStorage.readChildEventPageDefault(
+    span: PositionSpan,
+    childId: AgentId,
+    event: ChildKind,
+    expectedRevertClock: RevertClock,
+): ChildEventPage
