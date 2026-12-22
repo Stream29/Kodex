@@ -11,6 +11,21 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val responsesStreamEventMapperTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("stream controls map to nothing and unknown items leave other output indices intact") {
+        val mapper = ResponsesStreamEventMapper()
+        val control = ResponsesStreamEvent.Other(buildJsonObject { put("type", "codex.rate_limits") })
+        assertTrue(mapper.map(control).isEmpty())
+        assertTrue(mapper.map(ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Other)).isEmpty())
+        assertEquals(
+            listOf(AgentStreamEvent.UnknownItem("Other")),
+            mapper.map(ResponsesStreamEvent.OutputItemAdded(1, ResponseItem.Other)),
+        )
+        assertEquals(
+            listOf(AgentStreamEvent.ReasoningStarted()),
+            mapper.map(ResponsesStreamEvent.OutputItemAdded(2, ResponseItem.Reasoning())),
+        )
+    }
+
     test("interleaved messages retain their phases and each output part gets a distinct slot") {
         val mapper = ResponsesStreamEventMapper()
         val commentary = ResponseItem.Message(ResponseItemId("comment"), MessageRole.Assistant, emptyList(), phase = MessagePhase.Commentary)

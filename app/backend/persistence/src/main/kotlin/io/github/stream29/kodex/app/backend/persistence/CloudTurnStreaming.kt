@@ -77,6 +77,7 @@ public class CloudTurnStreaming(
             if (retryResult !is TurnStreamPublishResult.Appended &&
                 retryResult !is TurnStreamPublishResult.DuplicateIdempotent
             ) {
+                output.noteSkipped(event)
                 return retryResult
             }
             output.pendingBatch = null
@@ -290,19 +291,41 @@ public class CloudTurnStreaming(
         private var nextPart = 0u
         private var part: UInt? = null
         private var phase: MessagePhase? = null
-        private var tool: Pair<String, String>? = null
         private val slotLengths = mutableMapOf<String, Int>()
+        private val openTools = mutableListOf<OpenTool>()
+        private val skippedToolSlots = mutableSetOf<String>()
+
+        private class OpenTool(
+            val partIndex: UInt,
+            val callId: String?,
+            val name: String,
+        ) {
+            fun frame(input: String): StreamingDelta.ToolCallDelta =
+                StreamingDelta.ToolCallDelta(partIndex, callId ?: "part-$partIndex", name, input)
+        }
+
+        fun noteSkipped(event: AgentStreamEvent) {
+            // A skipped start can share an open tool's ID, making that slot ambiguous for this stream.
+            if (event is AgentStreamEvent.ToolCallStarted) {
+                event.callId?.let(skippedToolSlots::add)
+            }
+        }
 
         fun project(event: AgentStreamEvent): List<StreamingDelta> = buildList {
-            fun end() {
-                part?.let { add(StreamingDelta.PartEnded(it)) }
+            fun endActivePart() {
+                val index = part ?: return
+                add(StreamingDelta.PartEnded(index))
                 part = null
                 phase = null
-                tool = null
                 slotLengths.clear()
             }
-            fun start(): UInt {
-                end()
+            fun endAll() {
+                endActivePart()
+                openTools.forEach { add(StreamingDelta.PartEnded(it.partIndex)) }
+                openTools.clear()
+            }
+            fun startPart(): UInt {
+                endAll()
                 return nextPart++.also { part = it; add(StreamingDelta.PartStarted(it)) }
             }
             fun append(slot: String, text: String, replacement: Boolean, frame: (UInt, String) -> StreamingDelta) {
@@ -314,22 +337,23 @@ public class CloudTurnStreaming(
             }
             when (event) {
                 is AgentStreamEvent.MessageStarted -> {
-                    start()
+                    startPart()
                     phase = event.phase ?: MessagePhase.FinalAnswer
                 }
                 is AgentStreamEvent.AgentMessageStarted -> {
-                    start()
+                    startPart()
                     phase = MessagePhase.Commentary
                 }
                 is AgentStreamEvent.ReasoningStarted -> {
-                    val index = start()
+                    val index = startPart()
                     event.initialSummary?.takeIf(String::isNotEmpty)?.let { add(StreamingDelta.ReasoningDelta(index, it)) }
                 }
                 is AgentStreamEvent.ToolCallStarted -> {
-                    val index = start()
-                    val id = event.callId ?: "part-$index"
-                    tool = id to event.name
-                    add(StreamingDelta.ToolCallDelta(index, id, event.name, event.initialInput.orEmpty()))
+                    endActivePart()
+                    val tool = OpenTool(nextPart++, event.callId, event.name)
+                    openTools.add(tool)
+                    add(StreamingDelta.PartStarted(tool.partIndex))
+                    add(tool.frame(event.initialInput.orEmpty()))
                 }
                 is AgentStreamEvent.TextDelta -> phase?.let { phase ->
                     append(event.slot, event.delta, false) { index, text -> StreamingDelta.MessageDelta(index, phase, text) }
@@ -343,10 +367,10 @@ public class CloudTurnStreaming(
                 is AgentStreamEvent.ReasoningReplace -> append(event.slot, event.text, true) { index, text ->
                     StreamingDelta.ReasoningDelta(index, text)
                 }
-                is AgentStreamEvent.ToolInputDelta -> tool?.let { (id, name) ->
-                    part?.let { add(StreamingDelta.ToolCallDelta(it, id, name, event.delta)) }
+                is AgentStreamEvent.ToolInputDelta -> if (event.slot !in skippedToolSlots) {
+                    openTools.singleOrNull { it.callId == event.slot }?.let { add(it.frame(event.delta)) }
                 }
-                AgentStreamEvent.PartEnded -> end()
+                AgentStreamEvent.PartEnded -> endAll()
                 is AgentStreamEvent.ToolStatusChanged, is AgentStreamEvent.UnknownItem -> Unit
             }
         }

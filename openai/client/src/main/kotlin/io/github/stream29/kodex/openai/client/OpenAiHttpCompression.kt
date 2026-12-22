@@ -19,6 +19,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.util.AttributeKey
 import kotlinx.coroutines.CancellationException
+import okhttp3.Dispatcher
 import okhttp3.Interceptor
 import okhttp3.MediaType
 import okhttp3.OkHttpClient
@@ -88,8 +89,6 @@ internal val OpenAiResponseDecodingFailureStoreKey: AttributeKey<OpenAiResponseD
     AttributeKey("OpenAiResponseDecodingFailureStore")
 internal val OpenAiResponseAttemptTokenRefKey: AttributeKey<AtomicReference<String?>> =
     AttributeKey("OpenAiResponseAttemptTokenRef")
-internal val OpenAiOneShotRequestBodyKey: AttributeKey<Unit> =
-    AttributeKey("OpenAiOneShotRequestBody")
 
 private val ResponsesCompressionAttemptCounter: AtomicLong = AtomicLong(0L)
 
@@ -289,14 +288,11 @@ internal fun selectResponsesRequestCompression(
 
 internal class PreparedResponsesRequestBody internal constructor(
     val endpoint: OpenAiCompressionEndpoint?,
-    val rawBytes: ByteArray,
+    val rawByteCount: Long,
     val wireBytes: ByteArray,
     val sentCompression: OpenAiRequestCompression,
     val downgradeReason: String?,
 ) {
-    val rawByteCount: Long
-        get() = rawBytes.size.toLong()
-
     val encodedByteCount: Long
         get() = wireBytes.size.toLong()
 }
@@ -315,56 +311,32 @@ internal fun prepareResponsesRequestBodyBytes(
         rejectedEndpoints = rejectedEndpoints,
         zstdSupport = zstdSupport,
     )
-    return when (decision.compression) {
-        OpenAiRequestCompression.Identity -> PreparedResponsesRequestBody(
+    val rawByteCount = rawBytes.size.toLong()
+    val compressed = when (decision.compression) {
+        OpenAiRequestCompression.Identity -> null
+        OpenAiRequestCompression.Gzip -> gzipCompress(rawBytes)
+        OpenAiRequestCompression.Zstd -> zstdSupport.compress(rawBytes, DefaultZstdCompressionLevel)
+    }
+    return if (compressed != null && compressed.size < rawBytes.size) {
+        PreparedResponsesRequestBody(
             endpoint = endpoint,
-            rawBytes = rawBytes,
+            rawByteCount = rawByteCount,
+            wireBytes = compressed,
+            sentCompression = decision.compression,
+            downgradeReason = null,
+        )
+    } else {
+        PreparedResponsesRequestBody(
+            endpoint = endpoint,
+            rawByteCount = rawByteCount,
             wireBytes = rawBytes,
             sentCompression = OpenAiRequestCompression.Identity,
-            downgradeReason = decision.downgradeReason,
+            downgradeReason = if (compressed != null) {
+                OpenAiCompressionDowngradeReason.NotSmaller
+            } else {
+                decision.downgradeReason
+            },
         )
-
-        OpenAiRequestCompression.Gzip -> {
-            val compressed = gzipCompress(rawBytes)
-            if (compressed.size < rawBytes.size) {
-                PreparedResponsesRequestBody(
-                    endpoint = endpoint,
-                    rawBytes = rawBytes,
-                    wireBytes = compressed,
-                    sentCompression = OpenAiRequestCompression.Gzip,
-                    downgradeReason = null,
-                )
-            } else {
-                PreparedResponsesRequestBody(
-                    endpoint = endpoint,
-                    rawBytes = rawBytes,
-                    wireBytes = rawBytes,
-                    sentCompression = OpenAiRequestCompression.Identity,
-                    downgradeReason = OpenAiCompressionDowngradeReason.NotSmaller,
-                )
-            }
-        }
-
-        OpenAiRequestCompression.Zstd -> {
-            val compressed = zstdSupport.compress(rawBytes, DefaultZstdCompressionLevel)
-            if (compressed.size < rawBytes.size) {
-                PreparedResponsesRequestBody(
-                    endpoint = endpoint,
-                    rawBytes = rawBytes,
-                    wireBytes = compressed,
-                    sentCompression = OpenAiRequestCompression.Zstd,
-                    downgradeReason = null,
-                )
-            } else {
-                PreparedResponsesRequestBody(
-                    endpoint = endpoint,
-                    rawBytes = rawBytes,
-                    wireBytes = rawBytes,
-                    sentCompression = OpenAiRequestCompression.Identity,
-                    downgradeReason = OpenAiCompressionDowngradeReason.NotSmaller,
-                )
-            }
-        }
     }
 }
 
@@ -475,6 +447,11 @@ internal class OpenAiPrivateEngine internal constructor(
     }
 }
 
+internal fun createUnboundedOkHttpDispatcher(): Dispatcher = Dispatcher().apply {
+    maxRequests = Int.MAX_VALUE
+    maxRequestsPerHost = Int.MAX_VALUE
+}
+
 internal fun createOpenAiPrivateEngine(
     config: OpenAiClientConfig,
     zstdSupport: OpenAiZstdSupport = ProcessOpenAiZstdSupport,
@@ -485,6 +462,7 @@ internal fun createOpenAiPrivateEngine(
     val connectTimeoutMillis = minOf(DefaultOpenAiConnectTimeoutMillis, config.requestTimeoutMillis)
     val baseOkHttpClient = OkHttpClient.Builder()
         .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
+        .dispatcher(createUnboundedOkHttpDispatcher())
         .apply(configureOkHttp)
         .build()
     val httpOkHttpClient = baseOkHttpClient.newBuilder()
@@ -511,23 +489,6 @@ internal fun createOpenAiPrivateEngine(
         baseOkHttpClient = baseOkHttpClient,
         webSocketOkHttpClient = webSocketOkHttpClient,
     )
-}
-
-internal fun createOpenAiOkHttpClient(
-    config: OpenAiClientConfig,
-    zstdSupport: OpenAiZstdSupport = ProcessOpenAiZstdSupport,
-    extraConfig: HttpClientConfig<OkHttpConfig>.() -> Unit = {},
-): HttpClient {
-    val decodingFailures = OpenAiResponseDecodingFailureStore()
-    return HttpClient(OkHttp) {
-        configureOpenAiClient(config)
-        engine {
-            addInterceptor(OpenAiResponsesCompressionInterceptor(zstdSupport, decodingFailures))
-        }
-        extraConfig()
-    }.also { client ->
-        client.attributes.put(OpenAiResponseDecodingFailureStoreKey, decodingFailures)
-    }
 }
 
 internal class OpenAiResponsesCompressionInterceptor(
@@ -563,10 +524,10 @@ internal class OpenAiResponsesCompressionInterceptor(
 
         val response = chain.proceed(outboundRequest)
         val deepSeek = attemptToken.startsWith("ds:")
-        val oaiRequestId = if (deepSeek) null else response.headers("x-oai-request-id").firstOrNull(String::isNotBlank)
-        val traceId = if (deepSeek) response.headers("x-ds-trace-id").firstOrNull(String::isNotBlank) else null
-        val requestId = traceId ?: response.headers("x-request-id").firstOrNull(String::isNotBlank)
-        val cfRay = response.headers("cf-ray").firstOrNull(String::isNotBlank)
+        val oaiRequestId = if (deepSeek) null else response.firstNonBlankHeader("x-oai-request-id")
+        val traceId = if (deepSeek) response.firstNonBlankHeader("x-ds-trace-id") else null
+        val requestId = traceId ?: response.firstNonBlankHeader("x-request-id")
+        val cfRay = response.firstNonBlankHeader("cf-ray")
 
         if (!response.promisesEntityBody()) {
             return response.newBuilder()

@@ -56,6 +56,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Call
 import okhttp3.EventListener
 import okhttp3.Interceptor
+import okhttp3.OkHttpClient
 
 /**
  * Transport failure during a single-shot OAuth refresh request, distinguishing
@@ -420,6 +421,9 @@ private fun createOpenAiLoginHttpClient(): HttpClient = createPlatformHttpClient
 private fun createOpenAiRefreshHttpClient(tracker: RefreshAttemptTracker): HttpClient = HttpClient(OkHttp) {
     configureOpenAiLoginClient()
     engine {
+        preconfigured = OkHttpClient.Builder()
+            .dispatcher(createUnboundedOkHttpDispatcher())
+            .build()
         config {
             retryOnConnectionFailure(false)
             eventListenerFactory(

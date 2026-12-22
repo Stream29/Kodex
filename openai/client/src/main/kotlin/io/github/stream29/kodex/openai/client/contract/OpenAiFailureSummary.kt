@@ -1,13 +1,45 @@
 package io.github.stream29.kodex.openai.client.contract
 
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
+import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.ktor.client.plugins.ResponseException
 import java.util.Collections
 import java.util.IdentityHashMap
 
-/** Formats an exception chain for diagnostics without copying authentication material. */
-public fun openAiFailureSummary(failure: Throwable, bearerToken: String? = null): String =
-    OpenAiDiagnosticText(bearerToken).summary(failure)
+/**
+ * Marks an [OpenAiFailureDiagnosticCarrier] whose own [Throwable.message] is already sanitized
+ * and formatted with single-pass reversible escaping.
+ *
+ * Implementations must sanitize field values before escaping (for example via
+ * [formatOpenAiFailureDiagnostic]) because [openAiFailureSummary] neither re-escapes that message
+ * nor re-runs line-based credential regexes across escaped `;`-delimited fields. Set
+ * [includesCauseSummary] to `true` only when the message already covers the relevant cause details
+ * so [openAiFailureSummary] stops descending into redundant cause frames.
+ */
+public interface OpenAiSelfFormattedFailure : OpenAiFailureDiagnosticCarrier {
+    public val includesCauseSummary: Boolean get() = false
+}
+
+/** Formats selected diagnostic fields after redacting credentials, escaping each value once. */
+public fun formatOpenAiFailureDiagnostic(
+    diagnostic: OpenAiFailureDiagnostic,
+    retries: Int? = null,
+    operationId: Long? = null,
+    bearerToken: String? = null,
+): String = OpenAiDiagnosticText(bearerToken).formatDiagnostic(diagnostic, retries, operationId)
+
+/**
+ * Formats an exception chain for diagnostics without copying authentication material.
+ *
+ * When [includeDiagnostics] is `true`, emits the outermost available structured diagnostic block
+ * once and retains non-diagnostic causes without duplicating embedded diagnostics.
+ */
+public fun openAiFailureSummary(
+    failure: Throwable,
+    bearerToken: String? = null,
+    includeDiagnostics: Boolean = true,
+): String = OpenAiDiagnosticText(bearerToken).summary(failure, includeDiagnostics = includeDiagnostics)
 
 internal class OpenAiDiagnosticText(private val bearerToken: String? = null) {
     fun clean(text: String): String {
@@ -15,6 +47,38 @@ internal class OpenAiDiagnosticText(private val bearerToken: String? = null) {
         return CredentialToken.replace(AuthSchemeValue.replace(AuthValue.replace(UrlCredentials.replace(withoutToken, "$1[redacted]@")) {
             "${it.groupValues[1]}[redacted]"
         }, "$1[redacted]"), "[redacted]")
+    }
+
+    private fun redactExplicitToken(text: String): String {
+        val token = bearerToken?.takeIf(String::isNotEmpty) ?: return text
+        val withoutRaw = text.replace(token, "[redacted]")
+        val escapedToken = escapeOpenAiDiagnosticText(token)
+        return if (escapedToken != token) withoutRaw.replace(escapedToken, "[redacted]") else withoutRaw
+    }
+
+    fun formatDiagnostic(
+        diagnostic: OpenAiFailureDiagnostic,
+        retries: Int? = null,
+        operationId: Long? = null,
+    ): String = buildString {
+        append(diagnostic.reason ?: diagnostic.termination)
+        diagnostic.httpStatus?.let { append(" (HTTP $it)") }
+        append('.')
+        listOf(
+            "code" to diagnostic.errorCode,
+            "type" to diagnostic.errorType,
+            "message" to diagnostic.errorMessage,
+            "param" to diagnostic.errorParam,
+            "incomplete reason" to diagnostic.incompleteReason,
+            "request ID" to diagnostic.requestId,
+            "response ID" to diagnostic.responseId,
+            "OpenAI request ID" to diagnostic.oaiRequestId,
+            "Cloudflare ray" to diagnostic.cfRay,
+        ).forEach { (name, value) ->
+            if (!value.isNullOrBlank()) append(" $name=${escapeOpenAiDiagnosticText(clean(value))};")
+        }
+        retries?.let { append(" retries=$it;") }
+        operationId?.let { append(" operation ID=$it;") }
     }
 
     fun exceptionMessage(failure: Throwable): String? =
@@ -44,13 +108,50 @@ internal class OpenAiDiagnosticText(private val bearerToken: String? = null) {
         }
     }
 
-    fun summary(failure: Throwable): String {
+    fun summary(failure: Throwable, includeDiagnostics: Boolean = true): String =
+        causeSummary(failure, escape = true, includeDiagnostics = includeDiagnostics)
+
+    fun rawCauseSummary(failure: Throwable): String =
+        causeSummary(failure, escape = false, includeDiagnostics = false)
+
+    private fun causeSummary(
+        failure: Throwable,
+        escape: Boolean,
+        includeDiagnostics: Boolean,
+    ): String {
         val seen = Collections.newSetFromMap(IdentityHashMap<Throwable, Boolean>())
-        return generateSequence(failure) { it.cause }.takeWhile(seen::add).joinToString("; caused by ") {
-            val type = exceptionType(it)
-            val message = exceptionMessage(it)?.takeIf(String::isNotEmpty)
-            if (message == null) type else "$type: ${escapeOpenAiDiagnosticText(message)}"
+        val parts = mutableListOf<String>()
+        var diagnosticEmitted = !includeDiagnostics
+        var current: Throwable? = failure
+        while (current != null && seen.add(current)) {
+            val type = exceptionType(current)
+            if (current is OpenAiSelfFormattedFailure) {
+                val formattedMessage = current.message?.takeIf(String::isNotEmpty)?.let(::redactExplicitToken)
+                if (!diagnosticEmitted && formattedMessage != null) {
+                    if (current.failureDiagnostic != null) diagnosticEmitted = true
+                    parts += "$type: $formattedMessage"
+                    if (current.includesCauseSummary) break
+                } else if (!diagnosticEmitted && current.failureDiagnostic != null) {
+                    diagnosticEmitted = true
+                    parts += "$type: ${formatDiagnostic(current.failureDiagnostic!!, current.retries, current.operationId)}"
+                } else {
+                    parts += type
+                }
+            } else {
+                val rawMessage = exceptionMessage(current)?.takeIf(String::isNotEmpty)
+                val renderedMessage = rawMessage?.let { if (escape) escapeOpenAiDiagnosticText(it) else it }
+                val base = if (renderedMessage == null) type else "$type: $renderedMessage"
+                val diagnostic = (current as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+                if (!diagnosticEmitted && diagnostic != null) {
+                    diagnosticEmitted = true
+                    parts += "$base ${formatDiagnostic(diagnostic, current.retries, current.operationId)}"
+                } else {
+                    parts += base
+                }
+            }
+            current = current.cause
         }
+        return parts.joinToString("; caused by ")
     }
 }
 

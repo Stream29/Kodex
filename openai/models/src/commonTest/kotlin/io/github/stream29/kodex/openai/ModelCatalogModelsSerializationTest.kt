@@ -133,6 +133,35 @@ val modelCatalogModelsSerializationTest by testSuite {
         assertEquals(model, json.decodeFromString<ModelInfo>(json.encodeToString(model)))
     }
 
+    test("protocol effort fallback depends on absent presets, not an empty list after filtering") {
+        val idOnly = ModelInfo(OpenAiModelId("custom-x"), "custom-x")
+        val extra = OpenAiModelId("custom-extra")
+        assertEquals(listOf(idOnly, ModelInfo(extra, extra.value)), enrichModelCatalog(listOf(idOnly), listOf(extra)))
+
+        val future = ReasoningEffort.Custom("future")
+        val unknownPresets = idOnly.copy(supportedReasoningLevels = listOf(ReasoningEffortPreset(future, "Future")))
+        val cases = listOf(
+            idOnly to listOf(ReasoningEffort.Medium),
+            idOnly.copy(defaultReasoningLevel = ReasoningEffort.High) to listOf(ReasoningEffort.High),
+            idOnly.copy(defaultReasoningLevel = ReasoningEffort.Custom("ultra")) to listOf(ReasoningEffort.Max),
+            idOnly.copy(defaultReasoningLevel = ReasoningEffort.Custom("persistent")) to listOf(ReasoningEffort.Auto),
+            idOnly.copy(defaultReasoningLevel = future) to emptyList(),
+            unknownPresets to emptyList(),
+            unknownPresets.copy(defaultReasoningLevel = ReasoningEffort.High) to emptyList(),
+        )
+        for ((model, fallback) in cases) {
+            assertEquals(emptyList(), model.availableReasoningEfforts())
+            for (protocol in OpenAiResponsesProtocol.entries) {
+                val expected = when (protocol) {
+                    OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> fallback
+                    OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> emptyList()
+                }
+                assertEquals(expected, model.availableReasoningEfforts(protocol), "$protocol: $model")
+                assertEquals(listOf(ServiceTier.Default), model.availableServiceTiers(protocol))
+            }
+        }
+    }
+
     test("availableReasoningEfforts normalizes persistent to Auto and excludes unknown custom efforts") {
         val response = json.decodeFromString<ModelsResponse>(
             """

@@ -66,6 +66,12 @@ public actual val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
         OpenAiResponsesProtocol.Unknown -> emptyList()
     }
 
+public actual val OpenAiResponsesProtocol.enrichesCatalogWithBuiltIn: Boolean
+    get() = when (this) {
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> true
+        OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> false
+    }
+
 public actual fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort {
     if (this != OpenAiResponsesProtocol.ChatGptOAuth && this != OpenAiResponsesProtocol.CodexApi) return effort
     return when (effort.wireName) {
@@ -76,10 +82,17 @@ public actual fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffor
 }
 
 public actual fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesProtocol): List<ReasoningEffort.Known> =
-    if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
-        availableReasoningEfforts().filterNot { it == ReasoningEffort.None || it == ReasoningEffort.Auto }
-    } else {
-        supportedReasoningLevels.mapNotNull { protocol.normalizeEffort(it.effort) as? ReasoningEffort.Known }.distinct()
+    when (protocol) {
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> {
+            if (supportedReasoningLevels.isEmpty()) {
+                listOfNotNull(protocol.normalizeEffort(defaultReasoningLevel ?: ReasoningEffort.Medium) as? ReasoningEffort.Known)
+            } else {
+                supportedReasoningLevels.mapNotNull { protocol.normalizeEffort(it.effort) as? ReasoningEffort.Known }.distinct()
+            }
+        }
+        OpenAiResponsesProtocol.DeepSeekResponses ->
+            availableReasoningEfforts().filterNot { it == ReasoningEffort.None || it == ReasoningEffort.Auto }
+        OpenAiResponsesProtocol.Unknown -> availableReasoningEfforts()
     }
 
 public actual fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier> =
@@ -430,6 +443,12 @@ public actual fun parseHumanTokenCount(raw: String): Long? {
     val scaledStr = wholePart + trimmedFrac + "0".repeat(multiplierDigits - trimmedFrac.length)
     val value = scaledStr.toLongOrNull() ?: return null
     return value.takeIf { it > 0L }
+}
+
+public actual fun parseEffectiveContextWindowPercent(raw: String): Long? {
+    val digits = raw.trim().removeSuffix("%").trimEnd()
+    if (digits.isEmpty() || digits.any { it !in '0'..'9' }) return null
+    return digits.toLongOrNull()?.takeIf { it in MinEffectiveContextWindowPercent..MaxEffectiveContextWindowPercent }
 }
 
 private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {

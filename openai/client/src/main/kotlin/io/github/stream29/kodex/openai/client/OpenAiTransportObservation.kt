@@ -356,8 +356,14 @@ internal class ObservedOpenAiCall(
         }
         when (event) {
             is ResponsesStreamEvent.Completed -> {
-                current.terminal = OpenAiCallOutcome.Success
-                current.usage = event.response.usage
+                val failure = event.toFailureDiagnostic()
+                if (failure == null) {
+                    current.terminal = OpenAiCallOutcome.Success
+                    current.usage = event.response.usage
+                } else {
+                    current.terminal = OpenAiCallOutcome.ResponseError
+                    current.diagnostic = failure.cleanWith(text)
+                }
             }
             is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete -> {
                 current.terminal = OpenAiCallOutcome.ResponseError

@@ -639,6 +639,40 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             }
         }
 
+        // A partial summary on the failure frame alone consumes the zero-output retry opportunity.
+        val rejected = Response("final", status = "failed", error = ResponseError(code = "server_error"))
+        for ((terminal, hasOutput, manualAttempts) in listOf(
+            Triple(rejected, false, 2),
+            Triple(rejected.copy(output = summaryCompleted("partial").response.output), true, 1),
+            Triple(rejected.copy(outputText = "partial"), true, 1),
+        )) {
+            for (trigger in listOf(CompactionTrigger.Manual, CompactionTrigger.Auto)) {
+                val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(606))
+                storage.appendTestCommits(testUserMessage("history"))
+                val client = ScriptedLocalSummaryClient { attempt, _, headers ->
+                    headers(OpenAiResponseHeaders(null, "request-$attempt", httpStatus = 200))
+                    emit(observed(ResponsesStreamEvent.Completed(terminal)))
+                }
+                val manual = trigger == CompactionTrigger.Manual
+                val failure = assertFailsWith<LocalSummaryFailure> {
+                    providerFor(client, ResponsesCompactionMode.LocalSummary()).compact(
+                        openHost(storage), prefix, trigger,
+                        if (manual) CompactionReason.UserRequested else CompactionReason.ContextLimit,
+                        if (manual) CompactionPhase.StandaloneTurn else CompactionPhase.MidTurn,
+                    )
+                }
+                val expectedAttempts = if (manual) manualAttempts else 1
+                assertEquals(expectedAttempts, client.attempts)
+                assertEquals(expectedAttempts - 1, failure.retries)
+                assertEquals(hasOutput, failure.observedOutput)
+                assertEquals("failed", failure.lastResponseStatus)
+                assertEquals(OpenAiFailureReason.ServerError, failure.failureDiagnostic.reason)
+                assertEquals("request-$expectedAttempts", failure.failureDiagnostic.requestId)
+                assertEquals("final", failure.failureDiagnostic.responseId)
+                assertTrue(storage.getCommitsIn(1L..storage.currentHead().headIndex).none { it.commit is CompactionPoint })
+            }
+        }
+
         // 1. Auto compaction uses maxTransientRetries = 0: pure MissingTerminal fails immediately without retrying.
         val autoStorage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(601))
         autoStorage.appendTestCommits(testUserMessage("auto history"))

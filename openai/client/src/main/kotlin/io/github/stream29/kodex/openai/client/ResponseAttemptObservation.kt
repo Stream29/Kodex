@@ -20,8 +20,14 @@ import kotlin.time.ComparableTimeMark
 
 internal data class ReceivedResponseFrame(val receivedAt: ComparableTimeMark, val data: String?)
 
+/**
+ * @property partialOutputTokens Output count from incomplete usage, or null if not separately reported.
+ * @property partialTotalTokens Context total from incomplete usage, or null if not separately reported.
+ * @property reasoningRemovals Removal counts, or null if the transformations array was unavailable.
+ */
 internal data class DecodedResponseEvent(
     val event: ResponsesStreamEvent,
+    val partialOutputTokens: Long? = null,
     val partialTotalTokens: Long? = null,
     val reasoningRemovals: Map<String, Long>? = null,
 )
@@ -59,11 +65,12 @@ private fun decodeObservedResponseEvent(payload: JsonElement): DecodedResponseEv
         val reasoningRemovals = response?.let(::extractReasoningRemovals)
         val usage = response?.get("usage") as? JsonObject
         if (response != null && usage != null && usage.isMissingRequiredTokenUsageField()) {
-            // Keep the completion and the reported context budget without inventing TokenUsage.outputTokens.
+            // Preserve individual counts without inventing a complete TokenUsage.
             val partial = OpenAiJsonCodec.decodeFromJsonElement<PartialTokenUsage>(usage)
             val normalized = JsonObject(payload + ("response" to JsonObject(response - "usage")))
             return DecodedResponseEvent(
                 event = OpenAiJsonCodec.decodeFromJsonElement(normalized),
+                partialOutputTokens = partial.outputTokens,
                 partialTotalTokens = partial.totalTokens,
                 reasoningRemovals = reasoningRemovals,
             )
@@ -153,6 +160,10 @@ internal class ResponseAttemptObservation {
             }
 
             is ResponsesStreamEvent.Completed -> {
+                if (!event.response.isSuccessfulCompletion()) {
+                    endAttempt()
+                    return ObservedResponseEvent(event, receivedAt = receivedAt)
+                }
                 val elapsed = start
                     ?.takeIf { it.responseId == event.response.id }
                     ?.let { receivedAt - it.receivedAt }
@@ -168,7 +179,7 @@ internal class ResponseAttemptObservation {
                     event,
                     ObservedResponseCompletion(
                         elapsed = elapsed,
-                        reportedOutputTokens = event.response.usage?.outputTokens,
+                        reportedOutputTokens = event.response.usage?.outputTokens ?: decoded.partialOutputTokens,
                         reportedTotalTokens = event.response.usage?.totalTokens ?: decoded.partialTotalTokens,
                         ttftNanoseconds = ttft,
                         reasoningRemovals = decoded.reasoningRemovals,

@@ -87,10 +87,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
 import io.ktor.client.utils.unwrapCancellationException
 import io.ktor.http.ContentType
+import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.sse.ServerSentEvent
 import io.ktor.util.AttributeKey
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.ByteReadChannel
@@ -99,14 +101,12 @@ import io.ktor.utils.io.core.remaining
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
@@ -140,6 +140,7 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.random.Random
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -174,7 +175,7 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
             transport = request.attributes.getOrNull(OpenAiTransportKey),
             requestMode = request.attributes.getOrNull(OpenAiRequestModeKey),
         )
-        if (request.attributes.contains(OpenAiOneShotRequestBodyKey)) {
+        if (request.attributes.contains(NoClientResponsesRetryKey)) {
             request.headers[InternalOneShotRequestBodyHeader] = "1"
         }
         val decodingFailures = client.attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
@@ -313,6 +314,7 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
     install(OpenAiPolicyGuard)
 }
 
+// Disable Ktor retries and post-send OkHttp body replay without disabling connection recovery.
 private val NoClientResponsesRetryKey = AttributeKey<Unit>("NoClientResponsesRetry")
 
 internal fun HttpClientConfig<*>.configureOpenAiClient(config: OpenAiClientConfig) {
@@ -445,6 +447,8 @@ public class OpenAiClient internal constructor(
     ): OpenAiResponseResult<CodexRateLimitResetConsumeResponse> {
         val response = httpClient.post(accountEndpoint(target, "wham/rate-limit-reset-credits/consume")) {
             authenticate(target)
+            // Neither Ktor nor OkHttp may replay a reset after an ambiguous response.
+            attributes.put(NoClientResponsesRetryKey, Unit)
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             setBody(request)
@@ -555,38 +559,141 @@ public class OpenAiClient internal constructor(
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
         target: ProviderTarget,
         existingObservation: ObservedOpenAiCall? = null,
-    ): Flow<ObservedResponseEvent> {
+    ): Flow<ObservedResponseEvent> = flow {
         val requestMode = if (request.previousResponseId.isNullOrBlank()) {
             OpenAiRequestModeWireName.Full
         } else {
             OpenAiRequestModeWireName.Incremental
         }
-        return httpClient.streamObservedResponseEvents(
-            socketTimeoutMillis = maxOf(config.sseSocketTimeoutMillis, config.sseIdleTimeoutMillis),
-            idleTimeoutMillis = config.sseIdleTimeoutMillis,
-            retry = config.retry,
-            onResponseHeaders = onResponseHeaders,
-            clock = clock,
-            beginObservation = if (existingObservation == null) {
-                { beginResponsesObservation(request, target, turnState != null) }
+        val ownsObservation = existingObservation == null
+        val telemetry = existingObservation ?: beginResponsesObservation(request, target, turnState != null)
+        var finalFailure: Throwable? = null
+        var text = OpenAiDiagnosticText()
+        var acceptedStatus: Int? = null
+        var providerRequestId: String? = null
+        var currentHeaders: OpenAiResponseHeaders? = null
+        var observedResponseId: String? = null
+        var protocol = OpenAiResponsesProtocol.Unknown
+        val observation = ResponseAttemptObservation()
+        try {
+            telemetry?.prepareSse()
+            val prepared = prepareResponsesRequest(request, target)
+            val zstdAvailable = zstdSupport.isAvailable()
+            val events = httpClient.postResponsesSseFrames(
+                socketTimeoutMillis = maxOf(config.sseSocketTimeoutMillis, config.sseIdleTimeoutMillis),
+                observed = telemetry,
+                onResponseStatus = { acceptedStatus = it.value },
+                onResponseHeaders = { headers ->
+                    providerRequestId = headers.providerRequestId(protocol)?.let(text::clean)
+                    val snapshot = OpenAiResponseHeaders(
+                        turnState = headers.firstNonBlank(HeaderCodexTurnState)
+                            .takeUnless { protocol == OpenAiResponsesProtocol.DeepSeekResponses },
+                        requestId = providerRequestId,
+                        httpStatus = acceptedStatus,
+                        retryAfter = parseRetryAfterHeader(headers.firstNonBlank(HttpHeaders.RetryAfter)),
+                    )
+                    currentHeaders = snapshot
+                    onResponseHeaders(snapshot)
+                },
+                transformOnRead = { frame ->
+                    val receivedAt = clock.markNow()
+                    telemetry?.inbound(receivedAt)
+                    ReceivedResponseFrame(receivedAt, frame.data)
+                },
+            ) {
+                authenticate(target, endpoint = ResponsesEndpoint.Responses)
+                url(endpoint(target, "responses"))
+                attributes.put(OpenAiRequestModeKey, requestMode)
+                applyCodexResponsesHeaders(request, turnState) { name, value -> headers[name] = value }
+                applyResponsesCompression(prepared, zstdAvailable)
+                protocol = attributes.getOrNull(ProtocolKey) ?: OpenAiResponsesProtocol.Unknown
+                text = diagnosticText()
+                attributes.put(OpenAiResponseAttemptStartKey) {
+                    val at = clock.markNow()
+                    observation.requestSentAt = at
+                    telemetry?.submitting(at)
+                }
+            }
+                .takeWhile { it.data != "[DONE]" }
+                .mapNotNull { frame ->
+                    val data = frame.data ?: return@mapNotNull null
+                    val decoded = decodeObservedResponseEvent(data)
+                    val event = decoded.event
+                    telemetry?.event(event, text, frame.receivedAt)
+                    val responseId = event.responseIdentifier()
+                    if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
+                        observedResponseId = text.clean(responseId)
+                    }
+                    event.moderationFailureOrNull(
+                        httpStatus = acceptedStatus,
+                        requestId = providerRequestId,
+                        responseId = observedResponseId?.takeIf { it.isNotEmpty() },
+                        text = text,
+                    )?.let { throw it }
+                    if (event is ResponsesStreamEvent.Metadata && protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
+                        event.headers?.firstNonBlankHeader(HeaderCodexTurnState)?.let { updated ->
+                            val snapshot = (currentHeaders ?: OpenAiResponseHeaders(null, providerRequestId, acceptedStatus))
+                                .copy(turnState = updated)
+                            currentHeaders = snapshot
+                            onResponseHeaders(snapshot)
+                        }
+                    }
+                    observation.observe(decoded, frame.receivedAt)
+                }
+                .transformWhile { observed ->
+                    emit(observed)
+                    !observed.event.isResponseTerminal()
+                }
+                .withSseIdleTimeout(config.sseIdleTimeoutMillis, telemetry, clock)
+                .catch { cause ->
+                    currentCoroutineContext().ensureActive()
+                    if (cause is CancellationException) throw cause
+                    val root = cause.openAiRootCause()
+                    if (root is CancellationException) throw root
+                    if (cause !is Exception) throw cause
+                    if (cause is OpenAiModerationBlockedException) throw cause
+                    if (root is OpenAiModerationBlockedException) throw root
+                    val failure = cause.normalizedStreamingFailure(text)
+                    val http = failure as? OpenAiHttpStreamException
+                    if (failure is OpenAiModerationBlockedException) throw failure
+                    if (failure.isRetryableOpenAiException(config.retry)) {
+                        val diagnostic = http?.failureDiagnostic ?: OpenAiFailureDiagnostic(
+                            termination = OpenAiFailureTermination.TransportError,
+                            httpStatus = acceptedStatus,
+                            requestId = providerRequestId,
+                            responseId = observedResponseId,
+                            errorMessage = text.rawCauseSummary(failure),
+                        )
+                        throw OpenAiRetryableStreamException(
+                            diagnostic = diagnostic,
+                            cause = failure,
+                            retryAfter = http?.retryAfter,
+                        )
+                    }
+                    if (http != null) throw http
+                    val encodingFailure = failure.findResponseEncodingException()
+                    val failureStatus = acceptedStatus ?: encodingFailure?.httpStatus
+                    val failureRequestId = providerRequestId
+                        ?: encodingFailure?.providerRequestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+                    val safeCause = encodingFailure?.sanitizedWith(text) ?: text.cause(failure)
+                    throw OpenAiStreamException(failureStatus, safeCause).apply {
+                        failureDiagnostic = failureDiagnostic?.copy(
+                            requestId = failureRequestId,
+                            responseId = observedResponseId,
+                            errorMessage = text.rawCauseSummary(failure),
+                        )
+                    }
+                }
+            emitAll(events)
+        } catch (failure: Throwable) {
+            finalFailure = failure
+            throw failure
+        } finally {
+            if (ownsObservation) {
+                telemetry?.finish(finalFailure, text)
             } else {
-                null
-            },
-            existingObservation = existingObservation,
-            prepare = {
-                prepareResponsesRequest(request, target) to zstdSupport.isAvailable()
-            },
-        ) { (prepared, zstdAvailable) ->
-            authenticate(target, endpoint = ResponsesEndpoint.Responses)
-            url(endpoint(target, "responses"))
-            attributes.put(NoClientResponsesRetryKey, Unit)
-            attributes.put(OpenAiRequestModeKey, requestMode)
-            request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
-            request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
-            request.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
-            turnState?.let { headers[HeaderCodexTurnState] = it }
-            ultrafastRouting(request)
-            applyResponsesCompression(prepared, zstdAvailable)
+                telemetry?.endAttempt(finalFailure, text)
+            }
         }
     }
 
@@ -599,12 +706,14 @@ public class OpenAiClient internal constructor(
         val wireRequest = request.copy(reasoning = protocol.wireReasoning(request.reasoning))
         val prepared = prepareResponsesRequest(wireRequest, target)
         val zstdAvailable = zstdSupport.isAvailable()
+        val diagnosticText = OpenAiDiagnosticText(target.bearerToken)
         val observed = transportObserver?.begin(wireRequest, target, OpenAiOperation.Compaction, false, clock = clock)
         var finalFailure: Throwable? = null
         try {
             return retryOpenAiStreamingTransportWithBudget(
                 retry = config.retry.copy(maxRetries = config.remoteCompactionMaxRetries),
             ) { budget ->
+                budget.text = diagnosticText
                 var attemptFailure: Throwable? = null
                 try {
                     httpClient.streamRemoteCompactionEvents(
@@ -617,12 +726,9 @@ public class OpenAiClient internal constructor(
                         authenticate(target)
                         url(endpoint(target, "responses"))
                         headers[HeaderCodexBetaFeatures] = RemoteCompactionV2Feature
-                        wireRequest.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
-                        wireRequest.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
-                        wireRequest.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
-                        ultrafastRouting(wireRequest)
+                        applyCodexResponsesHeaders(wireRequest) { name, value -> headers[name] = value }
                         applyResponsesCompression(prepared, zstdAvailable)
-                    }.collectRemoteCompactionV2Response()
+                    }.collectRemoteCompactionV2Response(text = diagnosticText)
                 } catch (failure: Throwable) {
                     attemptFailure = failure
                     throw failure
@@ -837,239 +943,67 @@ internal fun projectResponsesApiRequest(
 )
 
 private const val RemoteCompactionV2Feature: String = "remote_compaction_v2"
-/** Request-local routing from the exact body snapshot, never from live settings. */
-private fun HttpRequestBuilder.ultrafastRouting(request: ResponsesApiRequest) {
-    if (request.serviceTier == ServiceTier.Ultrafast) {
-        headers[HeaderCodexRoutingHint] = "model=${request.model.value};tier=${request.serviceTier.requestValue}"
-    }
-}
-
 private const val HeaderCodexBetaFeatures: String = "x-codex-beta-features"
-internal const val HeaderCodexRoutingHint: String = "x-codex-routing-hint"
-internal const val HeaderCodexInstallationId: String = "x-codex-installation-id"
-internal const val HeaderCodexTurnMetadata: String = "x-codex-turn-metadata"
-internal const val HeaderCodexWindowId: String = "x-codex-window-id"
+private const val HeaderCodexRoutingHint: String = "x-codex-routing-hint"
+private const val HeaderCodexInstallationId: String = "x-codex-installation-id"
+private const val HeaderCodexTurnMetadata: String = "x-codex-turn-metadata"
+private const val HeaderCodexWindowId: String = "x-codex-window-id"
 internal const val HeaderCodexTurnState: String = "x-codex-turn-state"
 
-@OptIn(ExperimentalCoroutinesApi::class)
-internal fun HttpClient.streamResponseEvents(
-    socketTimeoutMillis: Long,
-    retry: OpenAiClientRetryConfig,
-    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
-    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
-    configureRequest: HttpRequestBuilder.() -> Unit,
-): Flow<ResponsesStreamEvent> = streamResponseEvents(
-    socketTimeoutMillis = socketTimeoutMillis,
-    retry = retry,
-    onResponseHeaders = onResponseHeaders,
-    beginObservation = beginObservation,
-    idleTimeoutMillis = idleTimeoutMillis,
-    prepare = {},
-    configureRequest = { configureRequest() },
-)
-
-@OptIn(ExperimentalCoroutinesApi::class)
-internal fun <Prepared> HttpClient.streamResponseEvents(
-    socketTimeoutMillis: Long,
-    retry: OpenAiClientRetryConfig,
-    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
-    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
-    prepare: suspend () -> Prepared,
-    configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
-): Flow<ResponsesStreamEvent> {
-    val observed = streamObservedResponseEvents(
-        socketTimeoutMillis, retry, onResponseHeaders,
-        beginObservation = beginObservation,
-        idleTimeoutMillis = idleTimeoutMillis,
-        prepare = prepare,
-        configureRequest = configureRequest,
-    )
-    val wire = observed.map { it.event }
-    return object : Flow<ResponsesStreamEvent> by wire, TransportResponseStream {
-        override val eventsWithObservations = observed
+/** Derive attribution and routing from the body snapshot; turn state is transport-only. */
+internal fun applyCodexResponsesHeaders(
+    request: ResponsesApiRequest,
+    turnState: String? = null,
+    putHeader: (name: String, value: String) -> Unit,
+) {
+    request.clientMetadata?.installationId?.let { putHeader(HeaderCodexInstallationId, it) }
+    request.clientMetadata?.turnMetadata?.let { putHeader(HeaderCodexTurnMetadata, it) }
+    request.clientMetadata?.windowId?.let { putHeader(HeaderCodexWindowId, it) }
+    turnState?.let { putHeader(HeaderCodexTurnState, it) }
+    if (request.serviceTier == ServiceTier.Ultrafast) {
+        putHeader(HeaderCodexRoutingHint, "model=${request.model.value};tier=${request.serviceTier.requestValue}")
     }
 }
 
-/** Ordinary Responses events plus client read observations, before storage-level estimation. */
-internal fun HttpClient.streamObservedResponseEvents(
+private fun <T> HttpClient.postResponsesSseFrames(
     socketTimeoutMillis: Long,
-    retry: OpenAiClientRetryConfig,
-    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
-    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
-    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
+    observed: ObservedOpenAiCall?,
+    onResponseStatus: suspend (HttpStatusCode) -> Unit,
+    onResponseHeaders: suspend (Headers) -> Unit,
+    transformOnRead: (ServerSentEvent) -> T,
     configureRequest: HttpRequestBuilder.() -> Unit,
-): Flow<ObservedResponseEvent> = streamObservedResponseEvents(
-    socketTimeoutMillis = socketTimeoutMillis,
-    retry = retry,
-    onResponseHeaders = onResponseHeaders,
-    clock = clock,
-    beginObservation = beginObservation,
-    idleTimeoutMillis = idleTimeoutMillis,
-    prepare = {},
-    configureRequest = { configureRequest() },
-)
-
-internal fun <Prepared> HttpClient.streamObservedResponseEvents(
-    socketTimeoutMillis: Long,
-    retry: OpenAiClientRetryConfig,
-    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
-    clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
-    beginObservation: (suspend () -> ObservedOpenAiCall?)? = null,
-    existingObservation: ObservedOpenAiCall? = null,
-    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
-    prepare: suspend () -> Prepared,
-    configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
-): Flow<ObservedResponseEvent> =
-    flow {
-        val ownsObservation = existingObservation == null
-        val telemetry = existingObservation ?: beginObservation?.invoke()
-        var finalFailure: Throwable? = null
-        var text = OpenAiDiagnosticText()
-        var acceptedStatus: Int? = null
-        var providerRequestId: String? = null
-        var observedResponseId: String? = null
-        var protocol = OpenAiResponsesProtocol.Unknown
-        val observation = ResponseAttemptObservation()
-        try {
-            telemetry?.prepareSse()
-            val prepared = prepare()
-            val decodingFailures = attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
-            val attemptTokenRef = AtomicReference<String?>(null)
-            val frames: Flow<ReceivedResponseFrame> = flow {
-                val owner = currentCoroutineContext().job
-                try {
-                    emitAll(
-                        postSseEventsWithHeaders(
-                            socketTimeoutMillis = socketTimeoutMillis,
-                            onResponseStatus = { acceptedStatus = it.value },
-                            onResponseHeaders = { headers ->
-                                providerRequestId = headers.providerRequestId(protocol)?.let(text::clean)
-                                onResponseHeaders(
-                                    OpenAiResponseHeaders(
-                                        turnState = headers[HeaderCodexTurnState]
-                                            .takeUnless { protocol == OpenAiResponsesProtocol.DeepSeekResponses },
-                                        requestId = providerRequestId,
-                                        httpStatus = acceptedStatus,
-                                        retryAfter = parseRetryAfterHeader(headers[HttpHeaders.RetryAfter]),
-                                    ),
-                                )
-                            },
-                            transformOnRead = { frame ->
-                                val receivedAt = clock.markNow()
-                                telemetry?.inbound(receivedAt)
-                                ReceivedResponseFrame(receivedAt, frame.data)
-                            },
-                            configureRequest = {
-                                configureRequest(prepared)
-                                protocol = attributes.getOrNull(ProtocolKey) ?: OpenAiResponsesProtocol.Unknown
-                                text = diagnosticText()
-                                attributes.put(OpenAiStreamingRequestKey, Unit)
-                                attributes.put(OpenAiStreamingOwnerKey, owner)
-                                attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
-                                attributes.put(OpenAiResponseAttemptStartKey) {
-                                    val at = clock.markNow()
-                                    observation.requestSentAt = at
-                                    telemetry?.submitting(at)
-                                }
-                                attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
-                                telemetry?.let { attributes.put(ObservedOpenAiCallKey, it) }
-                            },
-                        )
-                    )
-                    attemptTokenRef.getAndSet(null)?.let { token ->
-                        decodingFailures?.consume(token)?.let { throw it }
-                    }
-                } finally {
-                    attemptTokenRef.getAndSet(null)?.let { token ->
-                        decodingFailures?.remove(token)
-                    }
-                }
-            }
-            emitAll(frames
-                .takeWhile { it.data != "[DONE]" }
-                .mapNotNull { frame ->
-                    val data = frame.data ?: return@mapNotNull null
-                    val decoded = decodeObservedResponseEvent(data)
-                    val event = decoded.event
-                    telemetry?.event(event, text, frame.receivedAt)
-                    val responseId = event.responseIdentifier()
-                    if (!responseId.isNullOrEmpty() && responseId != observedResponseId) {
-                        observedResponseId = text.clean(responseId)
-                    }
-                    event.moderationFailureOrNull(
-                        httpStatus = acceptedStatus,
-                        requestId = providerRequestId,
-                        responseId = observedResponseId?.takeIf { it.isNotEmpty() },
-                        text = text,
-                    )?.let { throw it }
-                    observation.observe(decoded, frame.receivedAt)
-                }
-                .transformWhile { observed ->
-                    emit(observed)
-                    !observed.event.isResponseTerminal()
-                }
-                .withSseIdleTimeout(idleTimeoutMillis, telemetry, clock)
-                .catch { cause ->
-                    currentCoroutineContext().ensureActive()
-                    if (cause is CancellationException) throw cause
-                    val root = cause.openAiRootCause()
-                    if (root is CancellationException) throw root
-                    if (cause !is Exception) throw cause
-                    if (cause is OpenAiModerationBlockedException) throw cause
-                    if (root is OpenAiModerationBlockedException) throw root
-                    val failure = cause.normalizedStreamingFailure(text)
-                    val http = failure as? OpenAiHttpStreamException
-                    if (failure is OpenAiModerationBlockedException) throw failure
-                    if (failure.isRetryableOpenAiException(retry)) {
-                        val diagnostic = http?.failureDiagnostic ?: OpenAiFailureDiagnostic(
-                            termination = OpenAiFailureTermination.TransportError,
-                            httpStatus = acceptedStatus,
-                            requestId = providerRequestId,
-                            responseId = observedResponseId,
-                            errorMessage = text.summary(failure),
-                        )
-                        throw OpenAiRetryableStreamException(
-                            diagnostic = diagnostic,
-                            cause = failure,
-                            retryAfter = http?.retryAfter,
-                        )
-                    }
-                    if (http != null) throw http
-                    val encodingFailure = failure.findResponseEncodingException()
-                    val failureStatus = acceptedStatus ?: encodingFailure?.httpStatus
-                    val failureRequestId = providerRequestId
-                        ?: encodingFailure?.providerRequestId?.takeIf(String::isNotEmpty)?.let(text::clean)
-                    val safeCause = encodingFailure?.sanitizedWith(text) ?: text.cause(failure)
-                    throw OpenAiStreamException(failureStatus, safeCause).apply {
-                        failureDiagnostic = failureDiagnostic?.copy(
-                            requestId = failureRequestId,
-                            responseId = observedResponseId,
-                            errorMessage = text.summary(failure),
-                        )
-                    }
-                }
-            )
-        } catch (failure: Throwable) {
-            finalFailure = failure
-            throw failure
-        } finally {
-            if (ownsObservation) {
-                telemetry?.finish(finalFailure, text)
-            } else {
-                telemetry?.endAttempt(finalFailure, text)
-            }
+): Flow<T> = flow {
+    val decodingFailures = attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
+    val attemptTokenRef = AtomicReference<String?>(null)
+    // The idle-timeout producer owns the read, including any blocked HTTP error body.
+    val owner = currentCoroutineContext().job
+    try {
+        emitAll(
+            postSseEventsWithHeaders(
+                socketTimeoutMillis = socketTimeoutMillis,
+                onResponseStatus = onResponseStatus,
+                onResponseHeaders = onResponseHeaders,
+                transformOnRead = transformOnRead,
+                configureRequest = {
+                    configureRequest()
+                    attributes.put(NoClientResponsesRetryKey, Unit)
+                    attributes.put(OpenAiStreamingRequestKey, Unit)
+                    attributes.put(OpenAiStreamingOwnerKey, owner)
+                    attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
+                    attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
+                    observed?.let { attributes.put(ObservedOpenAiCallKey, it) }
+                },
+            ),
+        )
+        // Ktor SSE can report an in-stream decompression failure as a clean EOF.
+        attemptTokenRef.getAndSet(null)?.let { token ->
+            decodingFailures?.consume(token)?.let { throw it }
+        }
+    } finally {
+        attemptTokenRef.getAndSet(null)?.let { token ->
+            decodingFailures?.remove(token)
         }
     }
-
-internal sealed interface RemoteCompactionStreamEvent {
-    data class ResponseEvent(
-        val event: ResponsesStreamEvent,
-    ) : RemoteCompactionStreamEvent
-
-    data object Done : RemoteCompactionStreamEvent
 }
 
 private val RemoteCompactionLogger: KLogger by lazy {
@@ -1079,6 +1013,7 @@ private val RemoteCompactionLogger: KLogger by lazy {
 internal class RemoteCompactionRetryBudget(
     private val retry: OpenAiClientRetryConfig,
     private val logger: KLogger = RemoteCompactionLogger,
+    private val wallClock: Clock = Clock.System,
 ) {
     val operationId: Long = Random.nextLong()
     var retries: Int = 0
@@ -1120,7 +1055,7 @@ internal class RemoteCompactionRetryBudget(
         diagnostic?.responseId?.let(::recordResponseId)
         recordFailure(diagnostic)
         val cause = if (root is OpenAiHttpStreamException || root is OpenAiModerationBlockedException) root.cause else root
-        lastCause = cause?.let(text::summary)
+        lastCause = cause?.let(text::rawCauseSummary)
     }
 
     fun clearFailure() {
@@ -1214,13 +1149,19 @@ internal class RemoteCompactionRetryBudget(
     fun reserveRetry(
         termination: String,
         httpStatus: Int? = null,
-        retry: OpenAiClientRetryConfig = this.retry,
+        retryAfter: OpenAiRetryAfter? = null,
     ): Long? {
         if (httpStatus != null) lastHttpStatus = httpStatus
         if (retries >= retry.maxRetries) return null
         val retryIndex = retries
         retries += 1
-        val delayMillis = nextDelayMillis(retryIndex, retry)
+        val localDelay = nextDelayMillis(retryIndex)
+        val serverDelayMillis = when (retryAfter) {
+            is OpenAiRetryAfter.Delay -> retryAfter.duration.inWholeMilliseconds.coerceAtLeast(0L)
+            is OpenAiRetryAfter.Until -> (retryAfter.instant - wallClock.now()).inWholeMilliseconds.coerceAtLeast(0L)
+            null -> 0L
+        }
+        val delayMillis = minOf(retry.maxDelayMillis, maxOf(localDelay, serverDelayMillis))
         logger.warn {
             diagnosticMessage(
                 attempt = retryIndex + 1,
@@ -1232,9 +1173,8 @@ internal class RemoteCompactionRetryBudget(
         return delayMillis
     }
 
-    fun nextDelayMillis(
+    private fun nextDelayMillis(
         retryIndex: Int = retries - 1,
-        retry: OpenAiClientRetryConfig = this.retry,
     ): Long {
         var delayMillis = retry.baseDelayMillis
         repeat(retryIndex.coerceAtLeast(0)) {
@@ -1293,153 +1233,118 @@ internal class RemoteCompactionRetryBudget(
             it.errorType?.let { value -> append(" error_type=").append(escapeOpenAiDiagnosticText(value)) }
             it.errorMessage?.let { value -> append(" error_message=").append(escapeOpenAiDiagnosticText(value)) }
         }
-        lastCause?.let { append(" cause=").append(it) }
+        lastCause?.let { append(" cause=").append(escapeOpenAiDiagnosticText(it)) }
         nextDelayMillis?.let { append(" next_delay_ms=").append(it) }
         retryable?.let { append(" retryable=").append(it) }
     }
 }
 
-internal fun HttpClient.streamRemoteCompactionEvents(
+private fun HttpClient.streamRemoteCompactionEvents(
     budget: RemoteCompactionRetryBudget,
     socketTimeoutMillis: Long,
-    observed: ObservedOpenAiCall? = null,
-    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
-    clock: TimeSource = TimeSource.Monotonic,
+    observed: ObservedOpenAiCall?,
+    idleTimeoutMillis: Long,
+    clock: TimeSource,
     configureRequest: HttpRequestBuilder.() -> Unit,
-): Flow<RemoteCompactionStreamEvent> = flow {
-    val decodingFailures = attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
-    val attemptTokenRef = AtomicReference<String?>(null)
-    val frames = flow {
-        val owner = currentCoroutineContext().job
-        try {
-            emitAll(
-                postSseEventsWithHeaders(
-                    socketTimeoutMillis = socketTimeoutMillis,
-                    onResponseHeaders = { headers ->
-                        budget.recordRequestId(headers.providerRequestId(OpenAiResponsesProtocol.ChatGptOAuth))
-                    },
-                    onResponseStatus = { budget.recordHttpStatus(it.value) },
-                    configureRequest = {
-                        configureRequest()
-                        budget.text = diagnosticText()
-                        attributes.put(NoClientResponsesRetryKey, Unit)
-                        attributes.put(OpenAiOneShotRequestBodyKey, Unit)
-                        attributes.put(OpenAiStreamingRequestKey, Unit)
-                        attributes.put(OpenAiStreamingOwnerKey, owner)
-                        attributes.put(OpenAiResponseAttemptTokenRefKey, attemptTokenRef)
-                        attributes.put(OpenAiTransportKey, OpenAiTransportWireName.HttpSse)
-                        attributes.put(OpenAiRequestModeKey, OpenAiRequestModeWireName.Full)
-                        observed?.let { attributes.put(ObservedOpenAiCallKey, it) }
-                    },
-                )
-            )
-            attemptTokenRef.getAndSet(null)?.let { token ->
-                decodingFailures?.consume(token)?.let { throw it }
-            }
-        } finally {
-            attemptTokenRef.getAndSet(null)?.let { token ->
-                decodingFailures?.remove(token)
-            }
+): Flow<ResponsesStreamEvent> = postResponsesSseFrames(
+    socketTimeoutMillis = socketTimeoutMillis,
+    observed = observed,
+    onResponseStatus = { budget.recordHttpStatus(it.value) },
+    onResponseHeaders = { headers ->
+        budget.recordRequestId(headers.providerRequestId(OpenAiResponsesProtocol.ChatGptOAuth))
+    },
+    transformOnRead = { it },
+    configureRequest = {
+        configureRequest()
+        budget.text = diagnosticText()
+        attributes.put(OpenAiRequestModeKey, OpenAiRequestModeWireName.Full)
+    },
+)
+    .takeWhile { event ->
+        if (event.data == "[DONE]") {
+            budget.recordEvent("done")
+            false
+        } else {
+            true
         }
     }
-    emitAll(
-        frames
-            .takeWhile { event ->
-                if (event.data == "[DONE]") {
-                    budget.recordEvent("done")
-                    false
-                } else {
-                    true
-                }
-            }
-            .mapNotNull { event ->
-                val data = event.data ?: return@mapNotNull null
-                val responseEvent = try {
-                    decodeObservedResponseEvent(data).event
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (failure: Exception) {
-                    throw OpenAiRemoteCompactionV2ProtocolException(
-                        "Remote compaction v2 received an invalid event.",
-                        budget.text.cause(failure),
-                    )
-                }
-                observed?.event(responseEvent, budget.text)
-                budget.recordEvent(responseEvent::class.simpleName ?: "unknown")
-                budget.recordResponseId(responseEvent.responseIdentifier())
-                if (responseEvent is ResponsesStreamEvent.Completed) budget.clearFailure()
-                budget.recordFailure(responseEvent.toFailureDiagnostic())
-                ObservedResponseEvent(responseEvent)
-            }
-            .transformWhile { item ->
-                emit(item)
-                !item.event.isResponseTerminal()
-            }
-            .withSseIdleTimeout(idleTimeoutMillis, observed, clock)
-            .map { RemoteCompactionStreamEvent.ResponseEvent(it.event) }
-    )
-}
+    .mapNotNull { event ->
+        val data = event.data ?: return@mapNotNull null
+        val responseEvent = try {
+            decodeObservedResponseEvent(data).event
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (failure: Exception) {
+            throw OpenAiRemoteCompactionV2ProtocolException(
+                "Remote compaction v2 received an invalid event.",
+                budget.text.cause(failure),
+            )
+        }
+        observed?.event(responseEvent, budget.text)
+        budget.recordEvent(responseEvent::class.simpleName ?: "unknown")
+        budget.recordResponseId(responseEvent.responseIdentifier())
+        val failure = responseEvent.toFailureDiagnostic()
+        if (responseEvent is ResponsesStreamEvent.Completed && failure == null) budget.clearFailure()
+        budget.recordFailure(failure)
+        ObservedResponseEvent(responseEvent)
+    }
+    .transformWhile { item ->
+        emit(item)
+        !item.event.isResponseTerminal()
+    }
+    .withSseIdleTimeout(idleTimeoutMillis, observed, clock)
+    .map { it.event }
 
-internal suspend fun Flow<RemoteCompactionStreamEvent>.collectRemoteCompactionV2Response(
+internal suspend fun Flow<ResponsesStreamEvent>.collectRemoteCompactionV2Response(
+    text: OpenAiDiagnosticText = OpenAiDiagnosticText(),
 ): RemoteCompactionV2Response {
     var outputItemCount = 0
     var compactionCount = 0
     var compactionOutput: ResponseItem.Compaction? = null
     var completedResponse: Response? = null
 
-    onEach { streamEvent ->
-        when (streamEvent) {
-            RemoteCompactionStreamEvent.Done -> {
-                throw OpenAiRemoteCompactionV2StreamIncompleteException()
+    onEach { event ->
+        when (event) {
+            is ResponsesStreamEvent.OutputItemDone -> {
+                outputItemCount += 1
+                val item = event.item
+                if (item is ResponseItem.Compaction) {
+                    compactionCount += 1
+                    if (compactionOutput == null) {
+                        compactionOutput = item
+                    }
+                }
             }
 
-            is RemoteCompactionStreamEvent.ResponseEvent -> when (val event = streamEvent.event) {
-                is ResponsesStreamEvent.OutputItemDone -> {
-                    outputItemCount += 1
-                    val item = event.item
-                    if (item is ResponseItem.Compaction) {
-                        compactionCount += 1
-                        if (compactionOutput == null) {
-                            compactionOutput = item
-                        }
-                    }
-                }
-
-                is ResponsesStreamEvent.Completed -> {
-                    if (compactionCount != 1) {
-                        throw OpenAiRemoteCompactionV2ProtocolException(
-                            "Remote compaction v2 expected exactly one compaction output item " +
-                                "before response.completed, got $compactionCount from " +
-                                "$outputItemCount output items.",
-                        )
-                    }
-                    completedResponse = event.response
-                }
-
-                is ResponsesStreamEvent.Failed -> {
-                    event.moderationFailureOrNull()?.let { throw it }
+            is ResponsesStreamEvent.Completed -> {
+                val failure = event.toFailureDiagnostic()
+                if (failure != null) {
+                    event.moderationFailureOrNull(text = text, failure = failure)?.let { throw it }
                     throw OpenAiRemoteCompactionV2StreamFailureException().apply {
-                        failureDiagnostic = event.toFailureDiagnostic()
+                        failureDiagnostic = failure.cleanWith(text)
+                        allowTransportRetryFallback = false
                     }
                 }
-
-                is ResponsesStreamEvent.Incomplete -> {
-                    event.moderationFailureOrNull()?.let { throw it }
-                    throw OpenAiRemoteCompactionV2StreamFailureException().apply {
-                        failureDiagnostic = event.toFailureDiagnostic()
-                    }
+                if (compactionCount != 1) {
+                    throw OpenAiRemoteCompactionV2ProtocolException(
+                        "Remote compaction v2 expected exactly one compaction output item " +
+                            "before response.completed, got $compactionCount from " +
+                            "$outputItemCount output items.",
+                    )
                 }
+                completedResponse = event.response
+            }
 
-                is ResponsesStreamEvent.Error -> {
-                    event.moderationFailureOrNull()?.let { throw it }
-                    throw OpenAiRemoteCompactionV2StreamFailureException().apply {
-                        failureDiagnostic = event.toFailureDiagnostic()
-                    }
+            is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete, is ResponsesStreamEvent.Error -> {
+                event.moderationFailureOrNull(text = text)?.let { throw it }
+                throw OpenAiRemoteCompactionV2StreamFailureException().apply {
+                    failureDiagnostic = event.toFailureDiagnostic()?.cleanWith(text)
+                    retryAfter = (event as? ResponsesStreamEvent.Error)?.headers?.extractRetryAfterHeader()
                 }
+            }
 
-                else -> {
-                    event.moderationFailureOrNull()?.let { throw it }
-                }
+            else -> {
+                event.moderationFailureOrNull(text = text)?.let { throw it }
             }
         }
     }.takeWhile { completedResponse == null }.collect()
@@ -1569,7 +1474,12 @@ internal suspend fun <T> retryOpenAiStreamingTransportWithBudget(
                         else -> OpenAiStreamException(httpStatus, safeCause)
                     })
                 }
-                val delayMillis = budget.reserveRetry(termination, httpStatus)
+                val retryAfter = when (val failureRoot = failure.openAiRootCause()) {
+                    is OpenAiHttpStreamException -> failureRoot.retryAfter
+                    is OpenAiRemoteCompactionV2StreamFailureException -> failureRoot.retryAfter
+                    else -> null
+                }
+                val delayMillis = budget.reserveRetry(termination, httpStatus, retryAfter)
                 if (delayMillis == null) {
                     budget.logFinalFailure(termination, retryable = true)
                     throw budget.attachFailure(when (failure) {
@@ -1580,7 +1490,7 @@ internal suspend fun <T> retryOpenAiStreamingTransportWithBudget(
                             OpenAiFailureDiagnostic(
                                 OpenAiFailureTermination.TransportError,
                                 httpStatus = httpStatus,
-                                errorMessage = budget.text.summary(failure),
+                                errorMessage = budget.text.rawCauseSummary(failure),
                             ),
                             budget.text.cause(failure),
                         )
@@ -1607,14 +1517,15 @@ internal fun ResponsesStreamEvent.moderationFailureOrNull(
     requestId: String? = null,
     responseId: String? = null,
     text: OpenAiDiagnosticText = OpenAiDiagnosticText(),
+    failure: OpenAiFailureDiagnostic? = null,
 ): OpenAiModerationBlockedException? {
     val reason = explicitModerationReason() ?: return null
-    val diagnostic = toFailureDiagnostic()?.cleanWith(text)
+    val diagnostic = (failure ?: toFailureDiagnostic())?.cleanWith(text)
     return OpenAiModerationBlockedException(
         reason = reason,
-        httpStatus = httpStatus ?: diagnostic?.httpStatus,
-        requestId = requestId ?: diagnostic?.requestId,
-        responseId = responseId ?: diagnostic?.responseId,
+        httpStatus = diagnostic?.httpStatus ?: httpStatus,
+        requestId = diagnostic?.requestId?.takeIf(String::isNotBlank) ?: requestId,
+        responseId = diagnostic?.responseId?.takeIf(String::isNotBlank) ?: responseId,
         diagnostic = diagnostic,
     )
 }
@@ -1638,26 +1549,30 @@ internal fun Throwable.isRetryableOpenAiException(
     if (cause is OpenAiModerationBlockedException) return false
     if (cause is OpenAiWebSocketUnknownOutcomeException) return false
     if (findResponseEncodingException() != null) return false
+    if (cause is OpenAiRemoteCompactionV2StreamFailureException && !cause.allowTransportRetryFallback &&
+        (cause.failureDiagnostic?.termination != OpenAiFailureTermination.ResponseFailed ||
+            cause.failureDiagnostic?.reason?.isRetryableProtocolReason() != true)
+    ) return false
     if (cause is OpenAiFailureDiagnosticCarrier &&
         cause.failureDiagnostic?.reason?.isTerminalNonRetryable() == true
     ) return false
     if (cause is OpenAiHttpStreamException && cause.bodyLimitExceeded) return false
     val status = openAiHttpStatus()
     if (status != null && status !in 200..299) {
-        if (HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(retry)) return true
-        val diagnostic = (cause as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: return false
-        return status == HttpStatusCode.BadRequest.value &&
-            retry.retryServerErrors &&
-            diagnostic.reason == OpenAiFailureReason.ServerError &&
-            (diagnostic.errorCode == "upstream_error" || diagnostic.errorType == "upstream_error")
+        val diagnostic = (cause as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+        return HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(retry, diagnostic)
     }
     return cause.isRetryableOpenAiTransportException(retry)
 }
 
-private fun Throwable.openAiHttpStatus(): Int? =
-    (openAiRootCause() as? OpenAiHttpStreamException)?.status
+private fun Throwable.openAiHttpStatus(): Int? {
+    val root = openAiRootCause()
+    return (root as? OpenAiHttpStreamException)?.status
         ?: findResponseEncodingException()?.httpStatus
+        ?: (root as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+            ?.takeIf { it.termination == OpenAiFailureTermination.HttpError }?.httpStatus
         ?: openAiHttpResponse()?.status?.value
+}
 
 private fun Throwable.openAiHttpResponse(): HttpResponse? {
     var current: Throwable? = this
@@ -1683,12 +1598,6 @@ private suspend fun Throwable.normalizedStreamingFailure(text: OpenAiDiagnosticT
     val response = openAiHttpResponse()?.takeIf { it.status.value !in 200..299 } ?: return this
     return response.httpFailure(text, this).asModerationFailureOrSelf()
 }
-
-internal suspend fun Throwable.httpFailureDiagnostic(): OpenAiFailureDiagnostic? =
-    openAiHttpResponse()?.let { response ->
-        val text = OpenAiDiagnosticText(response.request.headers[HttpHeaders.Authorization]?.substringAfter(' ', ""))
-        response.httpFailure(text, this).failureDiagnostic
-    }
 
 private fun OpenAiHttpStreamException.asModerationFailureOrSelf(): Throwable {
     val diagnostic = failureDiagnostic ?: return this
@@ -1747,7 +1656,7 @@ private suspend fun HttpResponse.httpFailure(
     } catch (failure: Exception) {
         content.cancel(failure)
         readFailure = failure
-        httpBodyIssue("Could not read HTTP error body: ${text.summary(failure)}")
+        httpBodyIssue("Could not read HTTP error body: ${text.rawCauseSummary(failure)}")
     } finally {
         cancellation.dispose()
     }
@@ -1810,22 +1719,16 @@ internal fun String.httpFailureDiagnostic(
             error === payload["error"] && (error["message"] as? JsonPrimitive)?.isString == true &&
             message != null && DeepSeekContextLimit.containsMatchIn(message)
         ) OpenAiFailureReason.ContextLengthExceeded else structured
-        val quotaInMessageReason = safeFailureReason(message?.trim())?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
         OpenAiFailureDiagnostic(
             OpenAiFailureTermination.HttpError,
-            reason = if (quotaInMessageReason != null &&
-                reason?.isPolicyBlock() != true &&
-                reason?.isBillingOrQuotaExhausted() != true
-            ) {
-                quotaInMessageReason
-            } else reason,
+            reason = reason.withExactQuotaMessage(message),
             errorCode = code,
             errorType = type,
             errorMessage = message,
-            errorParam = param?.let(text::clean)?.let(::escapeOpenAiDiagnosticText),
+            errorParam = param,
         ).cleanWith(text)
     } catch (failure: SerializationException) {
-        httpBodyIssue("Could not decode HTTP error body: ${text.summary(failure)}", this, text)
+        httpBodyIssue("Could not decode HTTP error body: ${text.rawCauseSummary(failure)}", this, text)
     }
 }
 
@@ -1876,14 +1779,6 @@ internal fun String.hasSafeJsonDepth(): Boolean {
     }
     return true
 }
-
-internal fun HttpStatusCode.isRetryableOpenAiStatus(retry: OpenAiClientRetryConfig): Boolean =
-    when (value) {
-        408 -> retry.retryTransport
-        429 -> retry.retryRateLimited
-        in 500..599 -> retry.retryServerErrors
-        else -> false
-    }
 
 internal fun Throwable.isRetryableOpenAiTransportException(retry: OpenAiClientRetryConfig): Boolean {
     if (!retry.retryTransport) {
@@ -2049,6 +1944,16 @@ internal fun parseRetryAfterHeader(rawHeader: String?): OpenAiRetryAfter? {
     } catch (_: DateTimeParseException) {
         null
     }
+}
+
+internal fun JsonObject.extractRetryAfterHeader(): OpenAiRetryAfter? {
+    for ((name, value) in entries) {
+        if (name.equals("retry-after", ignoreCase = true)) {
+            val raw = (value as? JsonPrimitive)?.contentOrNull ?: continue
+            parseRetryAfterHeader(raw)?.let { return it }
+        }
+    }
+    return null
 }
 
 private fun Throwable.isModelCatalogTimeout(): Boolean {

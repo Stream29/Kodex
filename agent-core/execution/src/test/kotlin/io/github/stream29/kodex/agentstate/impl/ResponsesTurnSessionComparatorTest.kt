@@ -18,14 +18,23 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
+import io.github.stream29.kodex.openai.TextFormat
 import io.github.stream29.kodex.openai.ToolChoice
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.schema.json.StringPropertyDefinition
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonUnquotedLiteral
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+@OptIn(ExperimentalSerializationApi::class)
 val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("non-input comparator detects every semantic property change and ignores only transport/tracing fields") {
         val toolA = ResponsesApiTool(
@@ -63,6 +72,33 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         )
 
         assertTrue(responsesRequestNonInputFieldsEqual(base, base.copy(previousResponseId = "resp_ignored")))
+        // Input-only changes and default / @EncodeDefault equivalence remain equal.
+        assertTrue(
+            responsesRequestNonInputFieldsEqual(
+                base,
+                base.copy(
+                    input = base.input + ResponseItem.Message(
+                        role = MessageRole.Assistant,
+                        content = listOf(ContentItem.OutputText("hello")),
+                    ),
+                ),
+            ),
+        )
+        val minimalBase = ResponsesApiRequest(
+            model = OpenAiModelId("gpt-6.2-sol"),
+            input = emptyList(),
+        )
+        assertTrue(
+            responsesRequestNonInputFieldsEqual(
+                minimalBase,
+                minimalBase.copy(
+                    instructions = "",
+                    reasoning = Reasoning(),
+                    serviceTier = ServiceTier.Default,
+                    text = TextControls(),
+                ),
+            ),
+        )
         // Pure tracing key differences inside turnMetadata are ignored.
         assertTrue(
             responsesRequestNonInputFieldsEqual(
@@ -95,6 +131,50 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         for (mutated in mutatedRequests) {
             assertFalse(responsesRequestNonInputFieldsEqual(base, mutated), "Expected mismatch for $mutated")
         }
+        // Known effort vs Custom effort with identical wireName falls back conservatively.
+        assertFalse(
+            responsesRequestNonInputFieldsEqual(
+                base.copy(reasoning = Reasoning(effort = ReasoningEffort.High)),
+                base.copy(reasoning = Reasoning(effort = ReasoningEffort.Custom("high"))),
+            ),
+        )
+        // JsonLiteral vs JsonUnquotedLiteral in TextFormat.schema and ObjectPropertyDefinition
+        // compare equal under Kotlin == in kotlinx-serialization-json 1.11.0 yet differ on the wire.
+        val parsedDecimal = OpenAiJsonCodec.parseToJsonElement("1.00")
+        val unquotedDecimal = JsonUnquotedLiteral("1.00")
+        assertEquals(parsedDecimal, unquotedDecimal)
+        assertFalse(
+            responsesRequestNonInputFieldsEqual(
+                base.copy(text = TextControls(format = TextFormat(name = "f", schema = JsonObject(mapOf("v" to parsedDecimal))))),
+                base.copy(text = TextControls(format = TextFormat(name = "f", schema = JsonObject(mapOf("v" to unquotedDecimal))))),
+            ),
+        )
+        assertFalse(
+            responsesRequestNonInputFieldsEqual(
+                base.copy(
+                    tools = listOf(
+                        toolA.copy(parameters = ObjectPropertyDefinition(default = parsedDecimal)),
+                    ),
+                ),
+                base.copy(
+                    tools = listOf(
+                        toolA.copy(parameters = ObjectPropertyDefinition(default = unquotedDecimal)),
+                    ),
+                ),
+            ),
+        )
+    }
+
+    test("top-level schema descriptor guard matches known wire keys and rejects drift") {
+        val requestDescriptor = ResponsesApiRequest.serializer().descriptor
+        val metadataDescriptor = CodexResponsesClientMetadata.serializer().descriptor
+        assertTrue(descriptorMatchesKnownKeys(requestDescriptor, KnownResponsesRequestWireKeys))
+        assertTrue(descriptorMatchesKnownKeys(metadataDescriptor, KnownClientMetadataWireKeys))
+        assertFalse(descriptorMatchesKnownKeys(requestDescriptor, KnownResponsesRequestWireKeys + "extra_key"))
+        assertFalse(descriptorMatchesKnownKeys(requestDescriptor, KnownResponsesRequestWireKeys - "stream"))
+        assertFalse(descriptorMatchesKnownKeys(metadataDescriptor, (KnownClientMetadataWireKeys - "turn_id") + "turnId"))
+        assertFalse(descriptorMatchesKnownKeys(JsonPrimitive.serializer().descriptor, KnownResponsesRequestWireKeys))
+        assertFalse(descriptorMatchesKnownKeys(ListSerializer(String.serializer()).descriptor, KnownClientMetadataWireKeys))
     }
 
     test("strict input delta extractor enforces exact I == P ++ O ++ D with non-empty D and opaque equality") {

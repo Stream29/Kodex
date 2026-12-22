@@ -150,6 +150,12 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
      *
      * The returned [Flow] is cold (connection setup happens on collection) and
      * exposes client read observations via [withReadObservations].
+     *
+     * [onResponseHeaders] receives a complete snapshot for this attempt before
+     * the first body event. A reused WebSocket starts with status 101 and null
+     * `turnState` and `requestId`, not the original handshake headers.
+     * A `response.metadata` turn-state update or a WebSocket `error` frame's
+     * `retry-after` publishes another complete snapshot.
      */
     public suspend fun createResponse(
         model: OpenAiModelId,
@@ -244,10 +250,12 @@ public interface OpenAiClient : AutoCloseable {
      *
      * [turnState] is transport state only. It is sent as the Codex turn-state
      * request header and is not part of the OpenAI `/responses` JSON body.
-     * [onResponseHeaders] is invoked once, after the response headers have
-     * been received and before the first body event is delivered. The
-     * callback runs in the collection context and must not be used to mutate
-     * the request.
+     * [onResponseHeaders] receives the initial headers before the first body
+     * event and runs again when `response.metadata` updates `x-codex-turn-state`.
+     * Each call supplies the complete [OpenAiResponseHeaders] snapshot for
+     * this collection attempt, not a patch. Observing metadata neither confirms
+     * a local commit nor authorizes replay. The callback runs in the collection
+     * context and must not be used to mutate the request.
      *
      * Each collection makes one attempt. Retryable transport errors, idle timeouts
      * and transient HTTP failures throw [OpenAiRetryableStreamException] with
@@ -326,7 +334,7 @@ public interface OpenAiClient : AutoCloseable {
      * @throws OpenAiRemoteCompactionV2StreamIncompleteException if the stream
      * ends without compaction output.
      * @throws OpenAiRemoteCompactionV2StreamFailureException if the stream
-     * reports a retryable failure.
+     * reports a failure, including an unsuccessful `response.completed`.
      */
     public suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,

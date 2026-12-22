@@ -6,6 +6,7 @@ import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.client.isSuccessfulCompletion
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.takeWhile
@@ -18,7 +19,7 @@ internal fun ResponsesStreamEvent.isResponseTerminal(): Boolean =
         this is ResponsesStreamEvent.Failed || this is ResponsesStreamEvent.Error
 
 /**
- * Delivers one observed stream. Only a Completed event contains authoritative output.
+ * Delivers one observed stream. Only a successful Completed event contains authoritative output.
  * EOF is not a terminal event: consumers retain their operation-specific missing-terminal
  * diagnostics and retry policy. A WebSocket consumer also sees any duplicate terminal.
  */
@@ -39,18 +40,16 @@ public suspend fun Flow<ResponsesStreamEvent>.collectResponseEvents(
         }
         if (event is ResponsesStreamEvent.Completed) {
             val response = event.response
-            if (slots != null) {
-                check((response.status == null || response.status == "completed") &&
-                    response.error == null && response.incompleteDetails == null) {
-                    "DeepSeek completed frame contained a non-success response."
-                }
+            if (response.isSuccessfulCompletion()) {
+                val merged = mergeCompletedOutputs(done, response.output, conflict, protocol)
+                slots?.verify(merged.output)
+                onEvent(observed.copy(
+                    event = event.copy(response = response.copy(output = merged.output)),
+                    outputAligned = observed.outputAligned && merged.outputAligned,
+                ))
+            } else {
+                onEvent(observed.copy(completion = null, outputAligned = false))
             }
-            val merged = mergeCompletedOutputs(done, response.output, conflict, protocol)
-            slots?.verify(merged.output)
-            onEvent(observed.copy(
-                event = event.copy(response = response.copy(output = merged.output)),
-                outputAligned = observed.outputAligned && merged.outputAligned,
-            ))
         } else {
             onEvent(observed)
         }

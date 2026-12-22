@@ -128,10 +128,6 @@ public class OpenAiCompressionEndpoint private constructor(
         public fun parseLoopbackHttp(url: String): OpenAiCompressionEndpoint =
             parseEndpoint(url = url, allowHttp = true, allowNonLoopbackHttp = false)
 
-        /** Parses an HTTPS or loopback HTTP endpoint URL for test fixtures. */
-        internal fun parseLoopbackHttpForTest(url: String): OpenAiCompressionEndpoint =
-            parseLoopbackHttp(url)
-
         /** Parses a runtime base URL for exact compression routing without failing non-matching targets. */
         internal fun tryParseForRouting(url: String): OpenAiCompressionEndpoint? =
             runCatching {

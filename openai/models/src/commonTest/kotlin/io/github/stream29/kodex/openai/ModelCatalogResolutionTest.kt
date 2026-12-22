@@ -244,6 +244,21 @@ val modelCatalogResolutionTest by testSuite {
         assertNull(parseHumanTokenCount("abc"))
     }
 
+    test("parseEffectiveContextWindowPercent accepts 1 through 100 with an optional percent sign") {
+        assertEquals(1L, parseEffectiveContextWindowPercent("1"))
+        assertEquals(95L, parseEffectiveContextWindowPercent("95"))
+        assertEquals(95L, parseEffectiveContextWindowPercent("95%"))
+        assertEquals(95L, parseEffectiveContextWindowPercent(" 95 % "))
+        assertEquals(100L, parseEffectiveContextWindowPercent("100"))
+        assertEquals(100L, parseEffectiveContextWindowPercent("100%"))
+        for (raw in listOf(
+            "", " ", "%", "0", "0%", "101", "101%", "95.5", "95.5%", "95%%", "%95",
+            "+95", "-5", "abc", "９５", "9 5", "9223372036854775808",
+        )) {
+            assertNull(parseEffectiveContextWindowPercent(raw), "Expected invalid percentage: '$raw'")
+        }
+    }
+
     test("resolveModelInfo prefers direct prefixes over exact short-name fallback without early exit") {
         val fallbackOnlyCatalog = listOf(
             testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),

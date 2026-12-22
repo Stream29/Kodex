@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentcontext.prefix.render.render
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
@@ -38,6 +39,7 @@ import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.OpenAiWebSocketUnknownOutcomeException
 import io.github.stream29.kodex.openai.client.ResponsesRequestTrace
 import io.github.stream29.kodex.openai.client.explicitModerationReason
+import io.github.stream29.kodex.openai.client.isRetryableHttpFailure
 import io.github.stream29.kodex.openai.client.isRetryableProtocolReason
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
@@ -50,6 +52,8 @@ import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTransport
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.github.stream29.kodex.openai.client.contract.OpenAiSelfFormattedFailure
+import io.github.stream29.kodex.openai.client.contract.formatOpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import kotlinx.coroutines.CancellationException
@@ -63,9 +67,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Clock
 import kotlin.random.Random
 import kotlin.uuid.Uuid
@@ -265,20 +266,9 @@ public class ResponsesLlmProvider(
                 } else {
                     emptyList()
                 }
-                var cachedBindingIndex = -1L
-                var cachedBindingResult = false
-                suspend fun bindingMatchesAt(commitIndex: Long): Boolean {
-                    if (commitIndex in settingsEntry.commitIndex..frontier.mainTrackIndex) return true
-                    if (commitIndex == cachedBindingIndex) return cachedBindingResult
-                    return storage.hasBindingAt(frontier, commitIndex, runner.providerConfig).also {
-                        cachedBindingIndex = commitIndex
-                        cachedBindingResult = it
-                    }
-                }
-                val latestEntry = latestGroup.lastOrNull()
-                val knownUsage = (latestEntry?.commit as? LlmRequestMeta)?.takeIf {
-                    bindingMatchesAt(latestEntry.commitIndex)
-                }?.totalTokens
+                suspend fun bindingMatchesAt(commitIndex: Long): Boolean =
+                    commitIndex in settingsEntry.commitIndex..frontier.mainTrackIndex ||
+                        storage.hasBindingAt(frontier, commitIndex, runner.providerConfig)
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
                 val canAutoCompact = target.compactionMode != ResponsesCompactionMode.Disabled
                 val renderedPrefix = projectPrefix(prefix, settings)
@@ -378,7 +368,7 @@ public class ResponsesLlmProvider(
                         latestGroup = latestGroup,
                         bindingMatchesAt = ::bindingMatchesAt,
                     ) ?: fullRequest().cost(protocol)
-                } else knownUsage
+                } else null
                 val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
                 if (canAutoCompact && overBudget) {
                     if (compactionFallback.tryPreCompaction(
@@ -425,9 +415,18 @@ public class ResponsesLlmProvider(
                         )
                     } }
                 } catch (failure: ResponsesAttemptFailure) {
-                    if (!failure.rejected && !failure.retryable) throw failure.exception ?: failure
+                    if (!failure.rejected && !failure.retryable) {
+                        val exception = failure.exception
+                        val wrapWithDiagnostic = exception == null ||
+                            (exception is OpenAiResponseStreamIncompleteException && failure.diagnostic != null) ||
+                            (exception is OpenAiFailureDiagnosticCarrier && exception.failureDiagnostic == null && failure.diagnostic != null)
+                        throw if (wrapWithDiagnostic) failure else exception
+                    }
+                    val allowSpecialRecovery = !failure.diagnostic.blocksSpecialRecovery()
                     if (failure.rejected) {
-                        if (failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded) {
+                        if (allowSpecialRecovery &&
+                            failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded
+                        ) {
                             if (recoverFromContextLengthExceeded()) {
                                 continue
                             }
@@ -435,7 +434,8 @@ public class ResponsesLlmProvider(
                         lastAttemptRejected = true
                         host.commit(frontier, listOf(standalone(observations("Rejected", failure.diagnostic?.reason?.name, includeAttempts = false))),
                             replayThrough = headIndex)
-                        if (!invalidEncryptedHealed &&
+                        if (allowSpecialRecovery &&
+                            !invalidEncryptedHealed &&
                             retries < MAX_RETRIES &&
                             failure.diagnostic.isStructuredInvalidEncryptedContent() &&
                             (failure.sentFullNativeCompaction || failure.sentFullEncryptedReasoning)
@@ -451,9 +451,9 @@ public class ResponsesLlmProvider(
                             }
                         }
                     }
-                    val missingContinuation = failure.rejected && failure.diagnostic.isMissingContinuation() &&
-                        failure.diagnostic?.reason != OpenAiFailureReason.InsufficientQuota &&
-                        failure.diagnostic?.reason != OpenAiFailureReason.SpendLimitExceeded
+                    val missingContinuation = allowSpecialRecovery &&
+                        failure.rejected &&
+                        failure.diagnostic.isExplicitMissingContinuationRejection()
                     if (missingContinuation &&
                         (failure.usedWebSocketContinuation || failure.usedTurnState) &&
                         !recoveredMissingWsContinuation &&
@@ -462,7 +462,8 @@ public class ResponsesLlmProvider(
                         // An explicit rejection permits one replay without the old in-memory ID or routing state.
                         recoveredMissingWsContinuation = true
                         retries += 1
-                        turnSession?.clearBaseline()
+                        // Only a rejected turn state may also be bound to the connection by the handshake.
+                        if (failure.diagnostic.isInvalidTurnState()) turnSession?.reset()
                         continue
                     }
                     if (failure.retryable && retries < MAX_RETRIES) {
@@ -495,10 +496,11 @@ public class ResponsesLlmProvider(
                         result.items, protocol, toolSpecs, endsTurn = result.response.endTurn != false,
                     )
                     val summary = observations("Success")
-                    val meta = result.requestMeta(settings, runner, knownUsage, retries, summary)
+                    val diagnostics = result.diagnostics(settings, runner, summary)
+                    val meta = result.requestMeta(retries, diagnostics)
                     val batch = stableCommits + listOfNotNull(
                         meta,
-                        if (meta !is LlmRequestMeta.Response) standalone(summary) else null,
+                        if (meta !is LlmRequestMeta.Response) StableResponsesObservation(diagnostics) else null,
                     )
                     val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
                     submitted = true
@@ -602,19 +604,24 @@ public class ResponsesLlmProvider(
         var lastWireSelection: OpenAiResponsesWireSelection? = null
         var lastDispatch: OpenAiResponsesDispatch? = null
         var headers: OpenAiResponseHeaders? = null
-        var retryAfter: OpenAiRetryAfter? = null
         var diagnostic: OpenAiFailureDiagnostic? = null
+        var observedResponseId: String? = null
         var terminal: ObservedResponseEvent? = null
         var duplicateTerminal = false
         var emittedVisibleOutput = false
 
-        val observeHeaders: suspend (OpenAiResponseHeaders) -> Unit = {
-            retryAfter = it.retryAfter ?: retryAfter
-            headers = it
-        }
+        val observeHeaders: suspend (OpenAiResponseHeaders) -> Unit = { headers = it }
 
         fun usedWebSocketContinuation(): Boolean =
             lastDispatch?.let { it.transport == OpenAiResponsesTransport.WebSocketV2 && it.usedPreviousResponseId } == true
+
+        fun OpenAiFailureDiagnostic.withAttemptMetadata(eventResponseId: String? = null) = copy(
+            httpStatus = httpStatus ?: headers?.httpStatus,
+            requestId = requestId?.takeIf(String::isNotBlank) ?: headers?.requestId?.takeIf(String::isNotBlank),
+            responseId = responseId?.takeIf(String::isNotBlank)
+                ?: eventResponseId?.takeIf(String::isNotBlank)
+                ?: observedResponseId,
+        )
 
         fun sentFullInputOrNull(): List<ResponseItem>? = if (wsSession == null || requestToken == null) {
             request.input
@@ -698,29 +705,39 @@ public class ResponsesLlmProvider(
                 protocol, isWebSocket = { lastDispatch?.transport == OpenAiResponsesTransport.WebSocketV2 },
             ) { observed ->
                 val event = observed.event
+                val eventResponseId = when (event) {
+                    is ResponsesStreamEvent.Metadata -> event.responseId
+                    is ResponsesStreamEvent.Created -> event.response.id
+                    is ResponsesStreamEvent.InProgress -> event.response.id
+                    is ResponsesStreamEvent.Completed -> event.response.id
+                    is ResponsesStreamEvent.Failed -> event.response.id
+                    is ResponsesStreamEvent.Incomplete -> event.response.id
+                    is ResponsesStreamEvent.Error -> event.responseId
+                    else -> null
+                }?.takeIf(String::isNotBlank)
+                if (eventResponseId != null) observedResponseId = eventResponseId
                 event.explicitModerationReason()?.let { reason ->
-                    val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
+                    val details = event.toFailureDiagnostic()?.withAttemptMetadata(eventResponseId)
                     throw OpenAiModerationBlockedException(
-                        reason, headers?.httpStatus, headers?.requestId,
-                        responseId = details?.responseId,
+                        reason = reason,
+                        httpStatus = details?.httpStatus ?: headers?.httpStatus,
+                        requestId = details?.requestId?.takeIf(String::isNotBlank) ?: headers?.requestId?.takeIf(String::isNotBlank),
+                        responseId = details?.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
                         diagnostic = details,
                     )
                 }
                 val eventDiagnostic = when (event) {
-                    is ResponsesStreamEvent.Error -> if (terminal == null) event.toFailureDiagnostic() else null
+                    is ResponsesStreamEvent.Completed -> null // Evaluate the retained terminal at settlement.
+                    is ResponsesStreamEvent.Error,
+                    is ResponsesStreamEvent.Other -> if (terminal == null) event.toFailureDiagnostic() else null
                     else -> event.toFailureDiagnostic()
-                        ?: if (terminal == null) event.otherErrorDiagnosticOrNull() else null
                 }
-                eventDiagnostic?.let {
-                    diagnostic = it.copy(
-                        httpStatus = it.httpStatus ?: headers?.httpStatus,
-                        requestId = it.requestId ?: headers?.requestId,
-                    )
-                }
-                val mappedEvents = mapper.map(event)
-                if (mappedEvents.isNotEmpty()) {
-                    emittedVisibleOutput = true
-                    for (mapped in mappedEvents) sink.emit(mapped)
+                eventDiagnostic?.let { diagnostic = it.withAttemptMetadata() }
+                for (mapped in mapper.map(event)) {
+                    if (mapped !is AgentStreamEvent.UnknownItem && mapped !is AgentStreamEvent.ToolStatusChanged) {
+                        emittedVisibleOutput = true
+                    }
+                    sink.emit(mapped)
                 }
                 outputEstimate.observe(event)
                 when (event) {
@@ -761,23 +778,20 @@ public class ResponsesLlmProvider(
                 requestToken?.let { turnSession.finishWithoutBaseline(it) }
                 throw failure
             }
-            val details = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: diagnostic
+            val details = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: diagnostic.takeIf { terminal == null }
             val retryAfterFromFailure = (failure as? OpenAiRetryableStreamException)?.retryAfter
-                ?: (failure as? OpenAiHttpStreamException)?.retryAfter ?: retryAfter
+                ?: (failure as? OpenAiHttpStreamException)?.retryAfter ?: headers?.retryAfter
             val usedWs = usedWebSocketContinuation()
             if (failure is OpenAiRetryableStreamException && lastDispatch?.transport == OpenAiResponsesTransport.WebSocketV2) {
                 turnSession?.reset()
-            } else if (failure is OpenAiWebSocketUnknownOutcomeException ||
-                !usedWs ||
-                !details.isMissingContinuation()
-            ) {
+            } else {
                 requestToken?.let { turnSession.finishWithoutBaseline(it) }
             }
             val sentFullInput = sentFullInputOrNull()
             throw ResponsesAttemptFailure(
                 diagnostic = details,
                 exception = failure,
-                retryable = failure is OpenAiRetryableStreamException,
+                allowUnmappedRetry = failure is OpenAiRetryableStreamException,
                 mayResample = terminal == null && failure is OpenAiRetryableStreamException,
                 retryAfter = retryAfterFromFailure,
                 usedWebSocketContinuation = usedWs,
@@ -794,8 +808,9 @@ public class ResponsesLlmProvider(
             error("Duplicate or conflicting Responses WebSocket terminal events.")
         }
         val finished = terminal
+        val completionFailure = (finished?.event as? ResponsesStreamEvent.Completed)?.toFailureDiagnostic()
         when (val event = finished?.event) {
-            is ResponsesStreamEvent.Completed -> {
+            is ResponsesStreamEvent.Completed if completionFailure == null -> {
                 val history = event.response.output.filterIsInstance<ResponseItem.HistoryItem>()
                 val dispatch = lastDispatch
                 val connectionGeneration = dispatch?.connectionGeneration
@@ -846,25 +861,29 @@ public class ResponsesLlmProvider(
                 )
             }
             else -> {
+                val failureDiagnostic = completionFailure?.withAttemptMetadata() ?: diagnostic
                 val usedWs = usedWebSocketContinuation()
-                if (!usedWs || !diagnostic.isMissingContinuation()) {
+                if (completionFailure?.termination == OpenAiFailureTermination.StreamError &&
+                    lastDispatch?.transport == OpenAiResponsesTransport.WebSocketV2
+                ) {
+                    turnSession?.reset()
+                } else {
                     requestToken?.let { turnSession.finishWithoutBaseline(it) }
                 }
-                val streamFailedRetryable = when (event) {
+                val allowUnmappedRetry = when (event) {
                     is ResponsesStreamEvent.Failed -> true
-                    is ResponsesStreamEvent.Error -> diagnostic?.termination == OpenAiFailureTermination.ResponseFailed
+                    is ResponsesStreamEvent.Error -> diagnostic?.termination != OpenAiFailureTermination.HttpError
                     null -> diagnostic == null ||
                         diagnostic?.termination == OpenAiFailureTermination.MissingTerminal ||
-                        diagnostic?.termination == OpenAiFailureTermination.TransportError ||
                         diagnostic?.termination == OpenAiFailureTermination.ResponseFailed
                     else -> false
                 }
                 val sentFullInput = sentFullInputOrNull()
                 throw ResponsesAttemptFailure(
-                    diagnostic = diagnostic,
-                    retryable = streamFailedRetryable,
-                    mayResample = true,
-                    retryAfter = retryAfter,
+                    diagnostic = failureDiagnostic,
+                    allowUnmappedRetry = allowUnmappedRetry,
+                    mayResample = completionFailure == null || completionFailure.termination == OpenAiFailureTermination.ResponseFailed,
+                    retryAfter = headers?.retryAfter,
                     usedWebSocketContinuation = usedWs,
                     usedTurnState = requestTurnState != null,
                     emittedVisibleOutput = emittedVisibleOutput,
@@ -1077,7 +1096,7 @@ private suspend fun ProviderHost.captureFrontier(): MainTrackFrontier {
 private class ResponsesAttemptFailure(
     val diagnostic: OpenAiFailureDiagnostic?,
     val exception: Exception? = null,
-    retryable: Boolean = false,
+    allowUnmappedRetry: Boolean = false,
     mayResample: Boolean = false,
     val retryAfter: OpenAiRetryAfter? = null,
     val usedWebSocketContinuation: Boolean = false,
@@ -1085,10 +1104,11 @@ private class ResponsesAttemptFailure(
     val emittedVisibleOutput: Boolean = false,
     val sentFullEncryptedReasoning: Boolean = false,
     val sentFullNativeCompaction: Boolean = false,
-) : IllegalStateException(exception), OpenAiFailureDiagnosticCarrier {
+) : IllegalStateException(exception), OpenAiSelfFormattedFailure {
     override val failureDiagnostic: OpenAiFailureDiagnostic? get() = diagnostic
     override val retries: Int? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.retries
     override val operationId: Long? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.operationId
+    override val includesCauseSummary: Boolean get() = true
     val rejected = !emittedVisibleOutput && diagnostic != null &&
         exception !is OpenAiWebSocketUnknownOutcomeException &&
         exception !is OpenAiResponseStreamIncompleteException &&
@@ -1097,32 +1117,39 @@ private class ResponsesAttemptFailure(
         ) && (diagnostic.termination != OpenAiFailureTermination.HttpError ||
             diagnostic.httpStatus?.let { it in 400..499 && it != 408 } == true)
 
-    val retryable = (rejected || mayResample) &&
-        exception !is OpenAiHttpStreamException &&
-        when (val reason = diagnostic?.reason) {
-            null -> retryable || diagnostic?.httpStatus == 429
-            else -> reason.isRetryableProtocolReason()
+    val retryable = mayResample &&
+        !diagnostic.isExplicitMissingContinuationRejection() &&
+        when {
+            diagnostic?.termination == OpenAiFailureTermination.HttpError ->
+                diagnostic.isRetryableHttpFailure()
+            else -> when (val reason = diagnostic?.reason) {
+                null -> allowUnmappedRetry
+                else -> reason.isRetryableProtocolReason()
+            }
         }
     override val message: String
         get() = buildString {
-            append("Responses request failed")
-            (diagnostic?.reason ?: diagnostic?.termination)?.let { append(": $it") }
-            diagnostic?.httpStatus?.let { append(" (HTTP $it)") }
-            append(".")
             if (diagnostic != null) {
-                listOf(
-                    "code" to diagnostic.errorCode, "type" to diagnostic.errorType,
-                    "message" to diagnostic.errorMessage, "param" to diagnostic.errorParam,
-                    "incomplete reason" to diagnostic.incompleteReason, "request ID" to diagnostic.requestId,
-                    "response ID" to diagnostic.responseId, "OpenAI request ID" to diagnostic.oaiRequestId,
-                    "Cloudflare ray" to diagnostic.cfRay,
-                ).forEach { (name, value) ->
-                    if (!value.isNullOrBlank()) append(" $name=${escapeOpenAiDiagnosticText(value)};")
+                append("Responses request failed: ")
+                append(formatOpenAiFailureDiagnostic(diagnostic))
+                when {
+                    exception != null &&
+                        exception !is OpenAiResponseStreamIncompleteException &&
+                        exception !is OpenAiFailureDiagnosticCarrier ->
+                        append(' ').append(openAiFailureSummary(exception, includeDiagnostics = false))
+                    exception is OpenAiFailureDiagnosticCarrier &&
+                        diagnostic.errorMessage.isNullOrBlank() &&
+                        exception.cause != null ->
+                        append(' ').append(openAiFailureSummary(exception.cause!!, includeDiagnostics = false))
                 }
-            } else if (exception == null) {
-                append(" Stream ended without a terminal response event.")
+            } else {
+                append("Responses request failed.")
+                if (exception == null) {
+                    append(" Stream ended without a terminal response event.")
+                } else {
+                    append(' ').append(openAiFailureSummary(exception))
+                }
             }
-            exception?.let { append(" ${openAiFailureSummary(it)}") }
         }
 }
 
@@ -1130,34 +1157,32 @@ private class ResponsesRetriesExhausted(
     override val retries: Int,
     val lastResponseFailure: ResponsesAttemptFailure,
 ) : IllegalStateException("Responses retries exhausted after $retries retries. ${lastResponseFailure.message}", lastResponseFailure),
-    OpenAiFailureDiagnosticCarrier {
+    OpenAiSelfFormattedFailure {
     override val failureDiagnostic: OpenAiFailureDiagnostic? get() = lastResponseFailure.diagnostic
     override val operationId: Long? get() = lastResponseFailure.operationId
+    override val includesCauseSummary: Boolean get() = true
 }
 
-internal fun ResponsesStreamEvent.otherModerationDiagnostic(): OpenAiFailureDiagnostic? {
-    val payload = (this as? ResponsesStreamEvent.Other)?.payload as? JsonObject ?: return null
-    val error = payload["error"] as? JsonObject
-    fun field(name: String): String? = ((error?.get(name) ?: payload[name]) as? JsonPrimitive)?.contentOrNull
-    // Use the client's existing structured diagnostic projection (including credential filtering).
-    return ResponsesStreamEvent.Failed(FailedResponse(ResponseError(
-        message = field("message"), code = field("code"), type = field("type"),
-    ), id = field("response_id"))).toFailureDiagnostic()
-}
+private fun OpenAiFailureDiagnostic?.blocksSpecialRecovery(): Boolean = this != null && (
+    httpStatus in setOf(401, 403) ||
+        reason == OpenAiFailureReason.InsufficientQuota ||
+        reason == OpenAiFailureReason.SpendLimitExceeded
+    )
 
-private fun ResponsesStreamEvent.otherErrorDiagnosticOrNull(): OpenAiFailureDiagnostic? {
-    val payload = (this as? ResponsesStreamEvent.Other)?.payload as? JsonObject ?: return null
-    if ((payload["type"] as? JsonPrimitive)?.contentOrNull != "error") return null
-    return otherModerationDiagnostic()
-}
+private fun OpenAiFailureDiagnostic?.isInvalidTurnState(): Boolean =
+    this != null && (errorCode == "invalid_turn_state" || errorType == "invalid_turn_state")
 
-private fun OpenAiFailureDiagnostic?.isMissingContinuation(): Boolean = this != null && (
-    listOf(errorCode, errorType).any {
-        it in setOf("previous_response_not_found", "invalid_previous_response_id", "response_not_found", "invalid_turn_state")
-    } ||
+private fun OpenAiFailureDiagnostic?.isExplicitMissingContinuationRejection(): Boolean =
+    this != null && isMissingContinuation() && httpStatus != 429 && httpStatus != 408 && httpStatus !in 500..599 &&
+        reason != OpenAiFailureReason.InsufficientQuota && reason != OpenAiFailureReason.SpendLimitExceeded
+
+private fun OpenAiFailureDiagnostic.isMissingContinuation(): Boolean =
+    isInvalidTurnState() ||
+        listOf(errorCode, errorType).any {
+            it in setOf("previous_response_not_found", "invalid_previous_response_id", "response_not_found")
+        } ||
         (errorParam == "previous_response_id" && httpStatus in setOf(400, 404)) ||
         isObservedCodelessInvalidPreviousResponseId()
-    )
 
 private fun OpenAiFailureDiagnostic?.isStructuredInvalidEncryptedContent(): Boolean =
     this != null && (
@@ -1186,7 +1211,9 @@ private fun OpenAiFailureDiagnostic?.isInvalidEncryptedContent(): Boolean {
 private fun Throwable.isInvalidEncryptedContentFailure(): Boolean {
     var current: Throwable? = this
     while (current != null) {
-        if ((current as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic.isInvalidEncryptedContent()) {
+        val diagnostic = (current as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic
+        if (diagnostic.blocksSpecialRecovery()) return false
+        if (diagnostic.isInvalidEncryptedContent()) {
             return true
         }
         current = current.cause?.takeIf { it !== current }
@@ -1230,9 +1257,8 @@ private const val BASELINE_META_PAGE_SIZE = 16
  * authoritative usage baseline in the current compaction window and adding locally
  * estimated tokens for clean state commits appended strictly after that baseline.
  *
- * Responses completed without provider usage copy `previousTotal`, so walking past
- * non-authoritative response metadata prevents accumulated post-baseline output or
- * tool results from being ignored without mutating persisted `LlmRequestMeta` values.
+ * Older responses without usage copied the preceding total. Walk past those rows
+ * as well as missing totals so post-baseline output and tool results still count.
  */
 private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     frontier: MainTrackFrontier,
@@ -1334,36 +1360,41 @@ private data class CompletedAttempt(
     val confirmedTurnState: String?,
     val stagedCandidate: ResponsesTurnCandidate? = null,
 ) {
-    fun requestMeta(
-        settings: KodexAgentSettings, runner: AgentRunnerSettings.Responses, previousTotal: Long?, retries: Int,
-        summary: ResponsesRequestDiagnostics?,
-    ): LlmRequestMeta? {
-        val total = response.usage?.totalTokens ?: observed?.reportedTotalTokens
+    fun diagnostics(
+        settings: KodexAgentSettings,
+        runner: AgentRunnerSettings.Responses,
+        summary: ResponsesRequestDiagnostics,
+    ): TokenCountDiagnostics = TokenCountDiagnostics(
+        turnId = settings.turnId,
+        windowId = windowId,
+        requestedModel = runner.providerConfig.model.value,
+        requestedReasoningEffort = runner.reasoning.effort.wireName,
+        requestedServiceTier = runner.providerConfig.serviceTier.requestValue,
+        responseId = response.id.takeIf(String::isNotBlank),
+        requestId = headers?.requestId,
+        model = response.model,
+        serviceTier = response.serviceTier,
+        turnStateSent = requestTurnState != null,
+        turnStateReceived = headers?.turnState?.isNotBlank() == true,
+        turnStateAdopted = confirmedTurnState != null && confirmedTurnState != requestTurnState,
+        reasoningRemovals = observed?.reasoningRemovals?.takeIf { it.isNotEmpty() },
+        responses = summary,
+    )
+
+    /** @return null when neither a TPS sample nor a valid context total is available. */
+    fun requestMeta(retries: Int, diagnostics: TokenCountDiagnostics): LlmRequestMeta? {
+        val total = (response.usage?.totalTokens ?: observed?.reportedTotalTokens)?.takeIf { it >= 0 }
         val elapsed = observed?.elapsed?.inWholeNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
+        // Unlike Gemini, Responses estimates only missing counts; a negative report invalidates the sample.
         val output = (response.usage?.outputTokens ?: observed?.reportedOutputTokens ?: estimatedTokens)?.takeIf { it >= 0 }
         if (elapsed == null || output == null) return total?.let { LlmRequestMeta.Usage(it) }
         return LlmRequestMeta.Response(
-            totalTokens = total ?: previousTotal ?: 0,
+            totalTokens = total,
             elapsedNanoseconds = elapsed,
             outputTokens = output,
             usage = response.usage,
             retries = retries,
-            diagnostics = TokenCountDiagnostics(
-                turnId = settings.turnId,
-                windowId = windowId,
-                requestedModel = runner.providerConfig.model.value,
-                requestedReasoningEffort = runner.reasoning.effort.wireName,
-                requestedServiceTier = runner.providerConfig.serviceTier.requestValue,
-                responseId = response.id,
-                requestId = headers?.requestId,
-                model = response.model,
-                serviceTier = response.serviceTier,
-                turnStateSent = requestTurnState != null,
-                turnStateReceived = headers?.turnState != null,
-                turnStateAdopted = requestTurnState == null && headers?.turnState != null,
-                reasoningRemovals = observed.reasoningRemovals?.takeIf { it.isNotEmpty() },
-                responses = summary,
-            ),
+            diagnostics = diagnostics,
             ttftNanoseconds = observed.ttftNanoseconds,
         )
     }

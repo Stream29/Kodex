@@ -1,15 +1,70 @@
 package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
+import com.github.luben.zstd.ZstdInputStream
 import io.github.stream29.kodex.openai.ProviderTarget
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.ByteArrayInputStream
+import java.util.zip.GZIPInputStream
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotSame
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 private const val SyntheticCompressionToken = "sk-proj-synthetic-compression-token-123456"
 
 val openAiHttpCompressionTest by testSuite {
+    test("OkHttp header selection keeps the first nonblank value in wire order") {
+        val response = Response.Builder()
+            .request(Request.Builder().url("https://example.test/").build())
+            .protocol(Protocol.HTTP_1_1)
+            .code(200)
+            .message("OK")
+            .addHeader("X-Id", " ")
+            .addHeader("x-id", "first")
+            .addHeader("X-ID", "second")
+            .addHeader("x-id", "")
+            .addHeader("X-Empty", "\t")
+            .build()
+        assertEquals("first", response.firstNonBlankHeader("X-Id"))
+        assertNull(response.firstNonBlankHeader("x-empty"))
+        assertNull(response.firstNonBlankHeader("missing"))
+    }
+
+    test("frame headers select the first valid HTTP string across matching keys and one array level") {
+        val ignored = listOf(
+            JsonNull, JsonPrimitive(12), JsonPrimitive(false), JsonObject(mapOf("x" to JsonPrimitive("nested"))),
+            JsonPrimitive(" \t"), JsonPrimitive("bad\rvalue"),
+            JsonPrimitive("bad\nvalue"), JsonPrimitive("bad\u0000"), JsonPrimitive("bad\u001f"),
+            JsonPrimitive("bad\u007f"), JsonPrimitive("café"),
+        )
+        for (value in ignored) {
+            assertNull(JsonObject(mapOf("X" to value)).firstNonBlankHeader("x"), value.toString())
+        }
+        val token = " \topaque ~ "
+        assertEquals(token, JsonObject(mapOf("X" to JsonPrimitive(token))).firstNonBlankHeader("x"))
+        val nested = JsonArray(listOf(JsonPrimitive("nested")))
+        val invalidArray = JsonArray(ignored + listOf(nested))
+        assertNull(JsonObject(mapOf("x" to invalidArray)).firstNonBlankHeader("x"))
+        val headers = JsonObject(linkedMapOf(
+            "other" to JsonPrimitive("wrong"),
+            "X-Id" to invalidArray,
+            "x-ID" to JsonArray(invalidArray + JsonPrimitive(token) + JsonPrimitive("later")),
+            "x-id" to JsonPrimitive("last"),
+        ))
+        assertEquals(token, headers.firstNonBlankHeader("X-ID"))
+    }
+
     test("endpoint normalization canonicalizes host case, default port, and trailing slash while rejecting invalid forms") {
         assertTrue(OpenAiClientConfig().requestCompressionOverrides.isEmpty())
 
@@ -197,5 +252,124 @@ val openAiHttpCompressionTest by testSuite {
                 rejected = setOf(DefaultCodexResponsesEndpoint),
             ),
         )
+    }
+
+    test("prepareResponsesRequestBodyBytes drops raw buffer on smaller compressed payload and shares rawBytes otherwise") {
+        val codexUrl = "https://chatgpt.com/backend-api/codex"
+        val codexTarget = ProviderTarget(codexUrl, SyntheticCompressionToken, chatGptAccountId = "acct_1")
+        val identityTarget = ProviderTarget("https://api.openai.com/v1", SyntheticCompressionToken)
+        val compressible = ("{\"input\":\"" + "compressible-payload-".repeat(64) + "\"}").encodeToByteArray()
+        val availableZstd = ProbedOpenAiZstdSupport(probeNative = {})
+
+        // Identity shares rawBytes without copying.
+        val identityPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = compressible,
+            target = identityTarget,
+            overrides = emptyMap(),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = availableZstd,
+        )
+        assertSame(compressible, identityPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Identity, identityPrepared.sentCompression)
+        assertNull(identityPrepared.downgradeReason)
+        assertEquals(compressible.size.toLong(), identityPrepared.rawByteCount)
+        assertEquals(compressible.size.toLong(), identityPrepared.encodedByteCount)
+
+        // Gzip strictly smaller returns a distinct buffer that round-trips cleanly.
+        val gzipPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = compressible,
+            target = codexTarget,
+            overrides = mapOf(DefaultCodexResponsesEndpoint to OpenAiRequestCompression.Gzip),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = availableZstd,
+        )
+        assertNotSame(compressible, gzipPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Gzip, gzipPrepared.sentCompression)
+        assertNull(gzipPrepared.downgradeReason)
+        assertEquals(compressible.size.toLong(), gzipPrepared.rawByteCount)
+        assertEquals(gzipPrepared.wireBytes.size.toLong(), gzipPrepared.encodedByteCount)
+        assertTrue(gzipPrepared.encodedByteCount < gzipPrepared.rawByteCount)
+        assertContentEquals(compressible, GZIPInputStream(ByteArrayInputStream(gzipPrepared.wireBytes)).use { it.readBytes() })
+
+        // Zstd strictly smaller returns a distinct buffer that round-trips cleanly.
+        val zstdPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = compressible,
+            target = codexTarget,
+            overrides = emptyMap(),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = availableZstd,
+        )
+        assertNotSame(compressible, zstdPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Zstd, zstdPrepared.sentCompression)
+        assertNull(zstdPrepared.downgradeReason)
+        assertEquals(compressible.size.toLong(), zstdPrepared.rawByteCount)
+        assertEquals(zstdPrepared.wireBytes.size.toLong(), zstdPrepared.encodedByteCount)
+        assertTrue(zstdPrepared.encodedByteCount < zstdPrepared.rawByteCount)
+        assertContentEquals(compressible, ZstdInputStream(ByteArrayInputStream(zstdPrepared.wireBytes)).use { it.readBytes() })
+
+        // Compressed length == raw length downgrades with NotSmaller and shares rawBytes.
+        val equalSizeZstd = ProbedOpenAiZstdSupport(probeNative = {}, compressFn = { bytes, _ -> bytes.copyOf() })
+        val equalPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = compressible,
+            target = codexTarget,
+            overrides = emptyMap(),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = equalSizeZstd,
+        )
+        assertSame(compressible, equalPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Identity, equalPrepared.sentCompression)
+        assertEquals(OpenAiCompressionDowngradeReason.NotSmaller, equalPrepared.downgradeReason)
+        assertEquals(compressible.size.toLong(), equalPrepared.rawByteCount)
+        assertEquals(compressible.size.toLong(), equalPrepared.encodedByteCount)
+
+        // Compressed length > raw length downgrades with NotSmaller and shares rawBytes.
+        val tiny = "{}".encodeToByteArray()
+        val largerGzipPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = tiny,
+            target = codexTarget,
+            overrides = mapOf(DefaultCodexResponsesEndpoint to OpenAiRequestCompression.Gzip),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = availableZstd,
+        )
+        assertSame(tiny, largerGzipPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Identity, largerGzipPrepared.sentCompression)
+        assertEquals(OpenAiCompressionDowngradeReason.NotSmaller, largerGzipPrepared.downgradeReason)
+        assertEquals(tiny.size.toLong(), largerGzipPrepared.rawByteCount)
+        assertEquals(tiny.size.toLong(), largerGzipPrepared.encodedByteCount)
+
+        val largerZstd = ProbedOpenAiZstdSupport(probeNative = {}, compressFn = { bytes, _ -> bytes + 1 })
+        val largerZstdPrepared = prepareResponsesRequestBodyBytes(
+            rawBytes = tiny,
+            target = codexTarget,
+            overrides = emptyMap(),
+            rejectedEndpoints = emptySet(),
+            zstdSupport = largerZstd,
+        )
+        assertSame(tiny, largerZstdPrepared.wireBytes)
+        assertEquals(OpenAiRequestCompression.Identity, largerZstdPrepared.sentCompression)
+        assertEquals(OpenAiCompressionDowngradeReason.NotSmaller, largerZstdPrepared.downgradeReason)
+        assertEquals(tiny.size.toLong(), largerZstdPrepared.rawByteCount)
+        assertEquals(tiny.size.toLong(), largerZstdPrepared.encodedByteCount)
+
+        // Empty ByteArray(0) boundary keeps zero counts and shares the original empty buffer.
+        val empty = ByteArray(0)
+        for ((target, overrides, expectedReason) in listOf(
+            Triple(identityTarget, emptyMap(), null),
+            Triple(codexTarget, mapOf(DefaultCodexResponsesEndpoint to OpenAiRequestCompression.Gzip), OpenAiCompressionDowngradeReason.NotSmaller),
+            Triple(codexTarget, emptyMap<OpenAiCompressionEndpoint, OpenAiRequestCompression>(), OpenAiCompressionDowngradeReason.NotSmaller),
+        )) {
+            val prepared = prepareResponsesRequestBodyBytes(
+                rawBytes = empty,
+                target = target,
+                overrides = overrides,
+                rejectedEndpoints = emptySet(),
+                zstdSupport = availableZstd,
+            )
+            assertSame(empty, prepared.wireBytes)
+            assertEquals(OpenAiRequestCompression.Identity, prepared.sentCompression)
+            assertEquals(expectedReason, prepared.downgradeReason)
+            assertEquals(0L, prepared.rawByteCount)
+            assertEquals(0L, prepared.encodedByteCount)
+        }
     }
 }

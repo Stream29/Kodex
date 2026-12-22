@@ -6,9 +6,19 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.ktor.client.call.HttpClientCall
 import io.ktor.client.plugins.HttpRequestTimeoutException
+import io.ktor.client.plugins.sse.SSEClientException
+import io.ktor.client.statement.HttpResponse
+import io.ktor.http.Headers
+import io.ktor.http.HttpProtocolVersion
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.ContentConvertException
+import io.ktor.util.date.GMTDate
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
+import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.EmptyCoroutineContext
 import java.io.EOFException
 import java.net.ConnectException
 import java.net.SocketTimeoutException
@@ -49,6 +59,58 @@ val openAiClientRetryPolicyTest by testSuite {
         assertFalse(HttpStatusCode.RequestTimeout.isRetryableOpenAiStatus(retry))
         assertFalse(HttpStatusCode.TooManyRequests.isRetryableOpenAiStatus(retry))
         assertFalse(HttpStatusCode.InternalServerError.isRetryableOpenAiStatus(retry))
+    }
+
+    test("single HTTP status truth table, isRetryableHttpFailure guard, and carrier status precedence") {
+        val retry = OpenAiClientRetryConfig()
+        val upstream400 = OpenAiFailureDiagnostic(
+            termination = OpenAiFailureTermination.HttpError,
+            httpStatus = 400,
+            reason = OpenAiFailureReason.ServerError,
+            errorCode = "upstream_error",
+        )
+        assertFalse(HttpStatusCode.BadRequest.isRetryableOpenAiStatus(retry))
+        assertTrue(HttpStatusCode.BadRequest.isRetryableOpenAiStatus(retry, upstream400))
+        assertFalse(HttpStatusCode.BadRequest.isRetryableOpenAiStatus(retry.copy(retryServerErrors = false), upstream400))
+        assertFalse(HttpStatusCode.Unauthorized.isRetryableOpenAiStatus(retry, OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 401, OpenAiFailureReason.ServerError)))
+        assertFalse(HttpStatusCode.Forbidden.isRetryableOpenAiStatus(retry, OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 403, OpenAiFailureReason.ServerError)))
+        for (status in listOf(408, 429, 503)) {
+            for (terminal in listOf(
+                OpenAiFailureReason.InsufficientQuota,
+                OpenAiFailureReason.SpendLimitExceeded,
+                OpenAiFailureReason.InvalidRequest,
+            )) {
+                assertFalse(
+                    HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(
+                        retry,
+                        OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, status, terminal),
+                    ),
+                    "HTTP $status $terminal",
+                )
+            }
+        }
+
+        // isRetryableHttpFailure requires termination == HttpError and non-null status.
+        assertTrue(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 408).isRetryableHttpFailure())
+        assertTrue(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 429).isRetryableHttpFailure())
+        assertTrue(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 502).isRetryableHttpFailure())
+        assertTrue(upstream400.isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, null).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 401, OpenAiFailureReason.ServerError).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 403, OpenAiFailureReason.ServerError).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 400).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, 429, OpenAiFailureReason.InsufficientQuota).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.ResponseFailed, 502).isRetryableHttpFailure())
+        assertFalse(upstream400.copy(termination = OpenAiFailureTermination.ResponseFailed).isRetryableHttpFailure())
+        assertFalse(OpenAiFailureDiagnostic(OpenAiFailureTermination.StreamError, 408).isRetryableHttpFailure())
+
+        // Carrier HttpError status takes precedence over outer HTTP 200 SSEClientException.
+        for ((status, expected) in listOf(400 to false, 403 to false, 502 to true)) {
+            val carrier = OpenAiRemoteCompactionV2StreamFailureException().apply {
+                failureDiagnostic = OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, httpStatus = status)
+            }
+            assertEquals(expected, okSseException(carrier).isRetryableOpenAiException(retry), "HTTP $status")
+        }
     }
 
     test("retryable exceptions are transport only") {
@@ -195,3 +257,18 @@ private fun httpStreamFailure(
         failureDiagnostic = diagnostic
     }
 }
+
+@OptIn(InternalAPI::class)
+private fun okSseException(cause: Throwable): SSEClientException = SSEClientException(
+    response = object : HttpResponse() {
+        override val call: HttpClientCall get() = error("Unused")
+        override val status: HttpStatusCode = HttpStatusCode.OK
+        override val version: HttpProtocolVersion = HttpProtocolVersion.HTTP_1_1
+        override val requestTime: GMTDate = GMTDate.START
+        override val responseTime: GMTDate = GMTDate.START
+        override val headers: Headers = Headers.Empty
+        override val rawContent: ByteReadChannel get() = ByteReadChannel.Empty
+        override val coroutineContext: CoroutineContext = EmptyCoroutineContext
+    },
+    cause = cause,
+)

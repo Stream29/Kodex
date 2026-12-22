@@ -2,8 +2,10 @@ package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
+import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -15,18 +17,26 @@ import kotlin.time.TestTimeSource
 val openAiResponseReadTimingTest by testSuite {
     test("missing usage, partial usage, and a reported zero remain distinct") {
         val missing = observe(frame("created"), frame("completed"))
-        val partial = observe(frame("created"), frame("completed", usage = """{"input_tokens":100,"total_tokens":140}"""))
         val zero = observe(frame("created"), frame("completed", usage = fullUsage(0)))
         assertNull(assertIs<ResponsesStreamEvent.Completed>(missing.event).response.usage)
         assertEquals(ObservedResponseCompletion(100.microseconds, null, null, 100_000L), missing.completion)
-        assertNull(assertIs<ResponsesStreamEvent.Completed>(partial.event).response.usage)
-        assertEquals(ObservedResponseCompletion(100.microseconds, null, 140L, 100_000L), partial.completion)
+        for ((usage, output, total) in listOf(
+            Triple("""{"input_tokens":100,"total_tokens":140}""", null, 140L),
+            Triple("""{"output_tokens":100,"total_tokens":500}""", 100L, 500L),
+            Triple("""{"output_tokens":0,"total_tokens":500}""", 0L, 500L),
+            Triple("""{"output_tokens":100}""", 100L, null),
+            Triple("""{"output_tokens":-1,"total_tokens":500}""", -1L, 500L),
+        )) {
+            val partial = observe(frame("created"), frame("completed", usage = usage))
+            assertNull(assertIs<ResponsesStreamEvent.Completed>(partial.event).response.usage, usage)
+            assertEquals(ObservedResponseCompletion(100.microseconds, output, total, 100_000L), partial.completion, usage)
+        }
         assertEquals(0L, assertIs<ResponsesStreamEvent.Completed>(zero.event).response.usage?.outputTokens)
         assertEquals(ObservedResponseCompletion(100.microseconds, 0L, 100L, 100_000L), zero.completion)
     }
 
     test("completed response extracts reasoning_removals counts and tolerates empty or malformed input_transformations") {
-        val withRemovals = """{"type":"response.completed","response":{"id":"r1","input_transformations":[""" +
+        val withRemovals = """{"type":"response.completed","response":{"id":"r1","service_tier":"raw","input_transformations":[""" +
             """{"type":"reasoning","action":"removed","reason":"prefix_mismatch"},""" +
             """{"type":"reasoning","action":"removed","reason":"turn_boundary"},""" +
             """{"type":"reasoning","action":"removed","reason":"prefix_mismatch"},""" +
@@ -35,18 +45,19 @@ val openAiResponseReadTimingTest by testSuite {
             """{"type":"message","action":"removed","reason":"model_mismatch"},""" +
             """null,"malformed"],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"""
         val emptyTransformations =
-            """{"type":"response.completed","response":{"id":"r1","input_transformations":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"""
+            """{"type":"response.completed","response":{"id":"r1","service_tier":"raw","input_transformations":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"""
         val malformedTransformations =
             """{"type":"response.completed","response":{"id":"r1","input_transformations":"not-an-array","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}"""
 
-        val first = observe(frame("created", "r1"), withRemovals)
-        val second = observe(frame("created", "r1"), emptyTransformations)
+        val counts = mapOf("other" to 1L, "prefix_mismatch" to 2L, "turn_boundary" to 1L)
+        for ((payload, expected) in listOf(withRemovals to counts, emptyTransformations to emptyMap())) {
+            assertEquals(expected, observe(frame("created", "r1"), payload).completion?.reasoningRemovals)
+            val untimed = observe(payload)
+            assertNull(assertNotNull(untimed.completion).elapsed)
+            assertEquals(expected, untimed.completion.reasoningRemovals)
+            assertEquals("raw", assertIs<ResponsesStreamEvent.Completed>(untimed.event).response.serviceTier)
+        }
         val third = observe(frame("created", "r1"), malformedTransformations)
-        assertEquals(
-            mapOf("other" to 1L, "prefix_mismatch" to 2L, "turn_boundary" to 1L),
-            first.completion?.reasoningRemovals,
-        )
-        assertEquals(emptyMap(), second.completion?.reasoningRemovals)
         assertNull(third.completion?.reasoningRemovals)
     }
 
@@ -57,6 +68,35 @@ val openAiResponseReadTimingTest by testSuite {
         assertNull(mismatched.completion.ttftNanoseconds)
         assertNull(assertNotNull(sameTime.completion).elapsed)
         assertNull(sameTime.completion.ttftNanoseconds)
+    }
+
+    test("unsuccessful completed ends measurement and reports a response error without usage, including moderation") {
+        for (code in listOf("server_error", "content_policy_violation")) {
+            val terminal = """{"type":"response.completed","response":{"id":"r","error":{"code":"$code"},"usage":${fullUsage(5)}}}"""
+            val observed = observe(frame("created"), terminal)
+            assertNotNull(assertIs<ResponsesStreamEvent.Completed>(observed.event).response.usage)
+            assertNull(observed.completion)
+            assertNull(observe(frame("created"), terminal, frame("completed")).completion)
+
+            val attempts = mutableListOf<OpenAiAttemptResult>()
+            val calls = mutableListOf<Pair<OpenAiCallOutcome, TokenUsage?>>()
+            val call = ObservedOpenAiCall(object : OpenAiCallObservation, OpenAiAttemptObservation {
+                override fun startAttempt(number: Int) = this
+                override fun stage(stage: OpenAiAttemptStage) = Unit
+                override fun finish(result: OpenAiAttemptResult) { attempts += result }
+                override fun finish(outcome: OpenAiCallOutcome, usage: TokenUsage?) { calls += outcome to usage }
+            })
+            call.beginAttempt()
+            call.event(observed.event, OpenAiDiagnosticText())
+            val blocked = observed.event.moderationFailureOrNull()
+            assertEquals(code == "content_policy_violation", blocked != null)
+            call.finish(blocked)
+            assertEquals(OpenAiCallOutcome.ResponseError, attempts.single().outcome)
+            assertEquals(code, attempts.single().errorCode)
+            assertNull(attempts.single().usage)
+            assertEquals(OpenAiCallOutcome.ResponseError, calls.single().first)
+            assertNull(calls.single().second)
+        }
     }
 
     test("a failed or incomplete attempt cannot yield a subsequent measurement on that stream") {

@@ -7,12 +7,18 @@ import io.github.stream29.kodex.openai.CodexResponsesClientMetadata
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.TextControls
+import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesTurnSession
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWebSocketContext
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesWireSelection
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.descriptors.StructureKind
+import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
@@ -311,12 +317,45 @@ internal fun List<ResponseItem.HistoryItem>.canReplayWebSocketBaseline(): Boolea
         }
     }
 
-private val IgnoredIncrementalWireKeys: Set<String> = setOf(
+internal val KnownResponsesRequestWireKeys: Set<String> = setOf(
+    "model",
     "input",
+    "instructions",
+    "store",
     "previous_response_id",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning",
     "include",
+    "service_tier",
+    "prompt_cache_key",
+    "text",
     "client_metadata",
+    "stream",
 )
+
+internal val KnownClientMetadataWireKeys: Set<String> = setOf(
+    "x-codex-installation-id",
+    "session_id",
+    "thread_id",
+    "turn_id",
+    "x-codex-window-id",
+    "x-codex-turn-metadata",
+)
+
+internal fun descriptorMatchesKnownKeys(
+    descriptor: SerialDescriptor,
+    knownKeys: Set<String>,
+): Boolean = descriptor.kind == StructureKind.CLASS &&
+    descriptor.elementsCount == knownKeys.size &&
+    descriptor.elementNames.toSet() == knownKeys
+
+private val SupportedResponsesSchema: Boolean =
+    descriptorMatchesKnownKeys(ResponsesApiRequest.serializer().descriptor, KnownResponsesRequestWireKeys) &&
+        descriptorMatchesKnownKeys(CodexResponsesClientMetadata.serializer().descriptor, KnownClientMetadataWireKeys)
+
+private val ToolSpecListSerializer = ListSerializer(ToolSpec.serializer())
 
 private val PureTracingMetadataKeys: Set<String> = setOf(
     "trace_id",
@@ -325,68 +364,39 @@ private val PureTracingMetadataKeys: Set<String> = setOf(
 )
 
 /**
- * Compares all non-input properties of two full [ResponsesApiRequest] snapshots.
+ * Compares all non-input properties of two full [ResponsesApiRequest] snapshots
+ * without encoding the full `input` history.
  *
- * Uses exhaustive destructuring plus a wire-JSON equality check so newly added
- * request fields default to requiring strict equality. Only transport-derived
- * `previous_response_id` and proven pure tracing keys are excluded.
+ * Top-level descriptors are verified against known wire key sets so schema drift
+ * falls back conservatively to full replay. Nested fields that may carry raw
+ * [JsonElement] payloads are compared by compact wire JSON when not identical
+ * references to distinguish `JsonLiteral` from `JsonUnquotedLiteral`.
  */
 internal fun responsesRequestNonInputFieldsEqual(
     previous: ResponsesApiRequest,
     current: ResponsesApiRequest,
 ): Boolean {
-    val (
-        prevModel,
-        _,
-        prevInstructions,
-        prevStore,
-        _,
-        prevTools,
-        prevToolChoice,
-        prevParallelToolCalls,
-        prevReasoning,
-        prevInclude,
-        prevServiceTier,
-        prevPromptCacheKey,
-        prevText,
-        prevClientMetadata,
-    ) = previous
-    val (
-        currModel,
-        _,
-        currInstructions,
-        currStore,
-        _,
-        currTools,
-        currToolChoice,
-        currParallelToolCalls,
-        currReasoning,
-        currInclude,
-        currServiceTier,
-        currPromptCacheKey,
-        currText,
-        currClientMetadata,
-    ) = current
-
-    if (prevModel != currModel) return false
-    if (prevInstructions != currInstructions) return false
-    if (prevStore != currStore || currStore) return false
-    if (previous.stream != current.stream || !current.stream) return false
-    if (prevTools != currTools) return false
-    if (prevToolChoice != currToolChoice) return false
-    if (prevParallelToolCalls != currParallelToolCalls) return false
-    if (prevReasoning != currReasoning) return false
-    if (prevInclude != currInclude) return false
-    if (prevServiceTier != currServiceTier) return false
-    if (prevPromptCacheKey != currPromptCacheKey) return false
-    if (prevText != currText) return false
-    if (!clientMetadataEqual(prevClientMetadata, currClientMetadata)) return false
-
-    val prevWire = (OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), previous) as JsonObject)
-        .filterKeys { it !in IgnoredIncrementalWireKeys }
-    val currWire = (OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), current) as JsonObject)
-        .filterKeys { it !in IgnoredIncrementalWireKeys }
-    return prevWire == currWire
+    if (!SupportedResponsesSchema) return false
+    if (previous.store || current.store) return false
+    if (!previous.stream || !current.stream) return false
+    if (!clientMetadataEqual(previous.clientMetadata, current.clientMetadata)) return false
+    val prevStripped = previous.copy(input = emptyList(), previousResponseId = null, clientMetadata = null)
+    val currStripped = current.copy(input = emptyList(), previousResponseId = null, clientMetadata = null)
+    if (prevStripped != currStripped) return false
+    if (previous.text !== current.text &&
+        previous.text.format != null &&
+        OpenAiJsonCodec.encodeToString(TextControls.serializer(), previous.text) !=
+        OpenAiJsonCodec.encodeToString(TextControls.serializer(), current.text)
+    ) {
+        return false
+    }
+    if (previous.tools !== current.tools &&
+        OpenAiJsonCodec.encodeToString(ToolSpecListSerializer, previous.tools) !=
+        OpenAiJsonCodec.encodeToString(ToolSpecListSerializer, current.tools)
+    ) {
+        return false
+    }
+    return true
 }
 
 private fun clientMetadataEqual(
@@ -395,11 +405,7 @@ private fun clientMetadataEqual(
 ): Boolean {
     if (previous == null && current == null) return true
     if (previous == null || current == null) return false
-    if (previous.installationId != current.installationId) return false
-    if (previous.sessionId != current.sessionId) return false
-    if (previous.threadId != current.threadId) return false
-    if (previous.turnId != current.turnId) return false
-    if (previous.windowId != current.windowId) return false
+    if (previous.copy(turnMetadata = current.turnMetadata) != current) return false
     if (previous.turnMetadata == current.turnMetadata) return true
     val prevJson = parseMetadataJsonOrNull(previous.turnMetadata) ?: return false
     val currJson = parseMetadataJsonOrNull(current.turnMetadata) ?: return false

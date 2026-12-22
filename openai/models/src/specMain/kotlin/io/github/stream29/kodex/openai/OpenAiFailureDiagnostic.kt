@@ -25,7 +25,7 @@ public data class OpenAiFailureDiagnostic(
             "errorCode=${errorCode?.let(::escapeOpenAiDiagnosticText)}, " +
             "errorType=${errorType?.let(::escapeOpenAiDiagnosticText)}, " +
                 "errorMessage=${errorMessage?.let(::escapeOpenAiDiagnosticText)}, " +
-                "errorParam=$errorParam, oaiRequestId=${oaiRequestId?.let(::escapeOpenAiDiagnosticText)}, " +
+                "errorParam=${errorParam?.let(::escapeOpenAiDiagnosticText)}, oaiRequestId=${oaiRequestId?.let(::escapeOpenAiDiagnosticText)}, " +
                 "cfRay=${cfRay?.let(::escapeOpenAiDiagnosticText)}, " +
             "incompleteReason=${incompleteReason?.let(::escapeOpenAiDiagnosticText)})"
 }

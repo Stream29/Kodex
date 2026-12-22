@@ -5,6 +5,10 @@ import kotlinx.serialization.Serializable
 /** Conservative fallback context window used for unrecognized models (272k tokens). */
 public const val FallbackContextWindow: Long = 272_000L
 
+/** Inclusive bounds for the usable fraction of a model's context window, in percent. */
+public const val MinEffectiveContextWindowPercent: Long = 1L
+public const val MaxEffectiveContextWindowPercent: Long = 100L
+
 /**
  * Bundled reference catalog mirrored from Codex's `models.json` and supplemented
  * with verified live metadata. Serves as fallback when a provider has not yet
@@ -15,9 +19,18 @@ public expect val BuiltInModelCatalog: List<ModelInfo>
 /** Cold-start metadata, never merged into a successful DeepSeek catalog. */
 public expect val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
 
+/** Whether remote and extra models may inherit missing metadata from [BuiltInModelCatalog]. */
+public expect val OpenAiResponsesProtocol.enrichesCatalogWithBuiltIn: Boolean
+
 /** Resolve legacy aliases only at a known OpenAI protocol boundary. */
 public expect fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort
 
+/**
+ * Selectable efforts in catalog order after protocol normalization. With no presets,
+ * ChatGPT OAuth and Codex API allow only the declared default, or Medium if absent.
+ * Unknown defaults or presets never trigger a fallback. DeepSeek and unknown protocols
+ * require advertised presets; DeepSeek also excludes None and Auto.
+ */
 public expect fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesProtocol): List<ReasoningEffort.Known>
 
 public expect fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier>
@@ -34,6 +47,10 @@ public expect fun exactModelOrNull(
  * case-sensitive, full-string anchored pure `*` wildcard glob.
  *
  * Rules transform metadata only and never insert models into a catalog.
+ *
+ * @property contextWindow Window in tokens, or null to leave it unchanged.
+ * @property effectiveContextWindowPercent Usable percentage, or null to leave it unchanged.
+ * @property autoCompactionTokenLimit Compaction limit in tokens, or null to leave it unchanged.
  */
 @Serializable
 public data class ProviderModelOverrideRule(
@@ -56,8 +73,12 @@ public data class ProviderModelOverrideRule(
         require(contextWindow == null || contextWindow > 0L) {
             "ProviderModelOverrideRule contextWindow must be positive."
         }
-        require(effectiveContextWindowPercent == null || effectiveContextWindowPercent in 1L..100L) {
-            "ProviderModelOverrideRule effectiveContextWindowPercent must be within 1..100."
+        require(
+            effectiveContextWindowPercent == null ||
+                effectiveContextWindowPercent in MinEffectiveContextWindowPercent..MaxEffectiveContextWindowPercent,
+        ) {
+            "ProviderModelOverrideRule effectiveContextWindowPercent must be within " +
+                "$MinEffectiveContextWindowPercent..$MaxEffectiveContextWindowPercent."
         }
         require(autoCompactionTokenLimit == null || autoCompactionTokenLimit > 0L) {
             "ProviderModelOverrideRule autoCompactionTokenLimit must be positive."
@@ -178,3 +199,12 @@ public expect fun projectEffectiveModel(
  * Returns `null` for non-positive, fractional-token, overflow, or malformed inputs.
  */
 public expect fun parseHumanTokenCount(raw: String): Long?
+
+/**
+ * Parses ASCII digits with optional surrounding whitespace and a single optional trailing `%`.
+ * Whitespace before the suffix is allowed.
+ *
+ * @return The integer percentage, or null for malformed input or values outside
+ * [MinEffectiveContextWindowPercent] through [MaxEffectiveContextWindowPercent].
+ */
+public expect fun parseEffectiveContextWindowPercent(raw: String): Long?

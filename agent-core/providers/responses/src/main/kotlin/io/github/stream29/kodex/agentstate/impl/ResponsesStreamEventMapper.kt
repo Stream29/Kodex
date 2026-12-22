@@ -7,7 +7,6 @@ import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import kotlinx.serialization.json.JsonPrimitive
 
 /** Translates one Responses attempt into the provider host's ordered output stream. */
 internal class ResponsesStreamEventMapper {
@@ -51,7 +50,6 @@ internal class ResponsesStreamEventMapper {
         is ResponsesStreamEvent.WebSearchCallInProgress -> webSearchStatus(event.outputIndex, event.itemId, "starting")
         is ResponsesStreamEvent.WebSearchCallSearching -> webSearchStatus(event.outputIndex, event.itemId, "searching")
         is ResponsesStreamEvent.WebSearchCallCompleted -> webSearchStatus(event.outputIndex, event.itemId, "completed")
-        is ResponsesStreamEvent.Other -> mapOther(event)
         else -> emptyList()
     }
 
@@ -160,11 +158,6 @@ internal class ResponsesStreamEventMapper {
         val tool = tools[outputIndex] ?: return emptyList()
         if (tools.size != 1 || tool.start.kind != "web_search" || tool.itemId?.let { it != itemId } == true) return emptyList()
         return listOf(AgentStreamEvent.ToolStatusChanged(status))
-    }
-
-    private fun mapOther(event: ResponsesStreamEvent.Other): List<AgentStreamEvent> {
-        val payload = event.payload
-        return listOf(AgentStreamEvent.UnknownItem((payload as? JsonPrimitive)?.takeIf { it.isString }?.content ?: payload.toString()))
     }
 
     private fun ResponseItem.toTool(): Tool? = when (this) {

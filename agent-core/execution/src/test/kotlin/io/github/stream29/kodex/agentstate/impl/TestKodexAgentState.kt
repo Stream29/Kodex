@@ -144,8 +144,6 @@ internal class TestProviderHost(
     suspend fun createAskUser(questions: RequestUserInputArgs): AskUserEntry =
         createAskUser(questions, AskUserDeliveryMode.SteerTurn)
 
-    private var promptSeq = 0L
-    override suspend fun advancePromptSeq(): Long = ++promptSeq
     override suspend fun invalidateAcpContinuationIfCurrent(externalSessionId: String, reason: String, historyUpperBound: Long?): Boolean {
         val frontier = currentFrontier()
         val active = storage.activeAcpContinuationWithIndex(storage.getSettingsAt(frontier.mainTrackIndex), frontier)

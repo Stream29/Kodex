@@ -6,9 +6,10 @@ import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
 import io.github.stream29.kodex.openai.OpenAiFailureReason
 import io.github.stream29.kodex.openai.OpenAiFailureTermination
 import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
+import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.client.contract.OpenAiDiagnosticText
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.ktor.http.HttpStatusCode
 import kotlinx.io.IOException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -51,6 +52,9 @@ public class OpenAiModerationBlockedException(
 }
 
 
+internal fun Response.isSuccessfulCompletion(): Boolean =
+    (status == null || status == "completed") && error == null && incompleteDetails == null
+
 /** Fixed reason for an explicit structured block, or null for unknown metadata. */
 public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason? = when (this) {
     is ResponsesStreamEvent.Metadata -> {
@@ -75,6 +79,8 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
             else -> null
         }
     }
+    is ResponsesStreamEvent.Completed ->
+        providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Failed ->
         providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Incomplete ->
@@ -83,11 +89,11 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
         providerFailureReason(error.code, error.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Other -> {
         val payload = payload as? JsonObject
-        val type = (payload?.get("type") as? JsonPrimitive)?.contentOrNull
-        val code = (payload?.get("code") as? JsonPrimitive)?.contentOrNull
+        val type = payload?.stringField("type")
+        val code = payload?.stringField("code")
         val error = payload?.get("error") as? JsonObject
-        val errorCode = (error?.get("code") as? JsonPrimitive)?.contentOrNull
-        val errorType = (error?.get("type") as? JsonPrimitive)?.contentOrNull
+        val errorCode = error?.stringField("code")
+        val errorType = error?.stringField("type")
         if (type == "error") {
             listOf(code, errorCode, errorType).firstNotNullOfOrNull {
                 safeFailureReason(it)?.takeIf(OpenAiFailureReason::isPolicyBlock)
@@ -99,36 +105,47 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
     else -> null
 }
 
-/** Preserves selected structured provider fields alongside stable local categories. */
+/**
+ * Preserves selected structured provider fields alongside stable local categories.
+ * Only for [ResponsesStreamEvent.Completed] does null mean successful completion.
+ * Created and InProgress describe a possible missing terminal; other progress events may return null.
+ */
 public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? = when (this) {
     is ResponsesStreamEvent.Created -> response.missingTerminalDiagnostic()
     is ResponsesStreamEvent.InProgress -> response.missingTerminalDiagnostic()
-    is ResponsesStreamEvent.Failed -> OpenAiFailureDiagnostic(
-        termination = OpenAiFailureTermination.ResponseFailed,
+    is ResponsesStreamEvent.Completed -> if (response.isSuccessfulCompletion()) null else responseFailureDiagnostic(
+        termination = when {
+            response.error != null || response.status == "failed" -> OpenAiFailureTermination.ResponseFailed
+            response.status == "incomplete" || response.incompleteDetails != null -> OpenAiFailureTermination.ResponseIncomplete
+            else -> OpenAiFailureTermination.StreamError
+        },
+        // Incomplete details on a completed frame are diagnostic only, not authority to replay it.
         reason = providerFailureReason(response.error?.code, response.error?.type)
-            ?: safeFailureReason(response.incompleteDetails?.reason),
-        responseId = response.id?.takeIf { it.isNotEmpty() },
-        errorCode = response.error?.code,
-        errorType = response.error?.type,
-        errorMessage = response.error?.message,
-        errorParam = response.error?.param?.let(::escapeOpenAiDiagnosticText),
+            .withExactQuotaMessage(response.error?.message),
+        id = response.id,
+        error = response.error,
+        message = response.completionFailureMessage(),
         incompleteReason = response.incompleteDetails?.reason,
     )
-    is ResponsesStreamEvent.Incomplete -> OpenAiFailureDiagnostic(
+    is ResponsesStreamEvent.Failed -> responseFailureDiagnostic(
+        termination = OpenAiFailureTermination.ResponseFailed,
+        reason = (providerFailureReason(response.error?.code, response.error?.type)
+            ?: safeFailureReason(response.incompleteDetails?.reason))
+            .withExactQuotaMessage(response.error?.message),
+        id = response.id,
+        error = response.error,
+        incompleteReason = response.incompleteDetails?.reason,
+    )
+    is ResponsesStreamEvent.Incomplete -> responseFailureDiagnostic(
         termination = OpenAiFailureTermination.ResponseIncomplete,
-        reason = providerFailureReason(response.error?.code, response.error?.type)
-            ?: safeFailureReason(response.incompleteDetails?.reason),
-        responseId = response.id?.takeIf { it.isNotEmpty() },
-        errorCode = response.error?.code,
-        errorType = response.error?.type,
-        errorMessage = response.error?.message,
-        errorParam = response.error?.param?.let(::escapeOpenAiDiagnosticText),
+        reason = (providerFailureReason(response.error?.code, response.error?.type)
+            ?: safeFailureReason(response.incompleteDetails?.reason))
+            .withExactQuotaMessage(response.error?.message),
+        id = response.id,
+        error = response.error,
         incompleteReason = response.incompleteDetails?.reason,
     )
     is ResponsesStreamEvent.Error -> {
-        val reason = providerFailureReason(error.code, error.type)
-        val quotaInMessageReason = safeFailureReason(error.message?.trim())
-            ?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
         OpenAiFailureDiagnostic(
             termination = if (status != null && status !in 200..299) {
                 OpenAiFailureTermination.HttpError
@@ -136,23 +153,70 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
                 OpenAiFailureTermination.ResponseFailed
             },
             httpStatus = status,
-            reason = if (quotaInMessageReason != null &&
-                reason?.isPolicyBlock() != true &&
-                reason?.isBillingOrQuotaExhausted() != true
-            ) {
-                quotaInMessageReason
-            } else {
-                reason
-            },
+            reason = providerFailureReason(error.code, error.type).withExactQuotaMessage(error.message),
             responseId = responseId?.takeIf { it.isNotEmpty() },
             errorCode = error.code,
             errorType = error.type,
             errorMessage = error.message,
-            errorParam = error.param?.let(::escapeOpenAiDiagnosticText),
+            errorParam = error.param,
         )
+    }
+    is ResponsesStreamEvent.Other -> {
+        val payloadObj = payload as? JsonObject
+        if (payloadObj != null && payloadObj.stringField("type") == "error") {
+            val errorObj = payloadObj["error"] as? JsonObject
+            fun field(name: String): String? = errorObj?.stringField(name) ?: payloadObj.stringField(name)
+            val code = field("code")
+            val type = errorObj?.stringField("type")
+            val message = field("message")
+            OpenAiFailureDiagnostic(
+                termination = OpenAiFailureTermination.ResponseFailed,
+                reason = providerFailureReason(code, type).withExactQuotaMessage(message),
+                responseId = field("response_id")?.takeIf(String::isNotEmpty),
+                errorCode = code,
+                errorType = type,
+                errorMessage = message,
+                errorParam = field("param"),
+            )
+        } else {
+            null
+        }
     }
     else -> null
 }?.cleanWith(OpenAiDiagnosticText())
+
+private fun JsonObject.stringField(name: String): String? =
+    (this[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+
+private fun responseFailureDiagnostic(
+    termination: OpenAiFailureTermination,
+    reason: OpenAiFailureReason?,
+    id: String?,
+    error: ResponseError?,
+    incompleteReason: String?,
+    message: String? = error?.message,
+): OpenAiFailureDiagnostic = OpenAiFailureDiagnostic(
+    termination = termination,
+    reason = reason,
+    responseId = id?.takeIf(String::isNotEmpty),
+    errorCode = error?.code,
+    errorType = error?.type,
+    errorMessage = message,
+    errorParam = error?.param,
+    incompleteReason = incompleteReason,
+)
+
+private fun Response.completionFailureMessage(): String? {
+    error?.message?.takeIf(String::isNotBlank)?.let { return it }
+    val unusualStatus = status != null && status != "completed" && status != "failed" && status != "incomplete"
+    val missingDetail = error?.code.isNullOrBlank() && error?.type.isNullOrBlank() && incompleteDetails?.reason.isNullOrBlank()
+    if (!unusualStatus && !missingDetail) return null
+    return when {
+        status != null && status != "completed" -> "response.completed carried non-completed status '$status'."
+        error != null -> "response.completed carried an empty error object."
+        else -> "response.completed carried incomplete details without a reason."
+    }
+}
 
 private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = OpenAiFailureDiagnostic(
     termination = OpenAiFailureTermination.MissingTerminal,
@@ -162,6 +226,7 @@ private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = Open
     errorCode = error?.code,
     errorType = error?.type,
     errorMessage = error?.message,
+    errorParam = error?.param,
     incompleteReason = incompleteDetails?.reason,
 )
 
@@ -188,7 +253,39 @@ public fun OpenAiFailureReason.isRetryableProtocolReason(): Boolean = when (this
     else -> false
 }
 
+internal fun OpenAiFailureReason?.withExactQuotaMessage(message: String?): OpenAiFailureReason? {
+    if (this?.isPolicyBlock() == true || this?.isBillingOrQuotaExhausted() == true) return this
+    return safeFailureReason(message?.trim())
+        ?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
+        ?: this
+}
+
 internal fun OpenAiFailureReason.isTerminalNonRetryable(): Boolean = !isRetryableProtocolReason()
+
+private val DefaultOpenAiRetryConfig = OpenAiClientRetryConfig()
+
+/** Retryability of a non-2xx HTTP status diagnostic under default client retry settings. */
+public fun OpenAiFailureDiagnostic.isRetryableHttpFailure(): Boolean {
+    if (termination != OpenAiFailureTermination.HttpError) return false
+    val status = httpStatus ?: return false
+    return HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(DefaultOpenAiRetryConfig, this)
+}
+
+internal fun HttpStatusCode.isRetryableOpenAiStatus(
+    retry: OpenAiClientRetryConfig,
+    diagnostic: OpenAiFailureDiagnostic? = null,
+): Boolean {
+    if (diagnostic?.reason?.isTerminalNonRetryable() == true) return false
+    return when (value) {
+        408 -> retry.retryTransport
+        429 -> retry.retryRateLimited
+        in 500..599 -> retry.retryServerErrors
+        400 -> retry.retryServerErrors &&
+            diagnostic?.reason == OpenAiFailureReason.ServerError &&
+            (diagnostic.errorCode == "upstream_error" || diagnostic.errorType == "upstream_error")
+        else -> false
+    }
+}
 
 internal fun providerFailureReason(code: String?, type: String?): OpenAiFailureReason? {
     val codeReason = safeFailureReason(code)

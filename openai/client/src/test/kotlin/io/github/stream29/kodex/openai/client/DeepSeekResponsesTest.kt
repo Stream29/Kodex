@@ -23,14 +23,19 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.TextFormat
 import io.github.stream29.kodex.openai.ToolChoice
+import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
+import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import io.github.stream29.kodex.openai.client.contract.encodeResponsesBody
 import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
 import io.github.stream29.kodex.openai.client.contract.mergeCompletedOutputs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
@@ -146,6 +151,28 @@ val deepSeekResponsesTest by testSuite {
         }
         assertFailsWith<IllegalStateException> { mergeCompletedOutputs(mapOf(2L to custom), emptyList(), protocol = deepSeek) }
         assertFalse(mergeCompletedOutputs(indexed, listOf(function)).outputAligned)
+    }
+
+    test("only successful completions merge done items and verify slots; failures retain the first terminal unchanged") {
+        val done = ResponsesStreamEvent.OutputItemDone(0, thought)
+        val unresolved = ResponsesStreamEvent.OutputItemAdded(1, function)
+        val failed = ResponsesStreamEvent.Completed(Response("r", status = "failed"))
+        val success = ResponsesStreamEvent.Completed(Response("r"))
+        for (protocol in listOf(deepSeek, OpenAiResponsesProtocol.CodexApi)) {
+            val wire = flowOf<ResponsesStreamEvent>(done, unresolved, failed, success)
+            val source = object : Flow<ResponsesStreamEvent> by wire, OpenAiResponseObservationSource {
+                override val eventsWithObservations = wire.map {
+                    ObservedResponseEvent(it, if (it == failed) ObservedResponseCompletion(null, 1, 2) else null)
+                }
+            }
+            val delivered = mutableListOf<ObservedResponseEvent>()
+            source.collectResponseEvents(protocol) { delivered += it }
+            assertEquals(listOf(done, unresolved, failed), delivered.map { it.event })
+            assertEquals(ObservedResponseEvent(failed, completion = null, outputAligned = false), delivered.last())
+        }
+        assertFailsWith<IllegalStateException> {
+            flowOf<ResponsesStreamEvent>(done, unresolved, success).collectResponseEvents(deepSeek) {}
+        }
     }
 
     test("only a structured DeepSeek Responses 400 refines the exact context limit sentence") {

@@ -31,6 +31,7 @@ import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
+import io.github.stream29.kodex.openai.client.contract.OpenAiSelfFormattedFailure
 import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import io.github.stream29.kodex.openai.client.explicitModerationReason
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
@@ -300,7 +301,7 @@ internal class LocalSummaryFailure(
         lastResponseStatus = lastResponseStatus,
     ),
     cause,
-), OpenAiFailureDiagnosticCarrier {
+), OpenAiSelfFormattedFailure {
     override val operationId: Long? = null
 
     internal val isTransientRetryable: Boolean = !observedOutput && isRetryableLocalSummaryDiagnostic(failureDiagnostic)
@@ -359,9 +360,12 @@ private fun formatLocalSummaryFailureMessage(
     listOf(
         "code" to diagnostic.errorCode,
         "type" to diagnostic.errorType,
+        "param" to diagnostic.errorParam,
         "incomplete reason" to diagnostic.incompleteReason,
         "request ID" to diagnostic.requestId,
         "response ID" to diagnostic.responseId,
+        "OpenAI request ID" to diagnostic.oaiRequestId,
+        "Cloudflare ray" to diagnostic.cfRay,
         "response status" to lastResponseStatus,
     ).forEach { (name, value) ->
         if (!value.isNullOrBlank()) append(" $name=${escapeOpenAiDiagnosticText(value)};")
@@ -385,6 +389,20 @@ private suspend fun requestSummaryBatch(
     var observedOutput = false
     var completed: ResponsesStreamEvent.Completed? = null
 
+    fun summaryFailure(base: OpenAiFailureDiagnostic, cause: OpenAiRetryableStreamException? = null) =
+        LocalSummaryFailure(
+            failureDiagnostic = base.copy(
+                httpStatus = base.httpStatus ?: headers?.httpStatus,
+                requestId = base.requestId?.takeIf(String::isNotBlank) ?: headers?.requestId?.takeIf(String::isNotBlank),
+                responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
+            ),
+            retries = retriesUsed,
+            retryAfter = cause?.retryAfter ?: retryAfter,
+            observedOutput = observedOutput,
+            lastResponseStatus = lastResponseStatus,
+            cause = cause,
+        )
+
     withContext(OpenAiOperationContext(OpenAiOperation.Compaction)) {
         try {
             client.createResponse(
@@ -402,7 +420,7 @@ private suspend fun requestSummaryBatch(
             ).collectResponseEvents(target.protocol) { observed ->
                 val event = observed.event
                 event.explicitModerationReason()?.let { reason ->
-                    val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
+                    val details = event.toFailureDiagnostic()
                     val responseId = details?.responseId?.takeIf(String::isNotBlank)
                         ?: (event as? ResponsesStreamEvent.Metadata)?.responseId?.takeIf(String::isNotBlank)
                         ?: observedResponseId
@@ -452,65 +470,31 @@ private suspend fun requestSummaryBatch(
                         observedOutput = true
                     }
                     is ResponsesStreamEvent.Completed -> {
+                        val failure = event.toFailureDiagnostic()
+                        if (failure != null) {
+                            val response = event.response
+                            response.id.takeIf(String::isNotBlank)?.let { observedResponseId = it }
+                            response.status?.takeIf(String::isNotBlank)?.let { lastResponseStatus = it }
+                            if (response.output.isNotEmpty() || !response.outputText.isNullOrEmpty()) observedOutput = true
+                            throw summaryFailure(failure)
+                        }
                         check(observed.outputAligned) { "Conflicting local summary output." }
                         completed = event
                     }
                     is ResponsesStreamEvent.Incomplete,
                     is ResponsesStreamEvent.Error,
-                    is ResponsesStreamEvent.Failed -> {
-                        val base = checkNotNull(event.toFailureDiagnostic())
-                        val diagnostic = base.copy(
-                            httpStatus = base.httpStatus ?: headers?.httpStatus,
-                            requestId = base.requestId?.takeIf(String::isNotBlank)
-                                ?: headers?.requestId?.takeIf(String::isNotBlank),
-                            responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
-                        )
-                        throw LocalSummaryFailure(
-                            failureDiagnostic = diagnostic,
-                            retries = retriesUsed,
-                            retryAfter = retryAfter,
-                            observedOutput = observedOutput,
-                            lastResponseStatus = lastResponseStatus,
-                        )
-                    }
+                    is ResponsesStreamEvent.Failed -> throw summaryFailure(checkNotNull(event.toFailureDiagnostic()))
                     is ResponsesStreamEvent.Other -> Unit
                 }
             }
         } catch (failure: OpenAiRetryableStreamException) {
-            val base = failure.failureDiagnostic ?: failure.diagnostic
-            val diagnostic = base.copy(
-                httpStatus = base.httpStatus ?: headers?.httpStatus,
-                requestId = base.requestId?.takeIf(String::isNotBlank)
-                    ?: headers?.requestId?.takeIf(String::isNotBlank),
-                responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
-            )
-            throw LocalSummaryFailure(
-                failureDiagnostic = diagnostic,
-                retries = retriesUsed,
-                retryAfter = failure.retryAfter ?: retryAfter,
-                observedOutput = observedOutput,
-                lastResponseStatus = lastResponseStatus,
-                cause = failure,
-            )
+            throw summaryFailure(failure.failureDiagnostic ?: failure.diagnostic, failure)
         }
     }
 
     val finished = completed ?: run {
         val base = latestDiagnostic ?: OpenAiFailureDiagnostic(OpenAiFailureTermination.MissingTerminal)
-        val diagnostic = base.copy(
-            termination = OpenAiFailureTermination.MissingTerminal,
-            httpStatus = base.httpStatus ?: headers?.httpStatus,
-            requestId = base.requestId?.takeIf(String::isNotBlank)
-                ?: headers?.requestId?.takeIf(String::isNotBlank),
-            responseId = base.responseId?.takeIf(String::isNotBlank) ?: observedResponseId,
-        )
-        throw LocalSummaryFailure(
-            failureDiagnostic = diagnostic,
-            retries = retriesUsed,
-            retryAfter = retryAfter,
-            observedOutput = observedOutput,
-            lastResponseStatus = lastResponseStatus,
-        )
+        throw summaryFailure(base.copy(termination = OpenAiFailureTermination.MissingTerminal))
     }
 
     val output = finished.response.output

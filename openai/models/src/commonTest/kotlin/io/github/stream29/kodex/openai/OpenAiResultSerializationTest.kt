@@ -27,12 +27,15 @@ val openAiResultSerializationTest by testSuite {
             errorCode = value,
             errorType = "",
             errorMessage = "ordinary " + "x".repeat(5000),
+            errorParam = value,
             incompleteReason = value,
         )
         assertEquals(value, diagnostic.errorCode)
         assertEquals("", diagnostic.errorType)
         assertEquals("ordinary " + "x".repeat(5000), diagnostic.errorMessage)
+        assertEquals(value, diagnostic.errorParam)
         kotlin.test.assertTrue(diagnostic.toString().contains("errorCode=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
+        kotlin.test.assertTrue(diagnostic.toString().contains("errorParam=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
         kotlin.test.assertTrue(diagnostic.toString().contains("incompleteReason=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
         kotlin.test.assertTrue(diagnostic.toString().contains(diagnostic.errorMessage!!))
     }
