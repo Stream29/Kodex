@@ -47,6 +47,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.newSingleThreadContext
+import kotlinx.coroutines.selects.onTimeout
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -56,7 +58,9 @@ import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import platform.posix.EAGAIN
 import platform.posix.EINTR
+import platform.posix.EINVAL
 import platform.posix.EIO
+import platform.posix.ENOMEM
 import platform.posix.ESRCH
 import platform.posix.EWOULDBLOCK
 import platform.posix.SIGKILL
@@ -64,7 +68,6 @@ import platform.posix.close
 import platform.posix.errno
 import platform.posix.kill
 import platform.posix.read
-import platform.posix.usleep
 import kotlin.concurrent.atomics.AtomicBoolean
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.coroutines.EmptyCoroutineContext
@@ -93,6 +96,8 @@ public actual fun watchNativeProcessExit(process: Long, processTree: Long): Nati
 
 private val posixProcessReactor by lazy { PosixProcessReactor.start() }
 private const val ProcessChunkSize = 8_192L
+private const val InitialIntervalMillis = 4
+private const val MaxIntervalMillis = 64
 
 private class PosixStream(
     private val reactor: PosixProcessReactor,
@@ -113,8 +118,10 @@ private class PosixStream(
     val isClosing: Boolean get() = closeRequested.load()
     val isFinishingReads: Boolean get() = finishReadsRequested.load()
 
+    fun markClosing(): Boolean = closeRequested.compareAndSet(false, true)
+
     override fun requestClose() {
-        if (closeRequested.compareAndSet(false, true)) reactor.submit { retire(this@PosixStream) }
+        if (markClosing()) reactor.submit { retire(this@PosixStream) }
     }
 
     override suspend fun close() {
@@ -199,10 +206,12 @@ private class PosixExit(
 }
 
 private class PosixProcessReactor(
-    private val wakeRead: Int,
+    wakeRead: Int,
     private val wakeWrite: Int,
 ) {
     private val commands = Channel<PosixProcessReactor.() -> Unit>(Channel.UNLIMITED)
+    private val wakeTarget = PollTarget(wakeRead, KODEX_POLL_READ)
+    private val wakeUsable = AtomicBoolean(true)
     private val reservedDescriptors = AtomicReference<Set<Int>>(emptySet())
     private val streams = mutableMapOf<Int, PosixStream>()
     private val activeStreams = mutableSetOf<PosixStream>()
@@ -212,12 +221,17 @@ private class PosixProcessReactor(
     private val exitQueue by lazy { kodex_process_open_exit_queue() }
     private var exitQueueUsable = true
     private var nextToken = 1L
-    private var fallbackIntervalMillis = 4
+    private var fallbackIntervalMillis = InitialIntervalMillis
     private var fallbackDeadline: TimeMark? = null
+    private var retryMillis = 0
+    private var lastPollError = 0
+    private var lastPollSize = 0
+    private var lastInvalidation: String? = null
 
     fun submit(command: PosixProcessReactor.() -> Unit) {
         commands.trySend(command)
-        kodex_process_wake(wakeWrite)
+        // Disabling this private pipe cannot revoke a write already admitted here.
+        if (wakeUsable.load()) kodex_process_wake(wakeWrite)
     }
 
     fun adopt(fd: Int, terminalEioIsEof: Boolean): PosixStream {
@@ -228,7 +242,7 @@ private class PosixProcessReactor(
             if (reservedDescriptors.compareAndSet(current, current + fd)) break
         }
         // No ownership transfer until configuration succeeds. The caller still owns fd here.
-        if (kodex_process_configure_stream(fd) != 0) {
+        if (kodex_process_configure_stream(fd, adopting = true) != 0) {
             val error = errno
             releaseReservation(fd)
             throw IOException("Failed to configure process descriptor $fd: errno $error.")
@@ -244,8 +258,9 @@ private class PosixProcessReactor(
         }
     }
 
-    fun retire(stream: PosixStream) {
+    fun retire(stream: PosixStream, invalid: Boolean = false) {
         if (streams[stream.fd] !== stream) return
+        if (invalid) stream.markClosing()
         // Remove the registration before close can make this fd number reusable.
         streams.remove(stream.fd)
         val reader = stream.reader
@@ -253,10 +268,15 @@ private class PosixProcessReactor(
         reader?.let(::detach)
         writer?.let(::detach)
         releaseReservation(stream.fd)
-        // Never retry close: on some targets EINTR can still release the fd.
-        val error = if (close(stream.fd) == 0) 0 else errno
-        reader?.let { publish { it.continuation.resumeWith(Result.failure(closedStream())) } }
-        writer?.let { publish { it.continuation.resumeWith(Result.failure(closedStream())) } }
+        // POLLNVAL leaves no owned handle to close. Never retry a real close, even on EINTR.
+        val error = if (invalid || close(stream.fd) == 0) 0 else errno
+        fun finish(request: StreamRequest) {
+            if (!request.continuation.isActive) return
+            val result = if (invalid) ioFailure(request, "POLLNVAL") else Result.failure(closedStream())
+            publish { request.continuation.resumeWith(result) }
+        }
+        reader?.let(::finish)
+        writer?.let(::finish)
         publish {
             if (error == 0) stream.released.complete(Unit)
             else stream.released.completeExceptionally(IOException("Failed to close process descriptor ${stream.fd}: errno $error."))
@@ -327,8 +347,20 @@ private class PosixProcessReactor(
                     error == EIO && request.isRead && stream.terminalEioIsEof -> return Result.success(-1)
                 }
             }
-            val operation = if (request.isRead) "read" else "write"
-            return Result.failure(IOException("Failed to $operation process descriptor ${stream.fd}: errno $error."))
+            return ioFailure(request, "errno $error")
+        }
+    }
+
+    private fun ioFailure(request: StreamRequest, reason: String): Result<Int> {
+        val operation = if (request.isRead) "read" else "write"
+        val message = "Failed to $operation process descriptor ${request.stream.fd}: $reason."
+        return Result.failure(IOException(message + recoveryContext()))
+    }
+
+    private fun recoveryContext(child: PosixExit? = null): String = buildString {
+        if (retryMillis != 0) append(" Recovering from poll failure: errno $lastPollError, targets=$lastPollSize.")
+        if (!wakeUsable.load() || child != null && child in fallback) {
+            lastInvalidation?.let { append(" Last poll invalidation: $it.") }
         }
     }
 
@@ -371,7 +403,7 @@ private class PosixProcessReactor(
         val error = if (result < 0) errno else 0
         if (result == 0) return@memScoped false
         val status = if (result > 0) Result.success(code.value)
-        else Result.failure(ProcessException("Failed to reap process ${child.pid}: errno $error."))
+        else Result.failure(ProcessException("Failed to reap process ${child.pid}: errno $error.${recoveryContext(child)}"))
         children.remove(child.pid)
         fallback.remove(child)
         if (fallback.isEmpty()) fallbackDeadline = null
@@ -406,22 +438,38 @@ private class PosixProcessReactor(
     private fun useFallback(child: PosixExit) {
         removeExitWatch(child)
         if (fallback.add(child) && fallbackDeadline == null) {
-            fallbackIntervalMillis = 4
+            fallbackIntervalMillis = InitialIntervalMillis
             fallbackDeadline = TimeSource.Monotonic.markNow() + fallbackIntervalMillis.milliseconds
         }
+    }
+
+    private fun expediteFallback() {
+        fallbackIntervalMillis = InitialIntervalMillis
+        fallbackDeadline = TimeSource.Monotonic.markNow()
+    }
+
+    private fun moveExitWatchesToFallback(): Boolean {
+        val previousSize = fallback.size
+        // useFallback disarms notifications but never reaps or removes a child.
+        for (child in children.values) {
+            if (child.pidfd >= 0 || child.kqueueRegistered) useFallback(child)
+        }
+        if (fallback.size == previousSize) return false
+        expediteFallback()
+        return true
     }
 
     private fun runFallbackIfDue() {
         if (fallbackDeadline?.hasPassedNow() == true) {
             for (child in fallback.toList()) reap(child)
-            fallbackIntervalMillis = minOf(fallbackIntervalMillis * 2, 64)
+            fallbackIntervalMillis = minOf(fallbackIntervalMillis * 2, MaxIntervalMillis)
             fallbackDeadline = if (fallback.isEmpty()) null
             else TimeSource.Monotonic.markNow() + fallbackIntervalMillis.milliseconds
         }
     }
 
     private fun snapshot(): List<PollTarget> = buildList {
-        add(PollTarget(wakeRead, KODEX_POLL_READ))
+        if (wakeUsable.load()) add(wakeTarget)
         if (kqueueChildren.isNotEmpty()) add(PollTarget(exitQueue, KODEX_POLL_READ))
         for (child in children.values) {
             if (child.pidfd >= 0) add(PollTarget(child.pidfd, KODEX_POLL_READ, child = child))
@@ -435,15 +483,46 @@ private class PosixProcessReactor(
         }
     }
 
-    private fun dispatch(target: PollTarget, events: Int) {
-        val exceptional = events and (KODEX_POLL_ERROR or KODEX_POLL_INVALID or KODEX_POLL_HANGUP) != 0
+    private fun invalidate(target: PollTarget, events: Int) {
+        val child = target.child
+        val stream = target.stream
+        fun record(kind: String) {
+            lastInvalidation = "$kind fd=${target.fd} events=$events"
+        }
         when {
-            target.fd == wakeRead -> kodex_process_drain_wake(wakeRead)
+            target === wakeTarget -> {
+                record("wake")
+                wakeUsable.store(false)
+            }
+            child != null -> {
+                if (children[child.pid] !== child || child.pidfd != target.fd) return
+                record("pidfd pid=${child.pid} token=${child.token}")
+                child.pidfd = -1
+                useFallback(child)
+                expediteFallback()
+            }
+            stream != null -> {
+                if (streams[target.fd] !== stream || stream.reader !== target.reader || stream.writer !== target.writer) return
+                record("stream requests=${if (target.reader != null && target.writer != null) 2 else 1}")
+                retire(stream, invalid = true)
+            }
+            exitQueueUsable && exitQueue == target.fd -> {
+                record("kqueue children=${kqueueChildren.size}")
+                disableExitQueue(invalid = true)
+                expediteFallback()
+            }
+        }
+    }
+
+    private fun dispatch(target: PollTarget, events: Int) {
+        val exceptional = events and (KODEX_POLL_ERROR or KODEX_POLL_HANGUP) != 0
+        when {
+            target === wakeTarget -> if (wakeUsable.load()) kodex_process_drain_wake(target.fd)
             target.child != null -> {
                 val child = target.child
                 if (children[child.pid] === child && child.pidfd == target.fd && !reap(child)) useFallback(child)
             }
-            target.reader != null || target.writer != null -> {
+            target.stream != null -> {
                 // A pipe may close before its root exits. Only accelerate the fallback
                 // sweep here; waitpid remains the sole source of exit status.
                 if (events and KODEX_POLL_HANGUP != 0 && fallback.isNotEmpty()) {
@@ -460,10 +539,10 @@ private class PosixProcessReactor(
                     ) transfer(it)
                 }
             }
-            else -> {
+            exitQueueUsable && exitQueue == target.fd -> {
                 // This is the shared kqueue fd. A one-shot event carries its registration token.
                 if (exceptional) {
-                    disableExitQueue(invalid = events and KODEX_POLL_INVALID != 0)
+                    disableExitQueue(invalid = false)
                     return
                 }
                 repeat(128) {
@@ -488,35 +567,86 @@ private class PosixProcessReactor(
         return true
     }
 
-    private fun run() {
+    private fun poll(targets: List<PollTarget>, timeout: Int): Int = memScoped {
+        val rows = allocArray<IntVar>(targets.size * 3)
+        targets.forEachIndexed { index, target ->
+            rows[index * 3] = target.fd
+            rows[index * 3 + 1] = target.events
+        }
+        val ready = kodex_process_poll(rows, targets.size, timeout)
+        if (ready < 0) return@memScoped errno
+        retryMillis = 0
+        if (ready == 0) return@memScoped 0
+
+        // Queued retire/retryRead commands must not touch a known-invalid descriptor.
+        targets.forEachIndexed { index, target ->
+            val events = rows[index * 3 + 2]
+            if (events and KODEX_POLL_INVALID != 0 ||
+                target === wakeTarget && events and (KODEX_POLL_ERROR or KODEX_POLL_HANGUP) != 0
+            ) {
+                invalidate(target, events)
+                rows[index * 3 + 2] = 0
+            }
+        }
+        drainCommands()
+        targets.forEachIndexed { index, target ->
+            val events = rows[index * 3 + 2]
+            if (events != 0) dispatch(target, events)
+        }
+        0
+    }
+
+    private fun timeoutMillis(limit: Int): Int {
+        val deadline = fallbackDeadline ?: return limit
+        val remaining = -deadline.elapsedNow()
+        if (!remaining.isPositive()) return 0
+        val millis = remaining.inWholeMilliseconds.toInt().coerceAtLeast(1)
+        return if (limit < 0) millis else minOf(millis, limit)
+    }
+
+    private suspend fun awaitCommand(retrying: Boolean) {
+        val timeout = timeoutMillis(if (retrying) retryMillis else -1)
+        if (timeout == 0) return
+        select<Unit> {
+            commands.onReceive { command -> command(this@PosixProcessReactor) }
+            if (timeout > 0) onTimeout(timeout.toLong()) {
+                if (retrying) retryMillis = minOf(retryMillis * 2, MaxIntervalMillis)
+            }
+        }
+    }
+
+    private suspend fun run() {
         while (true) {
             val commandsRemain = drainCommands()
             runFallbackIfDue()
             val targets = snapshot()
-            val timeout = when {
-                commandsRemain -> 0
-                fallback.isEmpty() -> -1
-                else -> (-checkNotNull(fallbackDeadline).elapsedNow()).inWholeMilliseconds.toInt().coerceAtLeast(1)
+            if (targets.isEmpty()) {
+                if (!commandsRemain) awaitCommand(retrying = false)
+                continue
             }
-            memScoped {
-                val rows = allocArray<IntVar>(targets.size * 3)
-                targets.forEachIndexed { index, target ->
-                    rows[index * 3] = target.fd
-                    rows[index * 3 + 1] = target.events
+            val timeout = if (commandsRemain) 0 else timeoutMillis(if (wakeUsable.load()) -1 else MaxIntervalMillis)
+            val error = poll(targets, timeout)
+            if (error == 0 || error == EINTR) continue
+
+            lastPollError = error
+            lastPollSize = targets.size
+            // Count the first failure even if a full command batch prevents waiting.
+            val first = retryMillis == 0
+            if (first) retryMillis = InitialIntervalMillis
+            val allocationFailure = error == ENOMEM || error == EAGAIN
+            if (!first || !allocationFailure) {
+                val shrunk = moveExitWatchesToFallback()
+                if (first && error == EINVAL && shrunk) continue
+
+                // Only actual nonblocking transfers determine progress. Probe the original
+                // requests even if more registrations arrived while poll was failing.
+                val batchFull = drainCommands()
+                for (target in targets) {
+                    if (target.stream != null) dispatch(target, target.events)
                 }
-                val ready = kodex_process_poll(rows, targets.size, timeout)
-                if (ready > 0) {
-                    // Retire/cancel queued work before consulting any fd numbers from poll.
-                    drainCommands()
-                    targets.forEachIndexed { index, target ->
-                        val events = rows[index * 3 + 2]
-                        if (events != 0) dispatch(target, events)
-                    }
-                } else if (ready < 0 && errno != EINTR) {
-                    // A transient poll allocation failure must not strand registered resources.
-                    usleep(4_000u)
-                }
+                if (batchFull) continue
             }
+            if (!commandsRemain) awaitCommand(retrying = true)
         }
     }
 
@@ -526,7 +656,9 @@ private class PosixProcessReactor(
         val child: PosixExit? = null,
         val reader: StreamRequest? = null,
         val writer: StreamRequest? = null,
-    )
+    ) {
+        val stream: PosixStream? get() = (reader ?: writer)?.stream
+    }
 
     companion object {
         fun start(): PosixProcessReactor = memScoped {
