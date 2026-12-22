@@ -189,8 +189,8 @@ public class PostgresAgentSql(
             throw error
         } finally {
             acquired?.let { conn ->
-                if (evict || !currentCoroutineContext().isActive || !cleanup("roll back transaction") { conn.rollback() }) {
-                    cleanup("evict connection") { pool.evictConnection(conn) }
+                if (evict || !currentCoroutineContext().isActive || !cleanup("roll back transaction") { if (!conn.isClosed) conn.rollback() }) {
+                    cleanup("evict connection") { if (!conn.isClosed) pool.evictConnection(conn) }
                 }
                 cleanup("close connection") { conn.close() }
             }

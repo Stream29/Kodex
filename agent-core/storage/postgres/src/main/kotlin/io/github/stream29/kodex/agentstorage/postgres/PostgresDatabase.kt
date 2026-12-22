@@ -4,6 +4,7 @@ import io.github.stream29.kodex.eventbus.postgres.EventDatabase
 import io.github.stream29.kodex.eventbus.postgres.AgentTxLockPort
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
+import com.zaxxer.hikari.SQLExceptionOverride
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
@@ -17,6 +18,7 @@ import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.inTopLevelTransaction
+import org.postgresql.util.PSQLException
 import java.sql.SQLException
 import java.util.concurrent.Executors
 
@@ -174,6 +176,21 @@ public class PostgresDatabase internal constructor(
     }
 }
 
+private object ReadOnlyExceptionOverride : SQLExceptionOverride {
+    override fun adjudicate(sqlException: SQLException): SQLExceptionOverride.Override =
+        if (sqlException is PSQLException &&
+            sqlException.sqlState == "0A000" &&
+            sqlException.serverErrorMessage?.severity == "ERROR" &&
+            sqlException.nextException == null &&
+            sqlException.cause == null &&
+            sqlException.suppressed.isEmpty()
+        ) {
+            SQLExceptionOverride.Override.DO_NOT_EVICT
+        } else {
+            SQLExceptionOverride.Override.CONTINUE_EVICT
+        }
+}
+
 private fun createDataSource(
     config: PostgresConfig,
     credentials: PostgresCredentials,
@@ -215,6 +232,7 @@ private fun createDataSource(
         if (readOnly) {
             addDataSourceProperty("preferQueryMode", "extended")
             addDataSourceProperty("options", "-c default_transaction_read_only=on")
+            exceptionOverride = ReadOnlyExceptionOverride
         }
     }
     return try {
