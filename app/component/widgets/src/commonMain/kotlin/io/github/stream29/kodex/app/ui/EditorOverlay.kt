@@ -2,19 +2,39 @@ package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.*
 
+internal sealed interface EditorOverlayLevel {
+    data object Base : EditorOverlayLevel
+    data class Pending(val stratum: UiEditorOverlayStratum) : EditorOverlayLevel
+    data class Registered(val entry: EditorOverlayStack.Entry) : EditorOverlayLevel
+}
+
 internal class EditorOverlayStack {
-    private val layers = mutableStateListOf<Long>()
+    private val layers = mutableStateListOf<Entry>()
     private var nextOrder = 0L
 
-    fun obscures(order: Long): Boolean = (layers.lastOrNull() ?: 0L) > order
-
-    fun enter(): Layer {
-        val order = ++nextOrder
-        layers.add(order)
-        return Layer(order) { layers.remove(order) }
+    data class Entry(
+        val stratum: UiEditorOverlayStratum,
+        val order: Long,
+    ) : Comparable<Entry> {
+        override fun compareTo(other: Entry): Int {
+            val stratumOrder = stratum.ordinal.compareTo(other.stratum.ordinal)
+            return if (stratumOrder != 0) stratumOrder else order.compareTo(other.order)
+        }
     }
 
-    class Layer(val order: Long, private var remove: (() -> Unit)?) : AutoCloseable {
+    fun obscures(level: EditorOverlayLevel): Boolean = when (level) {
+        EditorOverlayLevel.Base -> layers.isNotEmpty()
+        is EditorOverlayLevel.Pending -> layers.any { it.stratum > level.stratum }
+        is EditorOverlayLevel.Registered -> layers.any { it > level.entry }
+    }
+
+    fun enter(stratum: UiEditorOverlayStratum): Layer {
+        val entry = Entry(stratum, ++nextOrder)
+        layers.add(entry)
+        return Layer(entry) { layers.remove(entry) }
+    }
+
+    class Layer(val entry: Entry, private var remove: (() -> Unit)?) : AutoCloseable {
         override fun close() {
             remove?.invoke()
             remove = null
@@ -23,28 +43,39 @@ internal class EditorOverlayStack {
 }
 
 private val LocalEditorOverlayStack = staticCompositionLocalOf<EditorOverlayStack?> { null }
-private val LocalEditorOverlayOrder = compositionLocalOf<Long?> { 0L }
+private val LocalEditorOverlayLevel = compositionLocalOf<EditorOverlayLevel> { EditorOverlayLevel.Base }
 
 @Composable
 public actual fun WithUiEditorSurface(content: @Composable () -> Unit) {
     val stack = remember { EditorOverlayStack() }
-    CompositionLocalProvider(LocalEditorOverlayStack provides stack, LocalEditorOverlayOrder provides 0L, content = content)
+    CompositionLocalProvider(
+        LocalEditorOverlayStack provides stack,
+        LocalEditorOverlayLevel provides EditorOverlayLevel.Base,
+        content = content,
+    )
 }
 
 @Composable
-public actual fun UiEditorOverlay(content: @Composable () -> Unit) {
+public actual fun UiEditorOverlay(
+    stratum: UiEditorOverlayStratum,
+    content: @Composable () -> Unit,
+) {
     val stack = LocalEditorOverlayStack.current
-    var order by remember(stack) { mutableStateOf<Long?>(null) }
-    DisposableEffect(stack) {
-        val registration = stack?.enter()
-        order = registration?.order
-        onDispose { registration?.close() }
+    var entry by remember(stack, stratum) { mutableStateOf<EditorOverlayStack.Entry?>(null) }
+    DisposableEffect(stack, stratum) {
+        val registration = stack?.enter(stratum)
+        entry = registration?.entry
+        onDispose {
+            registration?.close()
+            entry = null
+        }
     }
-    CompositionLocalProvider(LocalEditorOverlayOrder provides order, content = content)
+    val level = entry?.let(EditorOverlayLevel::Registered) ?: EditorOverlayLevel.Pending(stratum)
+    CompositionLocalProvider(LocalEditorOverlayLevel provides level, content = content)
 }
 
 @Composable
 public actual fun isUiEditorObscured(): Boolean {
-    val order = LocalEditorOverlayOrder.current ?: return false
-    return LocalEditorOverlayStack.current?.obscures(order) == true
+    val stack = LocalEditorOverlayStack.current ?: return false
+    return stack.obscures(LocalEditorOverlayLevel.current)
 }

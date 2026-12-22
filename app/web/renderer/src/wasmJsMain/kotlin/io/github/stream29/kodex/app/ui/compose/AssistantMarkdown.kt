@@ -185,8 +185,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
         host?.frameFor(value)
     }
     val delegate = LocalUriHandler.current
-    val conversationPreview = LocalEnvironmentConversationPreview.current
-    val linkOpener = LocalMarkdownLinkOpener.current ?: conversationPreview?.openReference
+    val linkOpener = LocalMarkdownLinkOpener.current
     val imageEnvironment = LocalMarkdownImageEnvironment.current
     val recordedImages = LocalMarkdownRecordedImages.current
     val imageStoreScope = rememberCoroutineScope()

@@ -6,6 +6,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
 import io.github.stream29.kodex.app.ui.BrowserUiPasswordEditor
 import io.github.stream29.kodex.app.ui.SettingsRenderer
+import io.github.stream29.kodex.app.ui.TextInputCursorState
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
@@ -50,14 +51,13 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
 internal fun BrowserPasswordField(
     label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
 ) {
-    val cursorState = remember { PasswordCursorState(value) }
+    val cursorState = remember { TextInputCursorState(value) }
     val cursor = cursorState.project(value, enabled = true)
     BrowserUiPasswordEditor(
         text = value,
         cursorOffset = cursor,
         onChange = { next, offset ->
-            val safeOffset = offset.coerceIn(0, next.length)
-            if (cursorState.observe(next, safeOffset)) onChange(next)
+            if (cursorState.observe(next, offset)) onChange(next)
             null
         },
         onSubmit = { _, _ -> },
@@ -66,28 +66,6 @@ internal fun BrowserPasswordField(
         readOnly = readOnly,
         autoFocus = autoFocus,
     )
-}
-
-private class PasswordCursorState(initialText: String) {
-    private var cursor by mutableIntStateOf(initialText.length)
-    private var externalText = initialText
-    private var observedText = initialText
-
-    fun project(text: String, enabled: Boolean): Int {
-        if (text != externalText) {
-            externalText = text
-            observedText = text
-        }
-        if (!enabled) observedText = text
-        return cursor.coerceIn(0, text.length)
-    }
-
-    fun observe(text: String, cursor: Int): Boolean {
-        this.cursor = cursor
-        if (text == observedText) return false
-        observedText = text
-        return true
-    }
 }
 
 @Composable

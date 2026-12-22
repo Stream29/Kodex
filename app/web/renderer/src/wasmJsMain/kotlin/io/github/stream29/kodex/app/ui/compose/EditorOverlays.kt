@@ -73,7 +73,7 @@ private fun Modifier.sceneBoundary(
 
 @Composable
 private fun ModalSceneOverlay(scope: SceneFocusScope, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalSceneFocusScope provides scope) { UiEditorOverlay(content) }
+    CompositionLocalProvider(LocalSceneFocusScope provides scope) { UiEditorOverlay(content = content) }
 }
 
 @Composable

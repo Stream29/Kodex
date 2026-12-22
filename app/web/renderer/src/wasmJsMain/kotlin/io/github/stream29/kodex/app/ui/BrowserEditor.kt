@@ -94,19 +94,22 @@ internal fun BrowserUiEditor(
     var editorWidth by remember { mutableIntStateOf(0) }
     var nativeInput by remember { mutableStateOf<HTMLTextAreaElement?>(null) }
     val measurement = remember { EditorMeasurementFrame() }
+    val currentAdaptive by rememberUpdatedState(adaptive)
     val currentMeasure by rememberUpdatedState {
         val input = nativeInput
-        if (adaptive && input != null && input.isConnected && editorWidth > 0) {
+        val width = editorWidth
+        if (adaptive && input != null && input.isConnected && width > 0) {
             val cssWidth = editorCssWidth(input)
             if (cssWidth > 0.0) {
-                val cssHeight = measureAdaptiveEditorHeight(input, rows)
-                val heightDp = (cssHeight * editorWidth / cssWidth / density).toFloat().coerceAtLeast(minimumAdaptiveHeight)
+                val cssHeight = measureAdaptiveEditorHeight(input, rows, cssWidth)
+                val heightDp = (cssHeight * width / cssWidth / density).toFloat().coerceAtLeast(minimumAdaptiveHeight)
                 if (kotlin.math.abs(editorHeight - heightDp) > 0.1f) editorHeight = heightDp
+                measurement.lastConfig = AdaptiveMeasureConfig(rows, minimumAdaptiveLines, density, width)
             }
         }
     }
     fun scheduleMeasure() {
-        if (adaptive && measurement.id == null) {
+        if (currentAdaptive && measurement.id == null) {
             measurement.id = window.requestAnimationFrame {
                 measurement.id = null
                 currentMeasure()
@@ -114,7 +117,11 @@ internal fun BrowserUiEditor(
         }
     }
     DisposableEffect(adaptive) {
-        val remeasure: (org.w3c.dom.events.Event) -> Unit = { scheduleMeasure() }
+        if (!adaptive) {
+            measurement.cancelAndReset()
+            return@DisposableEffect onDispose {}
+        }
+        val remeasure: (Event) -> Unit = { scheduleMeasure() }
         val fonts = browserEditorFontEvents()
         window.addEventListener("resize", remeasure)
         window.addEventListener(BrowserDomFontsUpdatedEvent, remeasure)
@@ -125,8 +132,7 @@ internal fun BrowserUiEditor(
             window.removeEventListener(BrowserDomFontsUpdatedEvent, remeasure)
             fonts?.removeEventListener("loadingdone", remeasure)
             fonts?.removeEventListener("loadingerror", remeasure)
-            measurement.id?.let(window::cancelAnimationFrame)
-            measurement.id = null
+            measurement.cancelAndReset()
         }
     }
     val interactions = remember { MutableInteractionSource() }
@@ -187,9 +193,14 @@ internal fun BrowserUiEditor(
                         onblur = {
                             bridge.nativeBlur(this) { focusManager.clearFocus() }
                         }
-                        oninput = {
-                            bridge.releaseEnter()
-                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
+                        oninput = { event ->
+                            bridge.onNativeInput(
+                                input = this,
+                                change = change,
+                                multiline = policy.multiline,
+                                readOnly = policy.liveReadOnly(),
+                                isComposing = isComposingInputEvent(event),
+                            )
                             scheduleMeasure()
                         }
                         onkeyup = { event ->
@@ -200,16 +211,15 @@ internal fun BrowserUiEditor(
                         addEventListener("selectionchange", {
                             bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
                         })
-                        addEventListener("compositionstart", { bridge.composing = true })
+                        addEventListener("compositionstart", { bridge.startComposition() })
                         addEventListener("compositionend", {
-                            bridge.composing = false
-                            bridge.publish(this, change, policy.multiline, policy.liveReadOnly())
+                            bridge.endComposition(this, change, policy.multiline, policy.liveReadOnly())
                             scheduleMeasure()
                         })
                         onkeydown = keyDown@{ event ->
                             val current = policy
                             if (current.liveReadOnly()) {
-                                this.readOnly = true
+                                bridge.lockReadOnly(this)
                             }
                             if (bridge.routeBack(event, current.enabled, backAction)) return@keyDown
                             if (bridge.routeVerticalFocus(event, this, current.multiline, focusManager::moveFocus)) {
@@ -231,13 +241,40 @@ internal fun BrowserUiEditor(
                 },
                 update = { input ->
                     if (!interactive) bridge.deactivate()
+                    bridge.observeReadOnlyReprojection()
                     val liveLocked = readOnly || isReadOnly()
                     val unlocking = input.readOnly && !liveLocked
-                    configureBrowserEditorInteraction(input, enabled, obscured, sendHint)
+                    configureBrowserEditorInteraction(
+                        input = input,
+                        enabled = enabled,
+                        obscured = obscured,
+                        sendHint = sendHint,
+                        onBeforeDisable = bridge::beforeDisable,
+                        onAfterDisable = { bridge.afterDisable(input.disabled) },
+                    )
                     input.readOnly = liveLocked
+                    bridge.reconcileReadOnlyReprojection(declarativeReadOnly = readOnly, liveReadOnly = liveLocked)
+                    val reenabledFromBusinessDisable = if (enabled) bridge.consumeBusinessDisabled() else false
+                    if (interactive && !liveLocked && bridge.reconcileObscuredComposition(
+                            input = input,
+                            text = text,
+                            cursor = cursorOffset,
+                            revision = revision,
+                            change = change,
+                            multiline = multiline,
+                            readOnly = liveLocked,
+                        )
+                    ) {
+                        scheduleMeasure()
+                    }
                     input.rows = rows
                     input.wrap = if (multiline) "soft" else "off"
-                    syncOverlayElement(input, singleLine = !multiline, adaptive = adaptive, maximumLines = rows)
+                    syncOverlayElement(
+                        input,
+                        singleLine = !multiline,
+                        adaptive = adaptive,
+                        hasMeasuredAdaptive = measurement.lastConfig != null,
+                    )
                     input.setAttribute("aria-label", label.ifEmpty { "Message" })
                     input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
                     input.style.setProperty("caret-color", colors.primary.css())
@@ -245,19 +282,22 @@ internal fun BrowserUiEditor(
                     input.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
                     input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
                     input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
-                    bridge.project(
+                    val textChanged = bridge.project(
                         input,
                         text,
                         cursorOffset,
                         revision,
                         disabled = !enabled,
                         alignSelection = unlocking,
-                        alignText = liveLocked,
+                        alignText = liveLocked || reenabledFromBusinessDisable,
                     )
-                    scheduleMeasure()
+                    if (adaptive && (textChanged || measurement.lastConfig != AdaptiveMeasureConfig(rows, minimumAdaptiveLines, density, editorWidth))) {
+                        scheduleMeasure()
+                    }
                     bridge.focus(input, requested = autoFocus && enabled)
                 },
                 onRelease = { input ->
+                    measurement.cancelAndReset()
                     bridge.release()
                     nativeInput = null
                     input.oninput = null
@@ -397,20 +437,26 @@ internal fun BrowserUiPasswordEditor(
                         onblur = {
                             bridge.nativeBlur(this) { focusManager.clearFocus() }
                         }
-                        oninput = {
-                            bridge.releaseEnter()
-                            bridge.publish(control, change, multiline = false)
+                        oninput = { event ->
+                            bridge.onNativeInput(
+                                input = control,
+                                change = change,
+                                multiline = false,
+                                readOnly = policy.liveReadOnly(),
+                                isComposing = isComposingInputEvent(event),
+                            )
                         }
                         onkeyup = { event ->
                             if (event.key == "Enter") bridge.releaseEnter()
-                            bridge.publish(control, change, multiline = false)
+                            bridge.publish(control, change, multiline = false, readOnly = policy.liveReadOnly())
                         }
-                        onselect = { bridge.publish(control, change, multiline = false) }
-                        val onSelectionChange: (Event) -> Unit = { bridge.publish(control, change, multiline = false) }
-                        val onCompositionStart: (Event) -> Unit = { bridge.composing = true }
+                        onselect = { bridge.publish(control, change, multiline = false, readOnly = policy.liveReadOnly()) }
+                        val onSelectionChange: (Event) -> Unit = {
+                            bridge.publish(control, change, multiline = false, readOnly = policy.liveReadOnly())
+                        }
+                        val onCompositionStart: (Event) -> Unit = { bridge.startComposition() }
                         val onCompositionEnd: (Event) -> Unit = {
-                            bridge.composing = false
-                            bridge.publish(control, change, multiline = false)
+                            bridge.endComposition(control, change, multiline = false, readOnly = policy.liveReadOnly())
                         }
                         addEventListener("selectionchange", onSelectionChange)
                         addEventListener("compositionstart", onCompositionStart)
@@ -442,16 +488,43 @@ internal fun BrowserUiPasswordEditor(
                 },
                 update = { input ->
                     if (!interactive) bridge.deactivate()
-                    configureBrowserPasswordInteraction(input, enabled, obscured)
+                    bridge.observeReadOnlyReprojection()
+                    configureBrowserPasswordInteraction(
+                        input = input,
+                        enabled = enabled,
+                        obscured = obscured,
+                        onBeforeDisable = bridge::beforeDisable,
+                        onAfterDisable = { bridge.afterDisable(input.disabled) },
+                    )
                     input.readOnly = readOnly
+                    bridge.reconcileReadOnlyReprojection(declarativeReadOnly = readOnly, liveReadOnly = readOnly)
+                    val control = InputControl(input)
+                    val reenabledFromBusinessDisable = if (enabled) bridge.consumeBusinessDisabled() else false
+                    if (interactive && !readOnly) {
+                        bridge.reconcileObscuredComposition(
+                            input = control,
+                            text = text,
+                            cursor = cursorOffset,
+                            revision = null,
+                            change = change,
+                            multiline = false,
+                            readOnly = readOnly,
+                        )
+                    }
                     input.setAttribute("aria-label", label.ifEmpty { "Password" })
                     input.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
                     input.style.setProperty("caret-color", colors.primary.css())
                     input.style.setProperty("color-scheme", if (colors.surface.luminance() < 0.5f) "dark" else "light")
                     input.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
                     input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
-                    val control = InputControl(input)
-                    bridge.project(control, text, cursorOffset, revision = null, disabled = !enabled)
+                    bridge.project(
+                        control,
+                        text,
+                        cursorOffset,
+                        revision = null,
+                        disabled = !enabled,
+                        alignText = reenabledFromBusinessDisable,
+                    )
                     bridge.focus(control, requested = autoFocus && enabled)
                 },
                 onRelease = { input ->
@@ -484,38 +557,66 @@ internal fun BrowserUiPasswordEditor(
     }
 }
 
+internal enum class InterruptedComposition {
+    None,
+    AwaitingEnd,
+    Ended,
+}
+
 internal fun configureBrowserEditorInteraction(
-    input: HTMLTextAreaElement, enabled: Boolean, obscured: Boolean, sendHint: Boolean = false,
+    input: HTMLTextAreaElement,
+    enabled: Boolean,
+    obscured: Boolean,
+    sendHint: Boolean = false,
+    onBeforeDisable: (temporaryObscure: Boolean) -> Unit = {},
+    onAfterDisable: () -> Unit = {},
 ) {
     configureBrowserControlInteraction(
         element = input,
+        isDisabled = { input.disabled },
         setDisabled = { input.disabled = it },
         enabled = enabled,
         obscured = obscured,
         sendHint = sendHint,
+        onBeforeDisable = onBeforeDisable,
+        onAfterDisable = onAfterDisable,
     )
 }
 
 internal fun configureBrowserPasswordInteraction(
-    input: HTMLInputElement, enabled: Boolean, obscured: Boolean,
+    input: HTMLInputElement,
+    enabled: Boolean,
+    obscured: Boolean,
+    onBeforeDisable: (temporaryObscure: Boolean) -> Unit = {},
+    onAfterDisable: () -> Unit = {},
 ) {
     configureBrowserControlInteraction(
         element = input,
+        isDisabled = { input.disabled },
         setDisabled = { input.disabled = it },
         enabled = enabled,
         obscured = obscured,
         sendHint = false,
+        onBeforeDisable = onBeforeDisable,
+        onAfterDisable = onAfterDisable,
     )
 }
 
 private fun configureBrowserControlInteraction(
     element: HTMLElement,
+    isDisabled: () -> Boolean,
     setDisabled: (Boolean) -> Unit,
     enabled: Boolean,
     obscured: Boolean,
     sendHint: Boolean,
+    onBeforeDisable: (temporaryObscure: Boolean) -> Unit = {},
+    onAfterDisable: () -> Unit = {},
 ) {
     val interactive = enabled && !obscured
+    val wasDisabled = isDisabled()
+    if (!interactive && (!wasDisabled || !enabled)) {
+        onBeforeDisable(enabled && obscured)
+    }
     if (!interactive && element.nativeFocused()) {
         element.focusCanvas()
         if (element.nativeFocused()) element.blur()
@@ -525,7 +626,10 @@ private fun configureBrowserControlInteraction(
     (element.parentElement as? HTMLElement)?.style?.setProperty("pointer-events", "none")
     element.style.setProperty("pointer-events", if (interactive) "auto" else "none")
     setDisabled(!interactive)
-    element.style.visibility = if (obscured) "hidden" else "visible"
+    if (!interactive && isDisabled()) {
+        onAfterDisable()
+    }
+    element.style.visibility = if (obscured) "hidden" else ""
     element.setAttribute("aria-hidden", obscured.toString())
     if (sendHint) element.setAttribute("enterkeyhint", "send") else element.removeAttribute("enterkeyhint")
 }
@@ -567,10 +671,74 @@ internal fun editorEnterAction(
     return if (newline) EditorEnterAction.Native else EditorEnterAction.Suppress
 }
 
+private data class AdaptiveMeasureConfig(
+    val rows: Int,
+    val minimumAdaptiveLines: Int,
+    val density: Float,
+    val editorWidth: Int,
+)
+
 private class EditorMeasurementFrame {
     // Scheduling is not UI state: observing this token would schedule another measure on every echo.
     var id: Int? = null
+    var lastConfig: AdaptiveMeasureConfig? = null
+
+    fun cancelAndReset() {
+        id?.let(window::cancelAnimationFrame)
+        id = null
+        lastConfig = null
+    }
 }
+
+internal class ReadOnlyReprojection {
+    private var version by mutableLongStateOf(0L)
+    private var frameId: Int? = null
+    private var alive = true
+    private var declarativeReadOnly = false
+
+    fun observe() {
+        version
+    }
+
+    fun onImperativeLock() {
+        if (!alive || declarativeReadOnly || frameId != null) return
+        schedule()
+    }
+
+    fun sync(declarativeReadOnly: Boolean, liveReadOnly: Boolean) {
+        this.declarativeReadOnly = declarativeReadOnly
+        if (!declarativeReadOnly && liveReadOnly) {
+            if (alive && frameId == null) schedule()
+        } else {
+            cancel()
+        }
+    }
+
+    private fun schedule() {
+        frameId = window.requestAnimationFrame {
+            frameId = null
+            if (alive) version++
+        }
+    }
+
+    fun cancel() {
+        frameId?.let(window::cancelAnimationFrame)
+        frameId = null
+    }
+
+    fun reset() {
+        cancel()
+        alive = true
+        declarativeReadOnly = false
+    }
+
+    fun release() {
+        alive = false
+        declarativeReadOnly = false
+        cancel()
+    }
+}
+
 private data class EditorProjection(val text: String, val cursor: Int, val revision: Long?)
 
 internal interface BrowserEditableControl {
@@ -618,7 +786,10 @@ private fun BrowserEditableControl.activeCursor(): Int =
 /** The DOM owns editing; this bridge only tracks projection/acknowledgment and mount lifetime. */
 internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
     var composing = false
+    private var interruptedComposition = InterruptedComposition.None
+    private var businessDisabled = false
     private var alive = true
+    private val readOnlyReprojection = ReadOnlyReprojection()
     private var enterReleaseTask: Int? = null
     private var external: EditorProjection? = null
     private var acceptedRevision: Long? = null
@@ -636,6 +807,19 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         private set
 
     fun bindFocus(handler: (Boolean) -> Unit) { focusBinding = handler }
+
+    fun lockReadOnly(input: HTMLTextAreaElement) = lockReadOnly(TextAreaControl(input))
+
+    fun lockReadOnly(input: BrowserEditableControl) {
+        if (!alive) return
+        input.readOnly = true
+        readOnlyReprojection.onImperativeLock()
+    }
+
+    fun observeReadOnlyReprojection() = readOnlyReprojection.observe()
+
+    fun reconcileReadOnlyReprojection(declarativeReadOnly: Boolean, liveReadOnly: Boolean) =
+        readOnlyReprojection.sync(declarativeReadOnly, liveReadOnly)
 
     fun deactivate() {
         focusEpoch++
@@ -718,6 +902,133 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         }, 0)
     }
 
+    fun startComposition() {
+        if (!alive) return
+        composing = true
+        interruptedComposition = InterruptedComposition.None
+    }
+
+    fun beforeDisable(temporaryObscure: Boolean) {
+        if (!alive) return
+        if (!temporaryObscure) {
+            businessDisabled = true
+            interruptedComposition = InterruptedComposition.None
+        } else {
+            businessDisabled = false
+            if (composing) {
+                interruptedComposition = InterruptedComposition.AwaitingEnd
+            }
+        }
+    }
+
+    fun afterDisable(controlDisabled: Boolean) {
+        if (!alive) return
+        if (controlDisabled && composing) {
+            composing = false
+        }
+    }
+
+    fun consumeBusinessDisabled(): Boolean {
+        if (!alive || !businessDisabled) return false
+        businessDisabled = false
+        return true
+    }
+
+    fun endComposition(
+        input: HTMLTextAreaElement,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+    ) = endComposition(TextAreaControl(input), change, multiline, readOnly)
+
+    fun endComposition(
+        input: BrowserEditableControl,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+    ) {
+        if (!alive) return
+        composing = false
+        if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
+            interruptedComposition = InterruptedComposition.Ended
+        }
+        if (!businessDisabled) {
+            publish(
+                input = input,
+                change = change,
+                multiline = multiline,
+                readOnly = readOnly,
+                allowObscuredSync = interruptedComposition == InterruptedComposition.Ended,
+            )
+        }
+    }
+
+    fun onNativeInput(
+        input: HTMLTextAreaElement,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+        isComposing: Boolean = false,
+    ) = onNativeInput(TextAreaControl(input), change, multiline, readOnly, isComposing)
+
+    fun onNativeInput(
+        input: BrowserEditableControl,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+        isComposing: Boolean = false,
+    ) {
+        if (!alive) return
+        releaseEnter()
+        publish(
+            input = input,
+            change = change,
+            multiline = multiline,
+            readOnly = readOnly,
+            allowObscuredSync = !businessDisabled && !isComposing && interruptedComposition == InterruptedComposition.Ended,
+        )
+    }
+
+    private fun isNewAuthoritativeProjection(text: String, cursor: Int, revision: Long?): Boolean {
+        val projection = EditorProjection(text, cursor, revision)
+        val accepted = acceptedRevision
+        if (revision != null && accepted != null && revision < accepted) return false
+        if (projection == external) return false
+        if (published == (text to cursor) && (revision == null || revision == accepted)) return false
+        return true
+    }
+
+    fun reconcileObscuredComposition(
+        input: HTMLTextAreaElement,
+        text: String,
+        cursor: Int,
+        revision: Long?,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+    ): Boolean = reconcileObscuredComposition(
+        TextAreaControl(input), text, cursor, revision, change, multiline, readOnly,
+    )
+
+    fun reconcileObscuredComposition(
+        input: BrowserEditableControl,
+        text: String,
+        cursor: Int,
+        revision: Long?,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+        readOnly: Boolean = false,
+    ): Boolean {
+        if (!alive || interruptedComposition == InterruptedComposition.None) return false
+        if (isNewAuthoritativeProjection(text, cursor, revision)) {
+            interruptedComposition = InterruptedComposition.None
+            return false
+        }
+        publish(input, change, multiline, readOnly, allowObscuredSync = false)
+        interruptedComposition = InterruptedComposition.None
+        return true
+    }
+
     fun publish(
         input: HTMLTextAreaElement,
         change: (String, Int) -> Long?,
@@ -734,17 +1045,19 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         change: (String, Int) -> Long?,
         multiline: Boolean,
         readOnly: Boolean = false,
-    ) = publish(TextAreaControl(input), change, multiline, readOnly)
+        allowObscuredSync: Boolean = false,
+    ) = publish(TextAreaControl(input), change, multiline, readOnly, allowObscuredSync)
 
     fun publish(
         input: BrowserEditableControl,
         change: (String, Int) -> Long?,
         multiline: Boolean,
         readOnly: Boolean = false,
+        allowObscuredSync: Boolean = false,
     ) {
-        if (!alive || input.disabled) return
+        if (!alive || businessDisabled || (input.disabled && !allowObscuredSync)) return
         if (readOnly) {
-            if (!input.readOnly) input.readOnly = true
+            lockReadOnly(input)
             return
         }
         if (input.readOnly) return
@@ -771,7 +1084,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
     ) {
         if (!alive) return
-        if (policy.liveReadOnly()) input.readOnly = true
+        if (policy.liveReadOnly()) lockReadOnly(input)
         when (editorEnterAction(event, policy, composing, enterSubmitted = enterReleaseTask != null)) {
             EditorEnterAction.Native -> Unit
             EditorEnterAction.Suppress -> event.preventDefault()
@@ -795,7 +1108,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                 }
                 publish(input, change, policy.multiline, policy.liveReadOnly())
                 if (policy.liveReadOnly()) {
-                    input.readOnly = true
+                    lockReadOnly(input)
                     return
                 }
                 transferFocus(input.element) {
@@ -803,7 +1116,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
                     !composeFocused
                 }
                 if (policy.liveReadOnly()) {
-                    input.readOnly = true
+                    lockReadOnly(input)
                 }
             }
         }
@@ -829,8 +1142,10 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             composing || event.isComposing || event.keyCode == 229 ||
             !shouldBridgeVerticalFocus(
                 event.key, multiline, input.value, input.selectionStart, input.selectionEnd,
-                input.element.scrollHeight, input.element.clientHeight,
-            )
+            ) {
+                val clientHeight = input.element.clientHeight
+                clientHeight > 0 && input.element.scrollHeight > clientHeight + 2
+            }
         ) return false
         val moved = transferFocus(input.element) {
             moveFocus(if (event.key == "ArrowUp") FocusDirection.Up else FocusDirection.Down)
@@ -860,7 +1175,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         disabled: Boolean = false,
         alignSelection: Boolean = false,
         alignText: Boolean = false,
-    ) = project(TextAreaControl(input), text, cursor, revision, disabled, alignSelection, alignText)
+    ): Boolean = project(TextAreaControl(input), text, cursor, revision, disabled, alignSelection, alignText)
 
     fun project(
         input: BrowserEditableControl,
@@ -870,26 +1185,28 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
         disabled: Boolean = false,
         alignSelection: Boolean = false,
         alignText: Boolean = false,
-    ) {
+    ): Boolean {
         val projection = EditorProjection(text, cursor, revision)
         val accepted = acceptedRevision
         if (revision != null && accepted != null && revision < accepted) {
             external = projection
-            return
+            return false
         }
         val needsTextFix = (disabled || alignText) && input.value != text
         val needsSelectionFix = alignSelection &&
             (input.value != text || input.selectionStart != cursor || input.selectionEnd != cursor)
         // A model-disabled field acknowledges authority; temporary overlay hiding does not.
-        if (projection == external && !needsTextFix && !needsSelectionFix) return
+        if (projection == external && !needsTextFix && !needsSelectionFix) return false
         external = projection
         // Native selection can advance between keydown and its select/keyup callback.
         // An exact acknowledgment must not replay the earlier cursor over that movement.
         if (!needsTextFix && !needsSelectionFix &&
             published == (text to cursor) && (revision == null || revision == accepted)
-        ) return
+        ) return false
         if (revision != null) acceptedRevision = revision
-        if (input.value != text) input.value = text
+        interruptedComposition = InterruptedComposition.None
+        val textChanged = input.value != text
+        if (textChanged) input.value = text
         if (alignSelection) {
             if (input.selectionStart != cursor || input.selectionEnd != cursor) {
                 input.setSelectionRange(cursor, cursor)
@@ -898,6 +1215,7 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
             input.setSelectionRange(cursor, cursor)
         }
         published = text to cursor
+        return textChanged
     }
 
     fun focus(input: HTMLTextAreaElement, requested: Boolean) = focus(TextAreaControl(input), requested)
@@ -966,6 +1284,10 @@ internal class BrowserEditorBridge(private val scene: SceneFocusScope? = null) {
 
     fun release() {
         alive = false
+        composing = false
+        interruptedComposition = InterruptedComposition.None
+        businessDisabled = false
+        readOnlyReprojection.release()
         deactivate()
         releaseEnter()
         releaseCanvasFocus?.invoke()
@@ -1008,16 +1330,21 @@ internal fun sanitizeSingleLineText(text: String, cursor: Int): Pair<String, Int
 }
 
 internal fun shouldBridgeVerticalFocus(
-    key: String, multiline: Boolean, value: String, selectionStart: Int?, selectionEnd: Int?,
-    scrollHeight: Int, clientHeight: Int,
+    key: String,
+    multiline: Boolean,
+    value: String,
+    selectionStart: Int?,
+    selectionEnd: Int?,
+    hasVerticalOverflow: () -> Boolean,
 ): Boolean {
     if (key != "ArrowUp" && key != "ArrowDown") return false
     if (selectionStart == null || selectionStart != selectionEnd) return false
     if (!multiline || value.isEmpty()) return true
     if (value.contains('\n') || value.contains('\r')) return false
-    if (clientHeight > 0 && scrollHeight > clientHeight + 2) return false
-    return (key == "ArrowUp" && selectionStart == 0) ||
+    val atBoundary = (key == "ArrowUp" && selectionStart == 0) ||
         (key == "ArrowDown" && selectionStart == value.length)
+    if (!atBoundary) return false
+    return !hasVerticalOverflow()
 }
 
 internal fun editorCssWidth(input: HTMLTextAreaElement): Double =
@@ -1027,7 +1354,7 @@ internal fun adaptiveOverflowY(scrollHeight: Int, maxHeight: Int): String =
     if (scrollHeight > maxHeight) "auto" else "hidden"
 
 internal fun syncOverlayElement(
-    input: HTMLTextAreaElement, singleLine: Boolean, adaptive: Boolean, maximumLines: Int,
+    input: HTMLTextAreaElement, singleLine: Boolean, adaptive: Boolean, hasMeasuredAdaptive: Boolean,
 ) {
     input.style.apply {
         whiteSpace = if (singleLine) "pre" else "pre-wrap"
@@ -1035,16 +1362,18 @@ internal fun syncOverlayElement(
         setProperty("word-break", if (singleLine) "normal" else "break-word")
         setProperty("overflow-x", if (singleLine) "auto" else "hidden")
         setProperty("scrollbar-width", if (singleLine) "none" else "thin")
-        setProperty("overflow-y", when {
-            singleLine -> "hidden"
-            adaptive -> adaptiveOverflowY(measureEditorHeight(input).roundToInt(), 24 * maximumLines)
-            else -> "auto"
-        })
+        when {
+            singleLine -> setProperty("overflow-y", "hidden")
+            !adaptive -> setProperty("overflow-y", "auto")
+            !hasMeasuredAdaptive -> setProperty("overflow-y", "hidden")
+        }
     }
 }
 
-internal fun measureAdaptiveEditorHeight(input: HTMLTextAreaElement, maximumLines: Int): Double {
-    val height = measureEditorHeight(input)
+internal fun measureAdaptiveEditorHeight(
+    input: HTMLTextAreaElement, maximumLines: Int, cssWidth: Double,
+): Double {
+    val height = measureEditorHeight(input, cssWidth)
     input.style.setProperty("overflow-y", adaptiveOverflowY(height.roundToInt(), 24 * maximumLines))
     return height.coerceIn(24.0, 24.0 * maximumLines)
 }
@@ -1061,7 +1390,7 @@ internal fun ensureBrowserEditorSelectionStyle(): Unit = js("""{
     (document.head || document.documentElement).appendChild(style);
 }""")
 
-internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
+internal fun measureEditorHeight(input: HTMLTextAreaElement, cssWidth: Double): Double = js("""{
     // Textarea scrollHeight can include glyph ink beyond the last line box (e.g. 145px for six
     // 24px lines with the browser font fallback). Size and cap the editor by line boxes instead.
     const mirror = input.ownerDocument.createElement("div");
@@ -1069,7 +1398,7 @@ internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     mirror.style.setProperty("position", "fixed");
     mirror.style.setProperty("visibility", "hidden");
     mirror.style.setProperty("pointer-events", "none");
-    mirror.style.setProperty("width", input.getBoundingClientRect().width + "px");
+    mirror.style.setProperty("width", cssWidth + "px");
     mirror.style.setProperty("height", "auto");
     mirror.style.setProperty("overflow", "hidden");
     mirror.setAttribute("aria-hidden", "true");
@@ -1081,6 +1410,9 @@ internal fun measureEditorHeight(input: HTMLTextAreaElement): Double = js("""{
     mirror.remove();
     return height;
 }""")
+
+internal fun isComposingInputEvent(event: Event): Boolean =
+    js("event != null && event.isComposing === true")
 
 internal fun HTMLElement.nativeFocused(): Boolean = nativeInputFocused(this)
 

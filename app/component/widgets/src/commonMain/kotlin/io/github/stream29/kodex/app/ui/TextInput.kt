@@ -1,3 +1,5 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
 package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.*
@@ -18,8 +20,7 @@ public actual fun UiTextInput(
         cursorOffset = cursor,
         onChange = { value, offset ->
             val singleLine = collapseSingleLineBreaks(value)
-            val safeOffset = offset.coerceIn(0, singleLine.length)
-            if (input.observe(singleLine, safeOffset)) onChange(singleLine)
+            if (input.observe(singleLine, offset)) onChange(singleLine)
             null
         },
         onSubmit = { _, _ -> onSubmit() },
@@ -52,12 +53,12 @@ internal fun collapseSingleLineBreaks(text: String): String {
 }
 
 /** Cursor and event fingerprints only; the owner's text is always what the field renders. */
-internal class TextInputCursorState(initialText: String) {
+public actual class TextInputCursorState actual constructor(initialText: String) {
     private var cursor by mutableIntStateOf(initialText.length)
     private var externalText = initialText
     private var observedText = initialText
 
-    fun project(text: String, enabled: Boolean = true): Int {
+    public actual fun project(text: String, enabled: Boolean): Int {
         if (text != externalText) {
             externalText = text
             observedText = text
@@ -66,8 +67,8 @@ internal class TextInputCursorState(initialText: String) {
         return cursor.coerceIn(0, text.length)
     }
 
-    fun observe(text: String, cursor: Int): Boolean {
-        this.cursor = cursor
+    public actual fun observe(text: String, cursor: Int): Boolean {
+        this.cursor = cursor.coerceIn(0, text.length)
         if (text == observedText) return false
         observedText = text
         return true

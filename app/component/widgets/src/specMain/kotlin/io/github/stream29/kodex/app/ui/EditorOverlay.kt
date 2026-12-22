@@ -3,13 +3,26 @@ package io.github.stream29.kodex.app.ui
 import androidx.compose.runtime.Composable
 
 /**
+ * Visual stacking stratum for [UiEditorOverlay], ordered from lowest to highest above the base
+ * surface.
+ */
+public enum class UiEditorOverlayStratum {
+    Drawer,
+    EnlargedPreview,
+    Modal,
+}
+
+/**
  * Marks the content of a renderer overlay, including nested dialogs and popup menus.
- * Browser editors below it remain mounted but are hidden and cannot accept input or focus.
+ * Browser editors below a higher stratum or a later overlay in the same stratum remain mounted
+ * but are hidden and cannot accept input or focus.
  * This is a renderer-local stacking boundary, not a ViewModel or application popup owner.
  */
 @Composable
-public expect fun UiEditorOverlay(content: @Composable () -> Unit): Unit
-
+public expect fun UiEditorOverlay(
+    stratum: UiEditorOverlayStratum = UiEditorOverlayStratum.Modal,
+    content: @Composable () -> Unit,
+): Unit
 
 /** Renderer-surface overlay scope. It does not create or dispose any business child. */
 @Composable

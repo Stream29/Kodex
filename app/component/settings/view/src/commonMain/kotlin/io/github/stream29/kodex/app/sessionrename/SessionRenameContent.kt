@@ -13,6 +13,7 @@ import androidx.compose.runtime.setValue
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
+import io.github.stream29.kodex.app.ui.TextInputCursorState
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
@@ -45,7 +46,7 @@ public actual fun SessionRenameContent(
         UiColumn {
             UiText("Rename session", UiTextRole.Title)
             key(viewModel) {
-                val cursor = remember { IntArray(1) { draft.length } }
+                val cursorState = remember { TextInputCursorState(draft) }
                 var error by remember { mutableStateOf<String?>(null) }
                 var submitting by remember { mutableStateOf(false) }
                 val submit: () -> Unit = {
@@ -76,21 +77,27 @@ public actual fun SessionRenameContent(
                 }
                 UiEditor(
                     text = draft,
-                    cursorOffset = cursor[0].coerceIn(0, draft.length),
+                    cursorOffset = cursorState.project(draft),
                     label = if (presentation == SessionRenamePresentation.Labeled) "Session name" else "",
                     autoFocus = true,
                     multiline = false,
                     maximumLines = 1,
                     readOnly = submitting,
+                    isReadOnly = { submitting },
                     onChange = { text, offset ->
-                        cursor[0] = offset
-                        error = null
-                        viewModel.updateDraftName(text)
+                        if (viewModel.isActive && !submitting) {
+                            if (cursorState.observe(text, offset)) {
+                                error = null
+                                viewModel.updateDraftName(text)
+                            }
+                        }
                         null
                     },
                     onSubmit = { text, _ ->
-                        if (viewModel.draftName.value != text) viewModel.updateDraftName(text)
-                        submit()
+                        if (viewModel.isActive && !submitting) {
+                            if (viewModel.draftName.value != text) viewModel.updateDraftName(text)
+                            submit()
+                        }
                     },
                 )
                 error?.let { UiProse(it, UiTextRole.Error) }

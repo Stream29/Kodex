@@ -15,9 +15,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileReader
-import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.app.application.contract.EnvironmentReviewPatch
-import io.github.stream29.kodex.app.application.contract.EnvironmentSaveState
 import io.github.stream29.kodex.app.application.contract.FileReadCondition
 import io.github.stream29.kodex.app.application.contract.resolveEnvironmentFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
@@ -88,13 +86,17 @@ internal data class MarkdownRecordedImages(
     val read: suspend (Long, Long, Int?) -> String?,
 )
 
+@Stable
 internal class ConversationEnvironmentPreview(
-    val openReference: (String) -> Boolean,
     val review: (Long, PatchHistoryItemViewModel) -> Unit,
-    val loadingPatchIndex: Long?,
-    val failure: Pair<Long, String>?,
-    val saving: Boolean = false,
-)
+    private val pendingState: State<Pair<Long, Any>?>,
+    private val failureState: State<Pair<Long, String>?>,
+    private val busyState: State<Boolean>,
+) {
+    val loadingPatchIndex: Long? get() = pendingState.value?.first
+    val failure: Pair<Long, String>? get() = failureState.value
+    val busy: Boolean get() = busyState.value
+}
 
 @Composable
 internal fun WithEnvironmentConversationPreview(
@@ -102,6 +104,7 @@ internal fun WithEnvironmentConversationPreview(
     tab: AgentTabViewModel,
     agent: AgentViewModel,
     environments: List<ReferenceEnvironment>,
+    previewBusy: Boolean,
     content: @Composable () -> Unit,
 ) {
     val preview = viewModel.environmentPreview
@@ -112,16 +115,15 @@ internal fun WithEnvironmentConversationPreview(
     val reader = viewModel.environmentFileReader
     val title = readSummary(tab.agentId)?.displayTitle() ?: "Agent #${tab.agentId}"
     val settings by agent.settings.collectAsState()
-    val latestEnvironments by rememberUpdatedState(environments)
+    val latestEnvironments = rememberUpdatedState(environments)
+    val latestTitle = rememberUpdatedState(title)
+    val latestBusy = rememberUpdatedState(previewBusy)
     val scope = rememberCoroutineScope()
-    var request by remember(agent) { mutableStateOf<Job?>(null) }
-    var pending by remember(agent) { mutableStateOf<Pair<Long, Any>?>(null) }
-    var failure by remember(agent) { mutableStateOf<Pair<Long, String>?>(null) }
-    val previewState by preview.state.collectAsState()
-    fun EnvironmentPreviewState.isSaving() =
-        this is EnvironmentPreviewState.File && editSession?.saveState is EnvironmentSaveState.Saving
+    val requestState = remember(agent, preview, tab.agentId) { mutableStateOf<Job?>(null) }
+    val pendingState = remember(agent, preview, tab.agentId) { mutableStateOf<Pair<Long, Any>?>(null) }
+    val failureState = remember(agent, preview, tab.agentId) { mutableStateOf<Pair<Long, String>?>(null) }
     fun committedEnvironmentName(id: String): String? =
-        latestEnvironments.firstOrNull { it.environmentId == id }?.displayName
+        latestEnvironments.value.firstOrNull { it.environmentId == id }?.displayName
             ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
     fun openFromWorkspace(location: EnvironmentFileLocation, workspaceEnvironmentId: String, workspacePath: String) {
         val htmlBundleRoot = workspacePath.takeIf { location.environmentId == workspaceEnvironmentId }
@@ -130,7 +132,7 @@ internal fun WithEnvironmentConversationPreview(
     val openReference: (String) -> Boolean = remember(agent, preview) {
         open@{ reference ->
             val captured = agent.settings.value.cwd
-            val location = latestEnvironments.resolveReference(
+            val location = latestEnvironments.value.resolveReference(
                 defaultEnvironmentId = captured.environmentId,
                 baseDirectory = captured.path,
                 reference = reference,
@@ -139,62 +141,68 @@ internal fun WithEnvironmentConversationPreview(
             true
         }
     }
-    val actions = ConversationEnvironmentPreview(
-        openReference = openReference,
-        review = review@{ generation, item ->
-            if (preview.state.value.isSaving()) return@review
-            val patchIndex = item.index
-            val clickedState = item.state.value
-            val clickedCallId = (clickedState as? PatchHistoryItemState.Expanded)?.event?.callId
-            val clickedFilename = when (clickedState) {
-                is PatchHistoryItemState.Collapsed -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
-                is PatchHistoryItemState.Expanded -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
-                is PatchHistoryItemState.Failed -> null
-            }
-            request?.cancel()
-            val previousActivation = preview.activationRequests.value
-            val active = patchIndex to Any()
-            pending = active
-            failure = null
-            val envName = committedEnvironmentName(agent.settings.value.cwd.environmentId)
-            val sourceTitle = title
-            request = scope.launch {
-                try {
-                    val patches = agent.history.readTurnPatches(generation, patchIndex)
-                        .filter { it.result is StablePatchToolExecutionResult.Success }
-                    val files = patches.flatMap { event ->
-                        event.diff.hunks.map { it.path }.distinct().map { path -> path to event }
-                    }.groupBy({ it.first }, { it.second }).map { (path, changes) ->
-                        EnvironmentReviewPatch(path, changes)
-                    }
-                    if (pending !== active || preview.activationRequests.value != previousActivation) return@launch
-                    if (files.isEmpty()) {
-                        failure = patchIndex to "No file changes were recorded for this turn."
-                    } else {
-                        val selectedIndex = when {
-                            clickedCallId != null -> files.indexOfFirst { entry ->
-                                entry.patches.any { it.callId == clickedCallId }
-                            }
-                            clickedFilename != null -> files.indexOfFirst { entry ->
-                                environmentFileName(entry.path) == clickedFilename
-                            }
-                            else -> 0
-                        }.coerceAtLeast(0)
-                        preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files, selectedIndex)
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: Exception) {
-                    if (pending === active) failure = patchIndex to (error.message ?: "Could not load the recorded turn.")
-                } finally {
-                    if (pending === active) pending = null
+    val actions = remember(agent, preview, tab.agentId) {
+        ConversationEnvironmentPreview(
+            review = review@{ generation, item ->
+                if (preview.state.value.isSavingOrReconciling()) return@review
+                val patchIndex = item.index
+                val clickedState = item.state.value
+                val clickedCallId = (clickedState as? PatchHistoryItemState.Expanded)?.event?.callId
+                val clickedFilename = when (clickedState) {
+                    is PatchHistoryItemState.Collapsed -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
+                    is PatchHistoryItemState.Expanded -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
+                    is PatchHistoryItemState.Failed -> null
                 }
-            }
-        },
-        loadingPatchIndex = pending?.first,
-        failure = failure,
-        saving = previewState.isSaving(),
-    )
+                requestState.value?.cancel()
+                val previousActivation = preview.activationRequests.value
+                val active = patchIndex to Any()
+                pendingState.value = active
+                failureState.value = null
+                val envName = committedEnvironmentName(agent.settings.value.cwd.environmentId)
+                val sourceTitle = latestTitle.value
+                requestState.value = scope.launch {
+                    try {
+                        val patches = agent.history.readTurnPatches(generation, patchIndex)
+                            .filter { it.result is StablePatchToolExecutionResult.Success }
+                        val files = patches.flatMap { event ->
+                            event.diff.hunks.map { it.path }.distinct().map { path -> path to event }
+                        }.groupBy({ it.first }, { it.second }).map { (path, changes) ->
+                            EnvironmentReviewPatch(path, changes)
+                        }
+                        if (pendingState.value !== active || preview.activationRequests.value != previousActivation) return@launch
+                        if (files.isEmpty()) {
+                            failureState.value = patchIndex to "No file changes were recorded for this turn."
+                        } else {
+                            val selectedIndex = when {
+                                clickedCallId != null -> files.indexOfFirst { entry ->
+                                    entry.patches.any { it.callId == clickedCallId }
+                                }
+                                clickedFilename != null -> files.indexOfFirst { entry ->
+                                    environmentFileName(entry.path) == clickedFilename
+                                }
+                                else -> 0
+                            }.coerceAtLeast(0)
+                            preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files, selectedIndex)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        if (pendingState.value === active) {
+                            failureState.value = patchIndex to (error.message ?: "Could not load the recorded turn.")
+                        }
+                    } finally {
+                        if (pendingState.value === active) pendingState.value = null
+                    }
+                }
+            },
+            pendingState = pendingState,
+            failureState = failureState,
+            busyState = latestBusy,
+        )
+    }
+    DisposableEffect(requestState) {
+        onDispose { requestState.value?.cancel() }
+    }
     val cwd = settings.cwd
     val images = remember(reader, preview, environments, cwd) {
         reader?.let {
@@ -224,7 +232,7 @@ internal fun EnvironmentReviewButton(item: PatchHistoryItemViewModel) {
     val loading = actions.loadingPatchIndex == item.index
     CompactTextButton(
         onClick = { actions.review(generation, item) },
-        enabled = !loading && !actions.saving,
+        enabled = !loading && !actions.busy,
         contentPadding = PaddingValues(horizontal = 6.dp),
     ) {
         Text(

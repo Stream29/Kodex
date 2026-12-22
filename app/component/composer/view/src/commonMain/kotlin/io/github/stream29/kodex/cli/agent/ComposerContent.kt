@@ -61,6 +61,7 @@ public actual fun ComposerContent(
                     autoFocus = autoFocus,
                     enabled = enabled,
                     readOnly = state.submission is ComposerSubmissionState.Submitting,
+                    isReadOnly = { viewModel.state.value.submission is ComposerSubmissionState.Submitting },
                     onSubmit = { text, cursor ->
                         if (enabled) {
                             composerSubmissionRevision(state.ownerId, text, cursor, viewModel.state.value)?.let { revision ->

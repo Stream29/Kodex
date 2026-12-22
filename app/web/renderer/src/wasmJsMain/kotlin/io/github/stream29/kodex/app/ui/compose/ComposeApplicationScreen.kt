@@ -45,6 +45,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
+import io.github.stream29.kodex.app.ui.UiEditorOverlayStratum
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
@@ -112,6 +113,7 @@ private fun GraphicalApplication(
     val workspaceAvailable = files != null && preview != null
     val filesState = files?.state?.collectAsState()?.value
     val previewState = preview?.state?.collectAsState()?.value ?: EnvironmentPreviewState.Empty
+    val previewBusy = previewState.isSavingOrReconciling()
     val previewActivation = preview?.activationRequests?.collectAsState()?.value
     val pendingPreviewReplacement = preview?.pendingReplacement?.collectAsState()?.value == true
     val previewFile = previewState as? EnvironmentPreviewState.File
@@ -803,7 +805,7 @@ private fun GraphicalApplication(
                                                 openEnlargedImage(conversationOrigin, bitmap, title, imageActions, requester)
                                             },
                                         ) {
-                                            WithEnvironmentConversationPreview(viewModel, selected, agent, referenceEnvironments) {
+                                            WithEnvironmentConversationPreview(viewModel, selected, agent, referenceEnvironments, previewBusy) {
                                                 AgentPageContent(
                                                     agent, currentNewLineKey, renderer,
                                                     {
@@ -844,7 +846,7 @@ private fun GraphicalApplication(
                                 val maxDrawerWidth = with(density) { MaximumGraphicalDrawerWidth.roundToPx() }
                                 val drawerWidth = (columns * columnPixels)
                                     .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
-                                UiEditorOverlay {
+                                UiEditorOverlay(UiEditorOverlayStratum.Drawer) {
                                     val enabled = !isUiEditorObscured() && !hasEnlargedPreview && overlaysUncovered
                                     overlayBack.Handler(
                                         enabled = enabled,
@@ -925,40 +927,37 @@ private fun GraphicalApplication(
                     )
                     }
                     if (activeEnlarged != null) {
-                        // A Drawer introduced by a viewport resize still belongs below the preview.
-                        key(drawerSide != null) {
-                            UiEditorOverlay {
-                                val enabled = !isUiEditorObscured() && overlaysUncovered && !modalCovered
-                                val close: () -> Unit = {
-                                    when (activeEnlarged) {
-                                        EnlargedHtml -> togglePreviewExpansion()
-                                        is EnlargedMedia -> closeViewer(activeEnlarged, restoreFocus = true)
-                                    }
+                        UiEditorOverlay(UiEditorOverlayStratum.EnlargedPreview) {
+                            val enabled = !isUiEditorObscured() && overlaysUncovered && !modalCovered
+                            val close: () -> Unit = {
+                                when (activeEnlarged) {
+                                    EnlargedHtml -> togglePreviewExpansion()
+                                    is EnlargedMedia -> closeViewer(activeEnlarged, restoreFocus = true)
                                 }
-                                overlayBack.Handler(
-                                    enabled = enabled,
-                                    onClose = close,
-                                )
-                                Surface(
-                                    // The non-clickable Material surface intercepts background hits.
-                                    Modifier.matchParentSize().zIndex(2f),
-                                    color = MaterialTheme.colorScheme.surfaceContainer,
-                                ) {
-                                    when (activeEnlarged) {
-                                        EnlargedHtml -> previewPanel()
-                                        is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close)
-                                        is EnlargedImage -> ImageViewer(
-                                            viewer = activeEnlarged,
-                                            enabled = enabled,
-                                            onClose = close,
-                                            canOpenFile = preview != null &&
-                                                !pendingPreviewReplacement &&
-                                                !previewState.isSavingOrReconciling(),
-                                            onOpenFile = { location, htmlBundleRoot ->
-                                                openFileFromImageViewer(activeEnlarged, location, htmlBundleRoot)
-                                            },
-                                        )
-                                    }
+                            }
+                            overlayBack.Handler(
+                                enabled = enabled,
+                                onClose = close,
+                            )
+                            Surface(
+                                // The non-clickable Material surface intercepts background hits.
+                                Modifier.matchParentSize().zIndex(2f),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                            ) {
+                                when (activeEnlarged) {
+                                    EnlargedHtml -> previewPanel()
+                                    is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close)
+                                    is EnlargedImage -> ImageViewer(
+                                        viewer = activeEnlarged,
+                                        enabled = enabled,
+                                        onClose = close,
+                                        canOpenFile = preview != null &&
+                                            !pendingPreviewReplacement &&
+                                            !previewState.isSavingOrReconciling(),
+                                        onOpenFile = { location, htmlBundleRoot ->
+                                            openFileFromImageViewer(activeEnlarged, location, htmlBundleRoot)
+                                        },
+                                    )
                                 }
                             }
                         }

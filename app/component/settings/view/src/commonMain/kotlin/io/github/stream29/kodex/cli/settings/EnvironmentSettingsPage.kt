@@ -2,17 +2,15 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.baseShellNames
 import io.github.stream29.kodex.app.ui.SettingsRenderer
+import io.github.stream29.kodex.app.ui.TextInputCursorState
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
@@ -514,12 +512,12 @@ private fun ShellScriptField(
     autoFocus: Boolean,
     onChange: (String) -> Unit,
 ) {
-    val state = remember { MultilineCursorState(value) }
+    val state = remember { TextInputCursorState(value) }
     UiEditor(
         text = value,
         cursorOffset = state.project(value, enabled),
         onChange = { next, offset ->
-            if (state.observe(next, offset.coerceIn(0, next.length))) onChange(next)
+            if (state.observe(next, offset)) onChange(next)
             null
         },
         onSubmit = { _, _ -> },
@@ -530,28 +528,6 @@ private fun ShellScriptField(
         maximumLines = 6,
         submitKey = SubmitKey.CtrlEnter,
     )
-}
-
-private class MultilineCursorState(initialText: String) {
-    private var cursor by mutableIntStateOf(initialText.length)
-    private var externalText = initialText
-    private var observedText = initialText
-
-    fun project(text: String, enabled: Boolean): Int {
-        if (text != externalText) {
-            externalText = text
-            observedText = text
-        }
-        if (!enabled) observedText = text
-        return cursor.coerceIn(0, text.length)
-    }
-
-    fun observe(text: String, cursor: Int): Boolean {
-        this.cursor = cursor
-        if (text == observedText) return false
-        observedText = text
-        return true
-    }
 }
 
 @Composable

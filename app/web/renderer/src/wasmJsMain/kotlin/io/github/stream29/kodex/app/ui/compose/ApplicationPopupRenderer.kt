@@ -63,7 +63,7 @@ private class ComposeApplicationPopups(
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
-        ComposeSessionRenamePopup(viewModel, onClose)
+        ComposeSessionRenamePopup(viewModel, onClose, onFailure = onFailure)
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {

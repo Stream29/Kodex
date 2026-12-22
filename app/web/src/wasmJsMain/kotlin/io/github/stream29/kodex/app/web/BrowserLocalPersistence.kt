@@ -531,6 +531,7 @@ internal fun decodeTasksCatalogFoldsSnapshot(raw: String): VersionedSnapshotDeco
             val item = element as? JsonObject ?: return@decodeVersionedJsonSnapshot null
             val statusName = (item["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 ?: return@decodeVersionedJsonSnapshot null
+            if (statusName == "AwaitingEvent") continue
             val status = TaskSessionStatus.entries.firstOrNull { it.name == statusName }
                 ?: return@decodeVersionedJsonSnapshot null
             val envId = (item["environmentId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -584,6 +585,7 @@ internal fun decodeSubagentsFoldsSnapshot(raw: String): VersionedSnapshotDecodeR
             val item = element as? JsonObject ?: return@decodeVersionedJsonSnapshot null
             val statusName = (item["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
                 ?: return@decodeVersionedJsonSnapshot null
+            if (statusName == "AwaitingEvent") continue
             val status = TaskSessionStatus.entries.firstOrNull { it.name == statusName }
                 ?: return@decodeVersionedJsonSnapshot null
             val envId = (item["environmentId"] as? JsonPrimitive)?.takeIf { it.isString }?.content

@@ -81,6 +81,8 @@ internal fun EnvironmentPreviewPane(
     val obscured = isUiEditorObscured()
     fun currentEdit(): EnvironmentEditSession? = (viewModel.state.value as? EnvironmentPreviewState.File)
         ?.takeIf { it.identity == identity }?.editSession
+    fun isEditReadOnly(): Boolean =
+        currentEdit()?.let { it.saveState is EnvironmentSaveState.Saving || it.isReconciling } != false
     fun updateDraft(text: String): Long? {
         if (identity != null && currentEdit()?.draftText != text) viewModel.updateDraft(identity, text)
         return currentEdit()?.takeIf { it.draftText == text }?.draftRevision
@@ -235,6 +237,7 @@ internal fun EnvironmentPreviewPane(
                         onInitialFocusConsumed = { focusDocumentOnEdit = false },
                         onDraft = ::updateDraft,
                         onBack = onDocumentBack,
+                        isReadOnly = ::isEditReadOnly,
                     )
                 }
             } else {

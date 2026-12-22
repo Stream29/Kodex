@@ -1,3 +1,5 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
 package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.Composable
@@ -100,3 +102,9 @@ public expect fun UiTextInput(
     autoFocus: Boolean = false,
     onSubmit: () -> Unit = {},
 ): Unit
+
+/** Cursor and text-change deduplication state for non-revisioned value fields; external text remains the source of truth. */
+public expect class TextInputCursorState(initialText: String) {
+    public fun project(text: String, enabled: Boolean = true): Int
+    public fun observe(text: String, cursor: Int): Boolean
+}

@@ -28,19 +28,39 @@ internal class EnvironmentDocumentInput {
 
     private var element: HTMLTextAreaElement? = null
     private var latestRevision: Long? = null
+    private var interruptedComposition = InterruptedComposition.None
+    private var currentOnDraft: ((String) -> Long?)? = null
+    private val readOnlyReprojection = ReadOnlyReprojection()
 
-    private val compositionStart: (Event) -> Unit = { composing = true }
+    private val compositionStart: (Event) -> Unit = {
+        composing = true
+        interruptedComposition = InterruptedComposition.None
+    }
     private lateinit var compositionEnd: (Event) -> Unit
 
     fun mount(input: HTMLTextAreaElement, onDraft: (String) -> Long?, onBack: () -> (() -> Unit)?) {
+        readOnlyReprojection.reset()
         element = input
+        currentOnDraft = onDraft
+        interruptedComposition = InterruptedComposition.None
         compositionEnd = {
             composing = false
-            publish(onDraft)
+            if (interruptedComposition == InterruptedComposition.AwaitingEnd) {
+                interruptedComposition = InterruptedComposition.Ended
+            }
+            publish(onDraft, allowObscuredSync = interruptedComposition == InterruptedComposition.Ended)
         }
         input.addEventListener("compositionstart", compositionStart)
         input.addEventListener("compositionend", compositionEnd)
-        input.oninput = { publish(onDraft) }
+        input.oninput = { event ->
+            val isComposing = isComposingInputEvent(event)
+            if (!isComposing) {
+                publish(
+                    onDraft = onDraft,
+                    allowObscuredSync = interruptedComposition == InterruptedComposition.Ended,
+                )
+            }
+        }
         input.onkeydown = { event -> routeBack(event, onBack()) }
     }
 
@@ -53,6 +73,9 @@ internal class EnvironmentDocumentInput {
         element = null
         latestRevision = null
         composing = false
+        interruptedComposition = InterruptedComposition.None
+        currentOnDraft = null
+        readOnlyReprojection.release()
     }
 
     /** Read in the click handler, before a Compose frame can overwrite or miss a native input. */
@@ -60,19 +83,67 @@ internal class EnvironmentDocumentInput {
 
     fun textForSave(): String? = if (element?.readOnly == false) committedText() else null
 
-    fun lock() { element?.readOnly = true }
+    fun lock() {
+        val target = element ?: return
+        target.readOnly = true
+        readOnlyReprojection.onImperativeLock()
+    }
 
-    private fun publish(onDraft: (String) -> Long?) {
-        val text = textForSave() ?: return
-        onDraft(text)?.let { accepted ->
-            if (latestRevision?.let { accepted <= it } != true) latestRevision = accepted
+    fun observeReadOnlyReprojection() = readOnlyReprojection.observe()
+
+    fun reconcileReadOnlyReprojection(declarativeReadOnly: Boolean, liveReadOnly: Boolean) =
+        readOnlyReprojection.sync(declarativeReadOnly, liveReadOnly)
+
+    fun beforeDisable(temporaryObscure: Boolean) {
+        if (!temporaryObscure) {
+            interruptedComposition = InterruptedComposition.None
+        } else if (composing) {
+            interruptedComposition = InterruptedComposition.AwaitingEnd
         }
+    }
+
+    fun afterDisable() {
+        if (composing && element?.disabled == true) {
+            composing = false
+        }
+    }
+
+    fun reconcileObscuredComposition(incomingRevision: Long) {
+        val state = interruptedComposition
+        if (state == InterruptedComposition.None) return
+        if (latestRevision?.let { incomingRevision > it } == true) {
+            interruptedComposition = InterruptedComposition.None
+            return
+        }
+        when (state) {
+            InterruptedComposition.None -> Unit
+            InterruptedComposition.Ended -> {
+                if (publish(currentOnDraft, allowObscuredSync = false)) {
+                    interruptedComposition = InterruptedComposition.None
+                }
+            }
+            InterruptedComposition.AwaitingEnd -> {
+                // Empirical Chrome 159.0.8154.113 probe confirmed that when no compositionend
+                // arrives, DOM .value still holds uncommitted preedit text; keep composing reset
+                // without auto-dirtying the document.
+                interruptedComposition = InterruptedComposition.None
+            }
+        }
+    }
+
+    private fun publish(onDraft: ((String) -> Long?)?, allowObscuredSync: Boolean = false): Boolean {
+        val input = element ?: return false
+        if (onDraft == null || input.readOnly || composing || (input.disabled && !allowObscuredSync)) return false
+        val accepted = onDraft(input.value) ?: return false
+        if (latestRevision?.let { accepted <= it } != true) latestRevision = accepted
+        return true
     }
 
     fun project(text: String, revision: Long) {
         val input = element ?: return
         if (composing || latestRevision?.let { revision <= it } == true) return
         latestRevision = revision
+        interruptedComposition = InterruptedComposition.None
         // An acknowledgment must not assign .value, which would reset native selection/undo.
         if (input.value != text) input.value = text
     }
@@ -102,6 +173,7 @@ internal fun BrowserEnvironmentDocumentEditor(
     onInitialFocusConsumed: () -> Unit,
     onDraft: (String) -> Long?,
     onBack: () -> (() -> Unit)?,
+    isReadOnly: () -> Boolean = { readOnly },
 ) {
     val latestDraft by rememberUpdatedState(onDraft)
     val latestBack by rememberUpdatedState(onBack)
@@ -112,7 +184,7 @@ internal fun BrowserEnvironmentDocumentEditor(
     val focusManager = LocalFocusManager.current
     val colors = MaterialTheme.colorScheme
     // Re-run projection if an authoritative draft landed during native composition.
-    val composing = input.composing
+    input.composing
     DisposableEffect(scene) {
         if (scene != null) scene.editorCount++
         onDispose {
@@ -163,8 +235,20 @@ internal fun BrowserEnvironmentDocumentEditor(
         },
         update = { textarea ->
             if (obscured) bridge.deactivate()
-            configureBrowserEditorInteraction(textarea, enabled = true, obscured = obscured)
-            textarea.readOnly = readOnly
+            input.observeReadOnlyReprojection()
+            val liveLocked = readOnly || isReadOnly()
+            configureBrowserEditorInteraction(
+                input = textarea,
+                enabled = true,
+                obscured = obscured,
+                onBeforeDisable = input::beforeDisable,
+                onAfterDisable = input::afterDisable,
+            )
+            textarea.readOnly = liveLocked
+            input.reconcileReadOnlyReprojection(declarativeReadOnly = readOnly, liveReadOnly = liveLocked)
+            if (!obscured && !liveLocked) {
+                input.reconcileObscuredComposition(incomingRevision = revision)
+            }
             textarea.setAttribute("aria-label", label)
             textarea.style.color = colors.onSurface.css()
             textarea.style.setProperty("caret-color", colors.primary.css())
@@ -172,7 +256,7 @@ internal fun BrowserEnvironmentDocumentEditor(
             textarea.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
             textarea.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
             textarea.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
-            if (!composing) input.project(text, revision)
+            if (!input.composing) input.project(text, revision)
             bridge.focus(textarea, requested = false)
         },
         onRelease = { textarea ->
