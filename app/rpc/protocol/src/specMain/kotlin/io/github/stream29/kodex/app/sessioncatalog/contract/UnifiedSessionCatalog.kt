@@ -85,7 +85,7 @@ public data class UnifiedSessionGroupPartition(
 @Serializable
 public data class UnifiedSessionGroupSummary(
     public val environmentId: String,
-    public val cwd: String?,
+    public val cwd: String,
     public val partitions: Map<SessionLifecycleKind, UnifiedSessionGroupPartition>,
 ) {
     init {

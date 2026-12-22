@@ -36,6 +36,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupP
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.sessionGroupOrder
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -209,9 +210,9 @@ public class PostgresUnifiedSessionCatalog(
             ).use { statement ->
                 statement.setArray(1, ids)
                 statement.executeQuery().use { rows ->
-                    val groups = linkedMapOf<Key, MutableMap<SessionLifecycleKind, UnifiedSessionGroupPartition>>()
+                    val groups = linkedMapOf<Pair<String, String>, MutableMap<SessionLifecycleKind, UnifiedSessionGroupPartition>>()
                     while (rows.next()) {
-                        val key = Key(rows.getString(1), rows.getString(2))
+                        val key = rows.getString(1) to rows.getString(2)
                         val kind = SessionLifecycleKind.fromWireName(rows.getString(3))
                         groups.getOrPut(key) { linkedMapOf() }[kind] = UnifiedSessionGroupPartition(
                             hasRunning = rows.getBoolean(4),
@@ -221,12 +222,8 @@ public class PostgresUnifiedSessionCatalog(
                         )
                     }
                     groups.map { (key, partitions) ->
-                        UnifiedSessionGroupSummary(key.environmentId, key.cwd, partitions)
-                    }.sortedWith(
-                        compareByDescending<UnifiedSessionGroupSummary> { summary ->
-                            summary.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
-                        }.thenBy { it.environmentId }.thenBy { it.cwd },
-                    )
+                        UnifiedSessionGroupSummary(key.first, key.second, partitions)
+                    }.sortedWith(sessionGroupOrder)
                 }
             }
         }

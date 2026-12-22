@@ -339,13 +339,12 @@ private class MosaicSessionGroupsRendererImpl(
         }
         var hovered by remember { mutableStateOf(false) }
         LaunchedEffect(hovered, row.cwd, envName) {
-            val cwd = row.cwd
-            if (hovered && cwd != null) {
+            if (hovered) {
                 delay(350)
                 if (pathAnchor.isPlaced && isVisible() &&
                     archiveMenu == null && !entryMenu.isPublished
                 ) {
-                    val hoverText = if (envName == null) cwd else "${envName.visiblePathText()}:$cwd"
+                    val hoverText = if (envName == null) row.cwd else "${envName.visiblePathText()}:${row.cwd}"
                     pathHover = GroupPathHover(pathAnchor, hoverText, ::isVisible)
                 }
             }

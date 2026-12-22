@@ -51,8 +51,13 @@ public sealed interface SessionGroupRow {
             get() = TaskEnvironmentKey(status = status, environmentId = environmentId)
     }
 
+    /**
+     * @property subtitle Null when [title] is unique within its environment.
+     * @property environmentLabel Null when the row has no resolved environment label.
+     * @property environmentStatus Null when the environment descriptor is unavailable.
+     */
     public data class Header(
-        public val cwd: String?,
+        public val cwd: String,
         public val title: String,
         public val subtitle: String?,
         public val expanded: Boolean,
@@ -67,7 +72,7 @@ public sealed interface SessionGroupRow {
     }
 
     public data class LoadingEntries(
-        public val cwd: String?,
+        public val cwd: String,
         public val environmentId: String = "",
     ) : SessionGroupRow {
         public val key: SessionGroupKey
@@ -90,7 +95,7 @@ public sealed interface SessionGroupRow {
 
     /** Null [hiddenCount] denotes Show less, otherwise this is the exact omitted count. */
     public data class Limit(
-        public val cwd: String?,
+        public val cwd: String,
         public val hiddenCount: Int?,
         public val environmentId: String = "",
     ) : SessionGroupRow {

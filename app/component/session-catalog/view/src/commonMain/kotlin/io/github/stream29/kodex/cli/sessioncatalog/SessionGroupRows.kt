@@ -211,7 +211,7 @@ private fun environmentLabel(descriptor: EnvironmentDescriptor?): String =
     descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentTitle
 
 /** Exact keys remain unchanged; paths are parsed only to choose display labels. */
-internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabel> {
+internal fun groupLabels(cwds: List<String>): Map<String, SessionDirectoryLabel> {
     val pathsByTitle = cwds.groupBy(::directoryTitle)
     return buildMap {
         pathsByTitle.forEach { (title, paths) ->
@@ -219,7 +219,7 @@ internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabe
                 put(paths.single(), SessionDirectoryLabel(title, null))
                 return@forEach
             }
-            val candidates = paths.associateWith { it?.let(::parentSuffixes).orEmpty() }
+            val candidates = paths.associateWith(::parentSuffixes)
             val frequencies = mutableMapOf<String, Int>()
             candidates.values.forEach { suffixes ->
                 suffixes.forEach { suffix -> frequencies[suffix] = frequencies.getOrElse(suffix) { 0 } + 1 }
@@ -232,8 +232,7 @@ internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabe
     }
 }
 
-private fun directoryTitle(path: String?): String {
-    if (path == null) return "No directory"
+private fun directoryTitle(path: String): String {
     val trimmed = path.trimEnd('/', '\\')
     if (trimmed.isEmpty() || trimmed.length == 2 && trimmed[0].isLetter() && trimmed[1] == ':' && trimmed != path) {
         return path

@@ -67,16 +67,21 @@ public inline fun Key.isValid(): Boolean = environmentId.isNotBlank() && cwd != 
 
 public const val DefaultCatalogPageLimit: Int = 5
 
+/**
+ * Orders group heads over their supplied partitions by newest non-null `latestUpdatedAt`
+ * (groups without timestamps last), then ascending `environmentId`, then ascending exact `cwd`.
+ */
+public val sessionGroupOrder: Comparator<UnifiedSessionGroupSummary> =
+    compareByDescending<UnifiedSessionGroupSummary> { group ->
+        group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
+    }.thenBy { it.environmentId }.thenBy { it.cwd }
+
 /** The same filtered order and manual overrides drive rendering and the server's batch selection. */
 public class CatalogExpansion(groups: List<UnifiedSessionGroupSummary>, query: CatalogReadQuery.View) {
     public val visibleGroups: List<UnifiedSessionGroupSummary> = groups.mapNotNull { group ->
         val visible = group.visiblePartitions(query.showScheduled, query.showArchived)
         if (visible.isEmpty()) null else group.copy(partitions = visible)
-    }.sortedWith(
-        compareBy<UnifiedSessionGroupSummary> { it.cwd == null }
-            .thenByDescending { it.partitions.values.mapNotNull { part -> part.latestUpdatedAt }.maxOrNull() }
-            .thenBy { it.environmentId }.thenBy { it.cwd },
-    )
+    }.sortedWith(sessionGroupOrder)
     private val focus = query.focusKey
     private val environments = query.manualEnvironmentExpansion.associate { it.environmentId to it.expanded }
     private val directories = query.manualExpansion.associate { it.key to it.expanded }
@@ -127,7 +132,13 @@ public sealed interface CatalogReadResult {
     public data class GroupPage(public val page: UnifiedSessionGroupPage) : CatalogReadResult
 }
 
-/** In-memory equivalent of the batched catalog read. Entries are newest first, ties by descending ID. */
+/**
+ * In-memory equivalent of the batched catalog read. Entries are newest first, ties by descending ID.
+ *
+ * @throws IllegalArgumentException if the query is invalid, or if a [CatalogReadQuery.View] or
+ * [CatalogReadQuery.GroupsOnly] projection encounters any entry with `cwd == null` (even when mixed
+ * with valid entries or belonging to a hidden partition); no partial result is returned.
+ */
 public expect fun CatalogReadQuery.project(entries: List<UnifiedSessionEntry>): CatalogReadResult
 
 @Serializable

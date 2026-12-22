@@ -335,8 +335,7 @@ private fun SessionGroupHeader(
     endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
-    val headerCwd = header.cwd
-    val fullPath = headerCwd ?: header.title
+    val fullPath = header.cwd
     val resolvedStatus = header.environmentStatus
     val subtitleText = header.subtitle?.takeIf(String::isNotBlank)
     val hoverOwner = remember { Any() }
@@ -559,8 +558,8 @@ internal fun SidebarFilterOptions(
 }
 
 private fun SessionGroupRow.lazyKey(): String {
-    fun groupKey(key: SessionGroupKey) =
-        "${key.environmentId.length}:${key.environmentId}:${if (key.cwd == null) "unset" else "path:${key.cwd}"}"
+    fun groupKey(environmentId: String, cwd: String) =
+        "${environmentId.length}:$environmentId:path:$cwd"
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
@@ -569,9 +568,9 @@ private fun SessionGroupRow.lazyKey(): String {
         SessionGroupRow.Retry -> "retry"
         is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"
         is SessionGroupRow.TaskEnvironmentHeader -> "taskEnv:${status.name}:${environmentId.length}:$environmentId"
-        is SessionGroupRow.Header -> "header:${groupKey(key)}"
-        is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
-        is SessionGroupRow.Limit -> "limit:${groupKey(key)}:${hiddenCount != null}"
+        is SessionGroupRow.Header -> "header:${groupKey(environmentId, cwd)}"
+        is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(environmentId, cwd)}"
+        is SessionGroupRow.Limit -> "limit:${groupKey(environmentId, cwd)}:${hiddenCount != null}"
         is SessionGroupRow.IdleLimit -> "idleLimit:${hiddenCount != null}"
         is SessionGroupRow.Entry -> "entry:$agentId"
         is SessionGroupRow.TaskHeader -> "task:${status.name}"

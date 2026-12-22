@@ -17,6 +17,8 @@ public actual fun CatalogReadQuery.project(entries: List<UnifiedSessionEntry>): 
         ))
     }
     val groups = byKey.map { (key, rows) ->
+        val path = key.cwd
+        require(path != null) { "Session group summary requires a non-null cwd." }
         val partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, part) ->
             UnifiedSessionGroupPartition(
                 hasRunning = part.any { it.running },
@@ -25,12 +27,8 @@ public actual fun CatalogReadQuery.project(entries: List<UnifiedSessionEntry>): 
                 hasAwaitingEvent = part.any { it.awaitingEvent },
             )
         }
-        UnifiedSessionGroupSummary(key.environmentId, key.cwd, partitions)
-    }.sortedWith(
-        compareByDescending<UnifiedSessionGroupSummary> { group ->
-            group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
-        }.thenBy { it.environmentId }.thenBy { it.cwd },
-    )
+        UnifiedSessionGroupSummary(key.environmentId, path, partitions)
+    }.sortedWith(sessionGroupOrder)
     if (this !is CatalogReadQuery.View) return CatalogReadResult.GroupsOnly(groups)
     return CatalogReadResult.View(groups, expandedLimits(groups).map { (key, limit) ->
         Page(key, page(key, showArchived, showScheduled, limit))
