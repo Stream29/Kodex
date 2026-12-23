@@ -107,7 +107,7 @@ private class SchedulesCatalogViewModelImpl(
     override suspend fun open(rootAgentId: AgentId) { if (member(rootAgentId) != null) actions.open(rootAgentId) }
     override suspend fun rename(rootAgentId: AgentId) { if (member(rootAgentId) != null) actions.rename(rootAgentId) }
     override suspend fun requestDelete(rootAgentId: AgentId) {
-        if (member(rootAgentId) != null && actions.store.summaries.value[rootAgentId]?.displayRunning == false) actions.requestDelete(rootAgentId)
+        if (member(rootAgentId) != null && actions.store.summaries.value[rootAgentId].isIdleForDeletion) actions.requestDelete(rootAgentId)
     }
 
     override fun clearActionError() {

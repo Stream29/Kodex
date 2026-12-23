@@ -15,7 +15,6 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryVi
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
-import io.github.stream29.kodex.cli.sessiondelete.SessionDeletePopup
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
 import io.github.stream29.kodex.cli.settings.OpenAiLoginPopup
 import io.github.stream29.kodex.cli.settings.SettingsPopup
@@ -41,7 +40,15 @@ private class MosaicApplicationPopups(private val scope: BoxScope) : Application
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {
-        with(scope) { SessionDeletePopup(viewModel, onClose, onResult = { if (it) onClose() }, onFailure = onFailure) }
+        ApplicationSessionDeleteContent(viewModel, onFailure, onClose) { dismiss, content ->
+            with(scope) {
+                TuiDialog(
+                    onDismissRequest = dismiss,
+                    modifier = Modifier.width(52).background(TuiTheme.colorScheme.surfaceContainer),
+                    content = content,
+                )
+            }
+        }
     }
     @Composable
     override fun Login(viewModel: OpenAiLoginViewModel, onClose: () -> Unit) {

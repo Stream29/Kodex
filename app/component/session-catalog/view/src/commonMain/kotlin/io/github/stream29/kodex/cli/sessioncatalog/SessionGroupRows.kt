@@ -39,7 +39,7 @@ public actual fun sessionCatalogMenuActions(
             }
         }
         onDelete?.let {
-            val enabled = deleteEnabled && row.summary.displayRunning == false
+            val enabled = deleteEnabled && row.summary.isIdleForDeletion
             add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
         }
     } else if (row.completion != null && onResume != null) {

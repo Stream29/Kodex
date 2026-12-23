@@ -70,7 +70,7 @@ private abstract class CatalogActions(
         }
     }
     override suspend fun requestDelete(rootAgentId: AgentId) = owned {
-        if (contains(rootAgentId) && store.summaries.value[rootAgentId]?.displayRunning == false) actions.requestDelete(rootAgentId)
+        if (contains(rootAgentId) && store.summaries.value[rootAgentId].isIdleForDeletion) actions.requestDelete(rootAgentId)
     }
     override fun close() = owner.cancel()
 }

@@ -49,6 +49,21 @@ public val AgentSummary.role: AgentTabRole get() {
     }
 }
 
+/**
+ * Only explicit absence of both running and waiting counts as idle. A null receiver
+ * means the summary is missing, not idle. This alone does not authorize deletion.
+ */
+public inline val AgentSummary?.isIdleForDeletion: Boolean
+    get() = this?.displayRunning == false
+
+/**
+ * A missing summary (null receiver) or unresolved tab blocks every root. A resolved
+ * tab blocks only its own [root] when busy or when its idle state is unknown.
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun AgentSummary?.blocksDeletionAsOpenTab(root: AgentId): Boolean =
+    this == null || role == AgentTabRole.Resolving || (rootAgentId == root && !isIdleForDeletion)
+
 public fun AgentSummary.displayTitle(): String = name?.value?.takeIf(String::isNotBlank)
     ?: if (role == AgentTabRole.Root) "Session $agentId" else "Agent #$agentId"
 

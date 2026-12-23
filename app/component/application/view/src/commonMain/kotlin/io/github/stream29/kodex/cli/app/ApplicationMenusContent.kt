@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.app.application.contract.ArchiveAndCloseFailureReporter
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
@@ -54,20 +55,27 @@ public actual fun ApplicationMenusContent(
     }
     fun consumeHistory(request: ApplicationHistoryMenuOpening): Boolean =
         renderer.isHistoryPlaced(request.placement) && isCurrentHistory(request) && admitHistory(request)
-    fun command(block: suspend () -> Unit) {
+    fun command(archiveAndClose: Boolean = false, block: suspend () -> Unit) {
         scope.launch {
             try { block() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Throwable) { report(failure) }
+            catch (failure: Throwable) {
+                val reporter = report
+                if (archiveAndClose && reporter is ArchiveAndCloseFailureReporter) {
+                    reporter.reportArchiveAndCloseFailure(failure)
+                } else reporter(failure)
+            }
         }
     }
     fun AgentTabViewModel.summary() = viewModel.summaries.value[agentId]
-    fun tabCommand(request: ApplicationTabMenuTarget, block: suspend (AgentTabViewModel) -> Unit) {
+    fun tabCommand(
+        request: ApplicationTabMenuTarget, archiveAndClose: Boolean = false, block: suspend (AgentTabViewModel) -> Unit,
+    ) {
         val tab = request.target
         val binding = tab.agent.value ?: return
         val role = tab.summary()?.role ?: return
         if (role == AgentTabRole.Resolving || !consumeTab(request)) return
-        command {
+        command(archiveAndClose) {
             if (viewModel.navigation.value.tabs.any { it === tab } && tab.summary()?.role == role &&
                 tab.lifecycle.value == PersistedSessionLifecycleState.Open && tab.agent.value === binding &&
                 binding.lifecycle.value == AgentLifecycleState.Open
@@ -114,7 +122,7 @@ public actual fun ApplicationMenusContent(
             }
         },
         onArchiveAndClose = { request ->
-            tabCommand(request) { tab ->
+            tabCommand(request, archiveAndClose = true) { tab ->
                 if (tab.summary()?.role == AgentTabRole.Root && tab.summary()?.lifecycle?.value == SessionLifecycle.Active) {
                     viewModel.archiveSession(tab, closeTab = true)
                 }

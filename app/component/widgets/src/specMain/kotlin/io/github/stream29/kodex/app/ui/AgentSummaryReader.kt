@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.app.ui
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.role
-import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -23,11 +21,8 @@ public interface AgentSummarySnapshotBridge : AgentSummaryReader {
 
 public expect fun createAgentSummarySnapshotBridge(): AgentSummarySnapshotBridge
 
-public fun AgentSummaryReader.canDelete(root: AgentId): Boolean {
-    val target = readSummary(root) ?: return false
-    if (target.role != AgentTabRole.Root || target.displayRunning != false) return false
-    return openTabs.none { id ->
-        val tab = readSummary(id)
-        tab == null || tab.role == AgentTabRole.Resolving || tab.rootAgentId == root && tab.displayRunning != false
-    }
-}
+/**
+ * Enables deletion in the menu only for a known idle root with all open tabs
+ * resolved and all same-root tabs explicitly idle. Submission rechecks live state.
+ */
+public expect fun AgentSummaryReader.canDelete(root: AgentId): Boolean

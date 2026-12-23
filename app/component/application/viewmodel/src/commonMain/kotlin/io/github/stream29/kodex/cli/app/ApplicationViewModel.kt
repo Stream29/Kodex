@@ -595,7 +595,10 @@ internal class ApplicationViewModelImpl(
         val name = summaries.value[rootAgentId]?.displayTitle()
         val child = createSessionDeleteViewModel(rootAgentId, name, SessionDeleteDependencies {
             ensureOpen()
-            if (mutablePopup.value !== popup || !allowed() || !sessions.delete(it)) return@SessionDeleteDependencies false
+            check(mutablePopup.value === popup && allowed()) {
+                "Conditions changed. No delete request was sent for that attempt."
+            }
+            if (!sessions.delete(it)) return@SessionDeleteDependencies false
             withContext(NonCancellable) {
                 if (!closed.value) {
                     removeTabs { tabs ->
@@ -747,16 +750,15 @@ internal class ApplicationViewModelImpl(
 
     override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
         val table = summaries.value
-        if (table[rootAgentId]?.displayRunning != false) return false
+        if (!table[rootAgentId].isIdleForDeletion) return false
         return navigation.value.tabs.none { tab ->
-            val summary = table[tab.agentId] ?: return@none true
-            if (summary.role == AgentTabRole.Resolving) return@none true
-            if (tab.agentId == rootAgentId && summary.role != AgentTabRole.Root) return@none true
+            val summary = table[tab.agentId]
+            if (summary.blocksDeletionAsOpenTab(rootAgentId)) return@none true
+            if (tab.agentId == rootAgentId && summary?.role != AgentTabRole.Root) return@none true
             val agent = tab.agent.value
             val turn = agent?.turnState?.value
             val awaiting = agent?.state?.value?.value?.durablePosition is AgentStateValue.AwaitPending
-            summary.rootAgentId == rootAgentId &&
-                (summary.displayRunning != false || (turn != null && turn != TurnState.NotActive) || awaiting)
+            summary?.rootAgentId == rootAgentId && ((turn != null && turn != TurnState.NotActive) || awaiting)
         }
     }
 

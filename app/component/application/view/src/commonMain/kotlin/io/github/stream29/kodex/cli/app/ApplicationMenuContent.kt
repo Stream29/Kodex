@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.ui.formatCopiedId
 import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.isIdleForDeletion
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -204,7 +205,7 @@ public actual fun ApplicationTabMenuContent(
         completion = completion,
         createdAt = created,
         updatedAt = updated,
-        deleteEnabled = deleteEnabled && summary?.displayRunning == false,
+        deleteEnabled = deleteEnabled && summary.isIdleForDeletion,
         onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
@@ -215,7 +216,7 @@ public actual fun ApplicationTabMenuContent(
                 onResume(current)
             }
         },
-        onDelete = { if (isCurrent() && isRoot && liveSummary()?.displayRunning == false) onDelete(current) },
+        onDelete = { if (isCurrent() && isRoot && liveSummary().isIdleForDeletion) onDelete(current) },
         sessionLifecycle = sessionLifecycle,
         onSetArchived = { archived ->
             val live = liveSummary()?.lifecycle?.value

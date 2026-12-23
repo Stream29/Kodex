@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
@@ -31,4 +32,19 @@ public expect fun ApplicationPopupContent(
     renderer: ApplicationPopupRenderer,
     onOperationFailure: (Throwable) -> Unit,
     openMcpUrl: suspend (String) -> Boolean,
+): Unit
+
+/**
+ * Bind [onClose] to the original popup instance. Cancel, a dismissal from [frame], and
+ * each delivered `true` result each request closure once. A `false` result does not.
+ * [SessionDeleteContent] handles failure reporting through [onFailure], propagates
+ * cancellation and closes the child on disposal. [frame] mounts the content once
+ * without taking ownership of the child.
+ */
+@Composable
+public expect fun ApplicationSessionDeleteContent(
+    viewModel: SessionDeleteViewModel,
+    onFailure: (Throwable) -> Unit,
+    onClose: () -> Unit,
+    frame: @Composable (onDismissRequest: () -> Unit, content: @Composable () -> Unit) -> Unit,
 ): Unit

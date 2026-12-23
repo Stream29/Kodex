@@ -48,7 +48,7 @@ public actual fun scheduleSessionMenu(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ): ScheduleSessionMenu {
-    val canDelete = summary.displayRunning == false && deleteEnabled
+    val canDelete = summary.isIdleForDeletion && deleteEnabled
     return ScheduleSessionMenu(
         lines = buildList {
             add(summary.displayTitle())

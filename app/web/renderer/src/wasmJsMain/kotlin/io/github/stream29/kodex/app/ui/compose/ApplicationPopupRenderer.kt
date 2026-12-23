@@ -16,7 +16,6 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as Dialog
-import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
@@ -25,6 +24,7 @@ import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.app.ApplicationPopupRenderer
+import io.github.stream29.kodex.cli.app.ApplicationSessionDeleteContent
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
 import io.github.stream29.kodex.cli.settings.OpenAiLoginContent
 import io.github.stream29.kodex.cli.settings.SettingsContent
@@ -67,8 +67,8 @@ private class ComposeApplicationPopups(
     }
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {
-        SessionDeleteContent(viewModel, onClose, onResult = { if (it) onClose() }, onFailure = onFailure) { content ->
-            ApplicationDialog("Delete Session", onClose, showTitle = false, content = content)
+        ApplicationSessionDeleteContent(viewModel, onFailure, onClose) { dismiss, content ->
+            ApplicationDialog("Delete Session", dismiss, showTitle = false, content = content)
         }
     }
     @Composable

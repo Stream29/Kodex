@@ -431,7 +431,7 @@ internal class RpcSessionViews private constructor(
         backend.deleteSession(rootAgentId).also { deleted ->
             if (deleted) withContext(NonCancellable) {
                 mutex.withLock {
-                    summaries.deleteRoot(rootAgentId).forEach { id -> views[id]?.markMissing() }
+                    summaries.deleteRoot(rootAgentId).forEach { id -> views[id]?.markMissing(notify = false) }
                     updateQuery()
                 }
             }
