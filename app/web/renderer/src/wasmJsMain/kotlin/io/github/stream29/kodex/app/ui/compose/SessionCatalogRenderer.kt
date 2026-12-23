@@ -82,7 +82,6 @@ internal fun CatalogContextMenu(
         DisposableEffect(Unit) { onDispose { available = false } }
         fun run(command: () -> Unit) {
             if (!available || !isCurrent()) return
-            available = false
             command()
         }
         val actions = sessionCatalogMenuActions(
