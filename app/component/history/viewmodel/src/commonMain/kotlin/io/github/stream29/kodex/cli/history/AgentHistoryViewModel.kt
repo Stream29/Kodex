@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
@@ -601,13 +602,6 @@ internal class AgentHistoryViewModelImpl(
                 agentId = projection.agentId,
             )
 
-            HistoryItemKind.ContextCompaction -> {
-                val summary = (descriptor.event as? CompactionPoint.Summary)
-                    ?.summary
-                    ?.takeIf(String::isNotBlank)
-                ContextCompactionHistoryItemViewModel(descriptor.index, descriptor.elapsed, summary)
-            }
-
             HistoryItemKind.TurnStatus ->
                 TurnStatusHistoryItemViewModel(
                     index = descriptor.index,
@@ -704,7 +698,16 @@ internal class AgentHistoryViewModelImpl(
         val generation = head.revertClock.value
         return when (item) {
             is UnitRow.Stable -> itemCache.getOrPut(item.rowKey) {
-                createItem(item.descriptor(), generation)
+                when (val event = item.row.commit) {
+                    is CompactionCut -> ContextCompactionHistoryItemViewModel(
+                        item.row.commitIndex,
+                        item.elapsed,
+                        (event as? CompactionCut.Summary)?.summary?.takeIf(String::isNotBlank),
+                    )
+                    is WorkCommit -> createItem(item.descriptor(event), generation)
+                    is IndexEvent -> createItem(item.descriptor(event), generation)
+                    is AssistantMessage -> createItem(item.descriptor(event), generation)
+                }
             }
             is UnitRow.ProgressNote -> progressNoteGroupCache.getOrPut(item.cacheKey()) {
                 createProgressNoteGroup(item, head)

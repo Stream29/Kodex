@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.agentstorage.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -102,7 +103,9 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
     val clock = head.revertClock
     val endPos = if (end > 0L) HistoryPosition(end, Int.MAX_VALUE) else null
     val anchor = if (end > 0L) {
-        getLastHistoryCommitsIn(1L..end, HistoryProjectionScope.OuterAnchors, 1, clock).lastOrNull()
+        readHistoryDisplay(
+            PositionSpan.ofCommits(1L, end), HistoryProjectionScope.OuterAnchors, 1, CommitGroupPageDirection.Last, clock,
+        ).lastOrNull()
     } else null
     val sealedThrough = anchor?.position
     val openSpanAll = endPos?.let { afterPositionUpTo(sealedThrough, it) }
@@ -123,12 +126,12 @@ private suspend fun KodexAgentStorage.projectHistoryWindow(
             if (foundRow == null) {
                 projection.scan(1L..end, HistoryPaging.InitialLoadSize, backward = true)
             } else {
-                suspend fun successor(row: IndexedAgentCommit, scope: HistoryProjectionScope): IndexedAgentCommit? {
+                suspend fun successor(row: HistoryDisplayRow, scope: HistoryProjectionScope): HistoryDisplayRow? {
                     val span = afterPositionUpTo(row.position, checkNotNull(endPos)) ?: return null
-                    return getFirstHistoryCommitsIn(span, scope, 1, clock).firstOrNull()
+                    return readHistoryDisplay(span, scope, 1, CommitGroupPageDirection.First, clock).firstOrNull()
                 }
                 // Center the page on the visible ancestor, but keep the original row as the scroll target.
-                var center: IndexedAgentCommit = foundRow
+                var center: HistoryDisplayRow = foundRow
                 if (foundRow.commit is SubagentHistoryCommit) {
                     successor(foundRow, HistoryProjectionScope.HistoryBoundaries)?.let { boundary ->
                         center = boundary
@@ -170,7 +173,7 @@ private suspend fun KodexAgentStorage.resolveTarget(head: TimelineHead, target: 
             val partIndex = target.partIndex
             require(index > 0 && (partIndex == null || partIndex >= 0)) { "Invalid target row." }
             if (index > head.headIndex) return ChildMatch.NotFound
-            val rows = getFirstCommitsIn(index..index, CommitType.IndexCommitTypes, 1, head.revertClock)
+            val rows = readHistoryIndexDisplay(Span(index, index), 1, CommitGroupPageDirection.First, head.revertClock)
             val row = rows.firstOrNull { partIndex == null || it.partIndex == partIndex }
                 ?: return ChildMatch.NotFound
             return ChildMatch.Matched(row)
@@ -199,7 +202,7 @@ private data class Page(
 private class WindowProjection(
     private val storage: KodexAgentStorage,
     private val head: TimelineHead,
-    private val anchor: IndexedAgentCommit?,
+    private val anchor: HistoryDisplayRow?,
     private val lastOpenNote: IndexedAgentCommit?,
     private val openSpanAll: PositionSpan?,
     private val openPendingCount: Int,
@@ -256,11 +259,9 @@ private class WindowProjection(
         if (range.isEmpty()) return Page(emptyList(), null)
         val limit = size + 1
         val rangeSpan = PositionSpan.ofCommits(range.first, range.last)
-        suspend fun readScoped(part: PositionSpan?, scope: HistoryProjectionScope): List<IndexedAgentCommit> = when {
-            part == null -> emptyList()
-            backward -> storage.getLastHistoryCommitsIn(part, scope, limit, clock)
-            else -> storage.getFirstHistoryCommitsIn(part, scope, limit, clock)
-        }
+        val direction = if (backward) CommitGroupPageDirection.Last else CommitGroupPageDirection.First
+        suspend fun readScoped(part: PositionSpan?, scope: HistoryProjectionScope): List<HistoryDisplayRow> =
+            if (part == null) emptyList() else storage.readHistoryDisplay(part, scope, limit, direction, clock)
         val openRegion = afterPositionUpTo(sealedThrough, rangeSpan.lastInclusive)?.let { span ->
             positionSpanOrNull(maxOf(span.firstInclusive, rangeSpan.firstInclusive), rangeSpan.lastInclusive)
         }
@@ -291,7 +292,10 @@ private class WindowProjection(
         val previous = when {
             anchor == null || firstKey <= 1L -> null
             firstKey > anchor.commitIndex -> anchor
-            else -> storage.getLastHistoryCommitsIn(1L until firstKey, HistoryProjectionScope.OuterAnchors, 1, clock).lastOrNull()
+            else -> storage.readHistoryDisplay(
+                PositionSpan.ofCommits(1L, firstKey - 1), HistoryProjectionScope.OuterAnchors,
+                1, CommitGroupPageDirection.Last, clock,
+            ).lastOrNull()
         }
         val orderedRowsByKey = keys.associateWith { index ->
             grouped.getValue(index).sortedBy { it.partIndex }
@@ -309,7 +313,12 @@ private class WindowProjection(
             previousAnchorPos = anchorRow.position
         }
         val notes = keys.flatMap { index ->
-            orderedRowsByKey.getValue(index).filter { it.commit.isProgressNote }
+            orderedRowsByKey.getValue(index).mapNotNull { row ->
+                val note = row.commit
+                if (!note.isProgressNote) return@mapNotNull null
+                check(note is IndexEvent.NoSteer.ProgressNote)
+                IndexedAgentCommit(row.commitIndex, note, row.createdAt, row.partIndex)
+            }
         }
         val noteSpans = if (notes.isEmpty()) emptyList() else {
             val precedingSpan = strictBetween(sealedThrough, notes.first().position)
@@ -341,14 +350,14 @@ private class WindowProjection(
         val previousWorkEnd = if (firstKey > 1L) HistoryPosition(firstKey - 1L, Int.MAX_VALUE) else null
         val previousWorkSpan = previousWorkEnd?.let { afterPositionUpTo(previousWorkAfter, it) }
         val needsPreviousWork = previousWorkSpan != null &&
-            orderedRowsByKey.getValue(firstKey).any { HistoryProjectionScope.WorkItems.matches(it.commit) }
+            orderedRowsByKey.getValue(firstKey).any { HistoryProjectionScope.WorkItems.matchesDisplay(it.commit) }
         val previousWork = if (needsPreviousWork) {
             storage.getLastHistoryCommitsIn(previousWorkSpan, HistoryProjectionScope.WorkItems, 1, clock).lastOrNull()
         } else null
         var indexTime = previous?.createdAt
         var workTime = previousWork?.createdAt ?: precedingNote?.createdAt ?: anchor?.createdAt
         var user = previous?.takeIf { it.commit is StableUserMessage }?.createdAt
-        var knownStart = previous == null || previous.commit.commitType == CommitType.AssistantMessageFinal
+        var knownStart = previous == null || previous.commit is AssistantMessage.Final
         val result = buildList<UnitRow> {
             for (index in keys) {
                 for (row in orderedRowsByKey.getValue(index)) {
@@ -377,7 +386,7 @@ private class WindowProjection(
                                 indexTime = summary.lastCreatedAt
                             }
                             if (event is StableUserMessage && user == null) user = row.createdAt
-                            val duration = if (event.commitType == CommitType.AssistantMessageFinal) {
+                            val duration = if (event is AssistantMessage.Final) {
                                 val startTime = if (knownStart) user else storage.findTurnStartCommit(index - 1, clock)?.createdAt ?: user
                                 user = null
                                 knownStart = true

@@ -359,7 +359,7 @@ private class GeminiFacts(
         val excerpts = work.mapNotNull { it.action?.result }
         val details = buildDeterministicPlaintextSummary(older + work.map { it.commit }.filterIsInstance<AssistantMessage>())
         return sequenceOf(excerpts + details, excerpts, excerpts.takeLast(1)).filter { it.isNotEmpty() }.map {
-            minimum.copy(summary = (listOf(minimum.summary) + it).joinToString("\n\n"))
+            minimum.copy(cut = minimum.cut.copy(summary = (listOf(minimum.summary) + it).joinToString("\n\n")))
         }.firstOrNull(accept) ?: minimum
     }
 

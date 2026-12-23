@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
@@ -96,8 +97,7 @@ public actual fun HistoryEventContent(
             is StableServerToolSearch -> renderServerToolSearch()
             is StableWebSearchCall -> renderHostedWebSearch()
             is StableImageGenerationCall -> renderHostedImageGeneration()
-            is CompactionPoint.Native, is CompactionPoint.Handoff, is CompactionPoint.Pruned, is CompactionPoint.Repaired -> ContextCompactionEvent(summary = null)
-            is CompactionPoint.Summary -> ContextCompactionEvent(summary = summary)
+            is CompactionPoint -> ContextCompactionEvent(summary = (cut as? CompactionCut.Summary)?.summary)
             is IndexEvent.Steer.TurnAborted -> renderTurnStatus()
             is IndexEvent.NoSteer.ProgressNote -> renderer.Heading(message, TextStyle.Dim)
             is IndexEvent.NoSteer.FailureNotice -> renderer.Alert("Execution error", isError = true) {

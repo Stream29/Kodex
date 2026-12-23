@@ -184,8 +184,10 @@ public actual suspend fun KodexAgentStorage.commitRetainedView(
                             val throughPosition = getLastCommitsIn(head..head, limit = 1, expectedRevertClock = epoch)
                                 .lastOrNull()?.position
                             item.copy(
-                                throughCommitIndex = throughPosition?.commitIndex ?: item.throughCommitIndex,
-                                throughPartIndex = throughPosition?.partIndex ?: item.throughPartIndex,
+                                cut = item.cut.copy(
+                                    throughCommitIndex = throughPosition?.commitIndex ?: item.throughCommitIndex,
+                                    throughPartIndex = throughPosition?.partIndex ?: item.throughPartIndex,
+                                ),
                                 retainedItems = retained.essentialHandoffRetainedItems(),
                             )
                         }

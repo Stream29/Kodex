@@ -1,13 +1,19 @@
 package io.github.stream29.kodex.agentstorage.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryDisplayEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -112,6 +118,32 @@ public sealed interface AgentHistoryQuery {
     ) : AgentHistoryQuery
 }
 
+/**
+ * Preserves the original position, time and ordinary event. A checkpoint is only a [CompactionCut]:
+ * Native, Pruned and Repaired carry only their kind, Summary keeps the exact text and Handoff
+ * keeps both original through coordinates. No recovery data or command association survives.
+ * Empty fields in the legacy wire shape are placeholders, not evidence about stored values.
+ * Never use these cuts for replay, prefix recomputation, persistence or command acknowledgement.
+ *
+ * @throws IllegalArgumentException if [commitIndex] is not positive or [partIndex] is negative.
+ */
+@Serializable(with = HistoryDisplayRowSerializer::class)
+public data class HistoryDisplayRow(
+    public val commitIndex: Long,
+    public val commit: HistoryDisplayEvent,
+    public val createdAt: Instant = Instant.DISTANT_PAST,
+    public val partIndex: Int = 0,
+) {
+    public val position: HistoryPosition = HistoryPosition(commitIndex, partIndex)
+}
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+internal expect object HistoryDisplayRowSerializer : KSerializer<HistoryDisplayRow> {
+    override val descriptor: SerialDescriptor
+    override fun serialize(encoder: Encoder, value: HistoryDisplayRow)
+    override fun deserialize(decoder: Decoder): HistoryDisplayRow
+}
+
 @Serializable
 public sealed interface AgentHistoryResult {
     public val head: TimelineHead
@@ -137,9 +169,10 @@ public sealed interface AgentHistoryResult {
         override val head: TimelineHead, public val match: ChildMatch, public val checkedThrough: Long,
     ) : AgentHistoryResult
 
+    /** All matching index parts in selected groups, with display-only cuts as in [HistoryDisplayRow]. */
     @Serializable @SerialName("index_page")
     public data class IndexPage(
-        override val head: TimelineHead, public val commits: List<IndexedAgentCommit>,
+        override val head: TimelineHead, public val commits: List<HistoryDisplayRow>,
     ) : AgentHistoryResult
 
     /**
@@ -241,7 +274,7 @@ public sealed interface TargetResolution {
 @Serializable
 public sealed interface ChildMatch {
     @Serializable @SerialName("matched")
-    public data class Matched(public val row: IndexedAgentCommit) : ChildMatch
+    public data class Matched(public val row: HistoryDisplayRow) : ChildMatch
     @Serializable @SerialName("not_found")
     public data object NotFound : ChildMatch
     @Serializable @SerialName("scan_budget_reached")
@@ -281,9 +314,10 @@ public data class WorkItem(public val row: IndexedAgentCommit, public val elapse
 
 @Serializable
 public sealed interface UnitRow {
+    /** Checkpoint anchors carry only the cut defined by [HistoryDisplayRow]. */
     @Serializable @SerialName("stable")
     public data class Stable(
-        public val row: IndexedAgentCommit, public val elapsed: Duration, public val turnDuration: Duration?,
+        public val row: HistoryDisplayRow, public val elapsed: Duration, public val turnDuration: Duration?,
     ) : UnitRow
 
     @Serializable @SerialName("work_group")
@@ -348,10 +382,12 @@ public class InvalidHistoryBoundaryException(index: Long, head: TimelineHead) :
 
 public expect fun TimelineHead.requireHistoryBoundary(atHead: TimelineHead)
 
+/** Reads the selected history projection. Checkpoints follow [HistoryDisplayRow], not self-contained recovery semantics. */
 public expect suspend fun KodexAgentStorage.readHistory(query: AgentHistoryQuery, currentHead: TimelineHead): AgentHistoryResult
 
 /**
  * Projects one bounded history window at [WindowQuery.atHead] (or [currentHead] when omitted).
+ * Checkpoints are display-only cuts as specified by [HistoryDisplayRow], never recovery windows.
  * When [knownPendingCount] is non-null, it supplies the caller's already-read effective
  * `Snapshot.PendingTools` item count at that same head without re-querying pending tools.
  */

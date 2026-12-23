@@ -210,6 +210,50 @@ public interface KodexAgentStorage {
         expectedRevertClock: RevertClock,
     ): ChildEventPage = readChildEventPageDefault(span, childId, event, expectedRevertClock)
 
+    /**
+     * Filters the closed position interval [span] by [scope] before selecting the first (oldest)
+     * or last (newest) [limit] distinct commit indices according to [direction]. Returns all
+     * matching parts of those groups in ascending position order. [limit] must be non-negative;
+     * zero still checks [expectedRevertClock] and [Int.MAX_VALUE] means unlimited.
+     *
+     * [HistoryDisplayRow] keeps only the kind for Native, Pruned and Repaired, the exact Summary
+     * text or both Handoff coordinates. Cuts cannot serve replay, recomputation, writes or receipts.
+     * PostgreSQL checks only display facts for checkpoints; the fallback may decode full records.
+     *
+     * @throws IllegalArgumentException if [limit] is negative.
+     * @throws RevertClockMismatchException if the generation differs from [expectedRevertClock].
+     * @throws Exception propagates the original read or decode failure, or cancellation when cancelled.
+     */
+    public suspend fun readHistoryDisplay(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock,
+    ): List<HistoryDisplayRow> = readHistoryDisplayDefault(span, scope, limit, direction, expectedRevertClock)
+
+    /**
+     * Filters the closed commit interval [range] by all [CommitType.IndexCommitTypes], including
+     * progress notes and child events, before selecting the first (oldest) or last (newest)
+     * [limit] distinct commit indices according to [direction]. Returns every matching part of
+     * those groups in ascending position order. [limit] must be non-negative; zero still checks
+     * [expectedRevertClock] and [Int.MAX_VALUE] means unlimited.
+     *
+     * As in [readHistoryDisplay], only kind, exact Summary text or both Handoff coordinates
+     * survive for checkpoints, never for replay, recomputation, writes or receipts. PostgreSQL
+     * validates only these display facts; the fallback may decode full records.
+     *
+     * @throws IllegalArgumentException if [limit] is negative.
+     * @throws RevertClockMismatchException if the generation differs from [expectedRevertClock].
+     * @throws Exception propagates the original read or decode failure, or cancellation when cancelled.
+     */
+    public suspend fun readHistoryIndexDisplay(
+        range: Span,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock,
+    ): List<HistoryDisplayRow> = readHistoryIndexDisplayDefault(range, limit, direction, expectedRevertClock)
+
     public suspend fun getFirstHistoryCommitsIn(
         range: LongRange,
         scope: HistoryProjectionScope,
@@ -772,3 +816,18 @@ internal expect suspend fun KodexAgentStorage.readChildEventPageDefault(
     event: ChildKind,
     expectedRevertClock: RevertClock,
 ): ChildEventPage
+
+internal expect suspend fun KodexAgentStorage.readHistoryDisplayDefault(
+    span: PositionSpan,
+    scope: HistoryProjectionScope,
+    limit: Int,
+    direction: CommitGroupPageDirection,
+    expectedRevertClock: RevertClock,
+): List<HistoryDisplayRow>
+
+internal expect suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
+    range: Span,
+    limit: Int,
+    direction: CommitGroupPageDirection,
+    expectedRevertClock: RevertClock,
+): List<HistoryDisplayRow>

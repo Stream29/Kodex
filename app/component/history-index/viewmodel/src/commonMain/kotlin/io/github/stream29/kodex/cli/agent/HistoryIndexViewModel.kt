@@ -3,9 +3,8 @@ package io.github.stream29.kodex.cli.agent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.history.contract.item.historyDetail
 import io.github.stream29.kodex.app.history.contract.item.historyTitle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryIndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -17,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
+import io.github.stream29.kodex.agentstorage.contract.HistoryDisplayRow
 import io.github.stream29.kodex.agentstorage.contract.HistoryPaging
 import io.github.stream29.kodex.agentstorage.contract.Span
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -228,12 +228,12 @@ internal class HistoryIndexViewModelImpl(
         return LoadedIndexPage(entries, oldest)
     }
 
-    private suspend fun readPage(head: TimelineHead, range: Span, limit: Int?): List<IndexedAgentCommit> =
+    private suspend fun readPage(head: TimelineHead, range: Span, limit: Int?): List<HistoryDisplayRow> =
         withContext(Dispatchers.Default) {
             val page = projection.read(AgentHistoryQuery.IndexPage(head, range, limit)) as AgentHistoryResult.IndexPage
             check(page.head == head) { "Index page returned a different history boundary." }
             val bounds = range.toLongRange()
-            page.commits.filter { it.commitIndex in bounds && it.commit is IndexCommit }.distinctBy { it.position }
+            page.commits.filter { it.commitIndex in bounds && it.commit is HistoryIndexEvent }.distinctBy { it.position }
         }
 }
 
@@ -253,8 +253,8 @@ private fun formatIndexReadFailure(cause: Throwable): String = buildString {
     }
 }.ifBlank { cause.toString() }
 
-private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(agentId: AgentId): HistoryIndexEntry? {
-    val event = commit as? IndexCommit ?: return null
+private fun HistoryDisplayRow.toHistoryIndexEntryOrNull(agentId: AgentId): HistoryIndexEntry? {
+    val event = commit as? HistoryIndexEvent ?: return null
     val kind = event.toHistoryIndexEntryKind()
     val summary = event.toHistoryIndexSummary()
     val detail = HistoryIndexEntryDetail(
@@ -275,8 +275,8 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(agentId: AgentId): Hist
     )
 }
 
-private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when (this) {
-    is CompactionPoint -> HistoryIndexEntryKind.CompactionPoint
+private fun HistoryIndexEvent.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when (this) {
+    is CompactionCut -> HistoryIndexEntryKind.CompactionPoint
     is StableUserMessage -> HistoryIndexEntryKind.UserMessage
     is StableScheduleEvent -> HistoryIndexEntryKind.ScheduleEvent
     is AssistantMessage -> when (phase) {
@@ -292,7 +292,7 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is IndexEvent.NoSteer.FailureNotice -> HistoryIndexEntryKind.FailureNotice
 }
 
-private fun IndexCommit.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
+private fun HistoryIndexEvent.toHistoryIndexTitleOverride(agentId: AgentId): String? = when (this) {
     is IndexEvent.NoSteer.SubagentCreated -> "Subagent created"
     is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
     is StableSubagentAskEvent -> "Ask ${childAgentId.value}:${askId.value} (from subagent)"
@@ -314,8 +314,8 @@ private fun subagentIndexIdentity(id: AgentId?, name: String?): String {
     }
 }
 
-private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
-    is CompactionPoint -> "Context compacted"
+private fun HistoryIndexEvent.toHistoryIndexSummary(): String = when (this) {
+    is CompactionCut -> "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toSummary()
     is AssistantMessage -> content.toDisplayContent().toSummary()
     is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.toDisplayContent().toSummary()
@@ -338,9 +338,9 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     }.toSummary()
 }
 
-private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
-    is CompactionPoint.Native, is CompactionPoint.Handoff, is CompactionPoint.Pruned, is CompactionPoint.Repaired -> "Context compacted"
-    is CompactionPoint.Summary -> summary.takeIf(String::isNotBlank)?.toDetail() ?: "Context compacted"
+private fun HistoryIndexEvent.toHistoryIndexDetail(): String = when (this) {
+    is CompactionCut.Native, is CompactionCut.Handoff, is CompactionCut.Pruned, is CompactionCut.Repaired -> "Context compacted"
+    is CompactionCut.Summary -> summary.takeIf(String::isNotBlank)?.toDetail() ?: "Context compacted"
     is StableUserMessage -> content.toDisplayContent().toDetail()
     is AssistantMessage -> content.toDisplayContent().toDetail()
     is IndexEvent.NoSteer.LegacyDeveloperMessage -> content.toDisplayContent().toDetail()

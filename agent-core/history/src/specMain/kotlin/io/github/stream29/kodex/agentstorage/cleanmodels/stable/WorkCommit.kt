@@ -6,7 +6,7 @@ import kotlinx.serialization.json.JsonElement
 
 /** Complete stable event stored on the work timeline. */
 @Serializable
-public sealed interface WorkCommit : AgentCommit
+public sealed interface WorkCommit : AgentCommit, HistoryDisplayEvent
 
 public object Work {
     @Serializable

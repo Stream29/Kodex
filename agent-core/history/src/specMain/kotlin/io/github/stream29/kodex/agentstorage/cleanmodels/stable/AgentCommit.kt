@@ -49,6 +49,12 @@ public enum class CommitType(public val wireName: String) {
     }
 }
 
+/** A work record or index entry visible in history. Checkpoints expose only their cut. */
+public sealed interface HistoryDisplayEvent
+
+/** Index events, assistant messages and [CompactionCut], never a full [CompactionPoint]. */
+public sealed interface HistoryIndexEvent : HistoryDisplayEvent
+
 @Serializable
 public sealed interface AgentCommit {
     @Serializable

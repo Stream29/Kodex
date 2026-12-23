@@ -3,7 +3,10 @@ package io.github.stream29.kodex.agentstorage.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCut
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryDisplayEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -14,6 +17,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent.NoSteer.SubagentCreated
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
+import kotlinx.serialization.KSerializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
 import kotlin.time.Duration
 import kotlin.time.Instant
 
@@ -80,19 +87,82 @@ public actual suspend fun KodexAgentStorage.readHistory(
             val limit = query.limit
             require(limit == null || limit in 1..HistoryPaging.MaxSize) { "Invalid index limit: $limit." }
             AgentHistoryResult.IndexPage(
-                head, getLastCommitsIn(query.range.toLongRange(), CommitType.IndexCommitTypes, limit ?: Int.MAX_VALUE, clock),
+                head, readHistoryIndexDisplay(query.range, limit ?: Int.MAX_VALUE, CommitGroupPageDirection.Last, clock),
             )
         }
     }
 }
 
+private fun IndexedAgentCommit.forHistoryDisplay(): HistoryDisplayRow {
+    val event = when (val value = commit) {
+        is CompactionPoint -> value.cut
+        is HistoryDisplayEvent -> value
+        else -> error("Unexpected history display commit: ${value.commitType}")
+    }
+    return HistoryDisplayRow(commitIndex, event, createdAt, partIndex)
+}
+
+@Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+internal actual object HistoryDisplayRowSerializer : KSerializer<HistoryDisplayRow> {
+    actual override val descriptor: SerialDescriptor get() = IndexedAgentCommit.serializer().descriptor
+
+    actual override fun serialize(encoder: Encoder, value: HistoryDisplayRow) {
+        // Supply legacy required fields only while encoding, never to storage or recovery.
+        val commit: AgentCommit = when (val event = value.commit) {
+            is CompactionCut -> when (event) {
+                CompactionCut.Native -> CompactionPoint.Native(encryptedContent = "")
+                CompactionCut.Pruned -> CompactionPoint.Pruned(emptyList())
+                CompactionCut.Repaired -> CompactionPoint.Repaired(emptyList())
+                is CompactionCut.Summary -> CompactionPoint.Summary(cut = event)
+                is CompactionCut.Handoff -> CompactionPoint.Handoff(cut = event)
+            }
+            else -> event as AgentCommit
+        }
+        encoder.encodeSerializableValue(
+            IndexedAgentCommit.serializer(), IndexedAgentCommit(value.commitIndex, commit, value.createdAt, value.partIndex),
+        )
+    }
+
+    actual override fun deserialize(decoder: Decoder): HistoryDisplayRow =
+        decoder.decodeSerializableValue(IndexedAgentCommit.serializer()).forHistoryDisplay()
+}
+
+internal actual suspend fun KodexAgentStorage.readHistoryDisplayDefault(
+    span: PositionSpan,
+    scope: HistoryProjectionScope,
+    limit: Int,
+    direction: CommitGroupPageDirection,
+    expectedRevertClock: RevertClock,
+): List<HistoryDisplayRow> = when (direction) {
+    CommitGroupPageDirection.First -> getFirstHistoryCommitsIn(span, scope, limit, expectedRevertClock)
+    CommitGroupPageDirection.Last -> getLastHistoryCommitsIn(span, scope, limit, expectedRevertClock)
+}.map { it.forHistoryDisplay() }
+
+internal actual suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
+    range: Span,
+    limit: Int,
+    direction: CommitGroupPageDirection,
+    expectedRevertClock: RevertClock,
+): List<HistoryDisplayRow> = when (direction) {
+    CommitGroupPageDirection.First ->
+        getFirstCommitsIn(range.toLongRange(), CommitType.IndexCommitTypes, limit, expectedRevertClock)
+    CommitGroupPageDirection.Last ->
+        getLastCommitsIn(range.toLongRange(), CommitType.IndexCommitTypes, limit, expectedRevertClock)
+}.map { it.forHistoryDisplay() }
+
 internal val IndexedAgentCommit.key: Row get() = Row(commitIndex, partIndex)
+internal val HistoryDisplayRow.key: Row get() = Row(commitIndex, partIndex)
 
-internal val AgentCommit.isProgressNote: Boolean
-    get() = HistoryProjectionScope.ProgressNotes.matches(this)
+internal fun HistoryProjectionScope.matchesDisplay(event: HistoryDisplayEvent): Boolean = when (event) {
+    is CompactionCut -> this == HistoryProjectionScope.OuterAnchors || this == HistoryProjectionScope.HistoryBoundaries
+    else -> matches(event as AgentCommit)
+}
 
-internal val AgentCommit.isOuterAnchor: Boolean
-    get() = HistoryProjectionScope.OuterAnchors.matches(this)
+internal val HistoryDisplayEvent.isProgressNote: Boolean
+    get() = HistoryProjectionScope.ProgressNotes.matchesDisplay(this)
+
+internal val HistoryDisplayEvent.isOuterAnchor: Boolean
+    get() = HistoryProjectionScope.OuterAnchors.matchesDisplay(this)
 
 internal fun ChildKind.coarseCommitType(): CommitType = when (this) {
     ChildKind.Creation -> CommitType.IndexEventNoSteer
@@ -105,7 +175,7 @@ internal fun IndexedAgentCommit.matchesChildEvent(childId: AgentId, event: Child
 }
 
 internal fun ChildEventPage.toChildMatch(): ChildMatch = when {
-    row != null -> ChildMatch.Matched(row)
+    row != null -> ChildMatch.Matched(row.forHistoryDisplay())
     resume != null -> ChildMatch.ScanBudgetReached(resume)
     else -> ChildMatch.NotFound
 }
@@ -262,10 +332,11 @@ private suspend fun KodexAgentStorage.readGroupWithSpans(
     }
     val leftBoundary = if (notes.isNotEmpty() || trailing.isNotEmpty()) {
         span.firstInclusive.previousPositionOrNull()?.let { prevEnd ->
-            getLastHistoryCommitsIn(
+            readHistoryDisplay(
                 PositionSpan(HistoryStartPosition, prevEnd),
                 HistoryProjectionScope.HistoryBoundaries,
                 limit = 1,
+                direction = CommitGroupPageDirection.Last,
                 expectedRevertClock = clock,
             ).lastOrNull()
         }
@@ -384,10 +455,11 @@ internal suspend fun KodexAgentStorage.expandedTopLevelProgressNotes(
             notePrevBoundaryTimes[note.row.key]
         } else {
             noteRange.firstInclusive.previousPositionOrNull()?.let { prevEnd ->
-                getLastHistoryCommitsIn(
+                readHistoryDisplay(
                     PositionSpan(HistoryStartPosition, prevEnd),
                     HistoryProjectionScope.HistoryBoundaries,
                     limit = 1,
+                    direction = CommitGroupPageDirection.Last,
                     expectedRevertClock = head.revertClock,
                 ).lastOrNull()?.createdAt
             }

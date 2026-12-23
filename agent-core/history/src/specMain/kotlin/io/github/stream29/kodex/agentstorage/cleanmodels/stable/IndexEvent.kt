@@ -10,7 +10,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
-public sealed interface IndexEvent : IndexCommit {
+public sealed interface IndexEvent : IndexCommit, HistoryIndexEvent {
     @Serializable
     public sealed interface Steer : IndexEvent, AgentCommit.Steerable {
         @Serializable

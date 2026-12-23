@@ -30,7 +30,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.jetbrains.exposed.v1.core.ExpressionWithColumnType
 import org.jetbrains.exposed.v1.core.Op
+import org.jetbrains.exposed.v1.core.QueryBuilder
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.between
@@ -2100,14 +2102,14 @@ private abstract class AgentReads(
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.ASC)
+    ): List<IndexedAgentCommit> = decodeIndexedRows(readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.ASC))
 
     override suspend fun getLastCommitsIn(
         range: LongRange,
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC)
+    ): List<IndexedAgentCommit> = decodeIndexedRows(readCommitGroups(range, types, limit, expectedRevertClock, SortOrder.DESC))
 
     private fun latestAskEntrySql(whereClause: String, orderByClause: String): String = """
         SELECT ask.entry::text
@@ -2456,14 +2458,42 @@ private abstract class AgentReads(
         scope: HistoryProjectionScope,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readHistoryCommitGroups(span, scope, limit, expectedRevertClock, SortOrder.ASC)
+    ): List<IndexedAgentCommit> = decodeIndexedRows(
+        readHistoryCommitGroups(span, scope, limit, expectedRevertClock, SortOrder.ASC),
+    )
 
     override suspend fun getLastHistoryCommitsIn(
         span: PositionSpan,
         scope: HistoryProjectionScope,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> = readHistoryCommitGroups(span, scope, limit, expectedRevertClock, SortOrder.DESC)
+    ): List<IndexedAgentCommit> = decodeIndexedRows(
+        readHistoryCommitGroups(span, scope, limit, expectedRevertClock, SortOrder.DESC),
+    )
+
+    override suspend fun readHistoryDisplay(
+        span: PositionSpan,
+        scope: HistoryProjectionScope,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock,
+    ): List<HistoryDisplayRow> = decodeHistoryDisplayRows(
+        readHistoryCommitGroups(
+            span, scope, limit, expectedRevertClock, direction.groupOrder(), payloadSql = historyDisplayPayloadSql("c"),
+        ),
+    )
+
+    override suspend fun readHistoryIndexDisplay(
+        range: Span,
+        limit: Int,
+        direction: CommitGroupPageDirection,
+        expectedRevertClock: RevertClock,
+    ): List<HistoryDisplayRow> = decodeHistoryDisplayRows(
+        readCommitGroups(
+            range.toLongRange(), CommitType.IndexCommitTypes, limit, expectedRevertClock, direction.groupOrder(),
+            payloadExpr = HistoryIndexDisplayPayload,
+        ),
+    )
 
     private suspend fun readHistoryCommitGroups(
         range: LongRange,
@@ -2480,30 +2510,31 @@ private abstract class AgentReads(
         if (range.last == 0L) {
             return read(expectedRevertClock) { emptyList() }
         }
-        return readHistoryCommitGroups(
-            PositionSpan.ofCommits(range.first.coerceAtLeast(1L), range.last),
-            scope,
-            limit,
-            expectedRevertClock,
-            groupOrder,
+        return decodeIndexedRows(
+            readHistoryCommitGroups(
+                PositionSpan.ofCommits(range.first.coerceAtLeast(1L), range.last),
+                scope, limit, expectedRevertClock, groupOrder,
+            ),
         )
     }
 
+    /** @param expectedRevertClock null skips the generation check for unguarded raw reads. */
     private suspend fun readHistoryCommitGroups(
         span: PositionSpan,
         scope: HistoryProjectionScope,
         limit: Int,
         expectedRevertClock: RevertClock?,
         groupOrder: SortOrder,
-    ): List<IndexedAgentCommit> {
+        payloadSql: String = "c.payload",
+    ): List<RawIndexedCommitRow> {
         require(limit >= 0) { "Limit $limit must be non-negative." }
-        val rawRows = read(expectedRevertClock) {
+        return read(expectedRevertClock) {
             if (limit == 0) return@read emptyList()
             val bounded = clampSpan(span) ?: return@read emptyList()
             val jdbc = connection.connection as Connection
             val sql = if (limit == Int.MAX_VALUE) {
                 """
-                SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                SELECT c.commit_index, c.part_index, c.commit_type, $payloadSql AS payload, c.created_at
                 FROM agent_commits c
                 WHERE c.agent_id = ?
                   AND (c.commit_index, c.part_index) >= (?, ?)
@@ -2514,7 +2545,7 @@ private abstract class AgentReads(
             } else {
                 val direction = if (groupOrder == SortOrder.DESC) "DESC" else "ASC"
                 """
-                SELECT c.commit_index, c.part_index, c.commit_type, c.payload, c.created_at
+                SELECT c.commit_index, c.part_index, c.commit_type, $payloadSql AS payload, c.created_at
                 FROM agent_commits c
                 WHERE c.agent_id = ?
                   AND (c.commit_index, c.part_index) >= (?, ?)
@@ -2567,18 +2598,19 @@ private abstract class AgentReads(
                 }
             }
         }
-        return decodeIndexedRows(rawRows)
     }
 
+    /** @param expectedRevertClock null skips the generation check for unguarded raw reads. */
     private suspend fun readCommitGroups(
         range: LongRange,
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
         groupOrder: SortOrder,
-    ): List<IndexedAgentCommit> {
+        payloadExpr: ExpressionWithColumnType<String> = AgentCommitsTable.payload,
+    ): List<RawIndexedCommitRow> {
         require(limit >= 0) { "Limit $limit must be non-negative." }
-        val rawRows = read(expectedRevertClock) {
+        return read(expectedRevertClock) {
             if (limit == 0 || range.isEmpty() || types.isEmpty()) return@read emptyList()
             require(range.first >= 0) { "Index lower bound ${range.first} must be non-negative." }
             val filter = commitFilter(sqlAgentId, range.first..upperBound(range.last), types)
@@ -2597,7 +2629,7 @@ private abstract class AgentReads(
                     AgentCommitsTable.commitIndex,
                     AgentCommitsTable.partIndex,
                     AgentCommitsTable.commitType,
-                    AgentCommitsTable.payload,
+                    payloadExpr,
                     AgentCommitsTable.createdAt,
                 )
                 .where { pageFilter }
@@ -2610,12 +2642,11 @@ private abstract class AgentReads(
                         index = row[AgentCommitsTable.commitIndex],
                         partIndex = row[AgentCommitsTable.partIndex],
                         wireType = row[AgentCommitsTable.commitType],
-                        payloadJson = row[AgentCommitsTable.payload],
+                        payloadJson = row[payloadExpr],
                         createdAt = row[AgentCommitsTable.createdAt],
                     )
                 }
         }
-        return decodeIndexedRows(rawRows)
     }
 
     override suspend fun summarizeWorkIntervals(
@@ -2716,6 +2747,47 @@ private abstract class AgentReads(
     }
 }
 
+private fun CommitGroupPageDirection.groupOrder(): SortOrder = when (this) {
+    CommitGroupPageDirection.First -> SortOrder.ASC
+    CommitGroupPageDirection.Last -> SortOrder.DESC
+}
+
+private object HistoryIndexDisplayPayload : ExpressionWithColumnType<String>() {
+    override val columnType = AgentCommitsTable.payload.columnType
+
+    override fun toQueryBuilder(queryBuilder: QueryBuilder) {
+        queryBuilder.append(historyDisplayPayloadSql("agent_commits"))
+    }
+}
+
+// Keep malformed containers out of the result while making invalid cuts fail decoding, not disappear.
+private fun historyDisplayPayloadSql(alias: String): String {
+    val payload = "$alias.payload"
+    val type = OpenAiJsonCodec.configuration.classDiscriminator
+    val native = CompactionCut.Native.serializer().descriptor.serialName
+    val pruned = CompactionCut.Pruned.serializer().descriptor.serialName
+    val repaired = CompactionCut.Repaired.serializer().descriptor.serialName
+    val summary = CompactionCut.Summary.serializer().descriptor
+    val handoff = CompactionCut.Handoff.serializer().descriptor
+    val text = summary.getElementName(0)
+    val throughCommit = handoff.getElementName(0)
+    val throughPart = handoff.getElementName(1)
+    return """
+        CASE WHEN $alias.commit_type <> '${CommitType.CompactionPoint.wireName}' THEN $payload
+          WHEN $payload->>'$type' IN ('$native', '$pruned', '$repaired')
+            THEN jsonb_build_object('$type', $payload->'$type')
+          WHEN $payload->>'$type' = '${summary.serialName}' AND jsonb_typeof($payload->'$text') = 'string'
+            THEN jsonb_build_object('$type', $payload->'$type', '$text', $payload->'$text')
+          WHEN $payload->>'$type' = '${handoff.serialName}'
+            AND jsonb_typeof($payload->'$throughCommit') IN ('number', 'string')
+            AND jsonb_typeof($payload->'$throughPart') IN ('number', 'string')
+            THEN jsonb_build_object('$type', $payload->'$type',
+                                    '$throughCommit', $payload->'$throughCommit',
+                                    '$throughPart', $payload->'$throughPart')
+          ELSE '{}'::jsonb END
+    """.trimIndent()
+}
+
 private fun HistoryProjectionScope.sqlPredicate(alias: String): String {
     val leaf = "COALESCE($alias.payload->>'type', '')"
     val note = "($leaf = ? AND COALESCE($alias.payload->>'system_notice', 'false') <> 'true')"
@@ -2773,6 +2845,16 @@ private fun nextIndex(headIndex: Long): Long {
 
 private fun checkRevertClock(expected: RevertClock, actual: RevertClock) {
     if (expected != actual) throw RevertClockMismatchException(expected, actual)
+}
+
+private fun decodeHistoryDisplayRows(rows: List<RawIndexedCommitRow>): List<HistoryDisplayRow> = rows.map { row ->
+    val type = CommitType.fromWireName(row.wireType)
+    val event = if (type == CommitType.CompactionPoint) {
+        OpenAiJsonCodec.decodeFromString(CompactionCut.serializer(), row.payloadJson)
+    } else {
+        type.decodePayloadJson(row.payloadJson, OpenAiJsonCodec) as HistoryDisplayEvent
+    }
+    HistoryDisplayRow(commitIndex = row.index, commit = event, createdAt = row.createdAt, partIndex = row.partIndex)
 }
 
 private fun decodeIndexedRows(rows: List<RawIndexedCommitRow>): List<IndexedAgentCommit> {
