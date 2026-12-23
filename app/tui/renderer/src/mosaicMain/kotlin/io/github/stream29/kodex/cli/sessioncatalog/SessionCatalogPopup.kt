@@ -33,7 +33,6 @@ internal fun SessionCatalogRow(
     runningIndicatorFrame: String = RunningIndicatorFrames.first(),
     indentColumns: Int = 0,
     selected: Boolean = false,
-    showEnvironmentTag: Boolean = false,
     onClick: () -> Unit,
     onOpenContextMenu: (TuiPopupAnchor, IntOffset?) -> Unit,
 ) {
@@ -43,7 +42,6 @@ internal fun SessionCatalogRow(
         label = entry.sessionBrowserLabel(
             maximumColumns = maximumLabelColumns,
             runningFrame = runningIndicatorFrame,
-            showEnvironmentTag = showEnvironmentTag,
             errorColor = if (selected) Color.Unspecified else colors.error,
         ),
         modifier = Modifier.fillMaxWidth()

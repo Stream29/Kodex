@@ -17,7 +17,6 @@ internal fun CatalogPresentation.sessionBrowserLabel(
     maximumColumns: Int,
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
-    showEnvironmentTag: Boolean = false,
     errorColor: Color = Color.Unspecified,
 ): AnnotatedString {
     val badges = buildList {
@@ -30,17 +29,15 @@ internal fun CatalogPresentation.sessionBrowserLabel(
     val runningPrefix = if (summary.displayRunning == true) runningFrame else ""
     val badgePrefix = if (badges.isEmpty()) "" else badges.joinToString(" ") + " "
     val label = runningPrefix + badgePrefix + title.visiblePathText()
-    val envPart = if (showEnvironmentTag) " [${row.environmentLabel ?: "Unknown"}]" else ""
     val timePart = summary.visibleUpdatedAt()?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
-    val metadata = envPart + timePart
-    // Reserve room for the offline marker before optional metadata, never at the expense of the title.
+    // Prefer the offline marker over the time, leaving at least three columns for the title.
     val visibleOffline = offlinePart.takeIf { maximumColumns - it.terminalCellWidth() >= 3 }.orEmpty()
-    val visibleMetadata = metadata.takeIf {
+    val visibleTime = timePart.takeIf {
         maximumColumns >= label.terminalCellWidth() + visibleOffline.terminalCellWidth() + it.terminalCellWidth() ||
             (visibleOffline.isEmpty() && maximumColumns - it.terminalCellWidth() >= 3)
     }.orEmpty()
-    val suffix = visibleOffline + visibleMetadata
+    val suffix = visibleOffline + visibleTime
     val titleColumns = maximumColumns - suffix.terminalCellWidth()
     val ellipsized = label.ellipsizeToTerminalWidth(titleColumns)
     return buildAnnotatedString {
@@ -60,9 +57,7 @@ internal fun CatalogPresentation.sessionBrowserLabel(
             if (cursor < ellipsized.length) append(ellipsized.substring(cursor))
         }
         if (visibleOffline.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleOffline) }
-        if (visibleMetadata.isNotEmpty()) {
-            withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleMetadata) }
-        }
+        if (visibleTime.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleTime) }
     }
 }
 
