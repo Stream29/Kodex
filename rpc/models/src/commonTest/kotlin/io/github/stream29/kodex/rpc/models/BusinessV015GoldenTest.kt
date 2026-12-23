@@ -40,7 +40,7 @@ class BusinessV015GoldenTest {
         golden(
             TurnState.serializer(),
             TurnState.Active(TurnLeaseId("lease-1"), stream.turnClock, TurnPhase.RequestLlm(stream)),
-            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}}}""",
+            """{"type":"active","leaseId":"lease-1","turnClock":"6","phase":{"type":"request_llm","stream":{"revertClock":"9007199254740993","turnClock":"6","flowId":"flow-1","mainTrackIndex":"8"}},"geminiDrainFrontier":null}""",
         )
         golden(
             ControlsSnapshot.serializer(),

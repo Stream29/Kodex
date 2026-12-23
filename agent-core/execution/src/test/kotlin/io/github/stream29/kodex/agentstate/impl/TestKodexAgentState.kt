@@ -26,6 +26,29 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
 
+private val testGeminiModel = ModelInfo(
+    slug = OpenAiModelId("gemini-4-hydrogen"),
+    displayName = "Gemini 4 Hydrogen",
+    contextWindow = 1_048_576L,
+)
+
+internal fun testGeminiSettings(autoCompactionTokenLimit: Long? = null): KodexAgentSettings =
+    KodexAgentSettings(
+        cwd = AgentCwd("test-env", "."),
+        runner = AgentRunnerSettings.fresh(AgentProviderConfig.Gemini("gemini", testGeminiModel.slug)),
+        autoCompactionTokenLimit = autoCompactionTokenLimit,
+    )
+
+internal fun testGeminiProvider(store: Boolean = false): GeminiLlmProvider {
+    // A catalog generation is stable across resolution, dispatch and recovery revalidation.
+    val target = GeminiExecutionTarget(
+        "gemini", "test-key", store,
+        baseModels = listOf(testGeminiModel),
+        catalogIdentity = Any(),
+    )
+    return GeminiLlmProvider(resolveTarget = { id -> target.takeIf { it.providerId == id } }, toolSpecs = emptyList())
+}
+
 /** Offline provider factory forcing zero-delay [retryDelay] by default so Concurrent suites never sleep. */
 internal fun testResponsesProvider(
     client: OpenAiClient,

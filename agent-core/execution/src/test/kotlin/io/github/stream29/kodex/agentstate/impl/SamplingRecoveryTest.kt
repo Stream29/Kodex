@@ -8,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
@@ -71,16 +70,10 @@ val samplingRecoveryTest by testSuite {
 
     for (store in listOf(false, true)) {
         test("Gemini store=$store resolves a rolled back response after restart") {
-            val config = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
-            val memory = InMemoryKodexAgentStorage(KodexAgentSettings(
-                cwd = testResponsesSettings().cwd, runner = AgentRunnerSettings.fresh(config),
-            ))
+            val memory = InMemoryKodexAgentStorage(testGeminiSettings())
             memory.appendTestCommits(testUserMessage("sample"))
             val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
-            val provider = GeminiLlmProvider(
-                resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = store) },
-                toolSpecs = emptyList(),
-            )
+            val provider = testGeminiProvider(store = store)
             var dispatches = 0
             suspend fun sample(storage: InMemoryKodexAgentStorage, restart: Boolean): RequestFinish {
                 val delegate = TestProviderHost(storage)
@@ -130,16 +123,10 @@ val samplingRecoveryTest by testSuite {
     }
 
     test("Gemini without valid timing persists StableResponsesObservation(Gemini:Success) and confirms lost commit receipts") {
-        val config = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
-        val memory = InMemoryKodexAgentStorage(KodexAgentSettings(
-            cwd = testResponsesSettings().cwd, runner = AgentRunnerSettings.fresh(config),
-        ))
+        val memory = InMemoryKodexAgentStorage(testGeminiSettings())
         memory.appendTestCommits(testUserMessage("sample"))
         val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
-        val provider = GeminiLlmProvider(
-            resolveTarget = { GeminiExecutionTarget("gemini", "test-key", store = true) },
-            toolSpecs = emptyList(),
-        )
+        val provider = testGeminiProvider(store = true)
         val delegate = TestProviderHost(memory).also { it.acquire() }
         val host = object : ProviderHost by delegate {
             @Suppress("UNCHECKED_CAST")
@@ -167,7 +154,9 @@ val samplingRecoveryTest by testSuite {
         }
 
         assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(), prefix))
-        assertTrue(memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest)).isEmpty())
+        // No timing means no throughput sample, but the catalog still supplies the effective window.
+        val meta = memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest))
+        assertEquals(LlmRequestMeta.Usage(contextWindowTokens = 996_147L), meta.single().commit)
         val observations = memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogOther))
             .mapNotNull { (it.commit as? StableResponsesObservation)?.diagnostics?.responses }
         assertEquals(listOf("Gemini:DispatchPending", "Gemini:Success"), observations.map { it.outcome })

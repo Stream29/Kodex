@@ -87,7 +87,7 @@ val executionIntentTest by testSuite {
                 frozenDefaultModel = "model-a",
             ),
         )
-        // Non-model patches, workspace changes, and auto-compaction changes retain frozenDefaultModel.
+        // Non-model patches and workspace changes retain frozenDefaultModel.
         assertEquals(
             "model-a",
             frozen.resolveIntent(AcpOptions(mapOf("thought_level" to "high")), epoch, null)?.acpOptions?.frozenDefaultModel,
@@ -96,10 +96,9 @@ val executionIntentTest by testSuite {
             "model-a",
             frozen.resolveIntent(Workspace(ExecutionWorkspace("child")), epoch, null)?.acpOptions?.frozenDefaultModel,
         )
-        assertEquals(
-            "model-a",
-            frozen.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null)?.acpOptions?.frozenDefaultModel,
-        )
+        // ACP manages its own context, so neither setting nor clearing a host limit applies.
+        assertNull(frozen.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null))
+        assertNull(frozen.resolveIntent(AutoCompactionTokenLimit(null), epoch, null))
         // Explicit model set or explicit model unset clears frozenDefaultModel.
         val setModel = assertNotNull(frozen.resolveIntent(AcpOptions(mapOf("model" to "model-b")), epoch, null))
         assertEquals(mapOf("keep" to "x", "model" to "model-b"), (setModel.providerConfig as AgentProviderConfig.Acp).configOverrides)

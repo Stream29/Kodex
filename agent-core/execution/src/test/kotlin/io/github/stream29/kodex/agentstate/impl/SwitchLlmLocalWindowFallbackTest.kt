@@ -2,6 +2,10 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
+import io.github.stream29.kodex.agentstate.contract.FrozenSwitchWindow
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.pruneWindowWithHandoff
 import io.github.stream29.kodex.agentstate.contract.pureHandoffCheckpoint
@@ -155,20 +159,28 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertTrue(deepSeekCodec.canReplay(listOf(nestedRepaired), deepSeekSettings))
         assertFalse(deepSeekCodec.canReplay(listOf(nestedNative), deepSeekSettings))
 
-        val geminiConfig = AgentProviderConfig.Gemini("gemini", OpenAiModelId("gemini-2.5-flash"))
-        val geminiSettings = KodexAgentSettings(
-            cwd = openAiSettings.cwd,
-            runner = AgentRunnerSettings.fresh(geminiConfig),
-            autoCompactionTokenLimit = 1024L,
-        )
-        val geminiProvider = GeminiLlmProvider(
-            resolveTarget = { null },
-            toolSpecs = emptyList(),
-        )
-        assertTrue(geminiProvider.switchCodec.canReplay(listOf(nestedPruned), geminiSettings))
-        assertTrue(geminiProvider.switchCodec.canReplay(listOf(nestedRepaired), geminiSettings))
-        assertFalse(geminiProvider.switchCodec.canReplay(listOf(nestedNative), geminiSettings))
-        assertFalse(geminiProvider.switchCodec.canReplay(listOf(nestedEncrypted), geminiSettings))
+        // Gemini charges the rendered workspace prefix against the same budget as the replay.
+        val prefix = AgentContextPrefix(".")
+        val prefixTokens = (prefix.render().length.toLong() + 2L) / 3L
+        val geminiSettings = testGeminiSettings(autoCompactionTokenLimit = prefixTokens + 1024L)
+        val geminiCodec = testGeminiProvider().switchCodec
+        suspend fun canReplayGemini(point: CompactionPoint): Boolean {
+            val storage = InMemoryKodexAgentStorage(openAiSettings, agentId = AgentId(1))
+            val head = storage.appendTestCommits(point)
+            val frontier = storage.currentMainTrackFrontier()
+            val rows = storage.modelWindowAt(head, frontier.revertClock)
+            val frozen = FrozenSwitchWindow(
+                storage, frontier, head, rows.last().position, rows,
+                continuation = null, settled = emptyList(),
+                prefixSource = AgentContextPrefixSource { _, _ -> prefix },
+            )
+            val prepared = geminiCodec.prepare(openAiSettings, geminiSettings, frozen)
+            return prepared.canReplay(listOf(point), geminiSettings)
+        }
+        assertTrue(canReplayGemini(nestedPruned))
+        assertTrue(canReplayGemini(nestedRepaired))
+        assertFalse(canReplayGemini(nestedNative))
+        assertFalse(canReplayGemini(nestedEncrypted))
     }
 
     test("CompactionPoint.Handoff keeps backward-compatible JSON encoding and refreshes retained progress on progressDrift") {
