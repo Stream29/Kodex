@@ -56,6 +56,9 @@ public sealed interface OpenAiModelCatalogFetchResult {
     public data object DecodeFailure : OpenAiModelCatalogFetchResult
 }
 
+/** Local retry policy and diagnostics only; not part of the request metadata. */
+public enum class RemoteCompactionPurpose { AutoSoft, AutoForced, Manual }
+
 /** Concrete wire transport chosen for one Responses attempt. */
 public enum class OpenAiResponsesTransport(public val wireName: String) {
     HttpSse("http_sse"),
@@ -339,6 +342,7 @@ public interface OpenAiClient : AutoCloseable {
     public suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
         target: ProviderTarget,
+        purpose: RemoteCompactionPurpose,
     ): RemoteCompactionV2Response
 
     /**

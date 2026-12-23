@@ -16,6 +16,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -183,6 +184,7 @@ private class FallbackResponsesClient(
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
         target: ProviderTarget,
+        purpose: RemoteCompactionPurpose,
     ): RemoteCompactionV2Response {
         compactionCalls++
         return onCompaction()

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.test
 
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 
@@ -19,7 +20,11 @@ public object OfflineModelClient : OpenAiClient {
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit, target: ProviderTarget,
     ): Nothing = offline()
 
-    override suspend fun createRemoteCompactionV2Response(request: ResponsesApiRequest, target: ProviderTarget): Nothing = offline()
+    override suspend fun createRemoteCompactionV2Response(
+        request: ResponsesApiRequest,
+        target: ProviderTarget,
+        purpose: RemoteCompactionPurpose,
+    ): Nothing = offline()
     override suspend fun generateImage(request: ImageGenerationRequest, target: ProviderTarget): Nothing = offline()
     override suspend fun editImage(request: ImageEditRequest, target: ProviderTarget): Nothing = offline()
     override suspend fun search(request: SearchRequest, target: ProviderTarget): Nothing = offline()

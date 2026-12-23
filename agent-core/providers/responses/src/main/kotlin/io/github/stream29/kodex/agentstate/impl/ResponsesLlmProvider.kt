@@ -45,6 +45,7 @@ import io.github.stream29.kodex.openai.client.toFailureDiagnostic
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesDispatch
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponsesRequestMode
@@ -1008,7 +1009,12 @@ public class ResponsesLlmProvider(
                     )
                     host.requireActiveTurn()
                     try {
-                        val result = client.createRemoteCompactionV2Response(request, target.target)
+                        val purpose = when {
+                            trigger == CompactionTrigger.Manual -> RemoteCompactionPurpose.Manual
+                            cause == HandoffCause.Rejected -> RemoteCompactionPurpose.AutoForced
+                            else -> RemoteCompactionPurpose.AutoSoft
+                        }
+                        val result = client.createRemoteCompactionV2Response(request, target.target, purpose)
                         CompactionPoint.Native(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
                     } catch (cancelled: CancellationException) {
                         throw cancelled

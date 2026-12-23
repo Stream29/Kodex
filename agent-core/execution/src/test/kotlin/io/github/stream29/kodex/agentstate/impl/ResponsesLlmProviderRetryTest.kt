@@ -326,6 +326,7 @@ val responsesLlmProviderRetryTest by testSuite {
             override suspend fun createRemoteCompactionV2Response(
                 request: ResponsesApiRequest,
                 target: ProviderTarget,
+                purpose: RemoteCompactionPurpose,
             ): RemoteCompactionV2Response = throw forbiddenEncrypted
         }
         val nativeMemory = testStateStorage().apply {

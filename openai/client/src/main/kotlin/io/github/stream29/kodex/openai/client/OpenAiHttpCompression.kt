@@ -452,6 +452,9 @@ internal fun createUnboundedOkHttpDispatcher(): Dispatcher = Dispatcher().apply 
     maxRequestsPerHost = Int.MAX_VALUE
 }
 
+internal val CompactionListenersKey =
+    AttributeKey<ConcurrentHashMap<String, okhttp3.EventListener>>("RemoteCompactionListeners")
+
 internal fun createOpenAiPrivateEngine(
     config: OpenAiClientConfig,
     zstdSupport: OpenAiZstdSupport = ProcessOpenAiZstdSupport,
@@ -459,6 +462,7 @@ internal fun createOpenAiPrivateEngine(
     extraConfig: HttpClientConfig<OkHttpConfig>.() -> Unit = {},
 ): OpenAiPrivateEngine {
     val decodingFailures = OpenAiResponseDecodingFailureStore()
+    val listeners = ConcurrentHashMap<String, okhttp3.EventListener>()
     val connectTimeoutMillis = minOf(DefaultOpenAiConnectTimeoutMillis, config.requestTimeoutMillis)
     val baseOkHttpClient = OkHttpClient.Builder()
         .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
@@ -466,7 +470,7 @@ internal fun createOpenAiPrivateEngine(
         .apply(configureOkHttp)
         .build()
     val httpOkHttpClient = baseOkHttpClient.newBuilder()
-        .addInterceptor(OpenAiResponsesCompressionInterceptor(zstdSupport, decodingFailures))
+        .addInterceptor(OpenAiResponsesCompressionInterceptor(zstdSupport, decodingFailures, listeners))
         .build()
     val webSocketOkHttpClient = baseOkHttpClient.newBuilder()
         .connectTimeout(connectTimeoutMillis, TimeUnit.MILLISECONDS)
@@ -483,6 +487,7 @@ internal fun createOpenAiPrivateEngine(
         extraConfig()
     }.also { client ->
         client.attributes.put(OpenAiResponseDecodingFailureStoreKey, decodingFailures)
+        client.attributes.put(CompactionListenersKey, listeners)
     }
     return OpenAiPrivateEngine(
         httpClient = httpClient,
@@ -494,10 +499,12 @@ internal fun createOpenAiPrivateEngine(
 internal class OpenAiResponsesCompressionInterceptor(
     private val zstdSupport: OpenAiZstdSupport,
     private val decodingFailures: OpenAiResponseDecodingFailureStore = OpenAiResponseDecodingFailureStore(),
+    private val listeners: ConcurrentHashMap<String, okhttp3.EventListener> = ConcurrentHashMap(),
 ) : Interceptor {
     override fun intercept(chain: Interceptor.Chain): Response {
         val incomingRequest = chain.request()
         val attemptToken = incomingRequest.header(InternalResponsesCompressionMarkerHeader)
+        if (attemptToken != null) listeners.remove(attemptToken)?.let { chain.call().addEventListener(it) }
         val hasInternalMarker = attemptToken != null
         val isOneShotBody = incomingRequest.header(InternalOneShotRequestBodyHeader) != null
         val outboundRequest = if (hasInternalMarker || isOneShotBody) {
