@@ -236,7 +236,7 @@ private suspend fun <R> assembleFrontendApplication(
     val frontendScope = CoroutineScope(coroutineContext + owner)
     val toasts = FrontendToastHost(frontendScope)
     val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
-    val reportUnhandledError: (Throwable) -> Unit = { error ->
+    fun handleFailure(error: Throwable, archiveAndClose: Boolean) {
         if (error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
             if (upgradeQuiesced.value || onUpgradeRequired?.invoke(error) == true) {
                 upgradeQuiesced.value = true
@@ -249,11 +249,18 @@ private suspend fun <R> assembleFrontendApplication(
         } else if (error !is CancellationException && authenticationExpired.value == null && !upgradeQuiesced.value && owner.isActive) {
             ApplicationLogger.error(error) { "Application operation failed." }
             if (error !is AgentTimelineControlRejected) {
-                val detail = error.diagnostic()
-                toasts.show(detail, FrontendToastSeverity.Error, key = "operation:$detail")
+                val diagnostic = error.operationDiagnostic(archiveAndClose)
+                val detail = diagnostic.detail
+                val key = diagnostic.rpcKey
+                if (key == null) toasts.show(detail, FrontendToastSeverity.Error, key = "operation:$detail")
+                else toasts.showOperationError(detail, key)
                 unhandledErrors.tryEmit(detail)
             }
         }
+    }
+    val reportUnhandledError = object : (Throwable) -> Unit, ArchiveAndCloseFailureReporter {
+        override fun invoke(error: Throwable) = handleFailure(error, archiveAndClose = false)
+        override fun reportArchiveAndCloseFailure(error: Throwable) = handleFailure(error, archiveAndClose = true)
     }
     val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
         reportUnhandledError(error)

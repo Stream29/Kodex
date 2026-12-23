@@ -70,6 +70,69 @@ public actual object BusinessJson {
         decode(deserializer, decodeWireUtf8(bytes))
 }
 
+private data class CauseFact(
+    val type: kotlin.reflect.KClass<out Throwable>,
+    val message: String?,
+    val details: String?,
+)
+
+private data class UnaryFailureKey(
+    val route: String,
+    val target: List<String?>,
+    val outcome: kotlin.reflect.KClass<out BusinessCallFailure>,
+    val code: BusinessErrorCode?,
+    val effect: BusinessEffect?,
+    val details: String?,
+    val rejection: String?,
+    val status: Int?,
+    val mediaType: String?,
+    val sample: String?,
+    val causes: List<CauseFact>,
+) : BusinessFailureKey
+
+private fun Throwable?.causeFacts(): List<CauseFact>? {
+    val chain = mutableListOf<Throwable>()
+    var node = this
+    while (node != null) {
+        val current = node
+        if (current is BusinessCallException || current.suppressedExceptions.isNotEmpty() ||
+            chain.any { it === current }
+        ) return null
+        chain += current
+        node = current.cause
+    }
+    return chain.map { error ->
+        CauseFact(error::class, error.message, (error as? BusinessWireException)?.details?.let {
+            renderBusinessTree(it, sortMembers = true)
+        })
+    }
+}
+
+public actual fun unaryBusinessCallException(
+    failure: BusinessCallFailure,
+    routeId: String,
+    target: List<String?>,
+    cause: Throwable?,
+    detail: String?,
+    reportedError: BusinessError?,
+    originalCause: Throwable?,
+    rejection: String?,
+    status: Int?,
+    mediaType: String?,
+    sample: String?,
+): BusinessCallException {
+    val key = if (target.isEmpty() || (status != null && (mediaType == null || sample == null)) ||
+        (reportedError == null && rejection == null && originalCause == null)
+    ) null else originalCause.causeFacts()?.let { causes ->
+        UnaryFailureKey(
+            routeId, target.toList(), failure::class, reportedError?.code, reportedError?.effect,
+            reportedError?.details?.let { renderBusinessTree(it, sortMembers = true) },
+            rejection, status, mediaType, sample, causes,
+        )
+    }
+    return BusinessCallException(failure, routeId, detail, cause, reportedError, key)
+}
+
 public actual fun formatBusinessCallFailureMessage(
     failure: BusinessCallFailure,
     routeId: String?,

@@ -114,14 +114,15 @@ internal fun validateBusinessElement(element: JsonElement, field: String? = null
  * Renders opaque trees in one stack-safe pass while enforcing string Unicode validity,
  * JSON control-character escaping, and strict unquoted literal syntax without re-parsing.
  */
-internal fun renderBusinessTree(element: JsonElement): String = buildString {
+internal fun renderBusinessTree(element: JsonElement, sortMembers: Boolean = false): String = buildString {
     val render = DeepRecursiveFunction<JsonElement, Unit> { value ->
         when (value) {
             JsonNull -> append("null")
             is JsonObject -> {
                 append('{')
                 var comma = false
-                for ((key, child) in value) {
+                val entries = if (sortMembers) value.entries.sortedBy { it.key } else value.entries
+                for ((key, child) in entries) {
                     if (comma) append(',')
                     appendValidatedJsonString(key)
                     append(':')

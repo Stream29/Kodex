@@ -138,14 +138,41 @@ public sealed interface BusinessCallFailure {
 }
 
 /** Failure carrier for transport adapters, not a substitute for domain result values. */
-public class BusinessCallException(
+public class BusinessCallException internal constructor(
     public val failure: BusinessCallFailure,
-    public val routeId: String? = null,
-    public val detail: String? = null,
-    cause: Throwable? = null,
+    public val routeId: String?,
+    public val detail: String?,
+    cause: Throwable?,
     /** Validated rejection, when known; it does not establish the effect of an ambiguous command. */
-    public val reportedError: BusinessError? = (failure as? BusinessCallFailure.Reported)?.error,
-) : Exception(formatBusinessCallFailureMessage(failure, routeId, detail, cause), cause)
+    public val reportedError: BusinessError?,
+    public val comparisonKey: BusinessFailureKey?,
+) : Exception(formatBusinessCallFailureMessage(failure, routeId, detail, cause), cause) {
+    public constructor(
+        failure: BusinessCallFailure,
+        routeId: String? = null,
+        detail: String? = null,
+        cause: Throwable? = null,
+        reportedError: BusinessError? = (failure as? BusinessCallFailure.Reported)?.error,
+    ) : this(failure, routeId, detail, cause, reportedError, null)
+}
+
+/** Local equality only. Never serialize, display or use for retry decisions. */
+public interface BusinessFailureKey
+
+/** Final unary failure. Supply only target identifiers and facts from before correlation wrapping. */
+public expect fun unaryBusinessCallException(
+    failure: BusinessCallFailure,
+    routeId: String,
+    target: List<String?>,
+    cause: Throwable?,
+    detail: String? = null,
+    reportedError: BusinessError? = (failure as? BusinessCallFailure.Reported)?.error,
+    originalCause: Throwable? = cause,
+    rejection: String? = null,
+    status: Int? = null,
+    mediaType: String? = null,
+    sample: String? = null,
+): BusinessCallException
 
 /** Human-readable diagnostics; callers must not use this text to classify failures. */
 public expect fun formatBusinessCallFailureMessage(

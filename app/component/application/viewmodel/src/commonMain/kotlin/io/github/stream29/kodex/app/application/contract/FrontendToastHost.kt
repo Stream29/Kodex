@@ -20,10 +20,11 @@ public actual class FrontendToastHost actual constructor(
     private val scope: CoroutineScope,
     private val clock: TimeSource,
 ) {
-    private data class Notice(val key: String, val toast: FrontendToast)
+    private data class OperationKey(val value: Any)
+    private data class Notice(val key: Any, val toast: FrontendToast)
     private data class State(
         val lastId: Long = 0,
-        val recent: Map<String, TimeMark> = emptyMap(),
+        val recent: Map<Any, TimeMark> = emptyMap(),
         val visible: List<Notice> = emptyList(),
     ) {
         val toasts get() = visible.map { it.toast }
@@ -42,7 +43,14 @@ public actual class FrontendToastHost actual constructor(
     }
 
     public actual fun show(message: String, severity: FrontendToastSeverity, persistent: Boolean, key: String) {
-        val normalized = normalizeKey(key)
+        admit(message, severity, persistent, normalizeKey(key))
+    }
+
+    public actual fun showOperationError(message: String, key: Any) {
+        admit(message, FrontendToastSeverity.Error, false, OperationKey(key))
+    }
+
+    private fun admit(message: String, severity: FrontendToastSeverity, persistent: Boolean, normalized: Any) {
         while (true) {
             val previous = state.value
             if (previous.recent[normalized]?.elapsedNow()?.let { it < 4.seconds } == true) return
@@ -92,7 +100,7 @@ public actual class FrontendToastHost actual constructor(
     private fun MutableList<Notice>.appendNotice(
         index: Int,
         lastId: Long,
-        key: String,
+        key: Any,
         message: String,
         severity: FrontendToastSeverity,
         persistent: Boolean,

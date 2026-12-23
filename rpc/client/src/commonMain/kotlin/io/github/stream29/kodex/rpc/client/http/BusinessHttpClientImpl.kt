@@ -31,6 +31,14 @@ private class HttpBusinessClient(
     ): R {
         require(route.response.event == null)
         val prepared = prepare(protocolVersion, route, parameters, body)
+        fun finalFailure(reply: RejectedReply): BusinessCallException {
+            val target = operationTarget(prepared.target, body) ?: return reply.publicFailure()
+            if (!reply.comparable || reply.suppressedExceptions.isNotEmpty()) return reply.publicFailure()
+            return unaryBusinessCallException(
+                reply.outcome, route.id, target, reply.cause, reply.diagnostic, reply.error ?: reply.ambiguousCommandError,
+                reply.originalCause, reply.rejection, reply.status, reply.mediaType, reply.sample,
+            )
+        }
         val canRetry = route.recovery == BusinessRecovery.RetrySameQuery
         val failure = try {
             return send(route, prepared.request())
@@ -39,15 +47,15 @@ private class HttpBusinessClient(
         } catch (failure: RejectedReply) {
             failure
         }
-        if (!canRetry || !failure.transient || !mayRetry()) throw failure.publicFailure()
+        if (!canRetry || !failure.transient || !mayRetry()) throw finalFailure(failure)
         delay(backoff(1))
-        if (!mayRetry()) throw failure.publicFailure()
+        if (!mayRetry()) throw finalFailure(failure)
         return try {
             send(route, prepared.request())
         } catch (failure: BusinessTransportUnavailable) {
-            throw unconfirmedReply(route.id, failure).publicFailure()
+            throw finalFailure(unconfirmedReply(route.id, failure))
         } catch (failure: RejectedReply) {
-            throw failure.publicFailure()
+            throw finalFailure(failure)
         }
     }
 
@@ -154,6 +162,12 @@ private class RejectedReply(
     val detail: String? = null,
     cause: Throwable? = null,
     val requestId: String? = null,
+    val rejection: String? = detail,
+    val originalCause: Throwable? = cause,
+    val status: Int? = null,
+    val mediaType: String? = null,
+    val sample: String? = null,
+    val comparable: Boolean = true,
 ) : Exception(detail, cause) {
     val diagnostic: String?
         get() = listOfNotNull(
@@ -163,7 +177,9 @@ private class RejectedReply(
                 ?.let { "requestId=$it" },
         ).joinToString("; ").ifEmpty { null }
 
-    fun publicFailure(failure: BusinessCallFailure = error?.let(BusinessCallFailure::Reported) ?: BusinessCallFailure.Unconfirmed) =
+    val outcome: BusinessCallFailure get() = error?.let(BusinessCallFailure::Reported) ?: BusinessCallFailure.Unconfirmed
+
+    fun publicFailure(failure: BusinessCallFailure = outcome) =
         BusinessCallException(failure, routeId, diagnostic, cause, error ?: ambiguousCommandError)
 }
 
@@ -177,6 +193,8 @@ private inline fun <T> withReplyContext(routeId: String, request: BusinessHttpRe
         throw RejectedReply(
             failure.error, failure.transient, failure.ambiguousCommandError,
             routeId, detail, failure.cause, failure.requestId ?: request.requestId,
+            failure.rejection, failure.originalCause, failure.status, failure.mediaType, failure.sample,
+            comparable = failure.comparable && failure.suppressedExceptions.isEmpty(),
         )
     } catch (failure: BusinessTransportUnavailable) {
         throw BusinessTransportUnavailable("HTTP call $routeId ${request.method} ${request.target}; requestId=${request.requestId}", failure)
@@ -217,8 +235,10 @@ private inline fun <T> decodeReply(label: String, decode: () -> T): T =
 private fun invalidReply(detail: String, cause: Throwable? = null): Nothing =
     throw RejectedReply(null, transient = false, detail = detail, cause = cause)
 
-private fun unconfirmedReply(routeId: String, cause: Throwable): RejectedReply =
-    RejectedReply(null, transient = true, routeId = routeId, cause = cause)
+private fun unconfirmedReply(routeId: String, cause: BusinessTransportUnavailable): RejectedReply =
+    // withReplyContext adds exactly one transport wrapper with the request ID.
+    RejectedReply(null, transient = true, routeId = routeId, cause = cause, originalCause = cause.cause,
+        comparable = cause.suppressedExceptions.isEmpty())
 
 private suspend fun BusinessHttpReply.requireSuccess(route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest) {
     val media = replyMediaType()
@@ -261,7 +281,8 @@ private suspend fun BusinessHttpReply.unexpectedReply(
     route: BusinessHttpRoute<*, *, *>, request: BusinessHttpRequest, reason: String,
     cause: Throwable? = null,
 ): RejectedReply {
-    val content = when (val media = replyMediaType()) {
+    val media = replyMediaType()
+    val content = when (media) {
         null -> "no Content-Type"
         BusinessJsonContentType, "text/event-stream", "text/html", "text/plain" -> media
         else -> "unrecognized Content-Type"
@@ -288,15 +309,17 @@ private suspend fun BusinessHttpReply.unexpectedReply(
         val text = bytes.decodeToString(0, count)
         // A proxy body can still quote a request header or cookie. Omit the sample in that case,
         // including references cut off at the end of the bounded read.
-        text.takeUnless { proxyCredentialMarker.containsMatchIn(it) }.orEmpty()
+        text.takeUnless { proxyCredentialMarker.containsMatchIn(it) }
     } else ""
     val detail = "${request.method} ${request.target}: Unexpected HTTP $status ($content): $reason" +
-        if (sample.isEmpty()) "" else "\n$sample"
+        if (sample.isNullOrEmpty()) "" else "\n$sample"
     return RejectedReply(
         null, transient = transient, routeId = route.id,
         detail = detail.takeUnless { transient },
         cause = if (transient) BusinessTransportUnavailable(detail, diagnosticCause) else diagnosticCause,
         requestId = request.requestId,
+        rejection = reason, originalCause = diagnosticCause, status = status,
+        mediaType = media?.takeIf { it == content }, sample = sample,
     )
 }
 
@@ -450,7 +473,38 @@ private fun <P, B, R> prepare(
         if (route.recovery == BusinessRecovery.NeverReplay) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
     )
 } catch (failure: IllegalArgumentException) {
+    if (route.response.event == null) {
+        val target = preparationTarget(parameters)?.let { operationTarget(it, body) }
+        if (target != null) throw unaryBusinessCallException(BusinessCallFailure.NotSent, route.id, target, failure)
+    }
     throw BusinessCallException(BusinessCallFailure.NotSent, route.id, cause = failure)
+}
+
+// URL encoding itself can fail. At that point use only the original path/query identifiers.
+private fun preparationTarget(parameters: Any?): String? = when (parameters) {
+    Unit -> ""
+    is BusinessParameters.Root -> parameters.rootAgentId.value.toString()
+    is BusinessParameters.Agent -> parameters.agentId.value.toString()
+    is BusinessParameters.Ask -> "${parameters.agentId.value}/${parameters.askId.value}"
+    is BusinessParameters.Environment -> parameters.environmentId.value
+    is BusinessParameters.Provider -> parameters.providerId
+    is BusinessParameters.AcpClient -> parameters.clientId
+    is BusinessParameters.Terminal -> parameters.ref.value
+    is BusinessParameters.Attempt -> parameters.ref.value
+    else -> null
+}
+
+// Unprojected payloads may address different objects; never compare them by URL alone.
+private fun operationTarget(url: String, body: Any?): List<String?>? = when (body) {
+    Unit -> listOf(url)
+    is BusinessRequests.HistoryBoundary -> listOf(url, body.untilExclusive.toString(), body.expectedCacheNonce.toString())
+    is BusinessRequests.ProbeAcpClientConfig -> listOf(url, body.id, body.cwd)
+    is BusinessRequests.ProviderId -> listOf(url, body.providerId)
+    is BusinessRequests.DeleteAcpClientConfig -> listOf(url, body.id)
+    is BusinessRequests.RevokeEnvironment -> listOf(url, body.environmentId.value)
+    is BusinessRequests.DeleteSchedule -> listOf(url, body.scheduleId.toString())
+    is io.github.stream29.kodex.rpc.models.DirectoryQuery -> listOf(url, body.path, body.launchBaseDirectory)
+    else -> null
 }
 
 private fun escape(token: String): String = buildString {
