@@ -196,16 +196,23 @@ internal val LUA_GET_TURN = turnScript("return {liveTurn()}")
 internal val LUA_LIST_ACTIVE_AGENTS = RedisLuaScript("""
     $CLOCK
     local now = nowMs(ARGV[1])
-    local filter = nil
-    if #ARGV > 2 then
-      filter = {}
-      for i = 3, #ARGV do filter[ARGV[i]] = true end
+    local function hasTurn(member)
+      return redis.call('EXISTS', ARGV[2] .. ':{' .. member .. '}:turn') == 1
     end
     local result = {}
-    local live = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. string.format('%.0f', now), '+inf')
-    for _, member in ipairs(live) do
-      if (not filter or filter[member]) and redis.call('EXISTS', ARGV[2] .. ':{' .. member .. '}:turn') == 1 then
-        result[#result + 1] = member
+    if #ARGV == 2 then
+      local live = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. string.format('%.0f', now), '+inf')
+      for _, member in ipairs(live) do
+        if hasTurn(member) then result[#result + 1] = member end
+      end
+    else
+      for i = 4, #ARGV do
+        local member = ARGV[i]
+        local score = redis.call('ZSCORE', KEYS[1], member)
+        if score and tonumber(score) > now and hasTurn(member) then
+          if ARGV[3] == 'any' then return {member} end
+          result[#result + 1] = member
+        end
       end
     end
     return result

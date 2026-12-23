@@ -29,6 +29,11 @@ public data class PostgresKodexSessionRepositoryDependencies(
  * Opens a [PostgresKodexSessionRepository] borrowing caller-owned [database] (whose schema must
  * already be initialized and verified). The host owns the Turn execution and wakeup workers
  * and stops them before closing this repository.
+ *
+ * [onDeleteInTransaction] runs before the root is deleted and returns a notification to run
+ * after commit, in the finally block around [onTreeDeleted]. Custom callbacks must preserve
+ * the cause of their failures and not propagate them as deletion rejections
+ * (`SessionNotFound` or `RunningSubagentsPreventDeletion`), even after commit.
  */
 public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     database: PostgresDatabase,

@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -140,7 +141,16 @@ public interface SessionApplicationService : AgentReadService {
     public suspend fun listSessionSummaries(includeArchived: Boolean = true): List<SessionCatalogSummary>
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage
     public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig, name: String? = null): AgentId
-    public suspend fun delete(rootAgentId: AgentId)
+
+    /**
+     * Returns `false` if the target is absent under the tree lock, or `true` after the tree
+     * deletion commits and post-commit processing returns. External cleanup is best effort.
+     * A failure does not imply that deletion did not commit.
+     *
+     * @throws SessionNotFound if the target exists but is not a root.
+     * @throws RunningSubagentsPreventDeletion if a descendant has an active lease.
+     */
+    public suspend fun delete(rootAgentId: AgentId): Boolean
 
     /**
      * Idempotently archives a root Session (`Active -> Archived`).

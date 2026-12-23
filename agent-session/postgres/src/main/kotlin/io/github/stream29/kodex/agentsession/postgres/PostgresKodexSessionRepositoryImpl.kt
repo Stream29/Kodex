@@ -40,7 +40,6 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readA
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameAgent as renameAgentInTx
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
@@ -66,9 +65,11 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -88,6 +89,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -269,7 +271,7 @@ public class PostgresKodexSessionRepository internal constructor(
         dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
             .also { publishCatalogChange() }
 
-    /** Deletes only an uninitialized child with no commits or children, after failed creation. */
+    /** After failed creation, discard the subtree only if every member is uninitialized and has no commits. */
     internal suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
         val removed = dbTransaction { discardUninitializedChild(agentId) != null }
         if (removed) publishCatalogChange()
@@ -549,26 +551,35 @@ public class PostgresKodexSessionRepository internal constructor(
         isSubagent = record.parentAgentId != null,
     )
 
-    public override suspend fun delete(rootAgentId: AgentId) {
+    public override suspend fun delete(rootAgentId: AgentId): Boolean {
+        val caller = currentCoroutineContext()
         // Once deletion commits, a concurrent lease holder cannot advance the deleted
         // durable frontier. Check running descendants under the same membership lock.
-        withContext(NonCancellable) {
+        return withContext(NonCancellable) {
             val (agentIds, notify) = dbTransaction {
-                acquireSessionTreeLocks(mapOf(rootAgentId to TreeLockMode.Exclusive))
-                requireRoot(rootAgentId)
-                val plan = collectTreeDeletionPlan(rootAgentId)
-                lockAgentsAscending(plan.agentIds.associateWith { RowLockMode.Update })
-                val children = plan.agentIds - rootAgentId
-                if (children.isNotEmpty() && runBlocking {
-                        withTimeout(admitDeleteCheckTimeout) { projections.runningAgents(children).isNotEmpty() }
+                // Take a fresh statement snapshot after waiting for the tree lock.
+                exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                acquireSessionTreeExclusiveLock(rootAgentId)
+                val agentIds = collectTreeAgentIds(rootAgentId)
+                if (agentIds.isEmpty()) return@dbTransaction null
+                lockTreeDeletionMembers(agentIds)
+                val children = agentIds - rootAgentId
+                if (children.isNotEmpty()) {
+                    val running = runBlocking {
+                        withTimeoutOrNull(admitDeleteCheckTimeout) { turnStore.hasAnyActiveAgent(children) }
+                    } ?: run {
+                        caller.ensureActive()
+                        throw TurnStoreException("Timed out checking descendant leases before deleting Session $rootAgentId.")
                     }
-                ) throw RunningSubagentsPreventDeletion()
-                removeEventListeners(plan.agentIds)
-                cancelScheduleJobsInOrder(plan.scheduleIds)
+                    if (running) throw RunningSubagentsPreventDeletion()
+                }
+                val scheduleIds = collectScheduleIds(rootAgentId)
+                removeEventListeners(agentIds)
+                cancelScheduleJobsInOrder(scheduleIds)
                 val notify = onDeleteInTransaction(this, rootAgentId)
                 check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
-                plan.agentIds to notify
-            }
+                agentIds to notify
+            } ?: return@withContext false
             if (publishCatalogOnDelete) publishCatalogChange()
             try {
                 onTreeDeleted(agentIds)
@@ -581,6 +592,7 @@ public class PostgresKodexSessionRepository internal constructor(
                     RepositoryLogger.warn(failure) { "Could not run post-delete catalog notification callback." }
                 }
             }
+            true
         }
     }
 
@@ -597,47 +609,60 @@ public class PostgresKodexSessionRepository internal constructor(
 
 private val admitDeleteCheckTimeout = 2.seconds
 
-internal data class TreeDeletionPlan(
-    val agentIds: Set<AgentId>,
-    val scheduleIds: Set<Long>,
-)
-
-internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtree: AgentId? = null): TreeDeletionPlan {
+private fun JdbcTransaction.lockTreeDeletionMembers(agentIds: Set<AgentId>) {
     val jdbc = connection.connection as Connection
-    var foundRoot = false
+    jdbc.prepareStatement(
+        "SELECT 1 FROM agents WHERE agent_id = ANY(?) ORDER BY agent_id ASC FOR UPDATE",
+    ).use { stmt ->
+        stmt.setObject(1, agentIds.map { it.value }.toIntArray())
+        stmt.executeQuery().use { rs ->
+            var locked = 0
+            while (rs.next()) locked++
+            check(locked == agentIds.size) { "Locked $locked of ${agentIds.size} deletion members." }
+        }
+    }
+}
+
+internal fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId, subtree: AgentId? = null): Set<AgentId> {
+    val jdbc = connection.connection as Connection
     val agentIds = LinkedHashSet<AgentId>()
 
-    val source = """
-        (WITH RECURSIVE descendants AS (
-            SELECT * FROM agents WHERE agent_id = ?
-            UNION ALL
-            SELECT a.* FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
-        ) SELECT * FROM descendants)
-    """.trimIndent()
     jdbc.prepareStatement(
         """
-        SELECT agent_id, parent_agent_id
-        FROM $source AS a
+        WITH RECURSIVE target AS (
+            SELECT agent_id, parent_agent_id IS NULL AS is_root FROM agents WHERE agent_id = ?
+        ), descendants(agent_id) AS (
+            SELECT a.agent_id FROM agents a JOIN target t ON a.parent_agent_id = t.agent_id
+            WHERE t.is_root OR ?
+            UNION ALL
+            SELECT a.agent_id FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
+        )
+        SELECT agent_id, is_root FROM target
+        UNION ALL
+        SELECT agent_id, NULL::boolean FROM descendants
         ORDER BY agent_id ASC
         """.trimIndent(),
     ).use { stmt ->
         stmt.setInt(1, (subtree ?: rootAgentId).value)
+        stmt.setBoolean(2, subtree != null)
         stmt.executeQuery().use { rs ->
             while (rs.next()) {
                 val id = AgentId(rs.getInt(1))
-                val parentId = rs.getInt(2).let { p -> if (rs.wasNull()) null else AgentId(p) }
-                if (id == rootAgentId) {
-                    require(parentId == null) { "Agent $rootAgentId is a child agent, not a root Session." }
-                    foundRoot = true
+                if (subtree == null && id == rootAgentId) {
+                    val isRoot = rs.getBoolean(2)
+                    check(!rs.wasNull())
+                    if (!isRoot) throw SessionNotFound()
                 }
                 agentIds += id
-
             }
         }
     }
-    if (subtree != null) return TreeDeletionPlan(agentIds, emptySet())
-    require(foundRoot) { "Session $rootAgentId does not exist." }
+    if (subtree == null && agentIds.isNotEmpty()) check(rootAgentId in agentIds)
+    return agentIds
+}
 
+private fun JdbcTransaction.collectScheduleIds(rootAgentId: AgentId): Set<Long> {
+    val jdbc = connection.connection as Connection
     val scheduleIds = LinkedHashSet<Long>()
     jdbc.prepareStatement(
         """
@@ -650,10 +675,7 @@ internal fun JdbcTransaction.collectTreeDeletionPlan(rootAgentId: AgentId, subtr
         }
     }
 
-    return TreeDeletionPlan(
-        agentIds = agentIds,
-        scheduleIds = scheduleIds,
-    )
+    return scheduleIds
 }
 
 internal fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {

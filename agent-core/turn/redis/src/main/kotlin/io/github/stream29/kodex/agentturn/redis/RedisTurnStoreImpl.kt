@@ -177,20 +177,29 @@ internal class RedisTurnStoreImpl(
         }
     }
 
-    override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> {
+    override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> =
+        readActiveAgents(agentIds, firstOnly = false).mapTo(hashSetOf()) { AgentId(it.toInt()) }
+
+    override suspend fun hasAnyActiveAgent(agentIds: Collection<AgentId>): Boolean =
+        readActiveAgents(agentIds, firstOnly = true).isNotEmpty()
+
+    private suspend fun readActiveAgents(agentIds: Collection<AgentId>?, firstOnly: Boolean): List<String> {
         checkOpen()
-        if (agentIds?.isEmpty() == true) return emptySet()
-        val args = buildList((agentIds?.size ?: 0) + 2) {
+        if (agentIds?.isEmpty() == true) return emptyList()
+        val targets = if (agentIds is Set) agentIds else agentIds?.toSet()
+        val args = buildList((targets?.size ?: 0) + 3) {
             add(clockOverride())
             add(keys.prefix)
-            agentIds?.forEach { add(it.value.toString()) }
+            if (targets != null) {
+                add(if (firstOnly) "any" else "all")
+                targets.forEach { add(it.value.toString()) }
+            }
         }.toTypedArray()
-        val result = requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
+        return requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
             LUA_LIST_ACTIVE_AGENTS, ScriptOutputType.MULTI,
             arrayOf(keys.watchdogKey),
             args,
         ))
-        return result.mapTo(hashSetOf()) { AgentId(it.toInt()) }
     }
 
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =

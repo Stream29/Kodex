@@ -39,11 +39,6 @@ public fun interface CwdValidatorPort {
     public suspend fun validate(environmentId: String, query: DirectoryQuery): DirectoryValidationResult?
 }
 
-/** Cross-domain hook invoked when a root Session tree is being deleted. */
-public fun interface OnTreeDeleting {
-    public suspend fun onDeleting(rootAgentId: AgentId)
-}
-
 /** Read-only lookup of a persisted ACP client profile for Agent creation and binding checks. */
 public fun interface AcpClientConfigLookup {
     public suspend fun getClientConfig(id: String): AcpClientConfig?

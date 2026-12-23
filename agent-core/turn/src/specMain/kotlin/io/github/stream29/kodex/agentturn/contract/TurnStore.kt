@@ -85,8 +85,21 @@ public interface TurnStore : AutoCloseable {
 
     public suspend fun getTurnState(agentId: AgentId): TurnState
 
-    /** Returns a single observation of the live leases, optionally intersected with [agentIds]. */
+    /**
+     * Returns the complete, deduplicated intersection of [agentIds] and agents holding live leases
+     * in one observation. Only `null` selects all agents; empty input returns an empty set.
+     * Read failures propagate. Closing the store need not interrupt an in-flight query.
+     * @throws IllegalStateException if the store is already closed at entry, even for empty input.
+     */
     public suspend fun listActiveAgents(agentIds: Collection<AgentId>? = null): Set<AgentId>
+
+    /**
+     * Returns whether any of [agentIds] holds a live lease in one observation. Empty input returns
+     * `false`. Read failures propagate. Closing the store need not interrupt an in-flight query.
+     * @throws IllegalStateException if the store is already closed at entry, even for empty input.
+     */
+    public suspend fun hasAnyActiveAgent(agentIds: Collection<AgentId>): Boolean =
+        listActiveAgents(agentIds).isNotEmpty()
 
     /**
      * Emits after subscription is established, on reconnect, on explicit `NotActive <-> Active`

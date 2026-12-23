@@ -91,7 +91,6 @@ public class SessionOperations(
     private val creation: AgentCreationResolver = AgentCreationResolver(),
     private val catalogChanges: Flow<Long> = emptyFlow(),
     private val checkAdmission: () -> Unit = {},
-    private val onTreeDeleting: OnTreeDeleting = OnTreeDeleting {},
     private val titleGeneration: SessionTitleGenerationConfig? = null,
 ) {
     private val inFlightTitles = mutableMapOf<Pair<AgentId, RevertClock>, Job>()
@@ -160,6 +159,7 @@ public class SessionOperations(
                 // The wire retains this historical field. A newly created root has no live invocation.
                 SessionSpawnResult.Created(root, invocationId = "", initialRevertClock = initialRevertClock)
             } catch (failure: Throwable) {
+                // An already absent root needs no further cleanup.
                 runCatching { repository.delete(root) }.onFailure(failure::addSuppressed)
                 throw failure
             }
@@ -243,18 +243,23 @@ public class SessionOperations(
         return canonical
     }
 
+    /**
+     * Returns `false` for an absent target and `true` after committed deletion and title cancellation.
+     * Once repository deletion starts, cancellation or failure does not imply rollback.
+     *
+     * @throws SessionNotFound if the target exists but is not a root.
+     * @throws SessionHasRunningSubagents if a descendant has an active lease.
+     */
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean {
         checkAdmission()
-        val record = repository.getAgentRecord(rootAgentId) ?: return false
-        if (record.parentAgentId != null) throw SessionNotFound()
-        onTreeDeleting.onDeleting(rootAgentId)
-        try {
+        currentCoroutineContext().ensureActive()
+        val deleted = try {
             repository.delete(rootAgentId)
         } catch (_: RunningSubagentsPreventDeletion) {
             throw SessionHasRunningSubagents()
         }
-        cancelInFlightTitles(rootAgentId)
-        return true
+        if (deleted) cancelInFlightTitles(rootAgentId)
+        return deleted
     }
 
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt {

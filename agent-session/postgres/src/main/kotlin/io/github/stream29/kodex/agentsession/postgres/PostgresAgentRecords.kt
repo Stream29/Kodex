@@ -86,20 +86,6 @@ internal object PostgresAgentRecords {
             .singleOrNull()
             ?.get(AgentsTable.revertClock)
 
-    fun JdbcTransaction.idsInSession(rootAgentId: AgentId): List<AgentId> =
-        (connection.connection as Connection).prepareStatement(
-            """
-            WITH RECURSIVE descendants AS (
-                SELECT agent_id FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL
-                UNION ALL
-                SELECT a.agent_id FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
-            ) SELECT agent_id FROM descendants ORDER BY agent_id
-            """.trimIndent(),
-        ).use { stmt ->
-            stmt.setInt(1, rootAgentId.value)
-            stmt.executeQuery().use { rs -> buildList { while (rs.next()) add(AgentId(rs.getInt(1))) } }
-        }
-
     fun JdbcTransaction.get(agentId: AgentId): StoredAgent? =
         AgentsTable
             .select(
@@ -338,15 +324,15 @@ internal object PostgresAgentRecords {
         agentId: AgentId,
     ): AgentId? {
         val preRoot = lookupRootAgentId(agentId) ?: return null
-        val plan = collectTreeDeletionPlan(preRoot, subtree = agentId)
-        if (agentId !in plan.agentIds || agentId == preRoot) return null
+        val agentIds = collectTreeAgentIds(preRoot, subtree = agentId)
+        if (agentId !in agentIds || agentId == preRoot) return null
         acquireSessionTreeLocks(mapOf(preRoot to TreeLockMode.Exclusive))
-        val locked = lockAgentsAscending(plan.agentIds.associateWith { RowLockMode.Update })
-        if (collectTreeDeletionPlan(preRoot, subtree = agentId) != plan) throw LockOrderDriftException("Subtree changed.")
-        if (plan.agentIds.any { id -> locked[id]?.let { it.parentAgentId != null && it.turnClock.value == 0L } != true }) return null
-        if (AgentCommitsTable.select(intLiteral(1)).where { AgentCommitsTable.agentId inList plan.agentIds.map { it.value } }
+        val locked = lockAgentsAscending(agentIds.associateWith { RowLockMode.Update })
+        if (collectTreeAgentIds(preRoot, subtree = agentId) != agentIds) throw LockOrderDriftException("Subtree changed.")
+        if (agentIds.any { id -> locked[id]?.let { it.parentAgentId != null && it.turnClock.value == 0L } != true }) return null
+        if (AgentCommitsTable.select(intLiteral(1)).where { AgentCommitsTable.agentId inList agentIds.map { it.value } }
                 .limit(1).firstOrNull() != null) return null
-        removeEventListeners(plan.agentIds)
+        removeEventListeners(agentIds)
         val deleted = AgentsTable.deleteWhere { AgentsTable.agentId eq agentId.value }
         return if (deleted != 0) preRoot else null
     }

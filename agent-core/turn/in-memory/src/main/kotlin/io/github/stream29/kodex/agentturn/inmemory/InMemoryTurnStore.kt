@@ -335,9 +335,15 @@ public class InMemoryTurnStore(
     override fun activeAgentInvalidations(): Flow<Unit> = subscribe { activeAgentChanges to Unit }
 
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = access {
+        if (agentIds?.isEmpty() == true) return@access emptySet()
         val now = nowMs()
-        val filter = agentIds?.toHashSet()
-        watchdog.keys.filterTo(hashSetOf()) { (filter == null || it in filter) && liveState(it, now) != null }
+        (agentIds ?: watchdog.keys).filterTo(hashSetOf()) { liveState(it, now) != null }
+    }
+
+    override suspend fun hasAnyActiveAgent(agentIds: Collection<AgentId>): Boolean = access {
+        if (agentIds.isEmpty()) return@access false
+        val now = nowMs()
+        agentIds.any { liveState(it, now) != null }
     }
 
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =
