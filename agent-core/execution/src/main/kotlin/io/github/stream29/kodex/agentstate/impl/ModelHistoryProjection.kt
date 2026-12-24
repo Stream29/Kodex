@@ -8,17 +8,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetain
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnknownWork
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.estimateHistoryItemsTokens
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toResponseHistoryItems
-import io.github.stream29.kodex.openai.AgentMessageInputContent
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputBody
-import io.github.stream29.kodex.openai.FunctionCallOutputContentItem
-import io.github.stream29.kodex.openai.FunctionCallOutputPayload
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.ReasoningItemContent
-import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.encodeResponsesTools
@@ -82,54 +76,6 @@ internal class ModelHistoryProjection(
 }
 
 /**
- * Estimates visible tokens for a list of projected history items. Opaque ciphertext
- * and image URLs are transport bytes, not text tokens; their decoded provider-side
- * costs aren't known locally.
- */
-internal fun estimateHistoryItemsTokens(
-    input: List<ResponseItem.HistoryItem>,
-): Long {
-    fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
-    fun outputTokens(output: FunctionCallOutputPayload): Long = when (val body = output.body) {
-        is FunctionCallOutputBody.Text -> tokens(body.text)
-        is FunctionCallOutputBody.ContentItems -> body.items.sumOf {
-            if (it is FunctionCallOutputContentItem.InputText) tokens(it.text) else 0L
-        }
-    }
-    return input.sumOf { item ->
-        1L + when (item) {
-            is ResponseItem.Message -> item.content.sumOf { content ->
-                when (content) {
-                    is ContentItem.InputText -> tokens(content.text)
-                    is ContentItem.OutputText -> tokens(content.text)
-                    is ContentItem.InputImage -> 0L
-                }
-            }
-            is ResponseItem.AgentMessage -> tokens(item.author) + tokens(item.recipient) + item.content.sumOf { content ->
-                when (content) {
-                    is AgentMessageInputContent.InputText -> tokens(content.text)
-                    is AgentMessageInputContent.EncryptedContent -> 0L
-                }
-            }
-            is ResponseItem.Compaction -> 0L
-            is ResponseItem.FunctionCallOutput -> tokens(item.callId) + outputTokens(item.output)
-            is ResponseItem.CustomToolCallOutput -> tokens(item.callId) + outputTokens(item.output)
-            is ResponseItem.Reasoning -> item.content.orEmpty().sumOf {
-                when (it) {
-                    is ReasoningItemContent.ReasoningText -> tokens(it.text)
-                    is ReasoningItemContent.Text -> tokens(it.text)
-                }
-            } + item.summary.sumOf {
-                when (it) {
-                    is ReasoningItemReasoningSummary.SummaryText -> tokens(it.text)
-                }
-            }
-            else -> tokens(item.toString())
-        }
-    }
-}
-
-/**
  * Estimates the visible model input from the same prefix, history, instructions and tools
  * as the ordinary request. Opaque ciphertext and image URLs are transport bytes, not text
  * tokens; their decoded provider-side costs aren't known locally.
@@ -139,11 +85,7 @@ internal fun estimateResponsesInputTokens(
     instructions: String,
     tools: List<ToolSpec>,
     protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
-): Long {
-    fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
-    return tokens(instructions) + tokens(encodeResponsesTools(protocol, tools)) +
-        estimateHistoryItemsTokens(input)
-}
+): Long = estimateHistoryItemsTokens(input, instructions, encodeResponsesTools(protocol, tools))
 
 internal fun List<AgentCommit>.renderHandoffs(agentId: AgentId?, revertClock: Long): List<AgentCommit> = map { commit ->
     when (commit) {

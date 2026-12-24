@@ -1,22 +1,17 @@
 package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.formatRetainedProgressNote
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.estimateHistoryItemsTokens
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.toCompactionRetainedResponseHistoryItems
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.ResponseItem
 
 private const val RemoteCompactionV2RetainedItemTokenBudget: Int = 64_000
-private const val ApproximateCharactersPerToken: Int = 4
 
 /**
  * Computes the bounded retained prefix (up to the 64,000-token retention budget) for a new
@@ -68,12 +63,13 @@ private inline fun selectItems(
     required: List<CompactionRetainedItem>,
     scan: (() -> Boolean, () -> Boolean, (CompactionRetainedItem) -> Unit) -> Unit,
 ): List<CompactionRetainedItem> {
-    val budget = RemoteCompactionV2RetainedItemTokenBudget.toLong()
-    val requiredCost = required.sumOf { it.approximateTokenCount().coerceAtLeast(1L) }
+    var optionalBudget = RemoteCompactionV2RetainedItemTokenBudget.toLong()
+    for (item in required) {
+        val cost = item.retainedTokenCount()
+        optionalBudget = if (cost >= optionalBudget) 0L else optionalBudget - cost
+    }
     var requiredSlot = required.lastIndex
     val recent = mutableListOf<CompactionRetainedItem>()
-    var optionalCost = 0L
-    var full = requiredCost >= budget
 
     // Slots, not values, identify occurrences. Required inputs are the inbound suffix of unfinished work.
     val consider = fun(item: CompactionRetainedItem) {
@@ -83,22 +79,23 @@ private inline fun selectItems(
             recent += item
             return
         }
-        if (full) return
+        if (optionalBudget == 0L) return
         val candidate = when (item) {
             is IndexEvent.NoSteer.SubagentCreated -> item.copy(prompt = "")
             else -> item
         }
-        val cost = candidate.approximateTokenCount().coerceAtLeast(1L)
-        if (requiredCost + optionalCost + cost > budget) {
-            full = true
+        val cost = candidate.retainedTokenCount()
+        if (cost > optionalBudget) {
+            optionalBudget = 0L
             return
         }
-        optionalCost += cost
+        optionalBudget -= cost
         recent += candidate
     }
 
-    val complete = { full && requiredSlot < 0 }
-    scan(complete, { full }, consider)
+    val full = { optionalBudget == 0L }
+    val complete = { full() && requiredSlot < 0 }
+    scan(complete, full, consider)
     for (item in previous.asReversed()) {
         if (complete()) break
         consider(item)
@@ -106,26 +103,8 @@ private inline fun selectItems(
     return required.take(requiredSlot + 1) + recent.asReversed()
 }
 
-private fun CompactionRetainedItem.approximateTokenCount(): Long =
-    when (this) {
-        is StableUserMessage -> content.textTokenCount()
-        is IndexEvent.NoSteer.ProgressNote -> formatRetainedProgressNote().orEmpty().approximateTokenCount()
-        is StableScheduleEvent -> promptText.approximateTokenCount()
-        is IndexEvent.NoSteer.SubagentCreated -> notice.approximateTokenCount()
-        is StableAskUserEvent -> (toResponseHistoryItems().single() as ResponseItem.Message).content.textTokenCount()
-    }
-
-private fun List<ContentItem>.textTokenCount(): Long =
-    sumOf { item ->
-        when (item) {
-            is ContentItem.InputText -> item.text.approximateTokenCount()
-            is ContentItem.OutputText -> item.text.approximateTokenCount()
-            is ContentItem.InputImage -> 0L
-        }
-    }
-
-private fun String.approximateTokenCount(): Long =
-    ((length.toLong() + ApproximateCharactersPerToken - 1) / ApproximateCharactersPerToken)
+private fun CompactionRetainedItem.retainedTokenCount(): Long =
+    estimateHistoryItemsTokens(toCompactionRetainedResponseHistoryItems()).coerceAtLeast(1L)
 
 private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
     is CompactionPoint.Pruned -> items.flatMap {

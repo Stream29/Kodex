@@ -14,3 +14,12 @@ public expect fun CompactionRetainedItem.toCompactionRetainedResponseHistoryItem
 
 /** Projects checkpoints using the current agent identity, including on forks. */
 public expect fun AgentCommit.toResponseHistoryItems(agentId: AgentId, revertClock: Long): List<ResponseItem.HistoryItem>
+
+/**
+ * Estimates visible tokens for projected history items and any independent additional text fields.
+ * Accumulated counts saturate at [Long.MAX_VALUE].
+ */
+public expect fun estimateHistoryItemsTokens(
+    input: List<ResponseItem.HistoryItem>,
+    vararg additionalText: String,
+): Long

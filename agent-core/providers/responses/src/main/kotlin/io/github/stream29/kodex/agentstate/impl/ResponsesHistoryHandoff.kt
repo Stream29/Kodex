@@ -43,6 +43,7 @@ private fun AgentCommit.currentRecord(): Boolean = this is AgentCommit.Steerable
 private fun ResponsesRequestInput.unmeteredParts(): Int = input.sumOf { item ->
     when (item) {
         is ResponseItem.Message -> item.content.count { it is ContentItem.InputImage }
+        is ResponseItem.ImageGenerationCall -> if (item.result.isEmpty()) 0 else 1
         is ResponseItem.AgentMessage -> item.content.count { it is AgentMessageInputContent.EncryptedContent }
         is ResponseItem.Compaction -> 1
         is ResponseItem.Reasoning -> if (item.encryptedContent.isNullOrBlank()) 0 else 1

@@ -38,6 +38,17 @@ private fun userFact(text: String) = ResponseItem.Message(
     role = MessageRole.User, content = listOf(ContentItem.InputText(text)),
 )
 
+private fun IndexEvent.NoSteer.SubagentCreated.userEvent(): ResponseItem.Message {
+    val message = toResponseHistoryItems().single() as ResponseItem.Message
+    return userFact("[Event] ${(message.content.single() as ContentItem.InputText).text}")
+}
+
+private fun StableAgentMessage.userMessageOrNull(): ResponseItem.Message? {
+    if (content.any { it !is AgentMessageInputContent.InputText }) return null
+    val body = content.joinToString("\n") { (it as AgentMessageInputContent.InputText).text }
+    return userFact("[Agent message: $author -> $recipient]\n$body")
+}
+
 /** Project directly from commits: OpenAI replay has already discarded plaintext reasoning. */
 internal fun projectDeepSeekHistory(
     commits: List<AgentCommit>,
@@ -74,9 +85,11 @@ internal fun projectDeepSeekHistory(
         if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) return
         fun reject(detail: String): Nothing = throw ReplayProjectionFailure(position, detail)
         when (commit) {
+            is IndexEvent.NoSteer.ProgressNote,
+            is IndexEvent.NoSteer.FailureNotice,
+            is IndexEvent.NoSteer.CompactionRejected -> return
             is IndexEvent.NoSteer.SubagentCreated -> {
-                val message = commit.toResponseHistoryItems().single() as ResponseItem.Message
-                val notice = userFact("[Event] ${(message.content.single() as ContentItem.InputText).text}")
+                val notice = commit.userEvent()
                 if (leading || outputs.isNotEmpty()) annotations += size to notice else add(notice)
             }
             is AgentCommit.CompletedTool -> {
@@ -124,13 +137,9 @@ internal fun projectDeepSeekHistory(
                             is CompactionPoint.Summary -> addAll(commit.copy(retainedItems = emptyList()).toResponseHistoryItems())
                         }
                     }
-                    is StableAgentMessage -> {
-                        val body = commit.content.joinToString("\n") {
-                            (it as? AgentMessageInputContent.InputText)?.text
-                                ?: reject("Encrypted agent message cannot be replayed.")
-                        }
-                        add(userFact("[Agent message: ${commit.author} -> ${commit.recipient}]\n$body"))
-                    }
+                    is StableAgentMessage -> add(
+                        commit.userMessageOrNull() ?: reject("Encrypted agent message cannot be replayed."),
+                    )
                     else -> {
                         if (commit is StableUserMessage) lostBoundary = null
                         if (commit is IndexEvent.NoSteer.LegacyDeveloperMessage && model.value != "deepseek-flash") {
@@ -164,14 +173,20 @@ internal fun estimateResponsesSuffixTokens(
     if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
         return estimateHistoryItemsTokens(ModelHistoryProjection(agentId, revertClock).project(prepared))
     }
-    return prepared.sumOf { commit ->
-        if (commit.commitType !in (CommitType.IndexCommitTypes + CommitType.WorkCommitTypes) || commit is Resume) {
-            0L
-        } else {
-            when (commit) {
-                is StableReasoning -> estimateHistoryItemsTokens(listOfNotNull(commit.plaintext()))
-                else -> estimateHistoryItemsTokens(commit.toResponseHistoryItems())
-            }
+    var total = 0L
+    for (commit in prepared) {
+        if (commit.commitType !in CommitType.IndexCommitTypes && commit.commitType !in CommitType.WorkCommitTypes ||
+            commit is Resume
+        ) continue
+        val items = when (commit) {
+            is StableReasoning -> listOfNotNull(commit.plaintext())
+            is IndexEvent.NoSteer.SubagentCreated -> listOf(commit.userEvent())
+            is StableAgentMessage -> commit.userMessageOrNull()?.let { listOf(it) } ?: commit.toResponseHistoryItems()
+            else -> commit.toResponseHistoryItems()
         }
+        val cost = estimateHistoryItemsTokens(items)
+        if (cost > Long.MAX_VALUE - total) return Long.MAX_VALUE
+        total += cost
     }
+    return total
 }
