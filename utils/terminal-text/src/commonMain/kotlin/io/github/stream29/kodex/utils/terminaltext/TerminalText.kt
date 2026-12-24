@@ -22,27 +22,56 @@ public actual fun String.terminalCellSegments(): List<TerminalCellSegment> {
 public actual fun String.terminalCellWidth(): Int =
     if (isPrintableAscii()) length else graphemes(isExtended = true).sumOf { it.unicodeWidth() }
 
-public actual fun String.takeFirstFittingTerminalWidth(maximumWidth: Int): String {
-    if (maximumWidth <= 0 || isEmpty()) return ""
-    if (isPrintableAscii()) return if (length <= maximumWidth) this else substring(0, maximumWidth)
+private inline fun String.scanTerminalWidth(
+    prefixBudget: Int,
+    onPrefixOverflow: (prefixEnd: Int) -> Unit,
+): Int {
+    if (isPrintableAscii()) {
+        if (length > prefixBudget) onPrefixOverflow(prefixBudget)
+        return length
+    }
 
+    var totalWidth = 0
+    var prefixWidth = 0L
     var offset = 0
-    var end = 0
-    var width = 0L
     var seenPositive = false
-    val limit = maximumWidth.toLong()
+    var prefixExceeded = false
+    val limit = prefixBudget.toLong()
     for (cluster in graphemes(isExtended = true)) {
         val clusterWidth = cluster.unicodeWidth()
-        if (clusterWidth > 0) {
-            if (width + clusterWidth > limit) return substring(0, end)
-            width += clusterWidth
-            seenPositive = true
+        totalWidth += clusterWidth
+        if (clusterWidth > 0 && !prefixExceeded) {
+            if (prefixWidth + clusterWidth > limit) {
+                prefixExceeded = true
+                // Leading zero-width graphemes stay excluded until a positive-width cluster fits.
+                onPrefixOverflow(if (seenPositive) offset else 0)
+            } else {
+                prefixWidth += clusterWidth
+                seenPositive = true
+            }
         }
         offset += cluster.length
-        // Leading zero-width graphemes stay attached to the first positive-width segment.
-        if (seenPositive) end = offset
+    }
+    return totalWidth
+}
+
+public actual fun String.takeFirstFittingTerminalWidth(maximumWidth: Int): String {
+    if (maximumWidth <= 0 || isEmpty()) return ""
+    scanTerminalWidth(maximumWidth) { prefixEnd ->
+        return substring(0, prefixEnd)
     }
     return this
+}
+
+public actual fun String.terminalPrefixOnOverflow(
+    maximumWidth: Int,
+    reservedWidth: Int,
+): String? {
+    require(reservedWidth >= 0)
+    val prefixBudget = if (maximumWidth > reservedWidth) maximumWidth - reservedWidth else 0
+    var prefixEnd = if (prefixBudget > 0) length else 0
+    val fullWidth = scanTerminalWidth(prefixBudget) { prefixEnd = it }
+    return if (fullWidth <= maximumWidth) null else substring(0, prefixEnd)
 }
 
 public actual fun String.takeLastFittingTerminalWidth(maximumWidth: Int): String {

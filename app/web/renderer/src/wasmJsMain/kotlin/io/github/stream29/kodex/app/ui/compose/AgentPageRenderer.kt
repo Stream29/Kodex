@@ -311,7 +311,9 @@ private class ComposeAgentPageScope(
 
     @Composable
     override fun PendingSteer() {
-        val lines = pendingSteerPreviewContent(inputs.pendingSteer, maximumRows = 6)
+        val lines = remember(inputs.pendingSteer) {
+            pendingSteerPreviewContent(inputs.pendingSteer, maximumRows = 6)
+        }
         if (lines.isEmpty()) return
         val colors = MaterialTheme.colorScheme
         Surface(

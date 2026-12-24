@@ -7,10 +7,8 @@ import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.cli.components.LocalTextInputFocusRequester
-import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 @Composable
@@ -48,12 +46,4 @@ internal fun boundedComposerRows(
     require(desiredRows > 0) { "Composer content must contain at least one row." }
     require(maximumRows > 0) { "Maximum composer rows must be positive." }
     return minOf(desiredRows, availableRows.coerceAtLeast(1), maximumRows)
-}
-
-internal fun pendingSteerPreviewLines(
-    pending: List<AgentCommit.Steerable>,
-    columns: Int,
-    maximumRows: Int,
-): List<String> = pendingSteerPreviewContent(pending, maximumRows).map {
-    it.ellipsizeToTerminalWidth(columns.coerceAtLeast(1))
 }

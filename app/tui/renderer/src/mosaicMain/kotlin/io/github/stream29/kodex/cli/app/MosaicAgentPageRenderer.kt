@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -96,7 +97,8 @@ private class MosaicAgentPageRenderer(
             }
         }
         val slots = MosaicAgentPageScope(
-            columns, layout, onOpenHistoryEntryContextMenu, requester, historyViewState,
+            columns, layout, inputs.pendingSteer,
+            onOpenHistoryEntryContextMenu, requester, historyViewState,
             inputs.providerSelectionRequired,
             mount = { ask ->
                 mountedAsk = ask
@@ -162,6 +164,7 @@ internal class MosaicAskFocus(
 private class MosaicAgentPageScope(
     private val columns: Int,
     private val layout: AgentPageLayout,
+    private val pendingSteer: List<AgentCommit.Steerable>,
     private val onOpenHistoryEntryContextMenu: (Long, Long, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
     private val composerFocusRequester: FocusRequester?,
     private val historyViewState: AgentHistoryViewState,
@@ -197,10 +200,13 @@ private class MosaicAgentPageScope(
 
     @Composable
     override fun PendingSteer() {
-        if (layout.steerLines.isEmpty()) return
-        Column(Modifier.width(columns).height(layout.steerLines.size)) {
-            layout.steerLines.forEachIndexed { index, line ->
-                Text(line, textStyle = if (index == 0) TextStyle.Bold else TextStyle.Dim)
+        if (layout.steerRows == 0) return
+        val lines = remember(pendingSteer, layout.steerRows) {
+            pendingSteerPreviewContent(pendingSteer, layout.steerRows)
+        }
+        Column(Modifier.width(columns).height(layout.steerRows)) {
+            lines.forEachIndexed { index, line ->
+                EllipsizedText(line, textStyle = if (index == 0) TextStyle.Bold else TextStyle.Dim)
             }
         }
     }
@@ -218,7 +224,7 @@ private class MosaicAgentPageScope(
 }
 
 internal data class AgentPageLayout(
-    val historyRows: Int, val composerRows: Int, val toolRows: Int, val steerLines: List<String>,
+    val historyRows: Int, val composerRows: Int, val toolRows: Int, val steerRows: Int,
     val composerInputRows: Int,
 )
 
@@ -255,11 +261,17 @@ internal fun measureAgentPage(
     val minimumComposerRows = minOf(1, flexibleRows)
     val toolRows = agentPendingToolRows(flexibleRows - minimumComposerRows, inputs.pendingToolPanelCount)
     val allToolRows = toolRows * inputs.pendingToolPanelCount
-    val steerLines = pendingSteerPreviewLines(
-        pending = inputs.pendingSteer, columns = columns,
-        maximumRows = minOf((flexibleRows - minimumComposerRows - allToolRows).coerceAtLeast(0), PendingSteerMaximumRows),
+    val maximumSteerRows = minOf(
+        (flexibleRows - minimumComposerRows - allToolRows).coerceAtLeast(0),
+        PendingSteerMaximumRows,
     )
-    val composerAndHistoryRows = (flexibleRows - allToolRows - steerLines.size).coerceAtLeast(0)
+    val pendingSteerCount = inputs.pendingSteer.size
+    val steerRows = if (pendingSteerCount == 0 || maximumSteerRows <= 0) {
+        0
+    } else {
+        1 + minOf(pendingSteerCount, maximumSteerRows - 1)
+    }
+    val composerAndHistoryRows = (flexibleRows - allToolRows - steerRows).coerceAtLeast(0)
     val maximumComposerInputRows = if (composerAndHistoryRows > 1) {
         minOf(ActiveComposerMaximumRows, composerAndHistoryRows - 1)
     } else {
@@ -275,7 +287,7 @@ internal fun measureAgentPage(
         composerRows = composerInputRows + composerFailureRows,
         composerInputRows = composerInputRows,
         toolRows = toolRows,
-        steerLines = steerLines,
+        steerRows = steerRows,
     )
 }
 

@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.cli.components
 
-import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
-import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
+import io.github.stream29.kodex.utils.terminaltext.terminalPrefixOnOverflow
 
 public actual fun String.wrapToTerminalWidth(width: Int): List<String> {
     if (isEmpty()) return listOf("")
@@ -54,11 +53,7 @@ public actual fun String.appendWrappedTerminalLine(
 }
 
 public actual fun String.ellipsizeToTerminalWidth(maximumWidth: Int): String {
-    if (terminalCellWidth() <= maximumWidth) return this
-    val suffix = "..."
-    return if (maximumWidth <= suffix.length) {
-        takeFirstFittingTerminalWidth(maximumWidth)
-    } else {
-        takeFirstFittingTerminalWidth(maximumWidth - suffix.length) + suffix
-    }
+    val suffix = if (maximumWidth > "...".length) "..." else ""
+    val prefix = terminalPrefixOnOverflow(maximumWidth, suffix.length) ?: return this
+    return prefix + suffix
 }

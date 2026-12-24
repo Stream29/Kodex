@@ -96,14 +96,14 @@ public actual fun pendingSteerPreviewContent(
     val header = "Pending steer (${pending.size})"
     if (maximumRows == 1) return listOf(header)
     val detailCapacity = maximumRows - 1
-    val visibleCount =
-        if (pending.size > detailCapacity && detailCapacity > 1) detailCapacity - 1 else detailCapacity
+    val showMore = pending.size > detailCapacity && detailCapacity > 1
+    val visibleCount = if (showMore) detailCapacity - 1 else detailCapacity
     return buildList {
         add(header)
         pending.take(visibleCount).forEach { steer ->
             add("  ↳ " + steer.previewText())
         }
-        if (pending.size > visibleCount && detailCapacity > 1) {
+        if (showMore) {
             add("  … ${pending.size - visibleCount} more")
         }
     }

@@ -21,6 +21,22 @@ public expect fun String.terminalCellWidth(): Int
 public expect fun String.takeFirstFittingTerminalWidth(maximumWidth: Int): String
 
 /**
+ * Returns `null` when this text fits within [maximumWidth] terminal cells according to
+ * [terminalCellWidth], or otherwise returns the prefix kept after leaving [reservedWidth] cells
+ * for a suffix.
+ *
+ * [maximumWidth] accepts any [Int]. The prefix budget is `maximumWidth - reservedWidth` only when
+ * `maximumWidth > reservedWidth`; otherwise it is zero without subtraction. Prefix selection
+ * follows the same rules as [takeFirstFittingTerminalWidth].
+ *
+ * @return `null` only when this text fits within [maximumWidth] terminal cells as measured by
+ * [terminalCellWidth]; otherwise the prefix that follows the original first-truncation rules
+ * after reserving [reservedWidth] columns for a suffix, which may be empty.
+ * @throws IllegalArgumentException when [reservedWidth] is negative.
+ */
+public expect fun String.terminalPrefixOnOverflow(maximumWidth: Int, reservedWidth: Int): String?
+
+/**
  * Returns the longest suffix of complete display units within [maximumWidth] terminal cells.
  *
  * When choosing display ranges, leading zero-width graphemes attach to the first positive-width

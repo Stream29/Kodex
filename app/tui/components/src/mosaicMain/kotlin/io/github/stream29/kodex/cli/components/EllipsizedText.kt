@@ -40,10 +40,9 @@ public actual fun EllipsizedText(
         check(constraints.hasBoundedWidth) {
             "EllipsizedText must be measured with a finite maximum width."
         }
-        val displayValue = singleLine.ellipsizeToTerminalWidth(constraints.maxWidth)
         val placeable = subcompose(
             EllipsizedTextSlot,
-            content = contentCache.contentFor(displayValue),
+            content = contentCache.contentFor(singleLine, constraints.maxWidth),
         ).single().measure(
             constraints.copy(
                 minWidth = 0,
@@ -64,16 +63,25 @@ public actual fun EllipsizedText(
 private class EllipsizedTextContentCache(
     private val createContent: (String) -> (@Composable () -> Unit),
 ) {
-    private var value: String? = null
+    private var singleLine: String? = null
+    private var width: Int? = null
+    private var displayValue: String? = null
     private var content: (@Composable () -> Unit)? = null
 
-    fun contentFor(displayValue: String): @Composable () -> Unit {
+    fun contentFor(singleLine: String, width: Int): @Composable () -> Unit {
         val cached = content
-        if (cached != null && value == displayValue) return cached
-        return createContent(displayValue).also {
-            value = displayValue
-            content = it
+        if (cached != null && this.singleLine == singleLine && this.width == width) return cached
+        val nextDisplayValue = singleLine.ellipsizeToTerminalWidth(width)
+        val nextContent = if (cached != null && displayValue == nextDisplayValue) {
+            cached
+        } else {
+            createContent(nextDisplayValue)
         }
+        this.singleLine = singleLine
+        this.width = width
+        displayValue = nextDisplayValue
+        content = nextContent
+        return nextContent
     }
 }
 
