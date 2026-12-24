@@ -21,6 +21,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
 
@@ -58,6 +59,39 @@ public data class KodexAgentDependencies(
     public val availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
     public val readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)? = null,
     public val geminiProviderResolver: (suspend (providerId: String) -> GeminiExecutionTarget?)? = null,
+    public val workspaceMount: (() -> WorkspaceMount?)? = null,
+)
+
+/** Host-provided mounted workspace used by the runtime to observe and scan remote environments. */
+public interface WorkspaceMount {
+    public val channelIdentity: Any
+    public val accepting: Boolean
+    public fun changes(environmentId: String): Flow<Unit>
+    public suspend fun lookup(environmentId: String): WorkspaceOwner?
+    public suspend fun scan(
+        agentId: AgentId,
+        cwd: AgentCwd,
+        sources: AgentContextSourceSettings,
+        expectedGeneration: Long?,
+    ): WorkspaceScan
+}
+
+/**
+ * The current owner of a registered environment. A registered but offline environment has a null
+ * [generation]; unknown and revoked environments are absent.
+ */
+public data class WorkspaceOwner(
+    public val generation: Long?,
+    public val displayName: String?,
+)
+
+/**
+ * Result of a workspace scan. [documents] is null when the scan degraded, including a disconnect
+ * with unknown outcome; [offlineBeforeDispatch] marks the explicit unsent offline outcome.
+ */
+public data class WorkspaceScan(
+    public val documents: List<RemoteContextDocument>?,
+    public val offlineBeforeDispatch: Boolean = false,
 )
 
 /** Construction seam for the composition root; execution receives only a ProviderHost. */

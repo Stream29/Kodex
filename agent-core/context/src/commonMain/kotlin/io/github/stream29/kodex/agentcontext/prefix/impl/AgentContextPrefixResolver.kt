@@ -33,20 +33,23 @@ public actual class AgentContextPrefixResolver actual constructor(
         settings: KodexAgentSettings,
         agentId: AgentId,
         includeWorkspaceDocs: Boolean,
+        workspaceScan: (suspend (AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
     ): AgentContextPrefix {
         val cwd = settings.cwd
-        val qualifiedCwd = QualifiedCwd(cwdEnvironmentName(cwd.environmentId), cwd.path)
         val documents = when {
             !includeWorkspaceDocs -> null
-            remoteContextProvider == null -> emptyList()
+            workspaceScan == null && remoteContextProvider == null -> emptyList()
             else -> try {
-                remoteContextProvider.invoke(agentId, cwd, contextSettings.value.sources)
+                val sources = contextSettings.value.sources
+                if (workspaceScan != null) workspaceScan(sources)
+                else checkNotNull(remoteContextProvider).invoke(agentId, cwd, sources)
             } catch (failure: kotlinx.coroutines.CancellationException) {
                 throw failure
             } catch (failure: IllegalStateException) {
                 throw ContextScanRejected(failure.message ?: "Workspace scan failed.", failure)
             }
         }
+        val qualifiedCwd = QualifiedCwd(cwdEnvironmentName(cwd.environmentId), cwd.path)
         val sessionMeta = AgentSessionMeta(
             agentId = agentId,
             name = settings.name,

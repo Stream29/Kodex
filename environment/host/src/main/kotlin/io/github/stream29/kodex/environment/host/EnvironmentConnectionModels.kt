@@ -9,6 +9,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 
 private val EnvironmentCredential = Regex("""(?<![A-Za-z0-9_])(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
@@ -82,6 +83,16 @@ public sealed interface RemoteExecutionResult<out T> {
     ) : RemoteExecutionResult<Nothing> {
         public val sideEffectsPossible: Boolean
             get() = state.sideEffectsPossible
+
+        /** Diagnostics must never perform a second owner lookup after a possibly effective call. */
+        public fun workspaceToolMessage(channel: EnvironmentChannel): String {
+            val name = channel.inventory.environmentsFlow.value
+                .firstOrNull { it.environmentId == environmentId }
+                ?.displayName?.trim()?.takeIf(String::isNotEmpty)
+                ?.protectEnvironmentDiagnostic()?.singleLineDiagnostic()
+            val label = name?.let { "display name '$it'" } ?: "display name unavailable"
+            return "$agentFacingMessage (Target ${environmentId.safeDiagnosticId()}: $label.)"
+        }
     }
 }
 
@@ -89,3 +100,17 @@ public interface EnvironmentDiagnostics {
     public fun forLog(failure: Throwable): Throwable
     public fun describe(failure: Throwable): String
 }
+
+internal fun expectedGenerationNotDispatched(
+    environmentId: EnvironmentId,
+    expectedGeneration: ConnectionGeneration,
+    currentGeneration: ConnectionGeneration?,
+): RemoteCallState.FailedNotDispatched = RemoteCallState.FailedNotDispatched(
+    NotDispatchedReason.EnvironmentOffline,
+    if (currentGeneration == null) {
+        "Environment '${environmentId.value}' has no active connection at expected generation ${expectedGeneration.value}."
+    } else {
+        "Environment '${environmentId.value}' connection generation changed before dispatch " +
+            "(expected ${expectedGeneration.value}, current ${currentGeneration.value})."
+    },
+)

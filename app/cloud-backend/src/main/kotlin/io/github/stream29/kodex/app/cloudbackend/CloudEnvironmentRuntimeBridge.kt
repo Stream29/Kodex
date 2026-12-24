@@ -8,6 +8,9 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
+import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
+import io.github.stream29.kodex.agentruntime.composition.WorkspaceOwner
+import io.github.stream29.kodex.agentruntime.composition.WorkspaceScan
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -24,6 +27,7 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
+import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -52,10 +56,90 @@ private val remoteToolLogger = io.github.oshai.kotlinlogging.KotlinLogging.logge
 internal class MountedEnvironmentHub(
     val hub: EnvironmentConnectionHub,
     private val fallbackBackendUrl: () -> String = { "" },
-) : AcpEnvironmentMount {
+    private val mountState: StateFlow<MountedEnvironmentHub?>? = null,
+) : AcpEnvironmentMount, WorkspaceMount {
     override val acp get() = hub.acp
     override val environments get() = hub.channel.inventory.environmentsFlow.value
     override fun backendUrl(): String = hub.backendUrlProvider().ifBlank(fallbackBackendUrl)
+
+    override val channelIdentity: Any get() = hub.channel
+    override val accepting: Boolean
+        get() = (mountState == null || mountState.value === this) && hub.channel.isAcceptingConnections
+
+    override fun changes(environmentId: String): Flow<Unit> {
+        val target = hub.channel.inventory.environmentsFlow
+            .map { descriptors ->
+                descriptors.firstOrNull { it.environmentId.value == environmentId }
+                    ?.let { it.status to it.connectionGeneration }
+            }
+            .distinctUntilChanged()
+        // The first wake follows subscription to both StateFlows, not a pre-subscription read.
+        return combineTransform(target, mountState ?: flowOf(this)) { _, _ -> emit(Unit) }
+    }
+
+    override suspend fun lookup(environmentId: String): WorkspaceOwner? {
+        val descriptor = hub.channel.inventory.get(EnvironmentId(environmentId)) ?: return null
+        if (descriptor.status == EnvironmentStatus.Revoked) return null
+        return WorkspaceOwner(
+            generation = descriptor.connectionGeneration?.value,
+            displayName = descriptor.displayName.trim().takeIf(String::isNotEmpty)?.protectEnvironmentDiagnostic(),
+        )
+    }
+
+    override suspend fun scan(
+        agentId: AgentId,
+        cwd: AgentCwd,
+        sources: AgentContextSourceSettings,
+        expectedGeneration: Long?,
+    ): WorkspaceScan {
+        val targetEnvId = EnvironmentId(cwd.environmentId)
+        val gateway = EnvironmentFileSystem(
+            hub = hub.channel,
+            environmentId = targetEnvId,
+            agentId = agentId,
+        )
+        return when (
+            val result = gateway.scanContext(
+                EnvironmentOperation.ScanEnvironmentContext(
+                    workingDirectory = cwd.path,
+                    sources = sources,
+                ),
+                expectedGeneration = expectedGeneration?.let(::ConnectionGeneration),
+            )
+        ) {
+            is RemoteExecutionResult.Success -> {
+                val scan = result.value
+                if (scan.workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
+                    check(scan.files.all { it.scope == "user" }) {
+                        "Invalid context scan: project documents returned for an unavailable working directory."
+                    }
+                }
+                WorkspaceScan(
+                    documents = scan.files.map { file ->
+                        RemoteContextDocument(
+                            path = file.path,
+                            scope = file.scope,
+                            kind = file.kind,
+                            content = file.content,
+                        )
+                    },
+                )
+            }
+            is RemoteExecutionResult.Failure -> {
+                val message = "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}"
+                when (val state = result.state) {
+                    is RemoteCallState.FailedNotDispatched -> if (state.reason == NotDispatchedReason.EnvironmentOffline) {
+                        WorkspaceScan(documents = null, offlineBeforeDispatch = true)
+                    } else {
+                        throw IllegalStateException(message)
+                    }
+                    is RemoteCallState.FailedDisconnectedUnknownOutcome ->
+                        WorkspaceScan(documents = null, offlineBeforeDispatch = false)
+                    else -> throw IllegalStateException(message)
+                }
+            }
+        }
+    }
 }
 
 /**
@@ -72,9 +156,15 @@ public class CloudEnvironmentRuntimeBridge(
     internal val terminalRedis: SharedRedisClient? = sharedRedis
     @Volatile
     private var attachedDatabase: PostgresDatabase? = database
-    private val hubState = MutableStateFlow(initialHub?.let { MountedEnvironmentHub(it) })
+    private val hubState = MutableStateFlow<MountedEnvironmentHub?>(null)
     internal val hubs: Flow<EnvironmentConnectionHub?> = hubState.map { it?.hub }.distinctUntilChanged()
     internal val stdio = RemoteStdioBinding(initialHub?.stdioMcp, ::formatRemoteCallFailureForAgent)
+
+    init {
+        initialHub?.let { hub ->
+            hubState.value = MountedEnvironmentHub(hub, mountState = hubState)
+        }
+    }
 
     internal fun attachDatabase(database: PostgresDatabase?) {
         attachedDatabase = database
@@ -88,7 +178,7 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun attachHub(hub: EnvironmentConnectionHub, fallbackBackendUrl: () -> String): Unit = synchronized(stdio) {
         stdio.mount(hub.stdioMcp)
-        hubState.value = MountedEnvironmentHub(hub, fallbackBackendUrl)
+        hubState.value = MountedEnvironmentHub(hub, fallbackBackendUrl, mountState = hubState)
     }
 
     public fun detachHub(hub: EnvironmentConnectionHub): Unit = synchronized(stdio) {
@@ -144,54 +234,6 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun cwdEnvironmentName(environmentId: String): String =
         resolveAgentCwdPrefix(currentMount()?.environments.orEmpty(), environmentId)
-
-    internal suspend fun provideRemoteContext(
-        agentId: AgentId,
-        workspace: AgentCwd,
-        sources: AgentContextSourceSettings,
-    ): List<RemoteContextDocument>? {
-        val targetEnvId = EnvironmentId(workspace.environmentId)
-        val cwd = workspace.path
-        val hub = currentHub() ?: return null
-        val gateway = EnvironmentFileSystem(
-            hub = hub.channel,
-            environmentId = targetEnvId,
-            agentId = agentId,
-        )
-        return when (
-            val result = gateway.scanContext(
-                EnvironmentOperation.ScanEnvironmentContext(
-                    workingDirectory = cwd,
-                    sources = sources,
-                ),
-            )
-        ) {
-            is RemoteExecutionResult.Success -> {
-                val scan = result.value
-                if (scan.workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
-                    check(scan.files.all { it.scope == "user" }) {
-                        "Invalid context scan: project documents returned for an unavailable working directory."
-                    }
-                }
-                scan.files.map { file ->
-                    RemoteContextDocument(
-                        path = file.path,
-                        scope = file.scope,
-                        kind = file.kind,
-                        content = file.content,
-                    )
-                }
-            }
-            is RemoteExecutionResult.Failure -> if (result.state.canDegradeContextScan()) {
-                null
-            } else {
-                throw IllegalStateException(
-                    "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}",
-                )
-            }
-        }
-    }
-
 }
 
 internal suspend fun readAvailableShellNames(
@@ -211,12 +253,6 @@ internal suspend fun readAvailableShellNames(
         }
         throw rejected
     }
-}
-
-internal fun RemoteCallState.canDegradeContextScan(): Boolean = when (this) {
-    is RemoteCallState.FailedNotDispatched -> reason == NotDispatchedReason.EnvironmentOffline
-    is RemoteCallState.FailedDisconnectedUnknownOutcome -> true
-    else -> false
 }
 
 /** Retires only this Agent's running terminals on the previous environment. */

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.environment.host
 
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
@@ -68,8 +69,9 @@ public class FileTransferHub internal constructor(
         maxBytes: Long?,
         dispatch: suspend (FileTransferRequest) -> RemoteExecutionResult<FileReadOutcome>,
         sink: suspend (ByteArray, Int) -> Unit,
+        expectedGeneration: ConnectionGeneration? = null,
     ): RemoteExecutionResult<FileReadOutcome> = execute(
-        environmentId, FileTransferDirection.AgentPush, maxBytes, null,
+        environmentId, FileTransferDirection.AgentPush, maxBytes, null, expectedGeneration,
     ) { endpoint, request ->
         // Drain while the call is pending: the daemon waits for PUT before returning Completed.
         val body = async { transferBody { endpoint.drainFile(null) { sink(it, it.size) } } }
@@ -134,6 +136,7 @@ public class FileTransferHub internal constructor(
         direction: FileTransferDirection,
         maxBytes: Long?,
         contentLength: Long?,
+        expectedGeneration: ConnectionGeneration? = null,
         run: suspend CoroutineScope.(BoundedByteStream, FileTransferRequest) -> RemoteExecutionResult<T>,
     ): RemoteExecutionResult<T> {
         require(maxBytes == null || maxBytes >= 0) { "File transfer byte cap must be nonnegative." }
@@ -142,8 +145,15 @@ public class FileTransferHub internal constructor(
             RemoteExecutionResult.Failure(state, environmentId, formatRemoteCallFailureForAgent(environmentId, state))
         return try {
             val owner = owners.current(environmentId) ?: return failure(
-                RemoteCallState.FailedNotDispatched(NotDispatchedReason.EnvironmentOffline, "No active environment connection."),
+                expectedGeneration?.let { expectedGenerationNotDispatched(environmentId, it, currentGeneration = null) }
+                    ?: RemoteCallState.FailedNotDispatched(
+                        NotDispatchedReason.EnvironmentOffline,
+                        "No active environment connection.",
+                    ),
             )
+            if (expectedGeneration != null && owner.generation != expectedGeneration) {
+                return failure(expectedGenerationNotDispatched(environmentId, expectedGeneration, owner.generation))
+            }
             val request = FileTransferRequest()
             val writes = direction == FileTransferDirection.AgentPull
             val endpoint = streams.create(

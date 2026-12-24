@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.oshai.kotlinlogging.KLogger
+import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
+import io.github.stream29.kodex.agentruntime.composition.WorkspaceOwner
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
@@ -13,13 +16,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.BoundPendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.TerminalAwaitTransition
 import io.github.stream29.kodex.agentstorage.contract.getPendingToolsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
+import io.github.stream29.kodex.tool.contract.ToolDispatchPermit
+import io.github.stream29.kodex.tool.contract.ToolDispatchResult
+import io.github.stream29.kodex.tool.contract.ToolDispatchTarget
 import io.github.stream29.kodex.tool.contract.ToolName
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.utils.logging.tool
@@ -39,6 +49,81 @@ internal enum class ToolDispatchOutcome {
     YieldedForControl,
 }
 
+private class YieldToControl : CancellationException("Control selected before tool dispatch.")
+
+/** Survives a control yield, but not completion, loss of the batch, or a new lease. */
+private class WorkspaceToolPermit(
+    private val workspace: TurnWorkspace,
+    private val mount: WorkspaceMount,
+    val frontier: MainTrackFrontier,
+    val pending: PendingToolCall,
+    private val checkControl: suspend () -> Unit,
+) : ToolDispatchPermit {
+    private class Unsent(val generation: Long, val completion: AgentCommit.CompletedTool)
+    private var unsent: Unsent? = null
+    private var selected: ToolDispatchTarget? = null
+
+    fun requireOriginalMount() = workspace.checkMount(mount)
+
+    private suspend fun ready() {
+        checkControl()
+        currentCoroutineContext().ensureActive()
+        requireOriginalMount()
+    }
+
+    private fun notSent(id: String, owner: WorkspaceOwner?, reason: String): String {
+        val name = owner?.displayName?.takeIf { it.isNotBlank() }
+        val label = if (name != null) "'$name' ($id)" else "'$id' (display name unavailable)"
+        return "FAILED_NOT_DISPATCHED: Environment $label: $reason; command was NOT dispatched and no side effects occurred."
+    }
+
+    suspend fun beforeTerminal(id: String): String? {
+        val owner = workspace.select(mount, id, workspace.lookup(mount, id), checkControl = checkControl)
+        ready()
+        return if (owner != null && owner.generation == null) notSent(id, owner, "no active connection") else null
+    }
+
+    override suspend fun dispatch(
+        target: ToolDispatchTarget,
+        revalidate: suspend () -> Boolean,
+        failure: (String) -> AgentCommit.CompletedTool,
+        attempt: suspend (Long?) -> ToolDispatchResult,
+    ): AgentCommit.CompletedTool {
+        val original = selected ?: target.also { selected = it }
+        val id = original.environmentId
+        requireOriginalMount()
+        if (target.gateway !== mount.channelIdentity) {
+            throw RecoverableTurnInterruptionException("Tool gateway no longer belongs to the original mount.")
+        }
+        if (target != original) {
+            val owner = workspace.lookup(mount, id)
+            ready()
+            return failure(notSent(id, owner, "original target or path changed"))
+        }
+        suspend fun authorized(owner: WorkspaceOwner?): AgentCommit.CompletedTool? {
+            val sameTarget = revalidate()
+            ready()
+            return if (sameTarget) null else failure(notSent(id, owner, "original target or path changed"))
+        }
+        if (unsent == null) {
+            val owner = workspace.select(mount, id, workspace.lookup(mount, id), checkControl = checkControl)
+            authorized(owner)?.let { return it }
+            val generation = owner?.generation
+            if (owner != null && generation == null) return failure(notSent(id, owner, "no active connection"))
+            val first = attempt(generation)
+            if (!first.offlineBeforeDispatch || generation == null) return first.completion
+            // The operation (including any file transfer slot) has returned. Store this before
+            // checking controls so that a rejected Revert cannot authorize a second first attempt.
+            unsent = Unsent(generation, first.completion)
+        }
+        val prior = checkNotNull(unsent)
+        val replacement = workspace.replacement(mount, id, prior.generation, checkControl)
+        authorized(replacement)?.let { return it }
+        val nextGeneration = replacement?.generation ?: return prior.completion
+        return attempt(nextGeneration).completion
+    }
+}
+
 /**
  * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
@@ -51,22 +136,52 @@ internal class KodexToolRuntime(
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Long,
     private val bindPendingSpawnTerminal: suspend (PendingSpawnTerminal, String) -> BoundPendingSpawnTerminal,
     private val replacePendingWithTerminalAwait: suspend (PendingSpawnTerminal, Instant, Long) -> TerminalAwaitTransition,
-    private val hasActionableControl: suspend () -> Boolean = { false },
+    private val hasActionableControl: suspend (MainTrackFrontier, PendingToolCall) -> Boolean,
+    private val workspace: TurnWorkspace?,
+    origin: MainTrackFrontier,
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
+    private var expected: MainTrackFrontier? = origin
+    private var permit: WorkspaceToolPermit? = null
 
-    suspend fun handlePendingTools(): ToolDispatchOutcome {
+    suspend fun handlePendingTools(): ToolDispatchOutcome = try {
+        drainBatch()
+    } catch (_: YieldToControl) {
+        currentCoroutineContext().ensureActive()
+        host.requireActiveTurn()
+        ToolDispatchOutcome.YieldedForControl
+    }
+
+    private suspend fun drainBatch(): ToolDispatchOutcome {
         while (true) {
             host.requireActiveTurn()
             val frontier = recoveryOperation { host.currentFrontier() }
+            if (expected != null && expected != frontier) {
+                throw RecoverableTurnInterruptionException("Pending batch changed before dispatch.")
+            }
             val phase = recoveryOperation { host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) }
             if (phase !is AgentState.ToolPending) return ToolDispatchOutcome.BatchCompleted
             val nextOrdinary = phase.events.asSequence()
                 .filterIsInstance<PendingToolCall>()
                 .firstOrNull { it !is PendingAwaitRecord }
                 ?: return ToolDispatchOutcome.BatchCompleted
-            if (recoveryOperation { hasActionableControl() }) return ToolDispatchOutcome.YieldedForControl
+            suspend fun checkControl() {
+                if (recoveryOperation { hasActionableControl(frontier, nextOrdinary) }) throw YieldToControl()
+            }
+            expected = frontier
+            permit?.let {
+                if (it.frontier != frontier || it.pending != nextOrdinary) {
+                    throw RecoverableTurnInterruptionException("Pending tool changed after yielding.")
+                }
+                it.requireOriginalMount()
+            }
+            checkControl()
             host.requireActiveTurn()
+            val needsWorkspace = nextOrdinary is PendingPatch || nextOrdinary is PendingReadMedia ||
+                (nextOrdinary is PendingSpawnTerminal && nextOrdinary.terminalId == null)
+            if (permit == null && workspace != null && needsWorkspace) {
+                permit = workspace.mount()?.let { WorkspaceToolPermit(workspace, it, frontier, nextOrdinary, ::checkControl) }
+            }
             when (nextOrdinary) {
                 is PendingInvalidToolCall -> {
                     logger
@@ -88,18 +203,30 @@ internal class KodexToolRuntime(
                     val toolName = ToolRouting.requireName(nextOrdinary)
                     logger.tool(toolName.toString(), nextOrdinary.callId).runToolCall {
                         handleToolCall(nextOrdinary) {
-                            toolsByName[toolName]?.handle(nextOrdinary)
+                            toolsByName[toolName]?.handle(nextOrdinary, permit)
                                 ?: nextOrdinary.toFailedToolEvent("Unsupported tool call: $toolName")
                         }
                     }
                 }
             }
+            permit = null
+            expected = null
         }
     }
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {
         val args = pending.arguments
+        if (pending.terminalId == null) {
+            permit?.let { grant ->
+                val cwd = recoveryOperation { host.storage.getSettingsAt(grant.frontier.mainTrackIndex).cwd }
+                val rejection = grant.beforeTerminal(cwd.environmentId)
+                if (rejection != null) {
+                    recoveryOperation { completeToolCall(pending.toFailedToolEvent(rejection)) }
+                    return
+                }
+            }
+        }
         val dispatchTicket = pending.dispatchTicket ?: Uuid.random().toString()
         val now = clock.now()
         // Only compute the storage-aligned prepare deadline on the first unbound dispatch before binding.
@@ -144,6 +271,7 @@ internal class KodexToolRuntime(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {
+            failure.propagateRecoveryFence()
             currentCoroutineContext().ensureActive()
             error(failure) { "Terminal start failed." }
             recoveryOperation { complete(StableSpawnTerminalResult.Failure(openAiFailureSummary(failure))) }
@@ -175,6 +303,7 @@ internal class KodexToolRuntime(
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {
+            failure.propagateRecoveryFence()
             currentCoroutineContext().ensureActive()
             executionFailure = failure
             error(failure) { "Tool execution failed." }
@@ -228,6 +357,8 @@ private suspend fun <Result> KLogger.runToolCall(
         block().also {
             info { "Tool call completed." }
         }
+    } catch (yield: YieldToControl) {
+        throw yield
     } catch (cancellation: CancellationException) {
         info { "Tool call cancelled." }
         throw cancellation

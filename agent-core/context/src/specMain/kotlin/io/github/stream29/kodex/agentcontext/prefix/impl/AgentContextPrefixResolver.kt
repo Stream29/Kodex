@@ -31,6 +31,7 @@ public expect class AgentContextPrefixResolver(
         settings: KodexAgentSettings,
         agentId: AgentId,
         includeWorkspaceDocs: Boolean = true,
+        workspaceScan: (suspend (AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
     ): AgentContextPrefix
 }
 

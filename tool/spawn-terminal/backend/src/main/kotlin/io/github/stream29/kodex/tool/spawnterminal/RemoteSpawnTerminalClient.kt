@@ -80,7 +80,7 @@ public class RemoteSpawnTerminalClient(
             val (target, shells) = targetProvider()
             val (resolvedEnvironmentId, baseWorkdir, targetGateway) = target
             val resolvedGateway = targetGateway
-                ?: throw SpawnTerminalToolException(offlineGatewayFailureMessage(resolvedEnvironmentId))
+                ?: throw SpawnTerminalToolException(offlineGatewayFailureMessage(resolvedEnvironmentId) + " (Display name unavailable.)")
             val resolvedCwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
             val resolvedLaunch = try {
                 checkNotNull(shells).lowerLaunch(resolvedEnvironmentId, arguments.shell, arguments.cmd)
@@ -146,7 +146,7 @@ public class RemoteSpawnTerminalClient(
                     store.rollbackSpawn(terminalId, environmentId, gateway.agentId, dispatchTicket)
                 }
             }
-            throw SpawnTerminalToolException(result.agentFacingMessage)
+            throw SpawnTerminalToolException(result.workspaceToolMessage(gateway.hub))
         }
         val exitedEventId = DynamicEventId.Exited(terminalId).encode()
         val immediate = if (arguments.timeout == 0L) {

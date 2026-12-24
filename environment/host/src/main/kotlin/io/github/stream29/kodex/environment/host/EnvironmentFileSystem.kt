@@ -5,6 +5,7 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -161,7 +162,9 @@ public class EnvironmentFileSystem(
 
     public suspend fun applyPatch(
         operation: EnvironmentOperation.ApplyPatch,
-    ): RemoteExecutionResult<EnvironmentOperationResult.PatchApplied> = dispatchTyped(operation)
+        expectedGeneration: ConnectionGeneration? = null,
+    ): RemoteExecutionResult<EnvironmentOperationResult.PatchApplied> =
+        dispatchTyped(operation, expectedGeneration = expectedGeneration)
 
     public suspend fun stat(
         operation: EnvironmentOperation.StatFile,
@@ -199,6 +202,18 @@ public class EnvironmentFileSystem(
         maxBytes: Long? = null,
         ifMatchSha256: String? = null,
         sink: suspend (buffer: ByteArray, size: Int) -> Unit,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileReadOutcome> =
+        openReadFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, null, sink)
+
+    private suspend fun openReadFileStream(
+        path: String,
+        workingDirectory: String?,
+        offset: Long,
+        length: Long?,
+        maxBytes: Long?,
+        ifMatchSha256: String?,
+        expectedGeneration: ConnectionGeneration?,
+        sink: suspend (buffer: ByteArray, size: Int) -> Unit,
     ): RemoteExecutionResult<EnvironmentOperationResult.FileReadOutcome> {
         require(offset >= 0 && (length == null || length >= 0)) { "Invalid file read range." }
         return hub.fileTransfers.openReadStream(
@@ -207,10 +222,12 @@ public class EnvironmentFileSystem(
             dispatch = { slot ->
                 dispatchTyped<EnvironmentOperationResult.FileReadOutcome>(
                     EnvironmentOperation.ReadFile(path, workingDirectory, slot.transferId, offset, length, maxBytes, ifMatchSha256),
-                    slot.callId,
+                    callId = slot.callId,
+                    expectedGeneration = expectedGeneration,
                 )
             },
             sink = sink,
+            expectedGeneration = expectedGeneration,
         )
     }
 
@@ -221,8 +238,9 @@ public class EnvironmentFileSystem(
         offset: Long = 0,
         length: Long? = null,
         ifMatchSha256: String? = null,
+        expectedGeneration: ConnectionGeneration? = null,
     ): RemoteExecutionResult<RemoteFileBytes> = hub.fileTransfers.readBytesBounded(maxBytes) { sink ->
-        readFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, sink)
+        openReadFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, expectedGeneration, sink)
     }
 
     /**
@@ -263,7 +281,9 @@ public class EnvironmentFileSystem(
 
     public suspend fun scanContext(
         operation: EnvironmentOperation.ScanEnvironmentContext,
-    ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> = dispatchTyped(operation)
+        expectedGeneration: ConnectionGeneration? = null,
+    ): RemoteExecutionResult<EnvironmentOperationResult.EnvironmentContextScanned> =
+        dispatchTyped(operation, expectedGeneration = expectedGeneration)
 
     public suspend fun invokeHook(
         operation: EnvironmentOperation.InvokeEnvironmentHook,
@@ -272,8 +292,16 @@ public class EnvironmentFileSystem(
     private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTyped(
         operation: EnvironmentOperation,
         callId: ExecutionCallId? = null,
+        expectedGeneration: ConnectionGeneration? = null,
     ): RemoteExecutionResult<T> {
-        val state = hub.dispatchCall(environmentId, operation, agentId, callId, invocationId)
+        val state = hub.dispatchCall(
+            environmentId = environmentId,
+            operation = operation,
+            agentId = agentId,
+            callId = callId,
+            invocationId = invocationId,
+            expectedGeneration = expectedGeneration,
+        )
         return when (state) {
             is RemoteCallState.Succeeded -> {
                 val typed = state.result as? T

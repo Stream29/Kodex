@@ -69,6 +69,16 @@ internal data class ResponsesTurnCandidate(
 )
 
 /**
+ * Confirmed durable position and actual full instructions of the latest
+ * remote-workspace request whose usage metadata was committed within this Turn.
+ */
+internal data class ResponsesTurnUsageCommit(
+    val commitIndex: Long,
+    val revertClock: Long,
+    val instructions: String,
+)
+
+/**
  * Turn-scoped stateful Responses transport session owned by the active Turn host
  * and borrowed across per-step [ResponsesLlmProvider] reconstructions.
  *
@@ -86,6 +96,7 @@ internal class ResponsesTurnSession(
     private var nextRequestToken: Long = 0L
     private var activeRequestToken: Long? = null
     private var confirmedTurnState: String? = null
+    private var lastConfirmedUsageCommit: ResponsesTurnUsageCommit? = null
     private var healedEncryptedCompactionInTurn: Boolean = false
 
     fun isOwnedBy(candidateClient: OpenAiClient): Boolean = client === candidateClient
@@ -94,6 +105,11 @@ internal class ResponsesTurnSession(
 
     fun markHealedEncryptedCompaction() {
         synchronized(lock) { healedEncryptedCompactionInTurn = true }
+    }
+
+    // Estimation precedes beginRequest, so the previous scope may not yet have been retired.
+    fun confirmedUsageCommit(scopeIdentity: ResponsesTurnScopeIdentity): ResponsesTurnUsageCommit? = synchronized(lock) {
+        if (closed || lastScopeIdentity != scopeIdentity) null else lastConfirmedUsageCommit
     }
 
     val currentBaselineForTest: ResponsesTurnBaseline?
@@ -118,6 +134,7 @@ internal class ResponsesTurnSession(
                 baseline = null
                 pendingCandidate = null
                 confirmedTurnState = null
+                lastConfirmedUsageCommit = null
                 toReset = transportSession
             } else {
                 toReset = null
@@ -240,9 +257,11 @@ internal class ResponsesTurnSession(
         expected: MainTrackFrontier,
         candidate: ResponsesTurnCandidate?,
         turnState: String?,
+        usageCommit: ResponsesTurnUsageCommit? = null,
     ) = synchronized(lock) {
         if (closed || activeRequestToken != requestToken) return@synchronized
         confirmedTurnState = turnState
+        lastConfirmedUsageCommit = usageCommit
         val transport = transportSession
         baseline = if (candidate != null && pendingCandidate === candidate &&
             candidate.expectedFrontier == expected && candidate.requestToken == requestToken &&
@@ -285,6 +304,7 @@ internal class ResponsesTurnSession(
             baseline = null
             pendingCandidate = null
             confirmedTurnState = null
+            lastConfirmedUsageCommit = null
             activeRequestToken = null
             transportSession
         }
@@ -297,6 +317,7 @@ internal class ResponsesTurnSession(
             baseline = null
             pendingCandidate = null
             confirmedTurnState = null
+            lastConfirmedUsageCommit = null
             activeRequestToken = null
             val current = transportSession
             transportSession = null

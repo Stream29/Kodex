@@ -231,8 +231,6 @@ public class ResponsesLlmProvider(
             while (true) {
                 if (isPreempted()) return preemptedFinish()
                 trace.preparingRequest()
-                val target = resolveTarget(runner.providerConfig.providerId)
-                val protocol = target.protocol
                 if (!assessedRecovery) {
                     val initialRetries = storage.assessSamplingRecovery(
                         frontier, RemoteEffectMutability.Pure, MAX_RETRIES,
@@ -240,6 +238,8 @@ public class ResponsesLlmProvider(
                     retries = maxOf(retries, initialRetries)
                     assessedRecovery = true
                 }
+                val target = resolveTarget(runner.providerConfig.providerId)
+                val protocol = target.protocol
                 val headIndex = storage.contentHeadAt(frontier)
                 val checkpoint = if (headIndex > 0L) {
                     storage.getLastCommitsIn(
@@ -267,7 +267,39 @@ public class ResponsesLlmProvider(
                         storage.hasBindingAt(frontier, commitIndex, runner.providerConfig)
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
                 val canAutoCompact = target.compactionMode != ResponsesCompactionMode.Disabled
-                val renderedPrefix = prefix.resolve(settings).renderBuiltIn()
+                val renderedPrefix = preemptable {
+                    currentCoroutineContext().ensureActive()
+                    if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
+                    val resolved = prefix.resolve(settings).renderBuiltIn()
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    val currentFrontier = host.currentFrontier()
+                    if (currentFrontier != frontier) {
+                        throw MainTrackFrontierMismatchException(
+                            frontier.turnClock, frontier.mainTrackIndex, currentFrontier,
+                        )
+                    }
+                    val currentTarget = resolveTarget(runner.providerConfig.providerId)
+                    if (currentTarget.providerId != target.providerId ||
+                        currentTarget.target != target.target ||
+                        currentTarget.compactionMode != target.compactionMode ||
+                        currentTarget.executionBudget(
+                            runner.providerConfig,
+                            settings.autoCompactionTokenLimit,
+                            contextBudgetTokens,
+                        ) != limit
+                    ) {
+                        throw ProviderUnavailableException(
+                            runner.providerConfig.providerId,
+                            "Responses binding changed. Refresh the catalog or select another model.",
+                        )
+                    }
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
+                    resolved
+                }
+                val hasRemoteWorkspace = prefix.hasRemoteWorkspace
                 var full: ResponsesRequestInput? = null
                 suspend fun fullRequest(): ResponsesRequestInput = full ?: projectResponsesRequestInput(
                     settings, { storage.modelWindowAt(headIndex, frontier.revertClock).map { it.commit } },
@@ -372,16 +404,25 @@ public class ResponsesLlmProvider(
                     onRetainedItemsFailure = onRetainedItemsFailure,
                     afterCommit = { refreshAfterCompaction() },
                 )
+                val scopeIdentity = target.turnScopeIdentity(frontier, settings, runner)
                 val effectiveUsage = try {
                     if (limit != null && canAutoCompact) {
-                        storage.estimatedContextTokensAt(
+                        val estimate = storage.estimatedContextTokensAt(
                             frontier = frontier,
                             headIndex = headIndex,
                             protocol = protocol,
                             checkpoint = checkpoint,
                             latestGroup = latestGroup,
                             bindingMatchesAt = ::bindingMatchesAt,
-                        ) ?: fullRequest().cost(protocol)
+                        )
+                        val incremental = estimate?.takeIf {
+                            !hasRemoteWorkspace || it.matchesRemoteUsage(
+                                confirmed = turnSession?.confirmedUsageCommit(scopeIdentity),
+                                revertClock = frontier.revertClock.value,
+                                instructions = responsesRequestInstructions(settings, renderedPrefix),
+                            )
+                        }?.totalTokens
+                        incremental ?: fullRequest().cost(protocol)
                     } else null
                 } catch (failure: ReplayProjectionFailure) {
                     if (!local || failure.position < 0) throw failure
@@ -424,6 +465,7 @@ public class ResponsesLlmProvider(
                             settings = settings,
                             runner = runner,
                             executionTarget = target,
+                            scopeIdentity = scopeIdentity,
                             request = request,
                             turnSession = turnSession,
                             beforeCreateResponse = {
@@ -519,6 +561,7 @@ public class ResponsesLlmProvider(
                 }
                 // Publish the closed call set, model output, cursor and observations in one fenced batch.
                 // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
+                var usageCommit: ResponsesTurnUsageCommit? = null
                 val hasPendingTools = try {
                     val (stableCommits, drafts) = responseCommits(
                         result.items, protocol, toolSpecs, endsTurn = result.response.endTurn != false,
@@ -556,13 +599,22 @@ public class ResponsesLlmProvider(
                     if (actual != frontier.copy(mainTrackIndex = committedMain)) {
                         throw MainTrackFrontierMismatchException(frontier.turnClock, committedMain, actual)
                     }
+                    if (hasRemoteWorkspace && meta?.totalTokens != null) {
+                        usageCommit = ResponsesTurnUsageCommit(
+                            commitIndex = committedIndex,
+                            revertClock = frontier.revertClock.value,
+                            instructions = request.instructions,
+                        )
+                    }
                     pendingDrafts != null
                 } catch (failure: Throwable) {
                     result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
                     throw failure
                 }
                 result.requestToken?.let {
-                    turnSession?.confirmRequest(it, frontier, result.stagedCandidate, result.confirmedTurnState)
+                    turnSession?.confirmRequest(
+                        it, frontier, result.stagedCandidate, result.confirmedTurnState, usageCommit,
+                    )
                 }
                 return if (result.response.endTurn == false || hasPendingTools) {
                     RequestFinish.Continue
@@ -572,6 +624,7 @@ public class ResponsesLlmProvider(
             }
         } catch (_: PreemptedCancellation) {
             currentCoroutineContext().ensureActive()
+            host.requireActiveTurn()
             return preemptedFinish()
         } catch (failure: Throwable) {
             exitFailure = failure
@@ -594,23 +647,12 @@ public class ResponsesLlmProvider(
         }
     }
 
-    private suspend fun sample(
-        host: ProviderHost,
+    private fun ProviderExecutionTarget.turnScopeIdentity(
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
         runner: AgentRunnerSettings.Responses,
-        executionTarget: ProviderExecutionTarget,
-        request: ResponsesRequestInput,
-        turnSession: ResponsesTurnSession?,
-        beforeCreateResponse: suspend () -> Unit,
-    ): CompletedAttempt = host.withStreamingOutput {
-        val sink = this
-        val mapper = ResponsesStreamEventMapper()
-        val outputEstimate = ResponseOutputEstimate()
-        val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
-        val target = executionTarget.target
-        val protocol = executionTarget.protocol
-        val scopeIdentity = ResponsesTurnScopeIdentity(
+    ): ResponsesTurnScopeIdentity =
+        ResponsesTurnScopeIdentity(
             endpoint = target.baseUrl.trim().trimEnd('/'),
             providerId = runner.providerConfig.providerId,
             accountId = target.chatGptAccountId?.takeIf(String::isNotBlank),
@@ -625,6 +667,24 @@ public class ResponsesLlmProvider(
             turnId = settings.turnId,
             model = runner.providerConfig.model.value,
         )
+
+    private suspend fun sample(
+        host: ProviderHost,
+        frontier: MainTrackFrontier,
+        settings: KodexAgentSettings,
+        runner: AgentRunnerSettings.Responses,
+        executionTarget: ProviderExecutionTarget,
+        scopeIdentity: ResponsesTurnScopeIdentity,
+        request: ResponsesRequestInput,
+        turnSession: ResponsesTurnSession?,
+        beforeCreateResponse: suspend () -> Unit,
+    ): CompletedAttempt = host.withStreamingOutput {
+        val sink = this
+        val mapper = ResponsesStreamEventMapper()
+        val outputEstimate = ResponseOutputEstimate()
+        val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
+        val target = executionTarget.target
+        val protocol = executionTarget.protocol
         val requestToken = turnSession?.beginRequest(scopeIdentity)
         val requestTurnState = requestToken?.let { turnSession.turnStateFor(it) }
             .takeIf { protocol == OpenAiResponsesProtocol.ChatGptOAuth }
@@ -1235,6 +1295,21 @@ private suspend fun KodexAgentStorage.hasBindingAt(
 
 private const val BASELINE_META_PAGE_SIZE = 16
 
+private data class EstimatedContextUsage(
+    val totalTokens: Long,
+    val baselineCommitIndex: Long,
+)
+
+/** The selected baseline already passed bindingMatchesAt before this anchor check. */
+private fun EstimatedContextUsage.matchesRemoteUsage(
+    confirmed: ResponsesTurnUsageCommit?,
+    revertClock: Long,
+    instructions: String,
+): Boolean = confirmed != null &&
+    confirmed.commitIndex == baselineCommitIndex &&
+    confirmed.revertClock == revertClock &&
+    confirmed.instructions == instructions
+
 /**
  * Estimates active context tokens for auto-compaction by starting from the last
  * authoritative usage baseline in the current compaction window and adding locally
@@ -1242,6 +1317,8 @@ private const val BASELINE_META_PAGE_SIZE = 16
  *
  * Older responses without usage copied the preceding total. Walk past those rows
  * as well as missing totals so post-baseline output and tool results still count.
+ * The selected baseline position is returned so remote-workspace callers can require
+ * comparability with the latest confirmed request's commit and instructions.
  */
 private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     frontier: MainTrackFrontier,
@@ -1250,7 +1327,7 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     checkpoint: IndexedAgentCommit?,
     latestGroup: List<IndexedAgentCommit>,
     bindingMatchesAt: suspend (Long) -> Boolean,
-): Long? {
+): EstimatedContextUsage? {
     if (headIndex == 0L || latestGroup.isEmpty()) return null
     val usageStart = checkpoint?.commitIndex ?: 1L
     var pending: IndexedAgentCommit? = null
@@ -1310,7 +1387,8 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     } else {
         0L
     }
-    return if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
+    val total = if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
+    return EstimatedContextUsage(total, resolved.commitIndex)
 }
 
 internal val ResponsesReceiptTypes = setOf(CommitType.LogOther, CommitType.LogProviderRequest)

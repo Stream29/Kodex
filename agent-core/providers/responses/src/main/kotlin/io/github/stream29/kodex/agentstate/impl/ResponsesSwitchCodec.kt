@@ -66,6 +66,12 @@ internal fun projectResponsesHistory(
         ModelHistoryProjection(agentId, revertClock).project(commits)
     }
 
+/** Builds the exact full instructions string sent with a Responses request. */
+internal fun responsesRequestInstructions(
+    settings: KodexAgentSettings,
+    prefix: String,
+): String = listOf(settings.instructions, prefix).filter { it.isNotBlank() }.joinToString("\n\n")
+
 /** Projects the full logical input items and full instructions for the next Responses request. */
 internal suspend fun projectResponsesRequestInput(
     settings: KodexAgentSettings,
@@ -76,7 +82,7 @@ internal suspend fun projectResponsesRequestInput(
     agentId: AgentId? = null,
     revertClock: Long = 0L,
 ): ResponsesRequestInput {
-    val instructions = listOf(settings.instructions, prefix).filter { it.isNotBlank() }.joinToString("\n\n")
+    val instructions = responsesRequestInstructions(settings, prefix)
     val runner = settings.runner as AgentRunnerSettings.Responses
     if (protocol == OpenAiResponsesProtocol.DeepSeekResponses && !isSupportedDeepSeekRequest(runner, tools)) {
         throw ReplayProjectionFailure(-1, "Unsupported DeepSeek request options or tools.")

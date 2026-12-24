@@ -219,6 +219,7 @@ public class EnvironmentChannel(
         callId: ExecutionCallId? = null,
         invocationId: String? = null,
         stdioAdmission: StdioMcpDispatchAdmission? = null,
+        expectedGeneration: ConnectionGeneration? = null,
     ): RemoteCallState = executeDispatchCall(
         environmentId = environmentId,
         operation = operation,
@@ -227,6 +228,7 @@ public class EnvironmentChannel(
         invocationId = invocationId,
         exactSession = null,
         stdioAdmission = stdioAdmission,
+        expectedGeneration = expectedGeneration,
     )
 
     /**

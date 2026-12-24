@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
@@ -1176,7 +1177,89 @@ private class ComposedRuntime(
     ) {
         var ranTurn = false
             private set
-        private val turnPrefix = TurnContextPrefixSource(prefixSource)
+        private val workspace = dependencies.workspaceMount?.let { TurnWorkspace(host, it, timeSource) }
+        private val prefixCache = TurnContextPrefixSource(prefixSource)
+        private val turnPrefix = projection(waitForConnection = false)
+
+        // Manual compaction and switch preparation use a fresh owner observation without waiting.
+        // Sampling wraps this source in a separate, lazy request-local snapshot, even on degradation.
+        private fun projection(waitForConnection: Boolean): AgentContextPrefixSource {
+            if (workspace == null && dependencies.remoteContextProvider == null) return prefixCache
+            return object : AgentContextPrefixSource {
+                override val hasRemoteWorkspace: Boolean get() = true
+
+                override suspend fun resolve(
+                    settings: KodexAgentSettings,
+                    includeWorkspaceDocs: Boolean,
+                ): AgentContextPrefix {
+                    if (!includeWorkspaceDocs) return prefixCache.resolve(settings, false)
+                    // Standalone scanners supply no generation, so cannot establish lease-wide reuse.
+                    val remote = workspace ?: return prefixSource.resolve(settings)
+                    val id = settings.cwd.environmentId
+                    val mount = remote.mount()
+                    val initial = mount?.let { remote.lookup(it, id) }
+                    return prefixCache.resolveWorkspace(settings, mount, initial?.generation) {
+                        if (mount == null) {
+                            return@resolveWorkspace TurnContextPrefixSource.WorkspaceProjection(
+                                prefixResolver.resolve(settings, agentId, includeWorkspaceDocs = false), null,
+                            )
+                        }
+                        val expected = host.currentFrontier()
+                        val owner = if (waitForConnection) remote.select(mount, id, initial) else initial
+                        suspend fun checkAccess() {
+                            currentCoroutineContext().ensureActive()
+                            if (host.currentFrontier() != expected) {
+                                throw RecoverableTurnInterruptionException("Workspace projection lost its execution frontier.")
+                            }
+                            remote.checkMount(mount)
+                        }
+                        var scannedGeneration: Long? = null
+                        val resolved = try {
+                            prefixResolver.resolve(settings, agentId) scan@{ sources ->
+                                checkAccess()
+                                val first = owner?.generation
+                                if (owner != null && first == null) return@scan null
+                                val result = mount.scan(agentId, settings.cwd, sources, first)
+                                if (waitForConnection && first != null && result.offlineBeforeDispatch) {
+                                    val next = remote.replacement(mount, id, first)?.generation ?: return@scan null
+                                    checkAccess()
+                                    return@scan mount.scan(agentId, settings.cwd, sources, next).documents
+                                        ?.also { scannedGeneration = next }
+                                }
+                                result.documents?.also { scannedGeneration = first }
+                            }
+                        } catch (failure: IllegalStateException) {
+                            failure.propagateRecoveryFence()
+                            (failure.cause as? Exception)?.propagateRecoveryFence()
+                            throw failure
+                        }
+                        currentCoroutineContext().ensureActive()
+                        remote.checkMount(mount)
+                        // Check after shell discovery. An empty scan is reusable, a generation
+                        // change during assembly leaves this snapshot local to the request.
+                        val stable = scannedGeneration?.takeIf { remote.lookup(mount, id)?.generation == it }
+                        TurnContextPrefixSource.WorkspaceProjection(resolved, stable)
+                    }
+                }
+            }
+        }
+
+        private fun toolBatch(active: AgentLlmProvider, origin: MainTrackFrontier): KodexToolRuntime =
+            KodexToolRuntime(
+                host = host,
+                tools = fixedTools.tools,
+                spawnTerminalClient = spawnTerminalClient,
+                clock = dependencies.clock,
+                logger = logger,
+                completeToolCall = { active.completeToolCall(host, it) },
+                bindPendingSpawnTerminal = host::bindPendingSpawnTerminal,
+                replacePendingWithTerminalAwait = { target, startedAt, timeout ->
+                    host.replacePendingWithTerminalAwait(target, startedAt, timeout)
+                },
+                hasActionableControl = ::hasActionableControlForToolPending,
+                workspace = workspace,
+                origin = origin,
+            )
 
         private suspend fun provider(frontier: MainTrackFrontier? = null): AgentLlmProvider =
             resolveProvider(frontier ?: host.currentFrontier())
@@ -1457,14 +1540,15 @@ private class ComposedRuntime(
 
         suspend fun drain() {
             var beforeInputs: Long? = null
-            var dispatchTools = false
+            // Keep the grant only for this provider-produced batch, including a rejected Revert.
+            var dispatchTools: KodexToolRuntime? = null
             var obligation = ContinuationObligation.None
             var noProgress = 0
             var lastNoProgressFact: NoProgressFact? = null
 
             fun resetObligations(resetNoProgress: Boolean = false) {
                 beforeInputs = null
-                dispatchTools = false
+                dispatchTools = null
                 obligation = ContinuationObligation.None
                 if (resetNoProgress) {
                     noProgress = 0
@@ -1741,7 +1825,7 @@ private class ComposedRuntime(
                                         inboundOccurred = command.occurredEvent,
                                         preserveInterruptedTargets = interruptedBySubagentAsk,
                                     ) { false }
-                                    dispatchTools = false
+                                    dispatchTools = null
                                     obligation = ContinuationObligation.SettledWork
                                     acknowledge = isPureListenerWakeup || liveEvents.all {
                                         it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
@@ -1759,7 +1843,7 @@ private class ComposedRuntime(
                                         inboundOccurred = command.occurredEvent,
                                         preserveInterruptedTargets = interruptedBySubagentAsk,
                                     ) { false }
-                                    dispatchTools = false
+                                    dispatchTools = null
                                     if (beforeInputs == null) beforeInputs = preWriteIndex
                                     obligation = ContinuationObligation.SettledWork
                                     continue
@@ -1775,7 +1859,7 @@ private class ComposedRuntime(
                                         it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
                                     }
                                 } else liveEvents
-                                dispatchTools = false
+                                dispatchTools = null
                                 if (remainingEvents.isNotEmpty()) {
                                     host.withSteerSourceEventId(steerSourceId) {
                                         host.consumeSteer(remainingEvents)
@@ -1796,12 +1880,12 @@ private class ComposedRuntime(
                                     }
                                     is AwaitTimeoutAnchor.Acp -> error("Legacy ACP timeouts never match an active wait.")
                                 }
-                                dispatchTools = false
+                                dispatchTools = null
                                 obligation = ContinuationObligation.SettledWork
                                 continue
                             }
                             is TurnControl.Resume -> {
-                                dispatchTools = false
+                                dispatchTools = null
                                 continue
                             }
                             is TurnControl.Compact -> {
@@ -1820,7 +1904,7 @@ private class ComposedRuntime(
                                         release.parked = true
                                         release.wakeEvenIfIdle = command.resume
                                     }
-                                    dispatchTools = false
+                                    dispatchTools = null
                                     if (settledPending.isNotEmpty()) obligation = ContinuationObligation.SettledWork
                                 }
                                 if (release.parked) return
@@ -1928,29 +2012,17 @@ private class ComposedRuntime(
                 }
 
                 if (phase is AgentState.ToolPending) {
-                    if (dispatchTools) {
-                        val active = provider(frontier)
+                    val batch = dispatchTools
+                    if (batch != null) {
                         host.phase(TurnPhase.ExecuteTool)
-                        val dispatchOutcome = KodexToolRuntime(
-                            host = host,
-                            tools = fixedTools.tools,
-                            spawnTerminalClient = spawnTerminalClient,
-                            clock = dependencies.clock,
-                            logger = logger,
-                            completeToolCall = { active.completeToolCall(host, it) },
-                            bindPendingSpawnTerminal = host::bindPendingSpawnTerminal,
-                            replacePendingWithTerminalAwait = { target, startedAt, timeout ->
-                                host.replacePendingWithTerminalAwait(target, startedAt, timeout)
-                            },
-                            hasActionableControl = { hasActionableControlForToolPending() },
-                        ).handlePendingTools()
+                        val dispatchOutcome = batch.handlePendingTools()
                         host.phase(TurnPhase.Running)
                         noProgress = 0
                         lastNoProgressFact = null
                         when (dispatchOutcome) {
                             ToolDispatchOutcome.YieldedForControl -> continue
                             ToolDispatchOutcome.BatchCompleted -> {
-                                dispatchTools = false
+                                dispatchTools = null
                                 val afterToolsFrontier = host.currentFrontier()
                                 val afterToolsPhase = storage.getStateAt(afterToolsFrontier.revertClock, afterToolsFrontier.mainTrackIndex)
                                 when (afterToolsPhase) {
@@ -2010,7 +2082,9 @@ private class ComposedRuntime(
                     val previouslyRanTurn = ranTurn
                     ranTurn = true
                     host.turnSession { active.openTurnSession() }
-                    val result = active.requestLlm(host, turn, turnPrefix)
+                    val requestPrefix = if (settings.runner is AgentRunnerSettings.Acp) turnPrefix
+                    else TurnContextPrefixSource(projection(waitForConnection = true))
+                    val result = active.requestLlm(host, turn, requestPrefix)
                     if (result == RequestFinish.Deferred ||
                         result == RequestFinish.Skipped ||
                         result == RequestFinish.YieldedAfterWait
@@ -2027,10 +2101,11 @@ private class ComposedRuntime(
                             ProgressCommitTypes,
                             limit = 1, expectedRevertClock = after.revertClock,
                         ).isNotEmpty()
-                    dispatchTools = (result == RequestFinish.Continue || result == RequestFinish.Finish) &&
+                    dispatchTools = if ((result == RequestFinish.Continue || result == RequestFinish.Finish) &&
                         after.mainTrackIndex > before.mainTrackIndex &&
                         next is AgentState.ToolPending &&
                         next.events.any { it is PendingToolCall && it !is PendingAwaitRecord }
+                    ) toolBatch(active, after) else null
                     if (result == RequestFinish.Continue || result == RequestFinish.Finish) {
                         beforeInputs = null
                         obligation = if (result == RequestFinish.Continue && next.canRequestLlm) {
@@ -2051,7 +2126,7 @@ private class ComposedRuntime(
 
                 if (phase is AgentState.AwaitPending && phase.hasImmediateOutcome) {
                     settleAwaits(phase.events, dependencies.clock.now()) { false }
-                    dispatchTools = false
+                    dispatchTools = null
                     obligation = ContinuationObligation.SettledWork
                     noProgress = 0
                     lastNoProgressFact = null
@@ -2069,12 +2144,17 @@ private class ComposedRuntime(
             }
         }
 
-        private suspend fun hasActionableControlForToolPending(): Boolean {
+        private suspend fun hasActionableControlForToolPending(
+            expected: MainTrackFrontier,
+            pending: PendingToolCall,
+        ): Boolean {
             host.requireActiveTurn()
             val refreshed = controls.refresh()
             val currentFrontier = host.currentFrontier()
             val currentPosition = storage.getStateAndPendingAt(currentFrontier.revertClock, currentFrontier.mainTrackIndex)
-            if (currentPosition.state !is AgentState.ToolPending) return false
+            if (currentFrontier != expected || currentPosition.state !is AgentState.ToolPending ||
+                currentPosition.pending.firstOrNull { it is PendingToolCall && it !is PendingAwaitRecord } != pending
+            ) throw RecoverableTurnInterruptionException("Tool dispatch no longer owns the selected pending call.")
             return selectRunnable(
                 currentPosition.state,
                 currentPosition.pending,

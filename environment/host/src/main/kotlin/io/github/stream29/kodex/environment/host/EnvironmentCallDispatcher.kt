@@ -56,6 +56,7 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
     stdioAdmission: StdioMcpDispatchAdmission? = null,
     relayKey: String? = null,
     admitRelay: (suspend () -> Boolean)? = null,
+    expectedGeneration: ConnectionGeneration? = null,
 ): RemoteCallState {
     currentCoroutineContext().ensureActive()
     val effectiveCallId = callId ?: ExecutionCallId("call_${UUID.randomUUID()}")
@@ -64,8 +65,18 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
 
     // Bind once. A relay consumer always supplies its exact socket and must never route again.
     val owner = if (exactSession == null) {
-        owners.current(environmentId) ?: return offline("Environment '${environmentId.value}' has no active connection.")
+        owners.current(environmentId) ?: return if (expectedGeneration == null) {
+            offline("Environment '${environmentId.value}' has no active connection.")
+        } else {
+            expectedGenerationNotDispatched(environmentId, expectedGeneration, currentGeneration = null)
+        }
     } else null
+    if (expectedGeneration != null) {
+        val selectedGeneration = owner?.generation ?: exactSession?.generation
+        if (selectedGeneration != expectedGeneration) {
+            return expectedGenerationNotDispatched(environmentId, expectedGeneration, selectedGeneration)
+        }
+    }
     if (owner != null && owner.replicaId != replicaId) {
         if (isStdio && stdioAdmission?.generation != owner.generation) {
             return offline("The remote MCP server is unavailable or its configuration has changed.")

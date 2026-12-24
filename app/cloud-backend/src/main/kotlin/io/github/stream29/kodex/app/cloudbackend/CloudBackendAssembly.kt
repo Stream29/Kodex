@@ -242,7 +242,7 @@ internal class CloudBackendAssembly(
             toolSetFactory = { storage, deps, invocation -> environmentBridge.createRemoteToolSet(storage, invocation, deps.clock) },
             acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(agentId = id, registry = acpBridges) },
             cwdEnvironmentName = environmentBridge::cwdEnvironmentName,
-            remoteContextProvider = environmentBridge::provideRemoteContext,
+            workspaceMount = environmentBridge::currentMount,
         )
         val persistence = openCloudStorage(
             persistenceScope, database, dependencies, checkAdmission, sharedRedis,

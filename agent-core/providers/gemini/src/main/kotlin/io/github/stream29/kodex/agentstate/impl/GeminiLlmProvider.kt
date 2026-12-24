@@ -161,10 +161,27 @@ public class GeminiLlmProvider(
                 var replayThrough = historyThrough
                 // A checkpoint may advance the recovery boundary, but it does not start a new request.
                 val facts = evidence ?: storage.samplingEvidenceAt(frontier, historyThrough).also { evidence = it }
+                val initialRetries = facts.geminiRetries()
                 val binding = prepared?.also { recovery.revalidate(settings, it) }
                     ?: preemptable { binding(settings) }.also { prepared = it }
-                val initialRetries = facts.geminiRetries()
-                val context = recovery.requestContext(settings, prefix, binding)
+                val context = preemptable {
+                    currentCoroutineContext().ensureActive()
+                    if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
+                    val resolved = recovery.requestContext(settings, prefix, binding)
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    val currentFrontier = host.currentFrontier()
+                    if (currentFrontier != frontier) {
+                        throw MainTrackFrontierMismatchException(
+                            frontier.turnClock, frontier.mainTrackIndex, currentFrontier,
+                        )
+                    }
+                    recovery.revalidate(settings, binding)
+                    currentCoroutineContext().ensureActive()
+                    host.requireActiveTurn()
+                    if (isPreempted() || host.hasValidPreemptingControl()) throw PreemptedCancellation()
+                    resolved
+                }
                 recoveryWindow.prepare(frontier, settings, binding, context, historyThrough)
                 val rows = storage.geminiWindow(historyThrough, frontier.revertClock)
                 val scope = context.scope(storage, frontier, settings, binding.target)

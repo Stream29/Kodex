@@ -95,6 +95,9 @@ public data class ProviderTurn(
 }
 
 public fun interface AgentContextPrefixSource {
+    /** Remote instructions can change without a settings or history commit. */
+    public val hasRemoteWorkspace: Boolean get() = false
+
     public suspend fun resolve(
         settings: KodexAgentSettings,
         includeWorkspaceDocs: Boolean,
