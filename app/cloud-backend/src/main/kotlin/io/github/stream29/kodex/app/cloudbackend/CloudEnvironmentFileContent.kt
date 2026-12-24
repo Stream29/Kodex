@@ -113,7 +113,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         val gateway = EnvironmentFileSystem.bind(currentHub()?.channel, id)
         val result = observation.measure(BusinessStage.Daemon) {
             gateway.writeFileStream(
-                target.path, FileWriteCondition.IfMatch(expected), createParents = false,
+                target.path, FileWriteCondition.IfCanonicalMatch(expected), createParents = false,
                 maxBytes = EnvironmentTextMaxBytes, contentLength = length, source = { receiveChannel() },
             ).requireConditionalWrite()
         }
@@ -126,12 +126,16 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
                         BusinessErrorCode.UNAVAILABLE, BusinessEffect.Unknown, message = "Unexpected conditional write receipt.",
                     )
                 }
-                val stat = result.actualStat?.let {
-                    EnvironmentFileStatWire(it.exists, when (it.kind) {
+                val stat = result.actualStat?.let { actual ->
+                    val canonicalPath = actual.canonicalPath.takeIf { path ->
+                        actual.exists && (actual.kind == FileKind.File || actual.kind == FileKind.Directory) &&
+                            path.isNotBlank() && '\u0000' !in path
+                    }
+                    EnvironmentFileStatWire(actual.exists, when (actual.kind) {
                         FileKind.File -> EnvironmentFileKindWire.File
                         FileKind.Directory -> EnvironmentFileKindWire.Directory
                         FileKind.Other -> EnvironmentFileKindWire.Other
-                    }, it.sizeBytes, it.sha256)
+                    }, actual.sizeBytes, actual.sha256, canonicalPath)
                 }
                 val details = Json.parseToJsonElement(BusinessJson.encode(
                     EnvironmentFileConflictWire.serializer(), EnvironmentFileConflictWire(reason, stat),

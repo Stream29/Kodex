@@ -3,17 +3,6 @@ package io.github.stream29.kodex.env.protocol
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
-/** Metadata for a child of the listed directory; [path] addresses the child by its listed name. */
-@Serializable
-public data class DirectoryEntry(
-    public val name: String,
-    public val path: String,
-    public val kind: FileKind,
-    public val sizeBytes: Long? = null,
-    public val isSymlink: Boolean = false,
-    public val readable: Boolean = true,
-)
-
 @Serializable
 public enum class FileKind {
     Directory,
@@ -36,6 +25,13 @@ public sealed interface FileWriteCondition {
     @Serializable
     @SerialName("if_match")
     public data class IfMatch(
+        public val expectedSha256: String,
+    ) : FileWriteCondition
+
+    /** Match both the exact canonical request path and the existing regular file's full SHA-256. */
+    @Serializable
+    @SerialName("if_canonical_match")
+    public data class IfCanonicalMatch(
         public val expectedSha256: String,
     ) : FileWriteCondition
 }

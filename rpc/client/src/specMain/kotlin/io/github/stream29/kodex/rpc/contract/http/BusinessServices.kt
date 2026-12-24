@@ -46,9 +46,14 @@ public interface GlobalBusiness {
     public suspend fun deletePasskey(id: String): Boolean
     public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
     public suspend fun logoutAllBrowserSessions()
+    /**
+     * Validates the directory independently of listing. For a missing path or an unreadable
+     * directory, the device may suggest a directory to try without guaranteeing access.
+     */
     public suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery): DirectoryValidationResult
     /**
-     * Lists directory metadata. Directory-only queries also report validation failures and nearest ancestors.
+     * Lists directory metadata. Only directory-only queries run the preliminary check used by
+     * [validateEnvironmentDirectory] and forward its failure with any navigation hint.
      * @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE).
      */
     public suspend fun listEnvironmentEntries(environmentId: String, query: EnvironmentEntriesQuery): EnvironmentEntriesResult

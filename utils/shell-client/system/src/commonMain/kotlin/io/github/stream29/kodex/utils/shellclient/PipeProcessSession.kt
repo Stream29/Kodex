@@ -5,7 +5,6 @@ package io.github.stream29.kodex.utils.shellclient
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
 import io.github.stream29.kodex.utils.processclient.NativeManagedProcessHandle
 import io.github.stream29.kodex.utils.processclient.NativeManagedProcessSession
-import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownDecision
 import io.github.stream29.kodex.utils.processclient.NativeProcessTeardownKind
 import io.github.stream29.kodex.utils.processclient.NativeReadyProcessStream
 import io.github.stream29.kodex.utils.processclient.ProcessCleanup
@@ -24,13 +23,11 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -280,11 +277,6 @@ private class PipeProcessSession(
         }
     }
 
-    private sealed interface ObserveOutcome {
-        data class Drained(val code: Int, val readerCount: Int) : ObserveOutcome
-        data class Abnormal(val decision: NativeProcessTeardownDecision) : ObserveOutcome
-    }
-
     fun observe(awaitHandoff: suspend () -> Unit) {
         val outputReaders = listOf(
             scope.launch { readOutput(process.stdout) },
@@ -301,47 +293,35 @@ private class PipeProcessSession(
                     complete(code)
                     return@launch
                 }
-                val outcome = coroutineScope {
-                        val naturalDrain = async {
-                            val code = process.exitCode.await()
-                            outputReaders.joinAll()
-                            ObserveOutcome.Drained(code, outputReaders.size)
-                        }
-                        try {
-                            select<ObserveOutcome> {
-                                naturalDrain.onAwait { it }
-                                managedProcess.abnormalDecision.onAwait { ObserveOutcome.Abnormal(it) }
-                            }
-                        } finally {
-                            naturalDrain.cancel()
-                        }
+                val outcome = managedProcess.raceDrainOrAbnormal {
+                    val code = process.exitCode.await()
+                    outputReaders.joinAll()
+                    code
                 }
 
                 when (outcome) {
-                    is ObserveOutcome.Drained -> {
-                        val readerErr = readerFailure.load()
-                        if (readerErr != null) {
-                            fail(readerErr)
-                            return@launch
-                        }
-                        if (terminationRequested.isCompleted) {
-                            finishAfterTermination(outputReaders)
-                            return@launch
-                        }
-                        if (outputEofCount.load() != outcome.readerCount || outputReaders.any { it.isCancelled }) {
-                            fail(ProcessException("Process output did not reach EOF."))
-                            return@launch
-                        }
-                        awaitHandoff()
-                        if (terminationRequested.isCompleted) {
-                            finishAfterTermination(outputReaders)
-                            return@launch
-                        }
-                        val preSealRejection = managedProcess.checkDeliverable()
-                        if (preSealRejection != null) {
-                            if (preSealRejection.reason != null) fail(checkNotNull(preSealRejection.reason))
-                            else finishAfterTermination(outputReaders)
-                            return@launch
+                    is ManagedObserveOutcome.Drained -> {
+                        when (val admission = managedProcess.admitNaturalRelease(
+                            closeRequested = terminationRequested,
+                            readerFailure = readerFailure.load(),
+                            awaitHandoff = awaitHandoff,
+                            validateDrain = {
+                                if (outputEofCount.load() != outputReaders.size || outputReaders.any { it.isCancelled }) {
+                                    ProcessException("Process output did not reach EOF.")
+                                } else {
+                                    null
+                                }
+                            },
+                        )) {
+                            is ManagedNaturalReleaseAdmission.Reject -> {
+                                fail(admission.failure)
+                                return@launch
+                            }
+                            ManagedNaturalReleaseAdmission.Terminate -> {
+                                finishAfterTermination(outputReaders)
+                                return@launch
+                            }
+                            ManagedNaturalReleaseAdmission.Release -> Unit
                         }
                         stdinWriter.markClosed()
                         // The reactor detaches completed writes before dispatching their
@@ -351,9 +331,9 @@ private class PipeProcessSession(
                         if (input is NativeReadyProcessStream) input.requestClose()
                         else stdinWriter.abort(ProcessStdinClosedException())
                         stdinWriter.close()
-                        managedProcess.requestNaturalRelease {
-                            sessionJob.isActive && observerJob.isActive && !terminationRequested.isCompleted
-                        }
+                        managedProcess.requestNaturalRelease(
+                            managedNaturalReleaseCondition(sessionJob, observerJob, terminationRequested),
+                        )
                         val released = managedProcess.awaitRelease()
                         managedProcess.checkDeliverable()?.reason?.let { throw it }
                         released.getOrThrow()
@@ -361,7 +341,7 @@ private class PipeProcessSession(
                         complete(outcome.code)
                     }
 
-                    is ObserveOutcome.Abnormal -> {
+                    is ManagedObserveOutcome.Abnormal -> {
                         val decided = outcome.decision
                         stdout.releaseOutputBackpressure()
                         stdinWriter.abort(decided.reason ?: processCancellation())

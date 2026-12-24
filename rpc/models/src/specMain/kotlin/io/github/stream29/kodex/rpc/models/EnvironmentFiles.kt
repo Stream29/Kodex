@@ -27,19 +27,6 @@ public data class EnvironmentDirectoryPage(
     public val totalCount: Int,
 ) : EnvironmentEntriesResult
 
-@Serializable
-public data class EnvironmentEntry(
-    public val name: String,
-    public val path: String,
-    public val kind: EnvironmentEntryKind,
-    public val sizeBytes: Long? = null,
-    public val isSymlink: Boolean = false,
-    public val readable: Boolean = true,
-)
-
-@Serializable
-public enum class EnvironmentEntryKind { Directory, File, Other }
-
 /** Relative paths use [workingDirectory] on the environment identified by the URL. */
 @Serializable
 public data class EnvironmentFileQuery(

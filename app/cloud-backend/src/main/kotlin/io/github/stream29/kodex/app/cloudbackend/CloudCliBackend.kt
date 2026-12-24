@@ -43,7 +43,9 @@ import io.github.stream29.kodex.cli.server.core.CliAgentSnapshot
 import io.github.stream29.kodex.cli.server.core.CliCompactionStatus
 import io.github.stream29.kodex.cli.server.core.CliCoreBackend
 import io.github.stream29.kodex.cli.server.core.CliOperationRejected
-import io.github.stream29.kodex.cli.server.core.canBeUnqualifiedCwd
+import io.github.stream29.kodex.cli.server.core.CLI_CWD_USAGE
+import io.github.stream29.kodex.cli.server.core.CliCwd
+import io.github.stream29.kodex.cli.server.core.resolveCliCwd
 import io.github.stream29.kodex.cli.server.streaming.CliImageBackend
 import io.github.stream29.kodex.cli.server.streaming.CliMcpOAuthRedirectUri
 import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
@@ -59,8 +61,6 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
-import io.github.stream29.kodex.env.protocol.matchEnvironmentName
-import io.github.stream29.kodex.env.protocol.parseQualifiedCwd
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClient
@@ -175,17 +175,17 @@ internal class CloudCliBackend(
     override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) =
         terminals.kill(host, ref)
 
-    override suspend fun createAskUserWithEpoch(
+    override suspend fun createAskUserWithRevertClock(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
     ) = globalOutcome { asks.createAskUserWithRevertClock(agentId, arguments, deliveryMode) }
-    override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId) =
-        globalOutcome { asks.readAskUserAtCurrentEpoch(agentId, askId) }
+    override suspend fun readAskUserAtCurrentRevertClock(agentId: AgentId, askId: AskId) =
+        globalOutcome { asks.readAskUserAtCurrentRevertClock(agentId, askId) }
     override suspend fun listAskUsers(agentId: AgentId?) = globalOutcome { asks.listAskUsers(agentId) }
     override suspend fun submitAskUserAnswer(
-        agentId: AgentId, askId: AskId, expectedEpoch: RevertClock, response: RequestUserInputResponse,
-    ): AskUserEntry = globalOutcome { asks.submitAskUserAnswer(agentId, askId, expectedEpoch, response) }
+        agentId: AgentId, askId: AskId, expectedRevertClock: RevertClock?, response: RequestUserInputResponse,
+    ): AskUserEntry = globalOutcome { asks.answer(agentId, askId, response, expectedRevertClock) }
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String, message: String) =
         globalOutcome { admission.run { schedules.create(agentId, trigger, description, message) } }
@@ -260,10 +260,14 @@ internal class CloudCliBackend(
         val previous = storage.getSettingsAt(head.headIndex)
         val old = previous.runner.providerConfig
         val workspace = change.cwd?.let { raw ->
-            if (canBeUnqualifiedCwd(raw)) return@let ExecutionWorkspace(raw)
-            val named = parseQualifiedCwd(raw)
-                ?: throw CliOperationRejected("InvalidWorkspace", "Expected <env_name>:<path> or a nonblank path.")
-            when (val match = environmentBridge.getEnvironments().matchEnvironmentName(named.environmentName)) {
+            val resolved = when (val cwd = resolveCliCwd(raw, environmentBridge::getEnvironments)) {
+                null -> throw CliOperationRejected("InvalidWorkspace", CLI_CWD_USAGE)
+                is CliCwd.Collision -> throw CliOperationRejected("InvalidWorkspace", cwd.message)
+                is CliCwd.Path -> return@let ExecutionWorkspace(cwd.path)
+                is CliCwd.Named -> cwd
+            }
+            val named = resolved.cwd
+            when (val match = resolved.match) {
                 is EnvironmentNameMatch.Unique -> ExecutionWorkspace(named.path, match.environment.environmentId.value)
                 EnvironmentNameMatch.Unknown ->
                     throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
@@ -277,7 +281,6 @@ internal class CloudCliBackend(
             }
         }
         val preflightCwd = workspace?.let {
-            if (it.path.isBlank()) throw CliOperationRejected("InvalidWorkspace", "Working directory is blank.")
             AgentCwd(it.environmentId ?: previous.cwd.environmentId, it.path)
         } ?: previous.cwd
         if (change.hasAcpOptions && change.hasProviderOptions) {

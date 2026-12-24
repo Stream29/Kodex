@@ -183,7 +183,7 @@ private fun minimalChannel(
         override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration) =
             model.persisted.add(heartbeatAt)
         override fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord? = null
-        override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? = null
+        override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): Boolean = false
     },
     auth = object : EnvironmentAuthPort {
         override val backendInstanceId: BackendInstanceId = BackendInstanceId("backend-model-test")

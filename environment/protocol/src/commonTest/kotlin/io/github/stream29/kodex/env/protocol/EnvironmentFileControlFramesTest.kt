@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.env.protocol
 
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -57,9 +59,9 @@ class EnvironmentFileControlFramesTest {
             "file_stat" to missing,
             "directory_entries" to EnvironmentOperationResult.DirectoryEntries(
                 "/work", "/", listOf(
-                    DirectoryEntry("docs", "/work/docs", FileKind.Directory),
-                    DirectoryEntry("file.html", "/work/file.html", FileKind.File, sizeBytes = 3L),
-                    DirectoryEntry("link", "/work/link", FileKind.Other, isSymlink = true, readable = false),
+                    EnvironmentEntry("docs", "/work/docs", EnvironmentEntryKind.Directory),
+                    EnvironmentEntry("file.html", "/work/file.html", EnvironmentEntryKind.File, sizeBytes = 3L),
+                    EnvironmentEntry("link", "/work/link", EnvironmentEntryKind.Other, isSymlink = true, readable = false),
                 ), truncated = true, totalCount = 8,
             ),
             "file_read_completed" to EnvironmentOperationResult.FileReadOutcome.Completed(stat, 3L, hash),

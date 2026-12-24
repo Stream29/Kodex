@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.environment.host.EnvironmentStore
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.shell.withDetectedShells
@@ -83,16 +84,14 @@ public class PostgresEnvironmentStore(
         }
     }
 
-    override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord? {
-        val name = displayName.trim()
-        require(name.isNotEmpty()) { "Environment displayName must not be blank." }
-        require(name.length <= 128) { "Environment displayName exceeds maximum length of 128: ${name.length}" }
+    override fun renameEnvironment(environmentId: EnvironmentId, displayName: String): Boolean {
+        val name = requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
         return database.transaction {
-            env.updateReturning(fields, where = {
+            env.update({
                 (env.environmentId eq environmentId.value) and env.revokedAt.isNull()
             }) {
                 it[customDisplayName] = name
-            }.singleOrNull()?.let(::record)
+            } > 0
         }
     }
 

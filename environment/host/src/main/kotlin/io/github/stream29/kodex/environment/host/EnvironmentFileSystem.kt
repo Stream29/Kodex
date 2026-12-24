@@ -24,8 +24,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesQuery
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
-import io.github.stream29.kodex.rpc.models.EnvironmentEntry
-import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import io.github.stream29.kodex.rpc.models.EnvironmentFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.EnvironmentFileQuery
 import io.ktor.utils.io.ByteReadChannel
@@ -96,20 +94,7 @@ public class EnvironmentFileSystem(
             return EnvironmentDirectoryPage(
                 directory = listing.canonicalPath,
                 parentPath = listing.parentPath,
-                entries = listing.entries.map {
-                    EnvironmentEntry(
-                        name = it.name,
-                        path = it.path,
-                        kind = when (it.kind) {
-                            FileKind.Directory -> EnvironmentEntryKind.Directory
-                            FileKind.File -> EnvironmentEntryKind.File
-                            FileKind.Other -> EnvironmentEntryKind.Other
-                        },
-                        sizeBytes = it.sizeBytes,
-                        isSymlink = it.isSymlink,
-                        readable = it.readable,
-                    )
-                },
+                entries = listing.entries,
                 truncated = listing.truncated,
                 totalCount = listing.totalCount,
             )

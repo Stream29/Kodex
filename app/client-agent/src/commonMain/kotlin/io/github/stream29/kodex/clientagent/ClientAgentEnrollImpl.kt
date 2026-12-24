@@ -375,27 +375,11 @@ private suspend fun installLinuxDaemonService(
                             listOf("-c", "systemctl --user restart $DaemonSystemdUnit"),
                         ),
                     )
-                    when (restart) {
-                        is EnrollStepResult.Exited ->
-                            if (restart.exitCode == 0) {
-                                ManagerInstallDecision.Accepted(restart.cleanupIssue)
-                            } else {
-                                ManagerInstallDecision.RunUnconfirmed(
-                                    "last confirmed stage: systemd daemon-reload/enable succeeded; restart exited with status ${restart.exitCode}; outcome cannot be confirmed and was not retried.",
-                                    restart.cleanupIssue,
-                                )
-                            }
-                        EnrollStepResult.TimedOut ->
-                            ManagerInstallDecision.RunUnconfirmed(
-                                "last confirmed stage: systemd daemon-reload/enable succeeded; restart timed out; outcome cannot be confirmed and was not retried.",
-                                null,
-                            )
-                        is EnrollStepResult.Failed ->
-                            ManagerInstallDecision.RunUnconfirmed(
-                                "last confirmed stage: systemd daemon-reload/enable succeeded; restart failed (${restart.issue}); outcome cannot be confirmed and was not retried.",
-                                null,
-                            )
-                    }
+                    classifyManagerRunResult(
+                        result = restart,
+                        lastConfirmedStage = "systemd daemon-reload/enable succeeded",
+                        action = "restart",
+                    )
                 }
             }
             EnrollStepResult.TimedOut ->
@@ -545,27 +529,11 @@ private suspend fun installMacosDaemonService(
             "launchctl bootstrap",
             RawProcessCommand("/bin/launchctl", listOf("bootstrap", "gui/$uid", plistFile.toString())),
         )
-        when (bootstrap) {
-            is EnrollStepResult.Exited ->
-                if (bootstrap.exitCode == 0) {
-                    ManagerInstallDecision.Accepted(bootstrap.cleanupIssue)
-                } else {
-                    ManagerInstallDecision.RunUnconfirmed(
-                        "last confirmed stage: launchctl bootout completed; bootstrap exited with status ${bootstrap.exitCode}; outcome cannot be confirmed and was not retried.",
-                        bootstrap.cleanupIssue,
-                    )
-                }
-            EnrollStepResult.TimedOut ->
-                ManagerInstallDecision.RunUnconfirmed(
-                    "last confirmed stage: launchctl bootout completed; bootstrap timed out; outcome cannot be confirmed and was not retried.",
-                    null,
-                )
-            is EnrollStepResult.Failed ->
-                ManagerInstallDecision.RunUnconfirmed(
-                    "last confirmed stage: launchctl bootout completed; bootstrap failed (${bootstrap.issue}); outcome cannot be confirmed and was not retried.",
-                    null,
-                )
-        }
+        classifyManagerRunResult(
+            result = bootstrap,
+            lastConfirmedStage = "launchctl bootout completed",
+            action = "bootstrap",
+        )
     }
 
     val safePlistFile = plistFile.toString().safeEnrollDisplay(secrets)
@@ -652,27 +620,11 @@ private suspend fun installWindowsDaemonService(
                             argv = listOf("/Run", "/TN", DaemonWindowsTask),
                         ),
                     )
-                    when (run) {
-                        is EnrollStepResult.Exited ->
-                            if (run.exitCode == 0) {
-                                ManagerInstallDecision.Accepted(run.cleanupIssue)
-                            } else {
-                                ManagerInstallDecision.RunUnconfirmed(
-                                    "last confirmed stage: schtasks /Create succeeded; /Run exited with status ${run.exitCode}; outcome cannot be confirmed and was not retried.",
-                                    run.cleanupIssue,
-                                )
-                            }
-                        EnrollStepResult.TimedOut ->
-                            ManagerInstallDecision.RunUnconfirmed(
-                                "last confirmed stage: schtasks /Create succeeded; /Run timed out; outcome cannot be confirmed and was not retried.",
-                                null,
-                            )
-                        is EnrollStepResult.Failed ->
-                            ManagerInstallDecision.RunUnconfirmed(
-                                "last confirmed stage: schtasks /Create succeeded; /Run failed (${run.issue}); outcome cannot be confirmed and was not retried.",
-                                null,
-                            )
-                    }
+                    classifyManagerRunResult(
+                        result = run,
+                        lastConfirmedStage = "schtasks /Create succeeded",
+                        action = "/Run",
+                    )
                 }
             }
             EnrollStepResult.TimedOut ->
@@ -694,6 +646,32 @@ private suspend fun installWindowsDaemonService(
         output = output,
         stageLabel = "schtasks",
     )
+}
+
+private fun classifyManagerRunResult(
+    result: EnrollStepResult,
+    lastConfirmedStage: String,
+    action: String,
+): ManagerInstallDecision = when (result) {
+    is EnrollStepResult.Exited ->
+        if (result.exitCode == 0) {
+            ManagerInstallDecision.Accepted(result.cleanupIssue)
+        } else {
+            ManagerInstallDecision.RunUnconfirmed(
+                "last confirmed stage: $lastConfirmedStage; $action exited with status ${result.exitCode}; outcome cannot be confirmed and was not retried.",
+                result.cleanupIssue,
+            )
+        }
+    EnrollStepResult.TimedOut ->
+        ManagerInstallDecision.RunUnconfirmed(
+            "last confirmed stage: $lastConfirmedStage; $action timed out; outcome cannot be confirmed and was not retried.",
+            null,
+        )
+    is EnrollStepResult.Failed ->
+        ManagerInstallDecision.RunUnconfirmed(
+            "last confirmed stage: $lastConfirmedStage; $action failed (${result.issue}); outcome cannot be confirmed and was not retried.",
+            null,
+        )
 }
 
 private suspend fun settleManagerOutcome(

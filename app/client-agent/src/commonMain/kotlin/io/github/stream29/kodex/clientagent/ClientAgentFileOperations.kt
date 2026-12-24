@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.clientagent
 
-import io.github.stream29.kodex.env.protocol.DirectoryEntry
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryEntries
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileDeleted
@@ -12,6 +11,9 @@ import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
+import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.FileFingerprint
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.coroutines.CancellationException
@@ -34,8 +36,28 @@ internal class ClientAgentFileOperations(
 ) {
     private val fs = resolver.fileSystem
 
-    suspend fun stat(operation: EnvironmentOperation.StatFile): FileStat =
-        stat(resolver.resolveEntry(operation.path, operation.workingDirectory), operation.includeSha256)
+    suspend fun stat(operation: EnvironmentOperation.StatFile): FileStat {
+        val path = resolver.resolveEntry(operation.path, operation.workingDirectory)
+        val result = stat(path, operation.includeSha256)
+        if (!result.exists || result.kind != FileKind.Directory || result.readable) return result
+        val parent = unreadableDirectoryParent(path.logical) ?: return result
+        return result.copy(nearestExistingAncestor = parent)
+    }
+
+    private fun unreadableDirectoryParent(logical: String): String? {
+        val platform = resolver.osPlatform
+        if (!isLogicalAbsolute(logical, platform)) return null
+        if (platform == OsPlatform.Windows) {
+            // resolveEntry preserves Windows ".." segments and the two UNC root components.
+            val parts = logical.split('\\')
+            if (".." in parts) return null
+            if (logical.startsWith("\\\\")) {
+                if (parts.size < 5 || parts[2] == "." || parts[3] == ".") return null
+                if (parts[2].any { it in "?:*" } || parts[3].any { it in "?:*" }) return null
+            } else if (logical.startsWith('\\')) return null
+        }
+        return parentLogicalPath(logical, platform)
+    }
 
     suspend fun list(operation: EnvironmentOperation.ListDirectory): DirectoryEntries {
         require(operation.maxEntries >= 0) { "maxEntries must not be negative." }
@@ -45,19 +67,27 @@ internal class ClientAgentFileOperations(
         val logical = resolver.physicalAsLogical(directory)
         val entries = fs.list(directory).mapNotNull { child ->
             currentCoroutineContext().ensureActive()
-            val isSymlink = isSymlink(child)
             val childMetadata = if (fs.isDescriptor(child)) null else resolver.contextMetadataOrNull(child)
-            val kind = kindOf(childMetadata)
-            if (operation.directoriesOnly && kind != FileKind.Directory) return@mapNotNull null
-            DirectoryEntry(
+            val kind = kindOf(
+                childMetadata,
+                directory = EnvironmentEntryKind.Directory,
+                file = EnvironmentEntryKind.File,
+                other = EnvironmentEntryKind.Other,
+            )
+            if (operation.directoriesOnly && kind != EnvironmentEntryKind.Directory) return@mapNotNull null
+            EnvironmentEntry(
                 name = child.name,
                 path = joinLogical(logical, child.name, resolver.osPlatform),
                 kind = kind,
-                sizeBytes = childMetadata?.size?.takeIf { kind == FileKind.File },
-                isSymlink = isSymlink,
-                readable = childMetadata != null && kind != FileKind.Other && isReadable(child, kind == FileKind.Directory),
+                sizeBytes = childMetadata?.size?.takeIf { kind == EnvironmentEntryKind.File },
+                isSymlink = isSymlink(child),
+                readable = childMetadata != null && kind != EnvironmentEntryKind.Other &&
+                    isReadable(child, kind == EnvironmentEntryKind.Directory),
             )
-        }.sortedWith(compareBy<DirectoryEntry> { it.kind != FileKind.Directory }.thenBy { it.name.lowercase() }.thenBy { it.name })
+        }.sortedWith(
+            compareBy<EnvironmentEntry> { it.kind != EnvironmentEntryKind.Directory }
+                .thenBy { it.name.lowercase() }.thenBy { it.name },
+        )
         return DirectoryEntries(
             canonicalPath = logical,
             parentPath = parentLogicalPath(logical, resolver.osPlatform),
@@ -111,16 +141,27 @@ internal class ClientAgentFileOperations(
         val maxBytes = operation.maxBytes
         require(maxBytes == null || maxBytes >= 0) { "maxBytes must not be negative." }
         val condition = operation.condition
-        val classifyPathRejection = condition is FileWriteCondition.IfMatch && !operation.createParents
+        val strict = condition as? FileWriteCondition.IfCanonicalMatch
+        val classifyPathRejection = strict != null || (condition is FileWriteCondition.IfMatch && !operation.createParents)
         val requested = writePathPreflight(classifyPathRejection) {
+            require(strict == null || (operation.workingDirectory == null && !operation.createParents)) {
+                "Canonical writes require no working directory or parent creation."
+            }
             resolver.resolveEntry(operation.path, operation.workingDirectory)
         }
-        writePathPreflight(classifyPathRejection) { writeConflict(requested, condition) }?.let { return it }
+        val verified = writePathPreflight(classifyPathRejection) {
+            if (strict != null) {
+                canonicalDestination(requested, operation.path, strict) { return it }
+            } else {
+                writeConflict(requested, condition)?.let { return it }
+                null
+            }
+        }
         val requestedParent = writePathPreflight(classifyPathRejection) {
             requireNotNull(requested.physical.parent) { "Path has no parent: ${requested.logical}" }
         }
         if (operation.createParents) fs.createDirectories(requestedParent)
-        val destination = writePathPreflight(classifyPathRejection) {
+        val destination = verified ?: writePathPreflight(classifyPathRejection) {
             val requestedEntry = Path(fs.resolve(requestedParent), requested.physical.name)
             if (condition != FileWriteCondition.CreateNew && metadata(requested) != null) {
                 fs.resolve(requestedEntry)
@@ -152,7 +193,9 @@ internal class ClientAgentFileOperations(
         return withUnpublishedCleanup(output) {
             val result = download(transfer, operation, output)
             FilePublicationLocks.withPaths(pathKey) {
-                if (condition is FileWriteCondition.IfMatch) {
+                if (strict != null) {
+                    canonicalDestination(requested, operation.path, strict, destination) { return@withPaths it }
+                } else if (condition is FileWriteCondition.IfMatch) {
                     writeConflict(requested, condition)?.let { return@withPaths it }
                     if (lockKey(fs.resolve(requested.physical)) != pathKey) {
                         return@withPaths FileWriteOutcome.Conflict(
@@ -240,17 +283,28 @@ internal class ClientAgentFileOperations(
     private suspend fun existsAsEntry(path: ResolvedEnvironmentPath): Boolean =
         isSymlink(path.physical) || metadata(path) != null
 
-    private suspend fun stat(path: ResolvedEnvironmentPath, includeSha256: Boolean = false): FileStat {
+    private class FileObservation(val stat: FileStat, val canonical: Path, val fingerprint: FileFingerprint?) {
+        val consistentSize: Boolean get() = fingerprint != null && fingerprint.size == stat.sizeBytes
+    }
+
+    private suspend fun stat(path: ResolvedEnvironmentPath, includeSha256: Boolean = false): FileStat =
+        observe(path, requireRegular = includeSha256, includeSha256 = includeSha256).stat
+
+    private suspend fun observe(
+        path: ResolvedEnvironmentPath,
+        requireRegular: Boolean,
+        includeSha256: Boolean = false,
+    ): FileObservation {
         val isSymlink = isSymlink(path.physical)
         val descriptor = fs.isDescriptor(path.physical)
-        if (descriptor && includeSha256) descriptorRejected()
+        if (descriptor && requireRegular) descriptorRejected()
         val metadata = if (descriptor) FileMetadata(false, false, 0L) else metadata(path)
-        val kind = kindOf(metadata)
-        if (includeSha256 && metadata != null && kind != FileKind.File) specialFileRejected()
+        val kind = kindOf(metadata, directory = FileKind.Directory, file = FileKind.File, other = FileKind.Other)
+        if (requireRegular && metadata != null && kind != FileKind.File) specialFileRejected()
         val canonical = if (kind != FileKind.Other) fs.resolve(path.physical) else path.physical
         val readable = kind != FileKind.Other && isReadable(canonical, kind == FileKind.Directory)
         val fingerprint = if (kind == FileKind.Other) null else fs.fingerprintOrNull(canonical)
-        return FileStat(
+        val stat = FileStat(
             exists = metadata != null || isSymlink,
             canonicalPath = if (metadata == null) path.logical else resolver.physicalAsLogical(canonical),
             kind = kind,
@@ -262,10 +316,42 @@ internal class ClientAgentFileOperations(
             sha256 = if (includeSha256 && kind == FileKind.File) fs.fileSha256(path.physical) else null,
             nearestExistingAncestor = if (metadata == null && !isSymlink) resolver.nearestExistingDirectory(path) else null,
         )
+        return FileObservation(stat, canonical, fingerprint)
+    }
+
+    private suspend inline fun canonicalDestination(
+        requested: ResolvedEnvironmentPath,
+        expectedPath: String,
+        condition: FileWriteCondition.IfCanonicalMatch,
+        destination: Path? = null,
+        reject: (FileWriteOutcome.Conflict) -> Nothing,
+    ): Path {
+        val before = observe(requested, requireRegular = true)
+        if (!before.stat.exists) reject(FileWriteOutcome.Conflict(FileWriteConflictReason.NotFound, null))
+        if (before.stat.kind != FileKind.File) {
+            reject(FileWriteOutcome.Conflict(FileWriteConflictReason.RevisionMismatch, before.stat))
+        }
+        // Re-observe through the request, not the resolved path used to read the bytes.
+        val hash = if (before.consistentSize) fs.fileSha256(before.canonical) else null
+        val after = observe(requested, requireRegular = true)
+        if (!after.stat.exists) reject(FileWriteOutcome.Conflict(FileWriteConflictReason.NotFound, null))
+        if (hash == null || !after.consistentSize || before.fingerprint != after.fingerprint ||
+            before.canonical != after.canonical || before.stat != after.stat
+        ) {
+            val actual = after.stat.takeIf { it.kind != FileKind.File || after.consistentSize }
+            reject(FileWriteOutcome.Conflict(FileWriteConflictReason.RevisionMismatch, actual))
+        }
+        if (after.stat.canonicalPath != expectedPath || (destination != null && after.canonical != destination) ||
+            !hash.equals(condition.expectedSha256, ignoreCase = true)
+        ) {
+            reject(FileWriteOutcome.Conflict(FileWriteConflictReason.RevisionMismatch, after.stat.copy(sha256 = hash)))
+        }
+        return after.canonical
     }
 
     private suspend fun writeConflict(target: ResolvedEnvironmentPath, condition: FileWriteCondition): FileWriteOutcome.Conflict? =
         when (condition) {
+            is FileWriteCondition.IfCanonicalMatch -> error("Canonical writes require the original request path.")
             FileWriteCondition.Overwrite -> null
             FileWriteCondition.CreateNew -> if (existsAsEntry(target)) {
                 FileWriteOutcome.Conflict(FileWriteConflictReason.AlreadyExists, stat(target))
@@ -343,10 +429,10 @@ private fun FileStat.requireReadableFile(): Long {
     return checkNotNull(sizeBytes)
 }
 
-private fun kindOf(metadata: FileMetadata?): FileKind = when {
-    metadata?.isDirectory == true -> FileKind.Directory
-    metadata?.isRegularFile == true -> FileKind.File
-    else -> FileKind.Other
+private fun <K : Enum<K>> kindOf(metadata: FileMetadata?, directory: K, file: K, other: K): K = when {
+    metadata?.isDirectory == true -> directory
+    metadata?.isRegularFile == true -> file
+    else -> other
 }
 
 internal fun lockKey(path: Path): String =

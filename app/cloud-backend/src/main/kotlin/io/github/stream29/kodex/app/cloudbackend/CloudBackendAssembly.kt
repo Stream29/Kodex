@@ -314,7 +314,7 @@ internal class CloudBackendAssembly(
             environments = environments, headBus = heads, sessionTitles = sessions,
         )
         val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission) { receipt ->
-            turnStreaming.onAskUserCreated(receipt.agentId, receipt.epoch, receipt.entry.askId)
+            turnStreaming.onAskUserCreated(receipt.agentId, receipt.revertClock, receipt.entry.askId)
         }
         persistence.startScheduleRunner()
         return coroutineScope {

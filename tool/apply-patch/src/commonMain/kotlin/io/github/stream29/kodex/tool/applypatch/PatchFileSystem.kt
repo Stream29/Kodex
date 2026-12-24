@@ -316,6 +316,217 @@ internal fun isStrictAncestorPath(ancestor: Path, candidate: Path): Boolean {
     return false
 }
 
+@OptIn(ExperimentalUuidApi::class)
+public actual suspend fun PatchFilePort.publishStaged(
+    plan: PatchPublicationPlan,
+    fileSystem: CoroutineFileSystem,
+    selectPublishPath: suspend (PatchPlannedWrite) -> Path,
+    prepareParentDirectory: suspend (Path) -> Path,
+    copyFileMode: suspend (PatchPlannedWrite, Path) -> Unit,
+    moveConflictReason: (PatchMoveRelation) -> String,
+) {
+    val rechecked = linkedMapOf<Path, PatchFileSnapshot>()
+    for (baseline in plan.baselines) {
+        val freshResolved = resolve(baseline.resolved.displayPath)
+        val freshSnapshot = inspect(freshResolved)
+        if (
+            freshResolved.entryPath != baseline.resolved.entryPath ||
+            freshResolved.contentPath != baseline.resolved.contentPath ||
+            freshResolved.entryIsSymlink != baseline.resolved.entryIsSymlink ||
+            freshSnapshot.exists != baseline.exists ||
+            freshSnapshot.isRegularFile != baseline.isRegularFile ||
+            freshSnapshot.fingerprint != baseline.fingerprint
+        ) {
+            throw ApplyPatchException(
+                "File changed concurrently before patch publication: ${baseline.resolved.displayPath}",
+            )
+        }
+        if (baseline.readContent != null && readRegularFile(freshResolved) != baseline.readContent) {
+            throw ApplyPatchException(
+                "File content changed concurrently before patch publication: ${baseline.resolved.displayPath}",
+            )
+        }
+        rechecked[baseline.resolved.entryPath] = freshSnapshot
+    }
+
+    val deletedEntries = plan.deletes.mapTo(linkedSetOf()) { it.target.entryPath }
+    for (write in plan.writes) {
+        if (write.target.entryPath !in rechecked) {
+            val freshResolved = resolve(write.target.displayPath)
+            val freshSnapshot = inspect(freshResolved)
+            if (freshSnapshot.exists) {
+                throw ApplyPatchException(
+                    "File appeared concurrently before patch publication: ${write.target.displayPath}",
+                )
+            }
+            rechecked[write.target.entryPath] = freshSnapshot
+        }
+        validateParentDirectories(write.target, deletedEntries)
+    }
+
+    for (move in plan.distinctMoves) {
+        val srcSnap = rechecked[move.source.entryPath]
+        val dstSnap = rechecked[move.destination.entryPath]
+        val relation = classifyMove(
+            source = srcSnap?.resolved ?: move.source,
+            sourceSnapshot = srcSnap,
+            destination = dstSnap?.resolved ?: move.destination,
+            destinationSnapshot = dstSnap,
+        )
+        if (relation != PatchMoveRelation.DistinctEntries) {
+            throw ApplyPatchException(
+                "Cannot move '${move.source.displayPath}' to '${move.destination.displayPath}': " +
+                    moveConflictReason(relation),
+            )
+        }
+    }
+
+    val (blockingAncestorDeletes, postWriteDeletes) = plan.deletes.partition { delete ->
+        plan.writes.any { write -> isStrictAncestorPath(delete.target.entryPath, write.target.entryPath) }
+    }
+    val (blockedWrites, unblockedWrites) = plan.writes.partition { write ->
+        blockingAncestorDeletes.any { delete ->
+            isStrictAncestorPath(delete.target.entryPath, write.target.entryPath)
+        }
+    }
+
+    class StagedWrite(
+        val planned: PatchPlannedWrite,
+        val publishPath: Path,
+        val tempPath: Path,
+    ) {
+        var owned: Boolean = false
+        var published: Boolean = false
+    }
+
+    val staged = mutableListOf<StagedWrite>()
+    val completedDeletes = mutableListOf<PatchPlannedDelete>()
+    var primaryFailure: Throwable? = null
+
+    suspend fun stageWrite(write: PatchPlannedWrite) {
+        currentCoroutineContext().ensureActive()
+        val publishPath = selectPublishPath(write)
+        val parent = publishPath.parent ?: Path(".")
+        val resolvedParent = prepareParentDirectory(parent)
+        val tempPath = Path(resolvedParent, ".${publishPath.name}.${Uuid.random()}.tmp")
+        val entry = StagedWrite(write, publishPath, tempPath)
+        staged += entry
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        withContext(NonCancellable) {
+            fileSystem.useSink(tempPath, append = false, mustCreate = true) { sink ->
+                entry.owned = true
+                withContext(caller) {
+                    sink.writeBytes(write.content.encodeToByteArray())
+                    sink.flush()
+                }
+            }
+        }
+        copyFileMode(write, tempPath)
+    }
+
+    try {
+        for (write in unblockedWrites) {
+            stageWrite(write)
+        }
+        for (delete in blockingAncestorDeletes) {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                fileSystem.delete(delete.target.entryPath, mustExist = true)
+                completedDeletes += delete
+            }
+        }
+        for (write in blockedWrites) {
+            stageWrite(write)
+        }
+        for (item in staged) {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                fileSystem.atomicMove(item.tempPath, item.publishPath)
+                item.published = true
+            }
+        }
+        for (delete in postWriteDeletes) {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                fileSystem.delete(delete.target.entryPath, mustExist = true)
+                completedDeletes += delete
+            }
+        }
+    } catch (failure: Throwable) {
+        val publishedWrites = staged.filter { it.published }
+        val reported = if (
+            failure !is CancellationException &&
+            (publishedWrites.isNotEmpty() || completedDeletes.isNotEmpty())
+        ) {
+            val remainingWrites = plan.writes
+                .filter { write ->
+                    staged.none { it.published && it.planned.target.entryPath == write.target.entryPath }
+                }
+                .map { it.target.displayPath }
+            val remainingDeletes = plan.deletes
+                .filter { delete ->
+                    completedDeletes.none { it.target.entryPath == delete.target.entryPath }
+                }
+                .map { it.target.displayPath }
+            ApplyPatchException(
+                buildString {
+                    append("Partial patch publication failure: ")
+                    append(failure.message ?: failure::class.simpleName ?: "I/O error")
+                    append(". Published writes: ")
+                    append(
+                        if (publishedWrites.isEmpty()) {
+                            "none"
+                        } else {
+                            publishedWrites.joinToString(", ") { it.planned.target.displayPath }
+                        },
+                    )
+                    append("; completed deletes: ")
+                    append(
+                        if (completedDeletes.isEmpty()) {
+                            "none"
+                        } else {
+                            completedDeletes.joinToString(", ") { it.target.displayPath }
+                        },
+                    )
+                    append("; remaining/unconfirmed writes: ")
+                    append(if (remainingWrites.isEmpty()) "none" else remainingWrites.joinToString(", "))
+                    append("; remaining/unconfirmed deletes: ")
+                    append(if (remainingDeletes.isEmpty()) "none" else remainingDeletes.joinToString(", "))
+                    append(".")
+                },
+            ).apply { addSuppressed(failure) }
+        } else {
+            failure
+        }
+        primaryFailure = reported
+        throw reported
+    } finally {
+        var cleanupError: Throwable? = null
+        withContext(NonCancellable) {
+            for (item in staged) {
+                if (item.owned && !item.published) {
+                    try {
+                        fileSystem.delete(item.tempPath, mustExist = false)
+                    } catch (failure: Throwable) {
+                        val primary = primaryFailure
+                        if (primary != null) {
+                            if (failure !== primary) primary.addSuppressed(failure)
+                        } else if (cleanupError == null) {
+                            cleanupError = failure
+                        } else if (failure !== cleanupError) {
+                            cleanupError.addSuppressed(failure)
+                        }
+                    }
+                }
+            }
+        }
+        if (primaryFailure == null && cleanupError != null) {
+            throw cleanupError
+        }
+    }
+}
+
 internal class CoroutineFileSystemPatchFilePort(
     private val root: Path,
     private val fileSystem: CoroutineFileSystem,
@@ -421,199 +632,26 @@ internal class CoroutineFileSystemPatchFilePort(
         return PatchMoveRelation.DistinctEntries
     }
 
-    @OptIn(ExperimentalUuidApi::class)
     override suspend fun publish(plan: PatchPublicationPlan) {
-        val rechecked = linkedMapOf<Path, PatchFileSnapshot>()
-        for (baseline in plan.baselines) {
-            val freshResolved = resolve(baseline.resolved.displayPath)
-            val freshSnapshot = inspect(freshResolved)
-            if (
-                freshResolved.entryPath != baseline.resolved.entryPath ||
-                freshResolved.contentPath != baseline.resolved.contentPath ||
-                freshSnapshot.exists != baseline.exists ||
-                freshSnapshot.isRegularFile != baseline.isRegularFile ||
-                freshSnapshot.fingerprint != baseline.fingerprint
-            ) {
-                throw ApplyPatchException(
-                    "File changed concurrently before patch publication: ${baseline.resolved.displayPath}",
-                )
-            }
-            if (baseline.readContent != null && readRegularFile(freshResolved) != baseline.readContent) {
-                throw ApplyPatchException(
-                    "File content changed concurrently before patch publication: ${baseline.resolved.displayPath}",
-                )
-            }
-            rechecked[baseline.resolved.entryPath] = freshSnapshot
-        }
-        val deletedEntries = plan.deletes.mapTo(linkedSetOf()) { it.target.entryPath }
-        for (write in plan.writes) {
-            if (write.target.entryPath !in rechecked) {
-                val freshResolved = resolve(write.target.displayPath)
-                val freshSnapshot = inspect(freshResolved)
-                if (freshSnapshot.exists) {
-                    throw ApplyPatchException(
-                        "File appeared concurrently before patch publication: ${write.target.displayPath}",
-                    )
+        publishStaged(
+            plan = plan,
+            fileSystem = fileSystem,
+            selectPublishPath = { write ->
+                if (write.isExistingSymlinkTarget && write.target.contentPath != null) {
+                    write.target.contentPath
+                } else {
+                    write.target.entryPath
                 }
-                rechecked[write.target.entryPath] = freshSnapshot
-            }
-            validateParentDirectories(write.target, deletedEntries)
-        }
-        for (move in plan.distinctMoves) {
-            val srcSnap = rechecked[move.source.entryPath]
-            val dstSnap = rechecked[move.destination.entryPath]
-            if (classifyMove(srcSnap?.resolved ?: move.source, srcSnap, dstSnap?.resolved ?: move.destination, dstSnap) !=
-                PatchMoveRelation.DistinctEntries
-            ) {
-                throw ApplyPatchException(
-                    "Cannot move '${move.source.displayPath}' to '${move.destination.displayPath}': " +
-                        "entries became aliased before publication.",
-                )
-            }
-        }
-
-        val blockingAncestorDeletes = plan.deletes.filter { delete ->
-            plan.writes.any { write -> isStrictAncestorPath(delete.target.entryPath, write.target.entryPath) }
-        }
-        val blockingDeletePaths = blockingAncestorDeletes.mapTo(linkedSetOf()) { it.target.entryPath }
-        val postWriteDeletes = plan.deletes.filter { it.target.entryPath !in blockingDeletePaths }
-        val blockedWrites = plan.writes.filter { write ->
-            blockingAncestorDeletes.any { delete -> isStrictAncestorPath(delete.target.entryPath, write.target.entryPath) }
-        }
-        val blockedWritePaths = blockedWrites.mapTo(linkedSetOf()) { it.target.entryPath }
-        val unblockedWrites = plan.writes.filter { it.target.entryPath !in blockedWritePaths }
-
-        class StagedWrite(
-            val planned: PatchPlannedWrite,
-            val publishPath: Path,
-            val tempPath: Path,
-        ) {
-            var owned: Boolean = false
-            var published: Boolean = false
-        }
-
-        val staged = mutableListOf<StagedWrite>()
-        val publishedWritePaths = linkedSetOf<Path>()
-        val publishedWriteDisplays = mutableListOf<String>()
-        val completedDeletePaths = linkedSetOf<Path>()
-        val completedDeleteDisplays = mutableListOf<String>()
-        var primaryFailure: Throwable? = null
-
-        suspend fun stageWrite(write: PatchPlannedWrite) {
-            currentCoroutineContext().ensureActive()
-            val publishPath = if (write.isExistingSymlinkTarget && write.target.contentPath != null) {
-                write.target.contentPath
-            } else {
-                write.target.entryPath
-            }
-            val parent = publishPath.parent ?: Path(".")
-            if (fileSystem.metadataOrNull(parent) == null) {
-                fileSystem.createDirectories(parent)
-            }
-            val resolvedParent = fileSystem.resolve(parent)
-            val tempPath = Path(resolvedParent, ".${publishPath.name}.${Uuid.random()}.tmp")
-            val entry = StagedWrite(write, publishPath, tempPath)
-            staged += entry
-            val caller = currentCoroutineContext()
-            caller.ensureActive()
-            withContext(NonCancellable) {
-                fileSystem.useSink(tempPath, append = false, mustCreate = true) { sink ->
-                    entry.owned = true
-                    withContext(caller) {
-                        sink.writeBytes(write.content.encodeToByteArray())
-                        sink.flush()
-                    }
+            },
+            prepareParentDirectory = { parent ->
+                if (fileSystem.metadataOrNull(parent) == null) {
+                    fileSystem.createDirectories(parent)
                 }
-            }
-        }
-
-        try {
-            for (write in unblockedWrites) {
-                stageWrite(write)
-            }
-            for (delete in blockingAncestorDeletes) {
-                currentCoroutineContext().ensureActive()
-                withContext(NonCancellable) {
-                    fileSystem.delete(delete.target.entryPath, mustExist = true)
-                    completedDeletePaths += delete.target.entryPath
-                    completedDeleteDisplays += delete.target.displayPath
-                }
-            }
-            for (write in blockedWrites) {
-                stageWrite(write)
-            }
-            for (item in staged) {
-                currentCoroutineContext().ensureActive()
-                withContext(NonCancellable) {
-                    fileSystem.atomicMove(item.tempPath, item.publishPath)
-                    item.published = true
-                    publishedWritePaths += item.planned.target.entryPath
-                    publishedWriteDisplays += item.planned.target.displayPath
-                }
-            }
-            for (delete in postWriteDeletes) {
-                currentCoroutineContext().ensureActive()
-                withContext(NonCancellable) {
-                    fileSystem.delete(delete.target.entryPath, mustExist = true)
-                    completedDeletePaths += delete.target.entryPath
-                    completedDeleteDisplays += delete.target.displayPath
-                }
-            }
-        } catch (failure: Throwable) {
-            val reported = if (
-                failure !is CancellationException &&
-                (publishedWriteDisplays.isNotEmpty() || completedDeleteDisplays.isNotEmpty())
-            ) {
-                val remainingWrites = plan.writes
-                    .filter { it.target.entryPath !in publishedWritePaths }
-                    .map { it.target.displayPath }
-                val remainingDeletes = plan.deletes
-                    .filter { it.target.entryPath !in completedDeletePaths }
-                    .map { it.target.displayPath }
-                ApplyPatchException(
-                    buildString {
-                        append("Partial patch publication failure: ")
-                        append(failure.message ?: failure::class.simpleName ?: "I/O error")
-                        append(". Published writes: ")
-                        append(if (publishedWriteDisplays.isEmpty()) "none" else publishedWriteDisplays.joinToString(", "))
-                        append("; completed deletes: ")
-                        append(if (completedDeleteDisplays.isEmpty()) "none" else completedDeleteDisplays.joinToString(", "))
-                        append("; remaining/unconfirmed writes: ")
-                        append(if (remainingWrites.isEmpty()) "none" else remainingWrites.joinToString(", "))
-                        append("; remaining/unconfirmed deletes: ")
-                        append(if (remainingDeletes.isEmpty()) "none" else remainingDeletes.joinToString(", "))
-                        append(".")
-                    },
-                ).apply { addSuppressed(failure) }
-            } else {
-                failure
-            }
-            primaryFailure = reported
-            throw reported
-        } finally {
-            var cleanupError: Throwable? = null
-            withContext(NonCancellable) {
-                for (item in staged) {
-                    if (item.owned && !item.published) {
-                        try {
-                            fileSystem.delete(item.tempPath, mustExist = false)
-                        } catch (failure: Throwable) {
-                            val primary = primaryFailure
-                            if (primary != null) {
-                                if (failure !== primary) primary.addSuppressed(failure)
-                            } else if (cleanupError == null) {
-                                cleanupError = failure
-                            } else if (failure !== cleanupError) {
-                                cleanupError.addSuppressed(failure)
-                            }
-                        }
-                    }
-                }
-            }
-            if (primaryFailure == null && cleanupError != null) {
-                throw cleanupError
-            }
-        }
+                fileSystem.resolve(parent)
+            },
+            copyFileMode = { _, _ -> },
+            moveConflictReason = { "entries became aliased before publication." },
+        )
     }
 }
 

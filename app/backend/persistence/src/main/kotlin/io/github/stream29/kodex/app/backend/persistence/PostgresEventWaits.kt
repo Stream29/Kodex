@@ -145,7 +145,7 @@ public class PostgresEventWaits(
                 }
             })
             val pendingAsks = jdbc.findPendingAsks(candidates.mapNotNull { (target, _) ->
-                if (target is DynamicEventId.Resolved && states[target.agent]?.epoch == target.epoch.value) {
+                if (target is DynamicEventId.Resolved && states[target.agent]?.revertClock == target.revertClock.value) {
                     target.agent to target.ask
                 } else null
             })
@@ -158,8 +158,8 @@ public class PostgresEventWaits(
                         val state = states[target.agent]
                         when {
                             state == null -> "AGENT_NOT_FOUND"
-                            target.epoch.value < state.epoch -> "STALE_GENERATION"
-                            target.epoch.value > state.epoch -> "UNISSUED_GENERATION"
+                            target.revertClock.value < state.revertClock -> "STALE_GENERATION"
+                            target.revertClock.value > state.revertClock -> "UNISSUED_GENERATION"
                             (target.agent to target.ask) !in pendingAsks -> "ASK_UNAVAILABLE"
                             else -> null
                         }
@@ -196,7 +196,7 @@ private fun PostgresEventLedger.firstOccurred(ids: List<String>): PendingEvent? 
     return ids.firstNotNullOfOrNull(rows::get)
 }
 
-private data class AgentWaitState(val epoch: Long, val clock: Long, val open: Boolean) {
+private data class AgentWaitState(val revertClock: Long, val clock: Long, val open: Boolean) {
     val lastStopped: Long get() = if (open) clock - 1L else clock
 }
 

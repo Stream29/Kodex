@@ -176,6 +176,7 @@ public class RemoteSpawnTerminalClient(
         val recovery = recoveryProvider() ?: return BoundTerminalRecoveryResult.Unavailable(
             "Terminal recovery storage is unavailable for ${terminalId.value}; retaining pending binding.",
         )
+        val recoveryStart = clock.now()
         val state = try {
             recovery.adjudicate(terminalId, dispatchTicket)
         } catch (cancelled: CancellationException) {
@@ -190,7 +191,7 @@ public class RemoteSpawnTerminalClient(
             is BoundTerminalState.Exited -> {
                 val exit = state.exit
                 val snapshot = try {
-                    snapshotTerminal(terminalId, arguments.maxOutputTokens, clock.now(), timedOut = false)
+                    snapshotTerminal(terminalId, arguments.maxOutputTokens, recoveryStart, timedOut = false)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -199,7 +200,7 @@ public class RemoteSpawnTerminalClient(
                 }
                 val output = SpawnTerminalOutput(
                     chunkId = snapshot?.chunkId ?: nextRemoteChunkId(),
-                    wallTimeSeconds = snapshot?.wallTimeSeconds ?: 0.0,
+                    wallTimeSeconds = (clock.now() - recoveryStart).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0,
                     originalTokenCount = snapshot?.originalTokenCount ?: 0L,
                     output = snapshot?.output.orEmpty(),
                     terminalId = terminalId,
@@ -227,7 +228,7 @@ public class RemoteSpawnTerminalClient(
                     BoundTerminalRecoveryResult.Running
                 } else {
                     val snapshot = try {
-                        snapshotTerminal(terminalId, arguments.maxOutputTokens, clock.now(), timedOut = false)
+                        snapshotTerminal(terminalId, arguments.maxOutputTokens, recoveryStart, timedOut = false)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {

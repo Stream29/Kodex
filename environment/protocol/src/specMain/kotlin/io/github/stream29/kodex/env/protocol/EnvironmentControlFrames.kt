@@ -6,6 +6,7 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
@@ -306,7 +307,10 @@ public sealed interface EnvironmentOperation {
         public val patch: String,
     ) : EnvironmentOperation
 
-    /** Obtain metadata without reading the file body unless [includeSha256] is requested. */
+    /**
+     * Obtain metadata without reading the file body unless [includeSha256] is requested.
+     * Only this standalone operation may also suggest a parent for an unreadable directory.
+     */
     @Serializable
     @SerialName("stat_file")
     public data class StatFile(
@@ -492,6 +496,12 @@ public sealed interface EnvironmentOperationResult {
         public val readable: Boolean,
         /** Full-file SHA-256 in lowercase hex, when computed. */
         public val sha256: String? = null,
+        /**
+         * For a missing non-link, the nearest existing directory found by walking up the path.
+         * For an existing unreadable directory, [EnvironmentOperation.StatFile] may instead
+         * return the logical parent of the requested entry, not the canonical link target's parent.
+         * This hint is not probed and does not guarantee readability. Use [exists] to detect absence.
+         */
         public val nearestExistingAncestor: String? = null,
     ) : EnvironmentOperationResult
 
@@ -501,7 +511,7 @@ public sealed interface EnvironmentOperationResult {
     public data class DirectoryEntries(
         public val canonicalPath: String,
         public val parentPath: String?,
-        public val entries: List<DirectoryEntry>,
+        public val entries: List<EnvironmentEntry>,
         public val truncated: Boolean,
         public val totalCount: Int,
     ) : EnvironmentOperationResult

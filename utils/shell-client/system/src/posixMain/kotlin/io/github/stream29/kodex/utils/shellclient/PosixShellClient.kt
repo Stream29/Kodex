@@ -45,7 +45,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -527,63 +526,42 @@ private class PosixPtySession(
     }
     private val outputReader = scope.launch { consumeOutput() }
 
-    private sealed interface PtyObserveOutcome {
-        data class Drained(val code: Int) : PtyObserveOutcome
-        data class Abnormal(val decision: NativeProcessTeardownDecision) : PtyObserveOutcome
-    }
-
     init {
         scope.launch {
             val observerJob = currentCoroutineContext().job
             try {
-                val outcome = coroutineScope {
-                    val naturalDrain = async {
-                        val code = child.await()
-                        scriptObservation?.confirmExited()
-                        // Do not wait for a descendant to close the slave. Keep this
-                        // same reader alive until it has drained the available tail.
-                        terminal.finishReadsWithoutWaiting()
-                        stdinWriter.markClosed()
-                        outputReader.join()
-                        PtyObserveOutcome.Drained(code)
-                    }
-                    try {
-                        select<PtyObserveOutcome> {
-                            naturalDrain.onAwait { it }
-                            child.abnormalDecision.onAwait { PtyObserveOutcome.Abnormal(it) }
-                        }
-                    } finally {
-                        naturalDrain.cancel()
-                    }
+                val outcome = child.raceDrainOrAbnormal {
+                    val code = child.await()
+                    scriptObservation?.confirmExited()
+                    // Do not wait for a descendant to close the slave. Keep this
+                    // same reader alive until it has drained the available tail.
+                    terminal.finishReadsWithoutWaiting()
+                    stdinWriter.markClosed()
+                    outputReader.join()
+                    code
                 }
 
                 when (outcome) {
-                    is PtyObserveOutcome.Drained -> {
-                        val readerErr = outputReaderFailure.load()
-                        if (readerErr != null) {
-                            fail(readerErr)
-                            return@launch
+                    is ManagedObserveOutcome.Drained -> {
+                        when (val admission = child.admitNaturalRelease(
+                            closeRequested = terminationRequested,
+                            readerFailure = outputReaderFailure.load(),
+                            awaitHandoff = awaitHandoff,
+                            awaitScriptHandoff = { scriptObservation?.handoff?.await() },
+                        )) {
+                            is ManagedNaturalReleaseAdmission.Reject -> {
+                                fail(admission.failure)
+                                return@launch
+                            }
+                            ManagedNaturalReleaseAdmission.Terminate -> {
+                                finishAfterTermination()
+                                return@launch
+                            }
+                            ManagedNaturalReleaseAdmission.Release -> Unit
                         }
-                        if (terminationRequested.isCompleted) {
-                            finishAfterTermination()
-                            return@launch
-                        }
-                        awaitHandoff()
-                        scriptObservation?.handoff?.await()
-                        if (terminationRequested.isCompleted) {
-                            finishAfterTermination()
-                            return@launch
-                        }
-                        child.checkDeliverable()?.let { rejected ->
-                            val reason = rejected.reason
-                            if (reason == null) finishAfterTermination() else fail(reason)
-                            return@launch
-                        }
-                        child.requestNaturalRelease {
-                            sessionJob.isActive &&
-                                observerJob.isActive &&
-                                !terminationRequested.isCompleted
-                        }
+                        child.requestNaturalRelease(
+                            managedNaturalReleaseCondition(sessionJob, observerJob, terminationRequested),
+                        )
                         val releaseCleanup = ProcessCleanup()
                         releaseCleanup.attempt { terminal.close() }
                         releaseCleanup.attempt { child.close() }
@@ -604,7 +582,7 @@ private class PosixPtySession(
                         sessionJob.complete()
                     }
 
-                    is PtyObserveOutcome.Abnormal -> {
+                    is ManagedObserveOutcome.Abnormal -> {
                         val decided = outcome.decision
                         stdout.releaseOutputBackpressure()
                         terminal.requestClose()

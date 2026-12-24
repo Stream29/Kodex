@@ -101,25 +101,32 @@ private suspend fun RoutingCall.claimOrReject(
     is Claim.Accepted -> result.endpoint
 }
 
+private fun RoutingCall.abortStream(
+    aborted: AtomicBoolean,
+    cause: Throwable,
+    requireCommitted: Boolean,
+) {
+    if ((!requireCommitted || response.isCommitted) && aborted.compareAndSet(false, true)) {
+        val target = cause.unwrapCoroutineCopyTarget()
+        runCatching { abortBusinessTransport(cause) }.onFailure(target::addSuppressed)
+    }
+}
+
+private suspend fun BoundedByteStream.abortEndpoint(
+    cause: Throwable,
+    tryMarkSettled: () -> Boolean,
+) {
+    if (tryMarkSettled()) {
+        val target = cause.unwrapCoroutineCopyTarget()
+        withContext(NonCancellable) { this@abortEndpoint.abortFileTransfer(target) }
+    }
+}
+
 private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
     val requestId = callId ?: "none"
     val logged = AtomicBoolean(false)
     val aborted = AtomicBoolean(false)
     val settled = AtomicBoolean(false)
-
-    fun abortStream(cause: Throwable, requireCommitted: Boolean) {
-        if ((!requireCommitted || response.isCommitted) && aborted.compareAndSet(false, true)) {
-            val target = cause.unwrapCoroutineCopyTarget()
-            runCatching { abortBusinessTransport(cause) }.onFailure(target::addSuppressed)
-        }
-    }
-
-    suspend fun abortEndpoint(cause: Throwable) {
-        if (settled.compareAndSet(false, true)) {
-            val target = cause.unwrapCoroutineCopyTarget()
-            withContext(NonCancellable) { endpoint.abortFileTransfer(target) }
-        }
-    }
 
     // Phase 1: Isolate only request-channel acquisition and byte reads; keep data failure handling separate from status writes.
     var input: ByteReadChannel? = null
@@ -147,8 +154,8 @@ private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
         input?.let { channel ->
             runCatching { channel.cancel(cause) }.onFailure(cause::addSuppressed)
         }
-        abortEndpoint(cause)
-        abortStream(cause, requireCommitted = false)
+        endpoint.abortEndpoint(cause) { settled.compareAndSet(false, true) }
+        abortStream(aborted, cause, requireCommitted = false)
         logFileTransferInterruption(
             logged = logged,
             requestId = requestId,
@@ -163,8 +170,8 @@ private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
             cause,
         )
     } catch (cause: Throwable) {
-        abortStream(cause, requireCommitted = true)
-        abortEndpoint(cause)
+        abortStream(aborted, cause, requireCommitted = true)
+        endpoint.abortEndpoint(cause) { settled.compareAndSet(false, true) }
         if (cause is CancellationException || response.isCommitted) throw cause
         dataFailure = cause
     }
@@ -200,16 +207,20 @@ private suspend fun RoutingCall.handleFileUpload(endpoint: BoundedByteStream) {
             status = HttpStatusCode.NoContent,
         )
     } catch (writeCause: Throwable) {
-        abortStream(writeCause, requireCommitted = writeCause !is ChannelWriteException || !writeCause.isPureResponseWriteDisconnect())
-        abortEndpoint(writeCause)
+        abortStream(
+            aborted,
+            writeCause,
+            requireCommitted = writeCause !is ChannelWriteException || !writeCause.isPureResponseWriteDisconnect(),
+        )
+        endpoint.abortEndpoint(writeCause) { settled.compareAndSet(false, true) }
         throw writeCause
     }
     val asyncFailure = observedWriteFailure.get()
     if (!responded || asyncFailure != null) {
         val cleanupCause = asyncFailure
             ?: IOException("PUT 204 response write interrupted by client disconnect")
-        abortStream(cleanupCause, requireCommitted = true)
-        abortEndpoint(cleanupCause)
+        abortStream(aborted, cleanupCause, requireCommitted = true)
+        endpoint.abortEndpoint(cleanupCause) { settled.compareAndSet(false, true) }
         if (cleanupCause.hasAnySuppressed()) {
             fileTransferLogger.warn(cleanupCause.forDiagnosticLog()) {
                 "PUT $AgentFileTransferPathPrefix/{transferId} cleanup suppressed failure after 204 write disconnect (requestId=$requestId)"
@@ -227,24 +238,10 @@ private suspend fun RoutingCall.handleFileDownload(endpoint: BoundedByteStream) 
     val observer = FileTransferPullDisconnectObserver(this)
     observer.install()
 
-    fun abortStream(cause: Throwable, requireCommitted: Boolean = true) {
-        if ((!requireCommitted || response.isCommitted) && aborted.compareAndSet(false, true)) {
-            val target = cause.unwrapCoroutineCopyTarget()
-            runCatching { abortBusinessTransport(cause) }.onFailure(target::addSuppressed)
-        }
-    }
-
-    suspend fun abortEndpoint(cause: Throwable) {
-        if (observer.tryMarkSettled()) {
-            val target = cause.unwrapCoroutineCopyTarget()
-            withContext(NonCancellable) { endpoint.abortFileTransfer(target) }
-        }
-    }
-
     if (peerClosed()) {
         val cause = IOException("Peer closed before file transfer response")
-        abortEndpoint(cause)
-        abortStream(cause, requireCommitted = false)
+        endpoint.abortEndpoint(cause) { observer.tryMarkSettled() }
+        abortStream(aborted, cause, requireCommitted = false)
         logFileTransferInterruption(
             logged = logged,
             requestId = requestId,
@@ -264,16 +261,15 @@ private suspend fun RoutingCall.handleFileDownload(endpoint: BoundedByteStream) 
             observer = observer,
             logged = logged,
             requestId = requestId,
-            abortStream = ::abortStream,
-            abortEndpoint = ::abortEndpoint,
+            aborted = aborted,
         )
     } catch (cause: Throwable) {
         if (cause is ChannelWriteException && cause.isPureResponseWriteDisconnect()) {
             throw cause
         }
         observer.markLocalAbort()
-        abortStream(cause)
-        abortEndpoint(cause)
+        abortStream(aborted, cause, requireCommitted = true)
+        endpoint.abortEndpoint(cause) { observer.tryMarkSettled() }
         if (cause is CancellationException) throw cause
         if (response.isCommitted) {
             if (isDisconnectedWrite(cause)) {
@@ -299,8 +295,7 @@ private suspend fun RoutingCall.respondFile(
     observer: FileTransferPullDisconnectObserver,
     logged: AtomicBoolean,
     requestId: String,
-    abortStream: (Throwable, Boolean) -> Unit,
-    abortEndpoint: suspend (Throwable) -> Unit,
+    aborted: AtomicBoolean,
 ) = supervisorScope {
     val length = endpoint.metadata.toLongOrNull()
     val ready = CompletableDeferred<Unit>()
@@ -368,7 +363,7 @@ private suspend fun RoutingCall.respondFile(
                         observer.markLocalAbort()
                     }
                     val abortCause = producer ?: observer.disconnectCauseOrNull() ?: cause
-                    abortStream(abortCause, true)
+                    this@respondFile.abortStream(aborted, abortCause, requireCommitted = true)
                     cancel(abortCause)
                     throw cause
                 }
@@ -412,8 +407,8 @@ private suspend fun RoutingCall.respondFile(
         val disconnectCause = (cause as? FileTransferWriteInterrupted)?.cause
             ?: observer.disconnectCauseOrNull()
             ?: cause
-        abortStream(disconnectCause, false)
-        abortEndpoint(disconnectCause)
+        this@respondFile.abortStream(aborted, disconnectCause, requireCommitted = false)
+        endpoint.abortEndpoint(disconnectCause) { observer.tryMarkSettled() }
         logFileTransferInterruption(
             logged = logged,
             requestId = requestId,

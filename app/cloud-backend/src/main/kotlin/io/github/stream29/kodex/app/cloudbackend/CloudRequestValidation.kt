@@ -11,6 +11,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.openai.CallToolResult
@@ -26,14 +27,16 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
 internal suspend fun EnvironmentInventory.renameChecked(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
-    val trimmed = displayName.trim()
-    if (trimmed.isEmpty() || trimmed.length > 128) {
+    val normalized = try {
+        requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
+    } catch (invalid: IllegalArgumentException) {
         throw globalRejection(
             BusinessErrorCode.INVALID_REQUEST,
-            "Environment displayName must be 1..128 characters.",
+            invalid.message ?: invalid.toString(),
+            cause = invalid,
         )
     }
-    return rename(environmentId, trimmed)
+    return rename(environmentId, normalized)
         ?: throw globalRejection(
             BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
             "Environment '${environmentId.value}' does not exist or has been revoked.",

@@ -32,6 +32,11 @@ public sealed interface DirectoryValidationResult {
     @SerialName("failure")
     public data class Failure(
         public val reason: DirectoryQueryFailure,
+        /**
+         * Optional device path to try, not a guarantee of access. [DirectoryQueryFailure.NotDirectory]
+         * can report a missing path's nearest existing directory or an unreadable directory's
+         * logical parent. Use the supplied path as-is, without deriving it from the request.
+         */
         public val parentDirectory: String? = null,
         @OptIn(ExperimentalSerializationApi::class)
         @EncodeDefault(EncodeDefault.Mode.NEVER)

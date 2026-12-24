@@ -113,16 +113,6 @@ public class CloudEnvironmentRuntimeBridge(
             hub?.channel?.inventory?.environmentsFlow ?: flowOf(emptyList())
         }.distinctUntilChanged()
 
-    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
-        val hub = currentHub() ?: return false
-        return hub.channel.inventory.revoke(environmentId)
-    }
-
-    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
-        val hub = currentHub() ?: return null
-        return hub.channel.inventory.rename(environmentId, displayName)
-    }
-
     internal fun createRemoteToolSet(
         storage: KodexAgentStorage,
         invocationId: String,

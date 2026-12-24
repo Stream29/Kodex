@@ -64,7 +64,8 @@ public interface EnvironmentStore {
     public fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
     public fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord?
-    public fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord?
+    /** Returns true if a non-revoked row matched, even for the same name. Errors propagate. */
+    public fun renameEnvironment(environmentId: EnvironmentId, displayName: String): Boolean
 }
 
 /** One live daemon connection `(environmentId, tokenId)` pair to reverify in batch. */

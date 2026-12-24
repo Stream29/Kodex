@@ -171,16 +171,15 @@ public class EnvironmentInventory internal constructor(
     }
 
     public suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
-        val trimmed = displayName.trim()
-        require(trimmed.isNotEmpty()) { "Environment displayName must not be blank." }
-        require(trimmed.length <= 128) { "Environment displayName exceeds maximum length of 128: ${trimmed.length}" }
+        val name = requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
         return channel.admissionLockFor(environmentId).withLock {
-            val updated = withContext(store.ioDispatcher) {
-                store.renameEnvironment(environmentId, trimmed)
-            } ?: return@withLock null
+            val matched = withContext(store.ioDispatcher) {
+                store.renameEnvironment(environmentId, name)
+            }
+            if (!matched) return@withLock null
             owners.signal(owners.changes)
             refreshEnvironments()
-                .firstOrNull { it.environmentId == updated.environmentId }
+                .firstOrNull { it.environmentId == environmentId }
         }
     }
 
