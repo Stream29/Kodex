@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.history
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemHeader
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -15,25 +14,21 @@ internal class PatchHistoryItemViewModelImpl(
 ) : PatchHistoryItemViewModel, ReleasableHistoryItem {
     private val patchEvent: StablePatch?
     val historyCallId: String? get() = patchEvent?.callId
-    private val header: PatchHistoryItemHeader?
     private val mutableState: MutableStateFlow<PatchHistoryItemState>
 
     init {
         var resolvedEvent: StablePatch? = null
-        var resolvedHeader: PatchHistoryItemHeader? = null
         val initialState = try {
             val event = descriptor.event as? StablePatch
                 ?: error("History item $index is not a patch tool.")
             val itemHeader = event.toHistoryHeader(descriptor.elapsed)
             resolvedEvent = event
-            resolvedHeader = itemHeader
             if (context.isAcpExpanded(event.callId)) PatchHistoryItemState.Expanded(itemHeader, event)
             else PatchHistoryItemState.Collapsed(header = itemHeader)
         } catch (failure: Throwable) {
             PatchHistoryItemState.Failed(context.reportFailure(descriptor, failure))
         }
         patchEvent = resolvedEvent
-        header = resolvedHeader
         mutableState = MutableStateFlow(initialState)
     }
 

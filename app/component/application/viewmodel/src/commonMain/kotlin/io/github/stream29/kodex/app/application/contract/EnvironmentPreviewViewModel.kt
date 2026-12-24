@@ -29,7 +29,6 @@ internal class EnvironmentPreviewViewModelImpl(
     override val defaultDocumentMode = mutableDefaultDocumentMode.asStateFlow()
     private val mutableLocalDocumentModePersistence = MutableStateFlow<DocumentPreviewMode?>(null)
     override val localDocumentModePersistence = mutableLocalDocumentModePersistence.asStateFlow()
-    private var modeTouchedByUser = false
     private var replacement: Replacement? = null
     private var textSnapshot: LoadedTextSnapshot? = null
     private var draftRevision = 0L
@@ -47,13 +46,16 @@ internal class EnvironmentPreviewViewModelImpl(
     override fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         if (!scope.isActive || replacement != null) return
         val current = currentFile()
-        if (current != null &&
-            current.location.environmentId == location.environmentId &&
-            (current.location.path == location.path || current.identity?.canonicalPath == location.path) &&
-            (current.htmlBundleRoot == htmlBundleRoot || !current.isPotentialHtmlTarget(location.path))
-        ) {
-            mutableActivationRequests.value++
-            return
+        if (current != null && current.matchesAddress(location.environmentId, location.path)) {
+            val rootChanged = current.htmlBundleRoot != htmlBundleRoot
+            val payload = current.loadedPayload
+            if (!rootChanged || payload?.kind != EnvironmentFileKind.Html) {
+                if (rootChanged && payload == null) {
+                    mutableState.value = current.copy(htmlBundleRoot = htmlBundleRoot)
+                }
+                mutableActivationRequests.value++
+                return
+            }
         }
         if (editIsBusy()) return
         requestReplacement(Replacement.OpenFile(location, htmlBundleRoot))
@@ -68,7 +70,7 @@ internal class EnvironmentPreviewViewModelImpl(
     override fun beginEdit() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        val base = textSnapshot?.takeIf { it.identity == file.identity } ?: return
+        val base = textSnapshot ?: return
         if (file.editSession != null) return
         publishSession(file, EnvironmentEditSession(base.baseText, ++draftRevision, isDirty = false))
     }
@@ -106,13 +108,13 @@ internal class EnvironmentPreviewViewModelImpl(
         }
         if (bytes.size > EnvironmentTextMaxBytes) return reject(EnvironmentTextLimitMessage)
 
-        val saving = EnvironmentSaveState.Saving(base.baseSha256, text, bytes.environmentSha256(), draft.draftRevision)
+        val saving = EnvironmentSaveState.Saving(base.baseSha256, text, bytes.environmentSha256())
         val request = generation
         publishSession(file, draft.copy(saveState = saving, notice = null))
         scope.launch {
             val result = withTimeoutOrNull(FileOperationDeadline) {
                 try {
-                    port.writeText(identity.environmentId, identity.canonicalPath, saving.baseSha256, bytes, saving.submittedSha256)
+                    port.writeText(identity.environmentId, identity.canonicalPath, saving.baseSha256, bytes)
                 } catch (failure: Exception) {
                     // Owner cancellation is not an observable save result. A timed-out or broken
                     // port call whose owner is still alive cannot establish that nothing was written.
@@ -122,7 +124,7 @@ internal class EnvironmentPreviewViewModelImpl(
             } ?: EnvironmentFileWriteResult.OutcomeUnknown("Save timed out before a receipt arrived.")
             if (!isActive) return@launch
             val current = currentFile(request)?.takeIf { it.identity == identity } ?: return@launch
-            val editing = current.editSession?.takeIf { it.saveState == saving } ?: return@launch
+            val editing = current.editSession?.takeIf { it.saveState === saving } ?: return@launch
             val bytesWritten = bytes.size.toLong()
             when (result) {
                 is EnvironmentFileWriteResult.Written -> {
@@ -131,19 +133,24 @@ internal class EnvironmentPreviewViewModelImpl(
                     ) {
                         acceptSave(current, editing, base, text, raw, result.contentSha256, result.bytesWritten)
                     } else {
-                        publishUnknown(current, editing, saving, "The save receipt did not match the submitted file.")
+                        publishUnknown(current, editing, saving, "Incorrect environment file save receipt.")
                     }
                 }
                 is EnvironmentFileWriteResult.Conflict -> {
                     val actual = result.actualStat
                     if (result.reason == EnvironmentFileConflictReason.RevisionMismatch &&
                         actual?.exists == true && actual.kind == EnvironmentEntryKind.File &&
+                        actual.canonicalPath == identity.canonicalPath &&
                         actual.sha256 == saving.submittedSha256
                     ) {
                         acceptSave(current, editing, base, text, raw, saving.submittedSha256, bytesWritten,
                             "Disk content already matches this submission.")
                     } else {
-                        publishSession(current, editing.copy(saveState = conflict(result.reason, actual)))
+                        val actualPath = actual?.canonicalPath
+                        val details = if (actualPath != null && actualPath != identity.canonicalPath) {
+                            PathChangedMessage
+                        } else null
+                        publishSession(current, editing.copy(saveState = conflict(result.reason, actual, details)))
                     }
                 }
                 is EnvironmentFileWriteResult.NotApplied -> publishSession(
@@ -260,7 +267,7 @@ internal class EnvironmentPreviewViewModelImpl(
 
     override fun restoreDefaultDocumentMode(mode: DocumentPreviewMode, onlyIfUntouched: Boolean) {
         if (!scope.isActive) return
-        if (onlyIfUntouched && modeTouchedByUser) return
+        if (onlyIfUntouched && mutableLocalDocumentModePersistence.value != null) return
         mutableDefaultDocumentMode.value = mode
         if (replacement == null && !editIsBusy()) {
             applyDocumentModeToLoadedFile(mode)
@@ -269,19 +276,16 @@ internal class EnvironmentPreviewViewModelImpl(
 
     override fun setMode(mode: DocumentPreviewMode) {
         if (!acceptsInteraction()) return
-        val file = currentFile() ?: return
-        val payload = file.payload() ?: return
-        if (file.editSession != null || !payload.kind.isDocument()) return
-        modeTouchedByUser = true
-        mutableDefaultDocumentMode.value = mode
+        if (currentFile()?.switchableDocumentPayload == null) return
         mutableLocalDocumentModePersistence.value = mode
+        mutableDefaultDocumentMode.value = mode
         applyDocumentModeToLoadedFile(mode)
     }
 
     private fun applyDocumentModeToLoadedFile(mode: DocumentPreviewMode) {
         val file = currentFile() ?: return
-        val payload = file.payload() ?: return
-        if (file.editSession != null || !payload.kind.isDocument() || file.documentMode == mode) return
+        val payload = file.switchableDocumentPayload ?: return
+        if (file.documentMode == mode) return
         val changed = file.copy(
             documentMode = mode,
             expandedInApp = file.expandedInApp && mode == DocumentPreviewMode.Render,
@@ -301,7 +305,7 @@ internal class EnvironmentPreviewViewModelImpl(
     override fun openHtmlLocally() {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        if (file.payload()?.kind != EnvironmentFileKind.Html || file.openLocalState == EnvironmentOpenLocalState.Opening) return
+        if (file.loadedPayload?.kind != EnvironmentFileKind.Html || file.openLocalState == EnvironmentOpenLocalState.Opening) return
         val location = file.location
         val request = generation
         mutableState.value = file.copy(openLocalState = EnvironmentOpenLocalState.Opening)
@@ -320,12 +324,11 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun acceptsInteraction(): Boolean = scope.isActive && replacement == null && !editIsBusy()
 
-    private fun editIsBusy(): Boolean = currentFile()?.editSession?.let {
-        it.saveState is EnvironmentSaveState.Saving || it.isReconciling
-    } == true
+    private fun editIsBusy(): Boolean = currentFile()?.editSession?.isBusy == true
 
     private fun requestReplacement(requested: Replacement) {
-        if (currentFile()?.editSession?.isDirty == true) {
+        val session = currentFile()?.editSession
+        if (session != null && (session.isDirty || session.saveState is EnvironmentSaveState.OutcomeUnknown)) {
             replacement = requested
             mutablePendingReplacement.value = true
             mutableActivationRequests.value++
@@ -342,7 +345,15 @@ internal class EnvironmentPreviewViewModelImpl(
                 replaceContent()
                 mutableState.value = requested.review
             }
-            Replacement.ExitEdit -> currentFile()?.let { publishSession(it, null) }
+            Replacement.ExitEdit -> {
+                val file = currentFile() ?: return
+                if (file.editSession?.saveState is EnvironmentSaveState.OutcomeUnknown) {
+                    replaceContent()
+                    mutableState.value = EnvironmentPreviewState.Empty
+                } else {
+                    publishSession(file, null)
+                }
+            }
         }
     }
 
@@ -382,7 +393,7 @@ internal class EnvironmentPreviewViewModelImpl(
         notice: String? = null,
     ) {
         textSnapshot = oldBase.copy(baseText = submittedText, baseSha256 = digest)
-        val payload = checkNotNull(file.payload()).copy(textContent = rawText, contentSha256 = digest, sizeBytes = sizeBytes)
+        val payload = checkNotNull(file.loadedPayload).copy(textContent = rawText, contentSha256 = digest, sizeBytes = sizeBytes)
         publishSession(file.copy(loadState = EnvironmentFileLoadState.Loaded(payload)), editing.copy(
             isDirty = editing.draftText != submittedText, saveState = EnvironmentSaveState.Idle, notice = notice,
         ))
@@ -408,10 +419,14 @@ internal class EnvironmentPreviewViewModelImpl(
                     // A normal full preview carries the verified digest; no alias/root projection is sent.
                     val payload = port.readFile(EnvironmentFileLocation(identity.environmentId, identity.canonicalPath))
                     if (payload.canonicalPath == identity.canonicalPath) {
-                        DiskRead.Loaded(payload, payload.textAdmission(identity.environmentId))
+                        DiskRead.Loaded(payload, payload.textAdmission())
                     } else {
-                        DiskRead.Changed(conflict(EnvironmentFileConflictReason.RevisionMismatch, details =
-                            "The path now resolves to a different file."))
+                        // The payload proves the resolved target, kind and size, not a verified digest.
+                        DiskRead.Changed(conflict(
+                            EnvironmentFileConflictReason.RevisionMismatch,
+                            payload.asFileStat(sha256 = null),
+                            PathChangedMessage,
+                        ))
                     }
                 } catch (unavailable: EnvironmentFileUnavailableException) {
                     DiskRead.Changed(conflict(unavailable.reason, details = unavailable.message))
@@ -446,11 +461,20 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun EnvironmentSaveState.isConflict() = this is EnvironmentSaveState.Failed && isConflict
 
-    private fun EnvironmentFilePayload.asFileStat() = EnvironmentFileStat(true, EnvironmentEntryKind.File, sizeBytes, contentSha256)
+    private fun EnvironmentFilePayload.asFileStat(
+        sha256: String? = contentSha256,
+    ) = EnvironmentFileStat(
+        exists = true,
+        kind = EnvironmentEntryKind.File,
+        sizeBytes = sizeBytes,
+        sha256 = sha256,
+        canonicalPath = canonicalPath,
+    )
 
     private fun readFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         val request = replaceContent()
-        mutableState.value = EnvironmentPreviewState.File(location, htmlBundleRoot)
+        val initial = EnvironmentPreviewState.File(location, htmlBundleRoot)
+        mutableState.value = initial
         loadJob = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
                 EnvironmentFileLoadState.Loaded(port.readFile(location))
@@ -460,12 +484,18 @@ internal class EnvironmentPreviewViewModelImpl(
                 EnvironmentFileLoadState.Failed(describeFrontendFailure(failure))
             }
             if (!isActive) return@launch
-            val file = currentFile(request) ?: return@launch
+            val current = currentFile(request) ?: return@launch
             val payload = (loaded as? EnvironmentFileLoadState.Loaded)?.payload
-            val updated = if (payload == null) file.copy(loadState = loaded)
-            else installPayload(file, payload, payload.textAdmission(location.environmentId))
+            if (payload == null) {
+                mutableState.value = current.copy(loadState = loaded)
+                return@launch
+            }
+            val updated = installPayload(
+                if (payload.kind == EnvironmentFileKind.Html) current else initial,
+                payload, payload.textAdmission(),
+            )
             mutableState.value = updated
-            if (payload != null) bundleIfNeeded(updated, payload, request)
+            bundleIfNeeded(updated, payload, request)
         }
         loadJob?.start()
     }
@@ -478,7 +508,7 @@ internal class EnvironmentPreviewViewModelImpl(
         textSnapshot = (admission as? EnvironmentTextAdmission.Editable)?.snapshot
         return file.copy(
             loadState = EnvironmentFileLoadState.Loaded(payload),
-            documentMode = if (payload.kind.isDocument()) mutableDefaultDocumentMode.value
+            documentMode = if (payload.kind.isDocument) mutableDefaultDocumentMode.value
             else DocumentPreviewMode.Render,
             editSession = null,
             canEdit = textSnapshot != null,
@@ -527,21 +557,10 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun currentFile() = state.value as? EnvironmentPreviewState.File
     private fun currentFile(request: Long) = if (request == generation) currentFile() else null
-    private fun EnvironmentPreviewState.File.payload() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload
-    private fun EnvironmentFileKind.isDocument() = this == EnvironmentFileKind.Html || this == EnvironmentFileKind.Markdown
-    private fun EnvironmentPreviewState.File.isPotentialHtmlTarget(path: String): Boolean {
-        val kind = payload()?.kind
-        if (kind != null) return kind == EnvironmentFileKind.Html
-        return location.path.isHtmlExtension() || path.isHtmlExtension()
-    }
-
-    private fun String.isHtmlExtension(): Boolean {
-        val ext = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
-        return ext == "html" || ext == "htm"
-    }
 
     private companion object {
         // Bound local waiting independently of the receiver; timeout is not proof of non-application.
         val FileOperationDeadline = 5.minutes
+        const val PathChangedMessage = "The path now resolves to a different file."
     }
 }

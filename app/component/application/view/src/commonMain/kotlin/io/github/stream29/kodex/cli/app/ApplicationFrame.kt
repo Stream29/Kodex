@@ -43,9 +43,11 @@ public actual fun collectApplicationFrame(viewModel: ApplicationViewModel): Appl
         val navigation = viewModel.navigation.collectAsState().value
         val tabs = collectApplicationTabBar(navigation)
         val popup = viewModel.popup.collectAsState().value
-        val selected = navigation.selectedTab
-        val agent = tabs.tabs.firstOrNull { it.target === selected }?.agent
-        val lifecycle = selected?.let { key(ApplicationChildKey(it)) { it.lifecycle.collectAsState().value } }
+        val selected = tabs.state.selectedIndex?.let { tabs.tabs[it] }
+        val agent = selected?.agent
+        val lifecycle = selected?.target?.let { target ->
+            key(ApplicationChildKey(target)) { target.lifecycle.collectAsState().value }
+        }
         RootFrame(navigation, popup, tabs, agent, lifecycle)
     }
 

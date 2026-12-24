@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +48,13 @@ internal fun List<ReferenceEnvironment>.resolveReference(
     osPlatform = ReferenceEnvironment::osPlatform,
 )
 
+/**
+ * @param sourceRoot null when the Markdown source has no resource root.
+ * @return null to omit the root across environments or when the source has no root.
+ */
+internal fun EnvironmentFileLocation.markdownHtmlBundleRoot(sourceEnvironmentId: String, sourceRoot: String?): String? =
+    if (environmentId == sourceEnvironmentId) sourceRoot else null
+
 internal val LocalEnvironmentConversationPreview = staticCompositionLocalOf<ConversationEnvironmentPreview?> { null }
 internal val LocalEnvironmentHistoryGeneration = compositionLocalOf<Long?> { null }
 internal val LocalMarkdownLinkOpener = compositionLocalOf<((String) -> Boolean)?> { null }
@@ -63,22 +70,31 @@ internal class MarkdownImageEnvironment(
     val htmlBundleRootFor: (EnvironmentFileLocation) -> String? = { null },
 )
 
+/**
+ * @param htmlBundleRoot null when the Markdown source has no resource root.
+ * @param openFile A null second argument opens the target without a resource root.
+ */
 internal fun markdownImageEnvironment(
     reader: EnvironmentFileReader,
     environments: List<ReferenceEnvironment>,
     defaultEnvironmentId: String,
     baseDirectory: String,
-    open: (EnvironmentFileLocation) -> Unit,
+    htmlBundleRoot: String?,
+    openFile: (EnvironmentFileLocation, String?) -> Unit,
     refreshVisibleImages: Boolean = false,
-    htmlBundleRootFor: (EnvironmentFileLocation) -> String? = { null },
-): MarkdownImageEnvironment = MarkdownImageEnvironment(
-    readerOwner = reader,
-    resolve = { reference -> environments.resolveReference(defaultEnvironmentId, baseDirectory, reference) },
-    read = { location, condition -> reader.read(location, condition = condition) },
-    open = open,
-    refreshVisibleImages = refreshVisibleImages,
-    htmlBundleRootFor = htmlBundleRootFor,
-)
+): MarkdownImageEnvironment {
+    val rootFor = { location: EnvironmentFileLocation ->
+        location.markdownHtmlBundleRoot(defaultEnvironmentId, htmlBundleRoot)
+    }
+    return MarkdownImageEnvironment(
+        readerOwner = reader,
+        resolve = { reference -> environments.resolveReference(defaultEnvironmentId, baseDirectory, reference) },
+        read = { location, condition -> reader.read(location, condition = condition) },
+        open = { location -> openFile(location, rootFor(location)) },
+        refreshVisibleImages = refreshVisibleImages,
+        htmlBundleRootFor = rootFor,
+    )
+}
 
 internal data class MarkdownRecordedImages(
     val owner: Any,
@@ -113,7 +129,7 @@ internal fun WithEnvironmentConversationPreview(
         return
     }
     val reader = viewModel.environmentFileReader
-    val title = readSummary(tab.agentId)?.displayTitle() ?: "Agent #${tab.agentId}"
+    val title = readSummary(tab.agentId).displayTitleOrFallback(tab.agentId)
     val settings by agent.settings.collectAsState()
     val latestEnvironments = rememberUpdatedState(environments)
     val latestTitle = rememberUpdatedState(title)
@@ -125,10 +141,6 @@ internal fun WithEnvironmentConversationPreview(
     fun committedEnvironmentName(id: String): String? =
         latestEnvironments.value.firstOrNull { it.environmentId == id }?.displayName
             ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
-    fun openFromWorkspace(location: EnvironmentFileLocation, workspaceEnvironmentId: String, workspacePath: String) {
-        val htmlBundleRoot = workspacePath.takeIf { location.environmentId == workspaceEnvironmentId }
-        preview.openFile(location, htmlBundleRoot = htmlBundleRoot)
-    }
     val openReference: (String) -> Boolean = remember(agent, preview) {
         open@{ reference ->
             val captured = agent.settings.value.cwd
@@ -137,14 +149,14 @@ internal fun WithEnvironmentConversationPreview(
                 baseDirectory = captured.path,
                 reference = reference,
             ) ?: return@open false
-            openFromWorkspace(location, captured.environmentId, captured.path)
+            preview.openFile(location, location.markdownHtmlBundleRoot(captured.environmentId, captured.path))
             true
         }
     }
     val actions = remember(agent, preview, tab.agentId) {
         ConversationEnvironmentPreview(
             review = review@{ generation, item ->
-                if (preview.state.value.isSavingOrReconciling()) return@review
+                if (preview.pendingReplacement.value || preview.state.value.isSavingOrReconciling()) return@review
                 val patchIndex = item.index
                 val clickedState = item.state.value
                 val clickedCallId = (clickedState as? PatchHistoryItemState.Expanded)?.event?.callId
@@ -211,9 +223,9 @@ internal fun WithEnvironmentConversationPreview(
                 environments = environments,
                 defaultEnvironmentId = cwd.environmentId,
                 baseDirectory = cwd.path,
-                open = { location -> openFromWorkspace(location, cwd.environmentId, cwd.path) },
+                htmlBundleRoot = cwd.path,
+                openFile = preview::openFile,
                 refreshVisibleImages = true,
-                htmlBundleRootFor = { location -> cwd.path.takeIf { location.environmentId == cwd.environmentId } },
             )
         }
     }

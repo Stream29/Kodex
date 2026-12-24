@@ -5,6 +5,7 @@ import java.net.URI
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.HexFormat
+import javax.imageio.ImageIO
 import javax.inject.Inject
 import org.gradle.api.DefaultTask
 import org.gradle.api.attributes.Category
@@ -254,6 +255,54 @@ val syncKatexFonts = tasks.register<SyncKatexFonts>("syncKatexFonts") {
 }
 
 object WebShellBuildSupport {
+    class InstallAsset(val size: Int? = null, val rel: String? = null, val purpose: String? = null) {
+        val role = if (size == null) "web-manifest" else "install-icon"
+        val mime = if (size == null) "application/manifest+json" else "image/png"
+        val sizes = size?.let { "${it}x$it" }.orEmpty()
+    }
+
+    val InstallAssets = mapOf(
+        "manifest.webmanifest" to InstallAsset(rel = "manifest"),
+        "icon-192.png" to InstallAsset(192, purpose = "any"),
+        "icon-512.png" to InstallAsset(512, purpose = "any"),
+        "icon-maskable-512.png" to InstallAsset(512, purpose = "maskable"),
+        "apple-touch-icon.png" to InstallAsset(180, rel = "apple-touch-icon"),
+        "favicon-32.png" to InstallAsset(32, rel = "icon"),
+    )
+
+    fun checkInstallAssets(root: File, html: String, assets: List<WebAssetRecord>) {
+        val head = Jsoup.parse(html).head()
+        val manifestPath = InstallAssets.entries.single { it.value.size == null }.key
+        val manifest = asObject(parseJson(root.resolve(manifestPath).readText()), manifestPath)
+        val icons = asArray(manifest["icons"], "manifest.icons").map { asObject(it, "manifest icon") }
+        check(icons.size == InstallAssets.values.count { it.purpose != null }) { "Unexpected manifest icon count" }
+        for ((path, spec) in InstallAssets) {
+            val record = assets.singleOrNull { it.path == path }
+            check(record != null && record.policy == "entry" && record.url == path &&
+                record.role == spec.role && record.mime == spec.mime) { "Missing or invalid install entry: $path" }
+            if (spec.rel != null) {
+                val link = head.select("link[rel=${spec.rel}]").singleOrNull()
+                check(link != null && link.attr("href") == "./$path" && link.attr("type") == spec.mime &&
+                    link.attr("sizes") == spec.sizes) { "Invalid ${spec.rel} link for $path" }
+            } else {
+                val icon = icons.singleOrNull { it["src"] == "./$path" }
+                check(icon != null && icon["purpose"] == spec.purpose && icon["type"] == spec.mime &&
+                    icon["sizes"] == spec.sizes) { "Invalid manifest icon: $path" }
+            }
+            if (spec.size == null) continue
+            ImageIO.createImageInputStream(root.resolve(path)).use { input ->
+                val reader = ImageIO.getImageReadersByFormatName("PNG").next()
+                try {
+                    reader.input = input
+                    val image = reader.read(0)
+                    check(image.width == spec.size && image.height == spec.size) { "Expected ${spec.sizes} PNG: $path" }
+                } finally {
+                    reader.dispose()
+                }
+            }
+        }
+    }
+
     const val ManifestSchemaVersion: Int = 1
     const val RendererVersion: String = "1"
     const val FontFingerprintAlgorithmVersion: String = "sha256-v1"
@@ -1054,6 +1103,18 @@ abstract class AssembleWebShellTask : DefaultTask() {
                         policy = "immutable-sw-lazy",
                     )
                 }
+                relPath in WebShellBuildSupport.InstallAssets -> {
+                    val spec = WebShellBuildSupport.InstallAssets.getValue(relPath)
+                    assets += WebShellBuildSupport.WebAssetRecord(
+                        role = spec.role,
+                        path = relPath,
+                        url = relPath,
+                        sha256 = sha256,
+                        bytes = byteSize,
+                        mime = spec.mime,
+                        policy = "entry",
+                    )
+                }
                 relPath in WebShellBuildSupport.ExpectedNoticePaths -> {
                     check(byteSize > 0L) { "Empty notice file: $relPath" }
                     assets += WebShellBuildSupport.WebAssetRecord(
@@ -1334,6 +1395,7 @@ abstract class VerifyWebMathAssetsTask : DefaultTask() {
         }
 
         val byRole = model.assets.groupBy { it.role }
+        WebShellBuildSupport.checkInstallAssets(root, indexText, model.assets)
         WebShellBuildSupport.checkMermaidDistribution(
             indexText, byRole, root, mermaidDirectory.get().asFile, webpackMetadata.get().asFile,
         )

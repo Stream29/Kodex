@@ -15,9 +15,16 @@ public interface SchedulesCatalogActions {
     public fun refresh()
     public fun toggleSession(rootAgentId: AgentId)
     public fun openSession(rootAgentId: AgentId)
-    public fun renameSession(rootAgentId: AgentId)
-    public fun deleteSession(rootAgentId: AgentId)
+
+    /** Shared menu projection. Environment names come from inventory, never from a raw environment ID. */
     public fun sessionMenu(session: ScheduleSessionGroup, summary: AgentSummary, environmentName: String?, offline: Boolean): ScheduleSessionMenu
+
+    /**
+     * Resolves [key] synchronously using the current summary and capabilities for the root row
+     * that opened the menu ([rootAgentId]). On null, do not consume the menu. Otherwise consume
+     * that exact opening and invoke immediately for this input only. Never cache the command.
+     */
+    public fun sessionCommand(rootAgentId: AgentId, key: String): (() -> Unit)?
 }
 
 public data class ScheduleSessionMenu(
@@ -30,27 +37,13 @@ public data class ScheduleSessionMenuAction(
     public val label: String,
     public val enabled: Boolean = true,
     public val destructive: Boolean = false,
-    public val onClick: () -> Unit,
 )
-
-/** Shared menu projection. Environment names come from inventory, never from a raw environment ID. */
-public expect fun scheduleSessionMenu(
-    session: ScheduleSessionGroup,
-    summary: AgentSummary,
-    offline: Boolean,
-    environmentName: String?,
-    deleteEnabled: Boolean,
-    onCopyId: ((text: String, toast: String) -> Unit)?,
-    onToggle: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
-): ScheduleSessionMenu
 
 /** Borrows the four-layer catalog. A Schedule row opens its parent with [SchedulesCatalogActions.openSession]. */
 @Composable
 public expect fun SchedulesCatalogContent(
     viewModel: SchedulesCatalogViewModel,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)? = null,
+    onCopyId: ((text: String) -> Unit)? = null,
     render: @Composable (SchedulesCatalogState, SchedulesCatalogActions) -> Unit,
 )

@@ -20,6 +20,8 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.BrowserSignOutAction
@@ -27,6 +29,7 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SidebarLocalSeed
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
@@ -37,17 +40,28 @@ import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
+import io.github.stream29.kodex.cli.settings.BrowserDataClearAction
+import io.github.stream29.kodex.cli.settings.BrowserDataClearUi
+import io.github.stream29.kodex.cli.settings.LocalBrowserDataClear
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreDurability
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.await
@@ -56,6 +70,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.first
@@ -84,12 +100,138 @@ private sealed interface WorkspaceExitReason {
     data class Expired(val diagnostic: String) : WorkspaceExitReason
 }
 
+@JsFun("() => !document.hidden && document.visibilityState === 'visible'")
+private external fun clearPageVisible(): Boolean
+
 private class ActiveWorkspaceSession(
     val workspace: CloudWorkspace,
     val barrier: BrowserLocalPersistenceBarrier,
     val exitSignal: CompletableDeferred<WorkspaceExitReason>,
-    var signOutConfirmed: Boolean = false,
-)
+    val scope: CoroutineScope,
+    private val isPublished: (ActiveWorkspaceSession) -> Boolean,
+) {
+    var signOutConfirmed = false
+    private var exiting = false
+    private var clearJob: Job? = null
+    private val clearUi = MutableStateFlow<BrowserDataClearUi>(BrowserDataClearUi.Idle)
+    private val readOnlyUi = clearUi.asStateFlow()
+    private val targets = "This request targets this site’s shared sidebar and preview preferences in this browser, " +
+        "plus older drafts and saved workspace tab lists not tied to a backend.\n\n" +
+        if (barrier.backendScope != null) {
+            "It also targets the data saved locally for this workspace’s backend: unsent drafts, the saved " +
+                "workspace tab list, new-session overrides, recent folder history, and expansion settings for catalogs and file trees."
+        } else {
+            "Kodex can’t identify this workspace’s backend. No backend-specific records are targeted."
+        }
+    private val clearNotice = "$targets\n\nNot included: records specific to other backends, unlisted storage areas, " +
+        "cloud sessions, backend settings, credentials, and caches.\n\n" +
+        "This doesn’t sign you out. It doesn’t close workspace tabs or erase text from open editors. " +
+        "Pending saves may be canceled, and drafts may not be available after a reload. Open workspaces may save data again.\n\n" +
+        "Closing Settings won’t stop clearing. This isn’t a snapshot: local data added or changed after you confirm " +
+        "and before clearing finishes may also be affected."
+
+    fun isLive(): Boolean = !exiting && scope.isActive && !exitSignal.isCompleted && isPublished(this)
+
+    fun acceptsCommands(): Boolean = isLive() && !signOutConfirmed && workspace.authenticationExpired.value == null
+
+    fun beginExit() {
+        exiting = true
+        scope.coroutineContext.cancelChildren()
+    }
+
+    // Only the confirmation capability rotates on focus loss. Accepted work belongs to the session.
+    var action by mutableStateOf<BrowserDataClearAction?>(null)
+        private set
+
+    fun attachClearAction(): AutoCloseable {
+        fun rotate() { action = ClearAction() }
+        val lostFocus: (Event) -> Unit = { rotate() }
+        val visibility: (Event) -> Unit = { if (!clearPageVisible()) rotate() }
+        window.addEventListener("blur", lostFocus)
+        window.addEventListener("pagehide", lostFocus)
+        document.addEventListener("visibilitychange", visibility)
+        rotate()
+        return AutoCloseable {
+            action = null
+            window.removeEventListener("blur", lostFocus)
+            window.removeEventListener("pagehide", lostFocus)
+            document.removeEventListener("visibilitychange", visibility)
+        }
+    }
+
+    private inner class ClearAction : BrowserDataClearAction {
+        override val notice get() = clearNotice
+        override val state get() = readOnlyUi
+        override fun confirm(owner: SettingsViewModel) {
+            if (action !== this || !clearPageVisible() || !document.hasFocus() || !acceptsCommands()) return
+            val popup = workspace.viewModel?.popup?.value as? ApplicationPopupState.Settings ?: return
+            if (popup.viewModel !== owner || owner.selectedPage.value != SettingsPage.General ||
+                owner.global.applicationPreferences.state.value.closed) return
+            if (clearJob != null || clearUi.value is BrowserDataClearUi.Stopped) return
+            startClear()
+        }
+    }
+
+    private fun startClear() {
+        var enteredBarrier = false
+        var feedback: BrowserDataClearUi.Feedback? = null
+        fun unconfirmed(failure: Throwable) = BrowserDataClearUi.Feedback(
+            "Kodex couldn’t confirm the result of the clear request. The request may already have taken effect " +
+                "or may still run.\n${failure.browserDiagnostic()}\n\n$targets",
+            UiTextRole.Error,
+        )
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            if (clearJob !== coroutineContext.job || !acceptsCommands()) return@launch
+            try {
+                enteredBarrier = true
+                feedback = when (barrier.clearAllLocalBrowserData()) {
+                    ClientLocalStoreDurability.Persistent -> BrowserDataClearUi.Feedback(
+                        "Kodex cleared the targeted records from persistent storage. Open workspaces may save data again.\n\n$targets",
+                        UiTextRole.Supporting,
+                    )
+                    ClientLocalStoreDurability.InMemory -> BrowserDataClearUi.Feedback(
+                        "Kodex cleared only the current in-memory copy. Persistent records may remain.\n\n$targets",
+                        UiTextRole.Error,
+                    )
+                    ClientLocalStoreDurability.Unknown -> BrowserDataClearUi.Feedback(
+                        "The request finished, but Kodex can’t confirm that persistent records were cleared.\n\n$targets",
+                        UiTextRole.Error,
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                feedback = unconfirmed(cancelled)
+                throw cancelled
+            } catch (failure: Throwable) {
+                feedback = unconfirmed(failure)
+            }
+        }
+        clearJob = job
+        job.invokeOnCompletion { cause ->
+            if (clearJob !== job) return@invokeOnCompletion
+            val result = feedback ?: if (enteredBarrier && cause != null) unconfirmed(cause) else {
+                val detail = cause?.let { "\n${it.browserDiagnostic()}" }.orEmpty()
+                BrowserDataClearUi.Feedback("Clearing was canceled before it started.$detail\n\n$targets", UiTextRole.Error)
+            }
+            val stopped = clearUi.value as? BrowserDataClearUi.Stopped
+            clearJob = null
+            clearUi.value = stopped?.copy(feedback = result) ?: result
+        }
+        if (clearJob === job) {
+            clearUi.value = BrowserDataClearUi.Running
+            job.start()
+        }
+    }
+
+    suspend fun stopClearingForSignOut() {
+        clearJob?.cancelAndJoin()
+        if (clearUi.value !is BrowserDataClearUi.Stopped) {
+            clearUi.value = BrowserDataClearUi.Stopped(
+                "Local saving has stopped for sign-out. Save anything you need elsewhere, then re-enter the workspace to clear data again.",
+                clearUi.value as? BrowserDataClearUi.Feedback,
+            )
+        }
+    }
+}
 
 /** Workspace descendants opt in to client-local preferences without coupling them to auth or RPC. */
 internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> {
@@ -135,7 +277,6 @@ internal interface CloudBrowserHost {
     suspend fun withWorkspace(
         initialSidebarSeed: SidebarLocalSeed? = null,
         initialWorkspaceSeed: WorkspaceLocalSeed? = null,
-        clearLocalBrowserData: (suspend () -> Unit)? = null,
         onUpgradeRequired: (Throwable) -> Boolean = { false },
         show: suspend (CloudWorkspace) -> Unit,
     )
@@ -153,7 +294,7 @@ internal interface CloudBrowserHost {
     fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)? = null,
-        onFlushPersistence: ((Boolean) -> Promise<JsString>)? = null,
+        onFlushPersistence: ((JsAny) -> Promise<JsString>)? = null,
     ) {}
     fun isRendererUnrecoverable(): Boolean = false
     fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
@@ -252,7 +393,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     override fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)?,
-        onFlushPersistence: ((Boolean) -> Promise<JsString>)?,
+        onFlushPersistence: ((JsAny) -> Promise<JsString>)?,
     ) {
         if (active && onBfCacheExpire != null) {
             activateBrowserWorkspaceLifecycle(onBfCacheExpire, onFlushPersistence)
@@ -274,7 +415,6 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     override suspend fun withWorkspace(
         initialSidebarSeed: SidebarLocalSeed?,
         initialWorkspaceSeed: WorkspaceLocalSeed?,
-        clearLocalBrowserData: (suspend () -> Unit)?,
         onUpgradeRequired: (Throwable) -> Boolean,
         show: suspend (CloudWorkspace) -> Unit,
     ) {
@@ -293,7 +433,6 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                 }),
                 initialSidebarSeed = initialSidebarSeed,
                 initialWorkspaceSeed = initialWorkspaceSeed,
-                clearLocalBrowserData = clearLocalBrowserData,
                 onUpgradeRequired = onUpgradeRequired,
             ) { app ->
                 show(CloudWorkspace(
@@ -434,7 +573,6 @@ internal fun CloudBrowserApplication(
                 workspaceFailure = try {
                     val localStore = openLocalStore()
                     var barrierOwnsStore = false
-                    var activeBarrier: BrowserLocalPersistenceBarrier? = null
                     var outerPrimaryFailure: Throwable? = null
                     try {
                         val (preloadedSidebarSeed, preloadedWorkspaceSeed) = withTimeoutOrNull(150L) {
@@ -446,19 +584,10 @@ internal fun CloudBrowserApplication(
                                 sidebarDeferred.await() to workspaceDeferred.await()
                             }
                         } ?: (null to null)
-                        val clearLocalBrowserDataAction: suspend () -> Unit = {
-                            val barrier = activeBarrier
-                            if (barrier != null) {
-                                barrier.clearAllLocalBrowserData()
-                            } else {
-                                clearAllBrowserLocalStorage(localStore, sessionBackendScope)
-                            }
-                        }
                         var currentSession: ActiveWorkspaceSession? = null
                         host.withWorkspace(
                             initialSidebarSeed = preloadedSidebarSeed,
                             initialWorkspaceSeed = preloadedWorkspaceSeed,
-                            clearLocalBrowserData = clearLocalBrowserDataAction,
                             onUpgradeRequired = {
                                 val session = currentSession
                                 if (session != null && activeWorkspace === session) {
@@ -490,13 +619,7 @@ internal fun CloudBrowserApplication(
                                 controller = persistenceController,
                                 backendScope = sessionBackendScope,
                             )
-                            val session = ActiveWorkspaceSession(
-                                workspace = app,
-                                barrier = barrier,
-                                exitSignal = exitSignal,
-                            )
                             barrierOwnsStore = true
-                            activeBarrier = barrier
                             var barrierStarted = false
                             var primaryFailure: Throwable? = null
                             try {
@@ -504,9 +627,9 @@ internal fun CloudBrowserApplication(
                                 barrier.start()
                                 barrierStarted = true
                                 retryDelay = 1_000L
-                                val flushBridge: (Boolean) -> Promise<JsString> = { forceVerify ->
+                                val flushBridge: (JsAny) -> Promise<JsString> = { current ->
                                     createFlushReceiptPromise { resolveJson ->
-                                        val deferred = barrier.launchFlushForRecovery(forceVerify)
+                                        val deferred = barrier.launchFlushForRecovery { isCurrentWorkspaceSave(current) }
                                         if (deferred == null) {
                                             resolveJson(
                                                 encodeFlushReceiptJson(
@@ -532,28 +655,25 @@ internal fun CloudBrowserApplication(
                                         }
                                     }
                                 }
-                                host.onWorkspaceActive(
-                                    active = true,
-                                    onBfCacheExpire = { diagnostic ->
-                                        if (!session.signOutConfirmed) {
-                                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
-                                        }
-                                    },
-                                    onFlushPersistence = flushBridge,
-                                )
-                                currentSession = session
-                                activeWorkspace = session
                                 exitReason = coroutineScope {
-                                    val expiryWatcher = launch {
-                                        val diagnostic = app.authenticationExpired.first { it != null }
-                                        if (diagnostic != null && !session.signOutConfirmed) {
-                                            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
-                                        }
+                                    val session = ActiveWorkspaceSession(app, barrier, exitSignal, this) { candidate ->
+                                        phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
                                     }
                                     try {
+                                        fun expire(diagnostic: String) {
+                                            if (!session.signOutConfirmed) {
+                                                exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+                                            }
+                                        }
+                                        host.onWorkspaceActive(true, ::expire, flushBridge)
+                                        ensureActive()
+                                        currentSession = session
+                                        activeWorkspace = session
+                                        launch { app.authenticationExpired.first { it != null }?.let(::expire) }
                                         exitSignal.await()
                                     } finally {
-                                        expiryWatcher.cancel()
+                                        // Structured exit joins even non-cancellable local sign-out before the flush budget starts.
+                                        session.beginExit()
                                     }
                                 }
                             } catch (failure: Throwable) {
@@ -571,11 +691,12 @@ internal fun CloudBrowserApplication(
                                         cleanupFailure = failure
                                     }
                                 }
-                                if (barrierStarted && exitReason == null && !session.signOutConfirmed) {
+                                val session = currentSession
+                                if (barrierStarted && exitReason == null && session?.signOutConfirmed != true) {
                                     try {
                                         withContext(NonCancellable) {
                                             withTimeoutOrNull(1_500L) {
-                                                barrier.flushWithReceipt(forceVerify = false)
+                                                barrier.drainForExit()
                                             }
                                         }
                                     } catch (failure: Throwable) {
@@ -725,37 +846,49 @@ internal fun CloudBrowserApplication(
     }
 
     fun performSignOut(target: ActiveWorkspaceSession) {
-        if (signingOut || phase != CloudAuthPhase.Authenticated || activeWorkspace !== target) return
+        if (signingOut || !target.acceptsCommands()) return
         pendingSignOutConfirmation = null
         signingOut = true
         signOutFailure = null
+        val previousLabel = tokenLabel
         tokenLabel = null
         target.signOutConfirmed = true
-        host.onSignOutStarted()
-        scope.launch {
+        try {
+            host.onSignOutStarted()
+        } catch (failure: Throwable) {
+            target.signOutConfirmed = false
+            if (activeWorkspace === target) {
+                signingOut = false
+                tokenLabel = previousLabel
+                signOutFailure = failure.browserDiagnostic()
+                target.workspace.authenticationExpired.value?.let {
+                    target.exitSignal.complete(WorkspaceExitReason.Expired(it))
+                }
+            }
+            if (failure is CancellationException) throw failure
+            return
+        }
+        target.scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                // Stop persistence write loops before clearing Backend(b) business namespaces; preserve Device UI preferences.
                 withContext(NonCancellable) {
+                    target.stopClearingForSignOut()
                     try {
                         target.barrier.stopControllerAndClearBackendData()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Throwable) {
                         logBrowserPersistenceWarning(
-                            "Failed to clear backend local storage during sign-out: ${failure.message ?: failure::class.simpleName}",
+                            "Could not confirm backend local storage clearing during sign-out: ${failure.browserDiagnostic()}",
                         )
                     }
                 }
+                ensureActive()
+                if (!target.isLive()) return@launch
                 host.signOut()
-                // Discard late logout receipts if the workspace has already switched generation.
-                if (activeWorkspace === target) {
-                    target.exitSignal.complete(WorkspaceExitReason.SignedOut)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
+                if (target.isLive()) target.exitSignal.complete(WorkspaceExitReason.SignedOut)
             } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                if (activeWorkspace === target) {
+                ensureActive()
+                if (target.isLive()) {
                     if (target.workspace.authenticationExpired.value != null) {
                         target.exitSignal.complete(WorkspaceExitReason.SignedOut)
                     } else {
@@ -765,16 +898,16 @@ internal fun CloudBrowserApplication(
                         host.onSignOutAborted()
                     }
                 }
+                if (failure is CancellationException) throw failure
             }
         }
     }
 
-    fun requestSignOut() {
-        val target = activeWorkspace
-        if (signingOut || checkingSignOutDrafts || phase != CloudAuthPhase.Authenticated || target == null) return
+    fun requestSignOut(target: ActiveWorkspaceSession) {
+        if (signingOut || checkingSignOutDrafts || pendingSignOutConfirmation != null || !target.acceptsCommands()) return
         signOutFailure = null
         checkingSignOutDrafts = true
-        scope.launch {
+        target.scope.launch {
             val hasDrafts = try {
                 target.barrier.hasUnsentDrafts()
             } catch (cancelled: CancellationException) {
@@ -782,9 +915,9 @@ internal fun CloudBrowserApplication(
             } catch (_: Throwable) {
                 false
             } finally {
-                checkingSignOutDrafts = false
+                if (activeWorkspace === target) checkingSignOutDrafts = false
             }
-            if (activeWorkspace !== target || signingOut || phase != CloudAuthPhase.Authenticated) return@launch
+            if (signingOut || !target.acceptsCommands()) return@launch
             if (hasDrafts) {
                 pendingSignOutConfirmation = target
             } else {
@@ -814,7 +947,16 @@ internal fun CloudBrowserApplication(
                 authenticatedSession != null -> {
                     val authenticatedApp = authenticatedSession.workspace
                     val localStore = authenticatedSession.barrier.store
-                    CompositionLocalProvider(LocalClientLocalStore provides localStore) {
+                    if (authenticatedApp.viewModel != null) {
+                        DisposableEffect(authenticatedSession) {
+                            val registration = authenticatedSession.attachClearAction()
+                            onDispose { registration.close() }
+                        }
+                    }
+                    CompositionLocalProvider(
+                        LocalClientLocalStore provides localStore,
+                        LocalBrowserDataClear provides authenticatedSession.action,
+                    ) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(
                                 webWorkspaceCapabilities,
@@ -823,13 +965,17 @@ internal fun CloudBrowserApplication(
                                     signOut = BrowserSignOutAction(
                                         pending = signingOut || checkingSignOutDrafts,
                                         failure = signOutFailure,
-                                        request = ::requestSignOut,
+                                        request = { requestSignOut(authenticatedSession) },
                                         confirmationMessage = if (pendingSignOutConfirmation === authenticatedSession) {
                                             "You have unsent drafts. Signing out will clear your unsent drafts and open workspace tabs stored in this browser for this backend."
                                         } else {
                                             null
                                         },
-                                        confirm = { performSignOut(authenticatedSession) },
+                                        confirm = {
+                                            if (pendingSignOutConfirmation === authenticatedSession) {
+                                                performSignOut(authenticatedSession)
+                                            }
+                                        },
                                         dismissConfirmation = {
                                             if (pendingSignOutConfirmation === authenticatedSession) {
                                                 pendingSignOutConfirmation = null
@@ -977,11 +1123,14 @@ private external fun notifyBrowserSignOutAborted()
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
 private external fun revokeBrowserSessionUi()
 
+@JsFun("(current) => current() === true")
+private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
+
 @JsFun("""(onBfCacheExpire, onFlushPersistence) => {
     globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
         onBfCacheExpire: (diagnostic) => onBfCacheExpire(String(diagnostic ?? "Session expired.")),
         flushPersistence: typeof onFlushPersistence === "function"
-            ? (forceVerify) => Promise.resolve(onFlushPersistence(Boolean(forceVerify))).then((raw) => {
+            ? (_forceVerify, current) => Promise.resolve(onFlushPersistence(current)).then((raw) => {
                 try {
                     return JSON.parse(String(raw ?? "{}"));
                 } catch {
@@ -993,7 +1142,7 @@ private external fun revokeBrowserSessionUi()
 }""")
 private external fun activateBrowserWorkspaceLifecycle(
     onBfCacheExpire: (String) -> Unit,
-    onFlushPersistence: ((Boolean) -> Promise<JsString>)?,
+    onFlushPersistence: ((JsAny) -> Promise<JsString>)?,
 )
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")

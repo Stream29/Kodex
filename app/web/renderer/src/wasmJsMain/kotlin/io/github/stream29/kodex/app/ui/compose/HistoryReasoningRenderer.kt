@@ -12,7 +12,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.focusRequester
@@ -41,7 +40,7 @@ internal fun HistoryCollapsedPreviewText(
     style: TextStyle,
 ) {
     Text(
-        text = if (expanded) text else text.asSingleLineCollapsedPreview(),
+        text = text,
         modifier = modifier,
         color = color,
         fontWeight = fontWeight,
@@ -59,8 +58,12 @@ internal fun ComposeReasoningHeading(
     toggleExpanded: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val normalizedPreview = summary.asSingleLineCollapsedPreview().trim()
-    val displayTitle = if (expanded || normalizedPreview.isEmpty()) "Think" else "Think: $normalizedPreview"
+    val displayTitle = if (expanded) {
+        "Think"
+    } else {
+        val normalizedPreview = summary.asSingleLineCollapsedPreview().trim()
+        if (normalizedPreview.isEmpty()) "Think" else "Think: $normalizedPreview"
+    }
     ComposeReasoningHeading(expanded, toggleExpanded) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -103,9 +106,7 @@ internal fun ComposeReasoningHeading(
     ) {
         HistoryDisclosureIndicator(disclosure, MaterialTheme.colorScheme.onSurfaceVariant)
         Box(Modifier.weight(1f).padding(start = 4.dp)) {
-            CompositionLocalProvider(LocalInsideGroupHeading provides true, LocalInsideReasoningHeading provides true) {
-                heading()
-            }
+            heading()
         }
     }
 }

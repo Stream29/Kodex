@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.sessiontabbar
 
 import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.focusCursor
 import com.jakewharton.mosaic.focus.focusable
@@ -23,7 +23,6 @@ import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabBarContent
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import io.github.stream29.kodex.cli.components.*
-import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -40,10 +39,12 @@ public actual fun MosaicApplicationTabBar(
     val report by rememberUpdatedState(onOperationFailure)
     val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { readSummary(it.agentId)?.displayRunning == true })
     ApplicationTabBarContent(
-        viewModel, navigation, tabs, rememberMosaicSessionTabBarRenderer(columns, runningFrame),
+        viewModel, navigation, tabs, remember(columns, runningFrame) {
+            MosaicSessionTabBarRenderer(columns, runningFrame, measurementFrame = null)
+        },
         onOperationFailure, onOpenTabMenu,
         leadingAction = {
-            TuiButton("+", onClick = {
+            TuiButton("+", selected = tabs.state.selected == null, onClick = {
                 scope.launch {
                     try { viewModel.openNewSession() }
                     catch (cancelled: CancellationException) { throw cancelled }
@@ -64,8 +65,13 @@ public actual fun rememberMosaicSessionTabBarRenderer(
     columns: Int, runningIndicatorFrame: State<String>,
 ): SessionTabBarRenderer = remember(columns, runningIndicatorFrame) { MosaicSessionTabBarRenderer(columns, runningIndicatorFrame) }
 
+/**
+ * @property measurementFrame Read only for running tabs. Null selects the first of the equal-width
+ * built-in frames for measurement; it does not indicate a missing summary or unknown running state.
+ */
 private class MosaicSessionTabBarRenderer(
     private val columns: Int, private val runningIndicatorFrame: State<String>,
+    private val measurementFrame: State<String>? = runningIndicatorFrame,
 ) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
@@ -77,8 +83,8 @@ private class MosaicSessionTabBarRenderer(
         val tabColumns = (columns - controlsColumns).coerceAtLeast(1)
         val scrollState = rememberScrollState()
         val controlsScrollState = rememberScrollState()
-        val labels = state.tabs.map { terminalTabLabel(it, runningIndicatorFrame.value) }
-        val selectedIndex = state.tabs.indexOfFirst { it.identity == state.selected }
+        val labels = state.tabs.map { terminalTabLabel(it, measurementFrame) }
+        val selectedIndex = state.selectedIndex ?: -1
         val selectedBounds = remember(labels, selectedIndex) { sessionTabBounds(labels, selectedIndex) }
         LaunchedEffect(selectedBounds, tabColumns, scrollState.maxValue, scrollState.viewportSize) {
             selectedBounds?.let { bounds ->
@@ -138,13 +144,13 @@ private class MosaicSessionTabBarRenderer(
                 },
         ) {
             TuiButton(
-                label = terminalTabLabel(tab, runningIndicatorFrame.value),
+                label = terminalTabLabel(tab, runningIndicatorFrame),
                 modifier = Modifier.tuiPopupAnchor(anchor),
                 color = SessionForeground, selected = selected, onClick = onSelect,
                 onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(anchor, position)) },
             )
             TuiButton(
-                label = "×",
+                label = CloseLabel,
                 modifier = Modifier.tuiPopupAnchor(closeAnchor),
                 color = SessionForeground, selected = selected, onClick = onClose,
                 onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(closeAnchor, position)) },
@@ -158,30 +164,42 @@ private class TabPointerInteraction {
     var middlePressed = false
 }
 
+/**
+ * @param frame Read only while the tab is running. Null uses the first built-in frame for equal-width
+ * measurement only, not to signal a missing summary or unknown running state.
+ */
 @Composable
-private fun terminalTabLabel(tab: SessionTabPresentation, frame: String): String {
+private fun terminalTabLabel(tab: SessionTabPresentation, frame: State<String>?): String {
     val summary = readSummary(tab.agentId)
-    return runningIndicatorLabel(summary?.displayTitle() ?: "Agent #${tab.agentId}", summary?.displayRunning == true, frame)
+    val running = summary?.displayRunning == true
+    val indicator = if (running && frame != null) frame.value else RunningIndicatorFrames.first()
+    return runningIndicatorLabel(summary.displayTitleOrFallback(tab.agentId), running, indicator)
         .ellipsizeToTerminalWidth(MaximumTabLabelColumns)
 }
 
 internal fun sessionTabBounds(labels: List<String>, index: Int): SessionTabBounds? {
     if (index !in labels.indices) return null
     var start = 0
-    labels.take(index).forEach { label -> start += label.terminalCellWidth() + TabBracketsColumns + TabSpacingColumns }
-    return SessionTabBounds(start, start + labels[index].terminalCellWidth() + TabBracketsColumns)
+    labels.take(index).forEach { label ->
+        start += buttonWidth(label) + CloseButtonWidth + TabSpacingColumns
+    }
+    return SessionTabBounds(start, start + buttonWidth(labels[index]) + CloseButtonWidth)
 }
 
 internal fun ScrollState.ensureSessionTabRangeVisible(bounds: SessionTabBounds) {
-    val viewportEnd = value + viewportSize
-    when {
-        bounds.start < value -> scrollTo(bounds.start)
-        bounds.endExclusive > viewportEnd -> scrollTo(bounds.endExclusive - viewportSize)
-    }
+    val viewport = viewportSize
+    val current = value
+    val start = bounds.start
+    val endExclusive = bounds.endExclusive
+    val titleEnd = endExclusive - CloseButtonWidth
+    val targetEnd = if (endExclusive - start <= viewport) endExclusive else titleEnd
+    val endAlignedOffset = targetEnd - viewport
+    scrollTo(current.coerceIn(minOf(start, endAlignedOffset), maxOf(start, endAlignedOffset)))
 }
 
 private const val MaximumTabLabelColumns: Int = 20
-private const val TabBracketsColumns: Int = 5 // Label brackets plus [×].
+private const val CloseLabel: String = "×"
+private val CloseButtonWidth: Int = buttonWidth(CloseLabel)
 private const val TabSpacingColumns: Int = 1
 private const val LeadingActionColumns: Int = 4
 

@@ -3,6 +3,8 @@
 package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SubmitKey
 
 @Composable
 public actual fun UiTextInput(
@@ -29,6 +31,12 @@ public actual fun UiTextInput(
         multiline = false,
         maximumLines = 1,
     )
+}
+
+public actual fun SubmitKey.matchEnter(ctrl: Boolean, shift: Boolean): EnterMatch = when {
+    !shift && ctrl == (this == SubmitKey.CtrlEnter) -> EnterMatch.Submit
+    !ctrl && shift == (newLineKey == NewLineKey.ShiftEnter) -> EnterMatch.NewLine
+    else -> EnterMatch.Unmatched
 }
 
 public actual fun collapseSingleLineBreaks(text: String): String {

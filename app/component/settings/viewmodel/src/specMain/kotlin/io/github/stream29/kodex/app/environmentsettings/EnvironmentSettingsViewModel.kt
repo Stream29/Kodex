@@ -84,7 +84,7 @@ public sealed interface EnvironmentSettingsDialog {
 
     public data class Editing(
         public val token: String,
-        public val environment: EnvironmentDescriptor,
+        public val environmentId: EnvironmentId,
         public val displayName: String,
         public val saving: Boolean = false,
         public val error: String? = null,

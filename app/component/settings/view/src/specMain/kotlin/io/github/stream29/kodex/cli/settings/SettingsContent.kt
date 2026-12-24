@@ -2,15 +2,40 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.StateFlow
+
+/** Only a published workspace provides this action. Replace the instance to revoke outstanding confirmations. */
+public val LocalBrowserDataClear: ProvidableCompositionLocal<BrowserDataClearAction?> =
+    compositionLocalOf<BrowserDataClearAction?> { null }
+
+/** Reference identity, with display state shared across Settings openings in this workspace. */
+public interface BrowserDataClearAction {
+    public val notice: String
+    public val state: StateFlow<BrowserDataClearUi>
+
+    /**
+     * Called synchronously on the workspace dispatcher. Borrow [owner] only for admission;
+     * reject stale callers without side effects. Returning does not indicate success.
+     */
+    public fun confirm(owner: SettingsViewModel): Unit
+}
+
+public sealed interface BrowserDataClearUi {
+    public data object Idle : BrowserDataClearUi
+    public data object Running : BrowserDataClearUi
+    public data class Feedback(public val text: String, public val role: UiTextRole) : BrowserDataClearUi
+    public data class Stopped(public val reason: String, public val feedback: Feedback?) : BrowserDataClearUi
+}
 
 public data class LocalClientSignOut(
     public val notice: String,

@@ -64,8 +64,21 @@ public inline val AgentSummary?.isIdleForDeletion: Boolean
 public inline fun AgentSummary?.blocksDeletionAsOpenTab(root: AgentId): Boolean =
     this == null || role == AgentTabRole.Resolving || (rootAgentId == root && !isIdleForDeletion)
 
-public fun AgentSummary.displayTitle(): String = name?.value?.takeIf(String::isNotBlank)
-    ?: if (role == AgentTabRole.Root) "Session $agentId" else "Agent #$agentId"
+/**
+ * Resolves the display title for this summary. A `null` receiver means no summary row is currently
+ * readable, and only then is [fallbackId] used. A present summary always uses its own
+ * [AgentSummary.agentId]: a non-blank name is returned unchanged; otherwise only a
+ * [AgentTabRole.Root] displays `Session <id>`, while missing rows, unresolved roles and subagents
+ * display `Agent #<id>`.
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun AgentSummary?.displayTitleOrFallback(fallbackId: AgentId): String {
+    val id = this?.agentId ?: fallbackId
+    return this?.name?.value?.takeIf(String::isNotBlank)
+        ?: if (this?.role == AgentTabRole.Root) "Session $id" else "Agent #$id"
+}
+
+public fun AgentSummary.displayTitle(): String = displayTitleOrFallback(agentId)
 
 public fun AgentSummary.taskStatus(): TaskSessionStatus? = when (hasPendingAsk) {
     true -> TaskSessionStatus.AwaitingReply

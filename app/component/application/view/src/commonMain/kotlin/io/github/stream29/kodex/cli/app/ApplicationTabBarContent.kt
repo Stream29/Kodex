@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
@@ -23,13 +25,17 @@ public actual fun <T : Any> applicationHistoryWidgetStateFor(
 /** Retains renderer keys by exact child; an observed departure retires its key before readmission. */
 @Composable
 public actual fun collectApplicationTabBar(navigation: ApplicationNavigationState): ApplicationTabBarProjection {
-    val identities = remember { SessionTabKeys<AgentTabViewModel>() }.identify(navigation.tabs)
+    val identities = remember { SessionTabKeys() }.identify(navigation.tabs)
     val tabs = identities.map { (target, identity) ->
         key(identity) { SessionTabRenderState(target, target.agent.collectAsState().value, identity) }
     }
+    val selected = when (val selection = navigation.selection) {
+        ApplicationTabSelection.NewSession -> null
+        is ApplicationTabSelection.SelectedTab -> tabs[selection.index].identity
+    }
     val state = SessionTabBarState(
         tabs.map { SessionTabPresentation(it.identity, it.target.agentId) },
-        tabs.firstOrNull { it.target === navigation.selectedTab }?.identity,
+        selected,
     )
     return ApplicationTabProjection(tabs, state)
 }
@@ -42,17 +48,27 @@ private class ApplicationTabProjection(
         tabs.firstOrNull { it.identity == identity }?.target
 }
 
-/** Keeps only renderer keys; reference equality also applies to value-equal child implementations. */
-internal class SessionTabKeys<T : Any> {
-    private val identities = mutableListOf<Pair<T, SessionTabIdentity>>()
+/**
+ * Keeps only renderer keys; reference equality also applies to value-equal child implementations.
+ * Callers pass published snapshot lists that are never mutated in place: an identical list
+ * reference reuses its mapping, while a different list re-matches entries by unique AgentId
+ * and retains a key only for the same tab instance.
+ */
+private class SessionTabKeys {
+    private var previousOpen = emptyList<AgentTabViewModel>()
+    private var identities = emptyMap<AgentId, Pair<AgentTabViewModel, SessionTabIdentity>>()
     private var serial = 0
 
-    fun identify(open: List<T>): List<Pair<T, SessionTabIdentity>> {
-        identities.removeAll { (previous, _) -> open.none { it === previous } }
-        return open.map { target ->
-            identities.firstOrNull { it.first === target }
-                ?: (target to SessionTabIdentity("tab-${++serial}")).also { identities += it }
+    fun identify(open: List<AgentTabViewModel>): Collection<Pair<AgentTabViewModel, SessionTabIdentity>> {
+        if (open !== previousOpen) {
+            val old = identities
+            identities = open.associateBy({ it.agentId }) { target ->
+                old[target.agentId]?.takeIf { it.first === target }
+                    ?: (target to SessionTabIdentity("tab-${++serial}"))
+            }
+            previousOpen = open
         }
+        return identities.values
     }
 }
 

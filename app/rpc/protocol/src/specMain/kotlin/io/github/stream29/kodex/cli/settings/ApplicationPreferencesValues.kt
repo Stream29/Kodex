@@ -71,8 +71,5 @@ public enum class SubmitKey {
     ;
 
     public val newLineKey: NewLineKey
-        get() = when (this) {
-            Enter -> NewLineKey.ShiftEnter
-            CtrlEnter -> NewLineKey.Enter
-        }
+        get() = NewLineKey.entries.single { it.submitKey == this }
 }

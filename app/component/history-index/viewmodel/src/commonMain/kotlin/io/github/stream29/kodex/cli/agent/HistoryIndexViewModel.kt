@@ -47,6 +47,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,16 +70,15 @@ internal class HistoryIndexViewModelImpl(
     private val projection = dependencies.projection
     private var scannedThrough = 0L
     private var oldestScannedFrom = 1L
-    private var failedHead: TimelineHead? = null
     private val olderScanDemand = MutableStateFlow<OlderPageDemand?>(null)
-    private val retryDemand = MutableStateFlow<HistoryIndexLoadFailure?>(null)
+    private val failures = MutableStateFlow<List<Pending>>(emptyList())
     private val generation: Long get() = projection.currentHead().revertClock.value
     private val mutableWindow = MutableStateFlow(
         HistoryIndexWindow(generation, emptyList()),
     )
     private val mutableLoadFailure = MutableStateFlow<HistoryIndexLoadFailure?>(null)
-    // Separate internal signal so observeReadRecovery does not count as an active UI consumer.
-    private val recoveryLoadFailure = MutableStateFlow<HistoryIndexLoadFailure?>(null)
+    private val subscribed: Boolean get() =
+        mutableWindow.subscriptionCount.value > 0 || mutableLoadFailure.subscriptionCount.value > 0
     private val hasConsumers: Flow<Boolean> = combine(
         mutableWindow.subscriptionCount,
         mutableLoadFailure.subscriptionCount,
@@ -92,13 +92,13 @@ internal class HistoryIndexViewModelImpl(
     override val isActive: Boolean get() = job.isActive
 
     init {
-        scope.launch {
-            observeReadRecovery(
-                recoveryLoadFailure, dependencies.recoverySignal, dependencies.coreReady,
-                { it.cause?.let(dependencies.isRetryableFailure) == true },
-            ) { failed ->
-                hasConsumers.first { it }
-                if (loadFailure.value === failed) retryDemand.value = failed
+        for (older in listOf(false, true)) {
+            scope.launch {
+                observeReadRecovery(
+                    failures.map { queue -> queue.firstOrNull { it.failure.display.isOlderPage == older }?.failure },
+                    dependencies.recoverySignal, dependencies.coreReady,
+                    { it.display.cause?.let(dependencies.isRetryableFailure) == true },
+                ) { requestRetry(it, Retry.Automatic) }
             }
         }
         scope.launch {
@@ -109,17 +109,29 @@ internal class HistoryIndexViewModelImpl(
                 if (previous.generation != clock.value) {
                     scannedThrough = 0L
                     oldestScannedFrom = 1L
-                    failedHead = null
                     olderScanDemand.value = null
-                    retryDemand.value = null
-                    setLoadFailure(null)
+                    publishFailures(emptyList())
                     mutableWindow.value = HistoryIndexWindow(clock.value, emptyList(), previous.revision + 1)
                 }
                 hasConsumers.collectLatest observe@{ active ->
                     if (!active) return@observe
-                    combine(projection.head, olderScanDemand, retryDemand) { _, _, _ -> Unit }.collect {
+                    while (isActive && generation == clock.value) {
+                        currentCoroutineContext().ensureActive()
                         val head = projection.currentHead()
-                        if (head.revertClock == clock) sync(head)
+                        if (head.revertClock != clock) break
+                        if (!subscribed || !hasWork(head)) {
+                            // Re-sample both counts: a quick remount can conflate away the inactive edge.
+                            combine(
+                                projection.head, hasConsumers, olderScanDemand, failures,
+                                dependencies.coreReady ?: flowOf(true),
+                            ) { _, _, _, _, _ -> Unit }.first {
+                                val latest = projection.currentHead()
+                                latest.revertClock != clock || (subscribed && hasWork(latest))
+                            }
+                            continue
+                        }
+                        if (canReadTail(head)) syncTail(head)
+                        readOlderIfNeeded(head)
                     }
                 }
             }
@@ -134,7 +146,7 @@ internal class HistoryIndexViewModelImpl(
 
     override fun onRowVisible(generation: Long, index: Long) {
         val current = mutableWindow.value
-        if (oldestScannedFrom > 1 && current.generation == generation && loadFailure.value == null) {
+        if (oldestScannedFrom > 1 && current.generation == generation && pending(older = true) == null) {
             val position = current.indexes.binarySearch(index)
             if (position in 0 until HistoryIndexPrefetchDistance) {
                 olderScanDemand.value = OlderPageDemand(current.generation, current.indexes.first())
@@ -155,62 +167,146 @@ internal class HistoryIndexViewModelImpl(
     }
 
     override fun retry() {
-        if (isActive) retryDemand.value = loadFailure.value
+        failures.value.firstOrNull()?.let { requestRetry(it.failure, Retry.Manual) }
     }
 
     override fun close() {
         job.cancel()
     }
 
-    private fun setLoadFailure(value: HistoryIndexLoadFailure?) {
-        mutableLoadFailure.value = value
-        recoveryLoadFailure.value = value
+    private class Failure(
+        val display: HistoryIndexLoadFailure,
+        val tailHead: TimelineHead?,
+        val width: Long?,
+    )
+
+    private enum class Retry { Automatic, Manual }
+    private data class Pending(val failure: Failure, val retry: Retry? = null)
+
+    private fun pending(older: Boolean) = failures.value.firstOrNull { it.failure.display.isOlderPage == older }
+
+    private fun publishFailures(queue: List<Pending>) {
+        failures.value = queue
+        mutableLoadFailure.value = queue.firstOrNull()?.failure?.display
+    }
+
+    private fun requestRetry(failure: Failure, intent: Retry) {
+        if (!isActive || generation != window.value.generation) return
+        publishFailures(failures.value.map {
+            if (it.failure === failure && it.retry != Retry.Manual) it.copy(retry = intent) else it
+        })
+    }
+
+    private fun settle(previous: Failure?, replacement: Failure? = null) {
+        if (previous == null && replacement == null) return
+        val remaining = failures.value.filterNot { it.failure === previous }
+        publishFailures(if (replacement == null) remaining else remaining + Pending(replacement))
+    }
+
+    private fun Pending?.canRead(): Boolean = this == null || retry == Retry.Manual ||
+        (retry == Retry.Automatic && dependencies.coreReady?.value != false)
+
+    private fun canReadTail(head: TimelineHead): Boolean {
+        val failed = pending(older = false)
+        return head.headIndex > scannedThrough && (failed.canRead() || failed?.failure?.tailHead != head)
     }
 
     private data class OlderPageDemand(val generation: Long, val oldestIndex: Long)
 
-    private suspend fun sync(head: TimelineHead) {
-        val failure = loadFailure.value
-        val retry = failure != null && retryDemand.value === failure
-        val older = olderScanDemand.value
-        var readingOlder = false
-        try {
-            if (head.headIndex > scannedThrough && (retry || failedHead != head)) {
-                val current = window.value
-                val page = if (scannedThrough == 0L) {
-                    loadLatestPage(head, head.headIndex)
-                } else {
-                    val commits = readPage(head, Span(scannedThrough + 1, head.headIndex), null)
-                    LoadedIndexPage(commits.mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }, oldestScannedFrom)
-                }
-                if (generation != current.generation) return
-                scannedThrough = head.headIndex
-                oldestScannedFrom = page.oldestScannedFrom
-                failedHead = null
-                if (failure?.isOlderPage != true) setLoadFailure(null)
-                if (page.entries.isNotEmpty()) mutableWindow.value = current.copy(entries = current.entries + page.entries)
-            }
-            val current = window.value
-            if (older == null || older.generation != generation || current.indexes.firstOrNull() != older.oldestIndex ||
-                oldestScannedFrom <= 1 || (loadFailure.value != null && !retry)
-            ) return
-            readingOlder = true
-            val page = loadLatestPage(head, oldestScannedFrom - 1)
-            if (generation != current.generation) return
-            oldestScannedFrom = page.oldestScannedFrom
-            olderScanDemand.compareAndSet(older, null)
-            setLoadFailure(null)
-            if (page.entries.isNotEmpty()) mutableWindow.value = current.copy(entries = page.entries + current.entries)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
+    private fun validDemand(): OlderPageDemand? = olderScanDemand.value?.takeIf {
+        it.generation == generation && oldestScannedFrom > 1 && window.value.indexes.firstOrNull() == it.oldestIndex
+    }
+
+    private fun canReadOlder() = validDemand() != null && pending(older = true).canRead()
+
+    private fun hasWork(head: TimelineHead) = canReadTail(head) || canReadOlder()
+
+    private fun current(head: TimelineHead) = isActive && generation == head.revertClock.value
+
+    private suspend fun readOlderIfNeeded(head: TimelineHead) {
+        val demand = validDemand() ?: return
+        val previous = pending(older = true)
+        currentCoroutineContext().ensureActive()
+        if (!current(head) || !subscribed || !previous.canRead()) return
+        val page = try {
+            loadLatestPage(head, oldestScannedFrom - 1)
         } catch (cause: Throwable) {
-            if (cause is Error) throw cause
-            currentCoroutineContext().ensureActive()
-            if (head.revertClock.value != generation) return
-            if (!readingOlder) failedHead = head
-            setLoadFailure(HistoryIndexLoadFailure(formatIndexReadFailure(cause), cause, readingOlder))
+            recordFailure(head, previous?.failure, cause, older = true)
+            return
+        }
+        currentCoroutineContext().ensureActive()
+        if (!current(head) || validDemand() != demand) return
+        oldestScannedFrom = page.oldestScannedFrom
+        olderScanDemand.compareAndSet(demand, null)
+        settle(previous?.failure)
+        val snapshot = window.value
+        if (page.entries.isNotEmpty()) mutableWindow.value = snapshot.copy(entries = page.entries + snapshot.entries)
+    }
+
+    private suspend fun recordFailure(
+        head: TimelineHead, previous: Failure?, cause: Throwable, older: Boolean, width: Long? = null,
+    ) {
+        if (cause is CancellationException || cause is Error) throw cause
+        currentCoroutineContext().ensureActive()
+        if (!current(head)) return
+        val display = HistoryIndexLoadFailure(formatIndexReadFailure(cause), cause, older)
+        settle(previous, Failure(display, head.takeUnless { older }, width))
+    }
+
+    private suspend fun syncTail(head: TimelineHead) {
+        val base = HistoryIndexPageSize.toLong()
+        var through = scannedThrough
+        var width = pending(older = false)?.failure?.width?.let { (it / 2).coerceIn(1L, base) } ?: base
+        val buffer = mutableListOf<HistoryIndexEntry>()
+
+        fun publish() {
+            if (through == scannedThrough || !current(head)) return
+            scannedThrough = through
+            if (buffer.isNotEmpty()) {
+                val snapshot = window.value
+                mutableWindow.value = snapshot.copy(entries = snapshot.entries + buffer)
+                buffer.clear()
+            }
+        }
+
+        try {
+            while (through < head.headIndex) {
+                currentCoroutineContext().ensureActive()
+                if (!current(head) || !subscribed || !canReadTail(head)) return
+                val previous = pending(older = false)?.failure
+                val cold = through == 0L
+                width = minOf(width, head.headIndex - through)
+                val end = if (cold) head.headIndex else through + width
+                val page = try {
+                    if (cold) loadLatestPage(head, end) else loadSegment(head, through + 1, end)
+                } catch (cause: Throwable) {
+                    publish()
+                    recordFailure(head, previous, cause, older = false, width = width.takeUnless { cold })
+                    return
+                }
+                currentCoroutineContext().ensureActive()
+                if (!current(head)) return
+                if (page == null) {
+                    width = base
+                } else {
+                    if (cold) oldestScannedFrom = page.oldestScannedFrom
+                    buffer.addAll(page.entries)
+                    through = end
+                    if (previous != null) {
+                        publish()
+                        settle(previous)
+                    }
+                    val remaining = head.headIndex - through
+                    width = if (page.entries.isNotEmpty()) base
+                    else if (width >= remaining - width) remaining else width * 2
+                }
+                if (through < head.headIndex && canReadOlder()) {
+                    publish()
+                    readOlderIfNeeded(head)
+                }
+            }
         } finally {
-            if (retry) retryDemand.compareAndSet(failure, null)
+            publish()
         }
     }
 
@@ -228,12 +324,29 @@ internal class HistoryIndexViewModelImpl(
         return LoadedIndexPage(entries, oldest)
     }
 
-    private suspend fun readPage(head: TimelineHead, range: Span, limit: Int?): List<HistoryDisplayRow> =
+    private suspend fun loadSegment(head: TimelineHead, start: Long, end: Long): LoadedIndexPage? {
+        val commits = readPage(head, Span(start, end), HistoryIndexPageSize)
+        // Last(B) can hide earlier groups only if full and not anchored at the requested start.
+        if (commits.firstOrNull()?.commitIndex != start &&
+            commits.distinctBy { it.commitIndex }.size == HistoryIndexPageSize
+        ) return null
+        return LoadedIndexPage(commits.mapNotNull { it.toHistoryIndexEntryOrNull(projection.agentId) }, start)
+    }
+
+    private suspend fun readPage(head: TimelineHead, range: Span, limit: Int): List<HistoryDisplayRow> =
         withContext(Dispatchers.Default) {
             val page = projection.read(AgentHistoryQuery.IndexPage(head, range, limit)) as AgentHistoryResult.IndexPage
             check(page.head == head) { "Index page returned a different history boundary." }
             val bounds = range.toLongRange()
-            page.commits.filter { it.commitIndex in bounds && it.commit is HistoryIndexEvent }.distinctBy { it.position }
+            check(page.commits.all { it.commitIndex in bounds && it.commit is HistoryIndexEvent }) {
+                "Invalid history index row."
+            }
+            check(page.commits.distinctBy { it.commitIndex }.size <= limit) { "Too many history index groups." }
+            page.commits.distinctBy { it.position }.also { rows ->
+                for (i in 1 until rows.size) check(rows[i - 1].position < rows[i].position) {
+                    "Unordered history index rows."
+                }
+            }
         }
 }
 

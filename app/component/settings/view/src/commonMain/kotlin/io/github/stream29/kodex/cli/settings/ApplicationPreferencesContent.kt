@@ -9,16 +9,12 @@ import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiColumn
-import io.github.stream29.kodex.app.ui.UiProse
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
 
 @Composable
 public actual fun ApplicationPreferencesContent(
     viewModel: ApplicationPreferencesViewModel,
     renderer: SettingsRenderer,
     showSidebarWidths: Boolean,
-    onRequestClearLocalBrowserData: (() -> Unit)?,
 ) {
     val state by viewModel.state.collectAsState()
     if (state.closed) return
@@ -38,25 +34,6 @@ public actual fun ApplicationPreferencesContent(
                 enabled = true, supportingText = null,
             )
         }
-        if (state.canClearLocalBrowserData) {
-            renderer.Section(title = "Local browser data") {
-                UiProse(
-                    "Clear unsent drafts, open workspace tabs, new-session overrides, and UI layout preferences stored in this browser. Cloud sessions and backend settings are not affected.",
-                    UiTextRole.Supporting,
-                )
-                state.clearLocalBrowserDataError?.let { UiProse(it, UiTextRole.Error) }
-                if (state.clearLocalBrowserDataCompleted) {
-                    UiText("Local browser data cleared.", UiTextRole.Supporting)
-                }
-                renderer.Action(
-                    label = if (state.clearingLocalBrowserData) "Clearing local browser data…" else "Clear local browser data",
-                    onClick = { onRequestClearLocalBrowserData?.invoke() ?: viewModel.clearLocalBrowserData() },
-                    enabled = !state.clearingLocalBrowserData,
-                    autoFocus = false,
-                    role = UiActionRole.Destructive,
-                )
-            }
-        }
     } }
 }
 
@@ -74,7 +51,14 @@ private fun PreferencesWidthItem(renderer: SettingsRenderer, label: String, colu
     }
 }
 
-private fun NewLineKey.preferencesLabel(): String = when (this) {
-    NewLineKey.ShiftEnter -> "Enter sends; Shift+Enter adds a new line"
-    NewLineKey.Enter -> "Ctrl+Enter sends; Enter adds a new line"
+private fun NewLineKey.preferencesLabel(): String {
+    val send = when (submitKey) {
+        SubmitKey.Enter -> "Enter"
+        SubmitKey.CtrlEnter -> "Ctrl+Enter"
+    }
+    val newline = when (this) {
+        NewLineKey.ShiftEnter -> "Shift+Enter"
+        NewLineKey.Enter -> "Enter"
+    }
+    return "$send sends; $newline adds a new line"
 }

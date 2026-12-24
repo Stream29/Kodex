@@ -3,7 +3,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -93,7 +93,6 @@ private class ComposeSessionTabBarRenderer(
     ) {
         val scroll = rememberLazyListState()
         val scope = rememberCoroutineScope()
-        val identities = state.tabs.map { it.identity }
         val density = LocalDensity.current.density
         val layoutDirection = LocalLayoutDirection.current
         val wheelInput = remember(scroll) {
@@ -103,7 +102,7 @@ private class ComposeSessionTabBarRenderer(
         fun clearWheelInput() { wheelPending.clear(wheelInput) }
         DisposableEffect(wheelInput) { onDispose { wheelInput.cancel() } }
         var previousSelection by remember { mutableStateOf<SessionTabIdentity?>(null) }
-        val selectedIndex = identities.indexOf(state.selected)
+        val selectedIndex = state.selectedIndex
         LaunchedEffect(scroll, state.selected, selectedIndex, density, layoutDirection) {
             if (previousSelection != state.selected) {
                 previousSelection = state.selected
@@ -112,7 +111,7 @@ private class ComposeSessionTabBarRenderer(
                 wheelPending.interrupt(wheelInput)
                 interrupted?.join()
             }
-            if (selectedIndex < 0) return@LaunchedEffect
+            if (selectedIndex == null) return@LaunchedEffect
             snapshotFlow { scroll.layoutInfo.viewportSize.width }.collectLatest { viewportWidth ->
                 if (viewportWidth == 0) return@collectLatest
                 // A resize can land mid-gesture. Reveal once after it finishes, not on every scroll.
@@ -219,7 +218,7 @@ private class ComposeSessionTabBarRenderer(
         onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     ) {
         val summary = readSummary(tab.agentId)
-        val label = summary?.displayTitle() ?: "Agent #${tab.agentId}"
+        val label = summary.displayTitleOrFallback(tab.agentId)
         val running = summary?.displayRunning == true
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
         val focus = remember(origin) { FocusRequester() }

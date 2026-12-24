@@ -18,6 +18,7 @@ import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ParsedRuleDraft
+import io.github.stream29.kodex.app.providerssettings.RuleDraft
 import io.github.stream29.kodex.app.providerssettings.parseRuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
 import io.github.stream29.kodex.app.settings.contract.displayLabel
@@ -280,7 +281,6 @@ private fun AcpClientDetailContent(
             UiProse("Environment: $environment (${if (client.online) "Online" else "Offline"})")
             UiProse("Command: ${client.command}")
             UiProse("Arguments: ${formatAcpClientArgs(client.args).ifEmpty { "none" }}")
-            AcpPrivilegeWarning(client.args)
             UiActions {
                 UiAction("Edit…", onClick = { viewModel.openEditAcpClient(client.id) })
                 UiAction(
@@ -558,7 +558,7 @@ private fun ProviderDetailContent(
                     provider.modelOverrides,
                     provider.protocol,
                 ) {
-                    val builtInCatalog = provider.protocol.builtInModels()
+                    val builtInCatalog = provider.protocol.previewFallback()
                     val ruleMatchCounts = IntArray(provider.modelOverrides.size)
                     val projections = ArrayList<EffectiveModelProjection>(entry.baseModels.size)
                     val changedProjections = mutableListOf<EffectiveModelProjection>()
@@ -620,7 +620,8 @@ private fun ProviderDetailContent(
                 val showingAll = state.showAllEffectiveModels || (changedProjections.size == projections.size && projections.isNotEmpty())
                 val visibleProjections = if (showingAll) projections else changedProjections
 
-                renderer.SectionHeader("Effective models (${projections.size})") {
+                val projectionTitle = if (gemini) "Candidate budgets" else "Effective models"
+                renderer.SectionHeader("$projectionTitle (${projections.size})") {
                     if (projections.isNotEmpty() && changedProjections.size < projections.size) {
                         renderer.Action(
                             label = if (state.showAllEffectiveModels) "Show overridden only" else "Show all ${projections.size}",
@@ -633,7 +634,7 @@ private fun ProviderDetailContent(
                 }
                 if (projections.isEmpty()) {
                     UiText(
-                        if (gemini) "No compatible models verified by this version. Refresh or choose another provider."
+                        if (gemini) "No candidates in this catalog. Refresh or choose another provider."
                         else "No models in catalog.", UiTextRole.Supporting,
                     )
                 } else if (visibleProjections.isEmpty()) {
@@ -826,6 +827,33 @@ private fun SettingsRenderer.CompactionChoice(
 }
 
 @Composable
+private fun ProviderDialogActions(
+    saving: Boolean,
+    generationConflict: Boolean,
+    label: String,
+    busyLabel: String,
+    onReload: () -> Unit,
+    onCancel: () -> Unit,
+    onSave: () -> Unit,
+) {
+    if (!saving && generationConflict) {
+        UiAction(
+            label = "Reload",
+            onClick = onReload,
+            enabled = !saving,
+            role = UiActionRole.Secondary,
+        )
+    }
+    UiAction("Cancel", onClick = onCancel, enabled = !saving)
+    UiAction(
+        label = if (saving) busyLabel else label,
+        onClick = onSave,
+        enabled = !saving,
+        role = UiActionRole.Primary,
+    )
+}
+
+@Composable
 private fun AddApiKeyModal(
     dialog: ProvidersDialog.AddApiKey,
     renderer: PasswordSettingsRenderer,
@@ -981,20 +1009,14 @@ private fun EditConnectionModal(
             }
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                if (dialog.generationConflict) {
-                    UiAction(
-                        label = "Reload",
-                        onClick = { viewModel.reloadDialog(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Secondary,
-                    )
-                }
-                UiAction("Cancel", onClick = dismiss, enabled = editable)
-                UiAction(
-                    label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveConnectionDraft(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
+                ProviderDialogActions(
+                    saving = dialog.saving,
+                    generationConflict = dialog.generationConflict,
+                    label = "Save",
+                    busyLabel = "Saving…",
+                    onReload = { viewModel.reloadDialog(dialog.token) },
+                    onCancel = dismiss,
+                    onSave = { viewModel.saveConnectionDraft(dialog.token) },
                 )
             }
         }
@@ -1008,7 +1030,6 @@ private fun EditImageModelModal(
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
-    val editable = !dialog.saving
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
 
     frame("Edit image model", dismiss) {
@@ -1022,20 +1043,14 @@ private fun EditImageModelModal(
             )
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                if (dialog.generationConflict) {
-                    UiAction(
-                        label = "Reload",
-                        onClick = { viewModel.reloadDialog(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Secondary,
-                    )
-                }
-                UiAction("Cancel", onClick = dismiss, enabled = editable)
-                UiAction(
-                    label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveImageModel(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
+                ProviderDialogActions(
+                    saving = dialog.saving,
+                    generationConflict = dialog.generationConflict,
+                    label = "Save",
+                    busyLabel = "Saving…",
+                    onReload = { viewModel.reloadDialog(dialog.token) },
+                    onCancel = dismiss,
+                    onSave = { viewModel.saveImageModel(dialog.token) },
                 )
             }
         }
@@ -1049,7 +1064,6 @@ private fun AddExtraModelModal(
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
-    val editable = !dialog.saving
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
 
     frame("Add extra model ID", dismiss) {
@@ -1067,25 +1081,29 @@ private fun AddExtraModelModal(
             )
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                if (dialog.generationConflict) {
-                    UiAction(
-                        label = "Reload",
-                        onClick = { viewModel.reloadDialog(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Secondary,
-                    )
-                }
-                UiAction("Cancel", onClick = dismiss, enabled = editable)
-                UiAction(
-                    label = if (dialog.saving) "Adding…" else "Add",
-                    onClick = { viewModel.saveAddExtraModel(dialog.token) },
-                    enabled = editable,
-                    role = UiActionRole.Primary,
+                ProviderDialogActions(
+                    saving = dialog.saving,
+                    generationConflict = dialog.generationConflict,
+                    label = "Add",
+                    busyLabel = "Adding…",
+                    onReload = { viewModel.reloadDialog(dialog.token) },
+                    onCancel = dismiss,
+                    onSave = { viewModel.saveAddExtraModel(dialog.token) },
                 )
             }
         }
     }
 }
+
+private data class RuleFieldRow(
+    val key: String,
+    val label: String,
+    val value: String,
+    val autoFocus: Boolean,
+    val update: (RuleDraft, String) -> RuleDraft,
+    val supporting: String? = null,
+    val error: String? = null,
+)
 
 @Composable
 private fun EditRuleModal(
@@ -1102,6 +1120,41 @@ private fun EditRuleModal(
     val ruleIndex = dialog.ruleIndex
     val title = if (ruleIndex == null) "Add override rule" else "Edit override rule #${ruleIndex + 1}"
     val existingRules = dialog.baseRules
+    val ruleFields = listOf(
+        RuleFieldRow(
+            key = "rule-pattern",
+            label = "Pattern (exact slug or * wildcard)",
+            value = draft.pattern,
+            autoFocus = true,
+            update = { current, value -> current.copy(pattern = value) },
+        ),
+        RuleFieldRow(
+            key = "rule-ctx",
+            label = "Context window (e.g. 256k, 1m)",
+            value = draft.contextWindowText,
+            autoFocus = false,
+            update = { current, value -> current.copy(contextWindowText = value) },
+            supporting = parsedDraft.contextWindow?.let { "Parsed context window: ${it.groupedDecimal()} tokens" },
+            error = parsedDraft.contextWindowError,
+        ),
+        RuleFieldRow(
+            key = "rule-pct",
+            label = "Usable % ($MinEffectiveContextWindowPercent-$MaxEffectiveContextWindowPercent)",
+            value = draft.usablePercentText,
+            autoFocus = false,
+            update = { current, value -> current.copy(usablePercentText = value) },
+            error = parsedDraft.usablePercentError,
+        ),
+        RuleFieldRow(
+            key = "rule-auto",
+            label = "Auto-compaction limit (e.g. 200k)",
+            value = draft.autoCompactionLimitText,
+            autoFocus = false,
+            update = { current, value -> current.copy(autoCompactionLimitText = value) },
+            supporting = parsedDraft.autoCompactionLimit?.let { "Parsed auto-compaction limit: ${it.groupedDecimal()} tokens" },
+            error = parsedDraft.autoCompactionLimitError,
+        ),
+    )
 
     frame(
         title,
@@ -1129,71 +1182,33 @@ private fun EditRuleModal(
                     }
                 },
                 trailing = {
-                    if (dialog.generationConflict) {
-                        UiAction(
-                            label = "Reload",
-                            onClick = { viewModel.reloadDialog(dialog.token) },
-                            enabled = editable,
-                            role = UiActionRole.Secondary,
-                        )
-                    }
-                    UiAction("Cancel", onClick = dismiss, enabled = editable)
-                    UiAction(
-                        label = if (dialog.saving) "Saving…" else "Save",
-                        onClick = { viewModel.saveRuleDraft(dialog.token) },
-                        enabled = editable,
-                        role = UiActionRole.Primary,
+                    ProviderDialogActions(
+                        saving = dialog.saving,
+                        generationConflict = dialog.generationConflict,
+                        label = "Save",
+                        busyLabel = "Saving…",
+                        onReload = { viewModel.reloadDialog(dialog.token) },
+                        onCancel = dismiss,
+                        onSave = { viewModel.saveRuleDraft(dialog.token) },
                     )
                 },
             )
         },
     ) {
         UiColumn {
-            renderer.TextField(
-                token = "rule-pattern-${dialog.token}-${dialog.expectedGeneration}",
-                label = "Pattern (exact slug or * wildcard)",
-                value = draft.pattern,
-                autoFocus = true,
-                onChange = { value ->
-                    viewModel.updateRuleDraft(dialog.token) { it.copy(pattern = value) }
-                },
-            )
-            renderer.TextField(
-                token = "rule-ctx-${dialog.token}-${dialog.expectedGeneration}",
-                label = "Context window (e.g. 256k, 1m)",
-                value = draft.contextWindowText,
-                autoFocus = false,
-                onChange = { value ->
-                    viewModel.updateRuleDraft(dialog.token) { it.copy(contextWindowText = value) }
-                },
-            )
-            parsedDraft.contextWindow?.let {
-                UiText("Parsed context window: ${it.groupedDecimal()} tokens", UiTextRole.Supporting)
+            for (field in ruleFields) {
+                renderer.TextField(
+                    token = "${field.key}-${dialog.token}-${dialog.expectedGeneration}",
+                    label = field.label,
+                    value = field.value,
+                    autoFocus = field.autoFocus,
+                    onChange = { value ->
+                        viewModel.updateRuleDraft(dialog.token) { field.update(it, value) }
+                    },
+                )
+                field.supporting?.let { UiText(it, UiTextRole.Supporting) }
+                field.error?.let { UiText(it, UiTextRole.Error) }
             }
-            parsedDraft.contextWindowError?.let { UiText(it, UiTextRole.Error) }
-            renderer.TextField(
-                token = "rule-pct-${dialog.token}-${dialog.expectedGeneration}",
-                label = "Usable % ($MinEffectiveContextWindowPercent-$MaxEffectiveContextWindowPercent)",
-                value = draft.usablePercentText,
-                autoFocus = false,
-                onChange = { value ->
-                    viewModel.updateRuleDraft(dialog.token) { it.copy(usablePercentText = value) }
-                },
-            )
-            parsedDraft.usablePercentError?.let { UiText(it, UiTextRole.Error) }
-            renderer.TextField(
-                token = "rule-auto-${dialog.token}-${dialog.expectedGeneration}",
-                label = "Auto-compaction limit (e.g. 200k)",
-                value = draft.autoCompactionLimitText,
-                autoFocus = false,
-                onChange = { value ->
-                    viewModel.updateRuleDraft(dialog.token) { it.copy(autoCompactionLimitText = value) }
-                },
-            )
-            parsedDraft.autoCompactionLimit?.let {
-                UiText("Parsed auto-compaction limit: ${it.groupedDecimal()} tokens", UiTextRole.Supporting)
-            }
-            parsedDraft.autoCompactionLimitError?.let { UiText(it, UiTextRole.Error) }
 
             // Live match & before -> after preview against baseModels
             if (entry != null) {
@@ -1255,12 +1270,12 @@ private fun RuleLivePreviewSection(
                 val before = projectEffectiveModel(
                     baseModel = base,
                     rules = baseRules,
-                    builtInCatalog = entry.provider.protocol.builtInModels(),
+                    builtInCatalog = entry.provider.protocol.previewFallback(),
                 )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
-                    builtInCatalog = entry.provider.protocol.builtInModels(),
+                    builtInCatalog = entry.provider.protocol.previewFallback(),
                 )
                 val removed = if (matchesModelPattern(trimmedPattern, base.slug.value)) "" else " (no longer matched)"
                 UiText("${base.settingsModelLabel()}$removed: ${formatProjectionDiff(before, after)}")
@@ -1383,7 +1398,6 @@ private fun EditAcpClientModal(
                 "Use space-separated args, or a JSON string array such as [\"--flag\", \"hello world\"] for spaces, empty strings, or values starting with '['.",
                 UiTextRole.Supporting,
             )
-            AcpPrivilegeWarning(draft.parsedArgs.orEmpty())
 
             val launchChanged = draft.hasUnsavedLaunchChanges(existingClient)
             val visibleCachedOptions = draft.visibleCachedConfigOptions(existingClient)
@@ -1543,6 +1557,10 @@ private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
     autoCompactionTokenLimit?.let { add("auto-compact ${it.groupedDecimal()}") }
 }.joinToString("; ")
 
+// Gemini budgets and warnings must not borrow a window from a similar built-in slug.
+private fun ProviderProtocol.previewFallback(): List<ModelInfo> =
+    if (this == ProviderProtocol.GeminiInteractions) emptyList() else builtInModels()
+
 private fun ModelInfo.settingsModelLabel(): String =
     if (displayName.isBlank() || displayName == slug.value) slug.value else "$displayName (${slug.value})"
 
@@ -1586,17 +1604,6 @@ private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "unknown"
 
 private fun AcpClientConfig.environmentConnectivityLabel(): String =
     if (online) "Environment online" else "Environment offline"
-
-private fun isHighPrivilegeFlag(argument: String): Boolean = when (argument.substringBefore('=')) {
-    "--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--allow-all-tools" -> true
-    else -> false
-}
-
-@Composable
-private fun AcpPrivilegeWarning(args: List<String>) {
-    val flags = args.filter(::isHighPrivilegeFlag).distinct()
-    if (flags.isNotEmpty()) UiText("⚠ Elevated permissions: ${flags.joinToString(", ")}", UiTextRole.Error)
-}
 
 private fun ProviderCompactionStrategy.toKind(): CompactionStrategyKind = when (this) {
     ProviderCompactionStrategy.RemoteV2 -> CompactionStrategyKind.RemoteV2

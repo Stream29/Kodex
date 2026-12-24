@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.cli.modelcatalog.GeminiCandidateRisk
 import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
 import io.github.stream29.kodex.cli.settings.settingsDisplayLabel
@@ -99,12 +100,15 @@ public actual fun NewSessionDefaultsContent(
                         enabled = state.active && state.modelOptions.isNotEmpty(),
                         supportingText = when {
                             selectingGemini && state.modelOptions.isEmpty() ->
-                                "No compatible models verified by this version. Refresh in Providers or choose another provider."
+                                "No candidates available. Refresh in Providers or choose another provider."
                             selectedModel != null && selectedModel !in state.modelOptions ->
                                 "Model unavailable. Refresh in Providers or choose another model."
                             else -> null
                         },
                     )
+                }
+                if (selectingGemini && state.modelOptions.isNotEmpty()) {
+                    UiProse(GeminiCandidateRisk, UiTextRole.Supporting)
                 }
                 if (pendingGemini == null && (responses != null || staged != null || gemini != null)) {
                     val effort = if (staged == null) responses?.reasoningEffort ?: gemini?.reasoningEffort else null
@@ -125,9 +129,12 @@ public actual fun NewSessionDefaultsContent(
                                 viewModel.updateReasoningEffort(state.revision, it)
                             }
                         },
-                        enabled = state.active && state.reasoningOptions.isNotEmpty(),
+                        enabled = state.active && (state.reasoningOptions.isNotEmpty() ||
+                            (selectingGemini && effort != null && selectedModel != null && selectedModel in state.modelOptions)),
                         supportingText = if (effort != null && effort !in state.reasoningOptions) {
-                            "Reasoning effort unavailable. Choose another effort or model."
+                            if (selectingGemini && selectedModel != null && selectedModel in state.modelOptions)
+                                "Reasoning effort unavailable. Choose Server default to clear it."
+                            else "Reasoning effort unavailable. Choose another effort or model."
                         } else null,
                     )
                 }

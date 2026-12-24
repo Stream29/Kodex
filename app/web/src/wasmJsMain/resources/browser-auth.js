@@ -208,7 +208,7 @@ let pageActivationGeneration = 0;
 let workspaceOwnerGeneration = 0;
 let navLockEpoch = 0;
 let activeReloadLock = null;
-let inFlightSave = null; // { ownerGen, promise }
+let currentSave = null;
 let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" | "no-workspace"
 
 let updateCheck = null;
@@ -1109,7 +1109,7 @@ function takeHandoffSession() {
 }
 
 async function workspaceSession() {
-    const gen = ++authGeneration;
+    const gen = advanceAuthGeneration();
     pendingHandoff = null;
     try {
         const status = await session(true);
@@ -1856,7 +1856,7 @@ async function reloadForUpdate(task, target) {
                 handleInterruptedUpdate(task, manual);
                 return;
             }
-            if (saved.confirmed !== true) {
+            if (saved.confirmed !== true || !saved.current?.()) {
                 if (targetKey !== null) deferredSaveFailureTargetKey = targetKey;
                 return showUpdateBanner(draftRiskUpdateBannerMessage);
             }
@@ -1999,8 +1999,29 @@ function projectRendererRecovery() {
     }
 }
 
+function invalidateWorkspaceSave() {
+    currentSave = null;
+    recoverySaveState = "idle";
+    updateRecoveryCardControls();
+}
+
+function advanceAuthGeneration() {
+    authGeneration++;
+    if (currentSave) {
+        invalidateWorkspaceSave();
+        if (rendererFailure && !navDispatched && activeReloadLock !== null) invalidateNavigationLock();
+    }
+    return authGeneration;
+}
+
 function startWorkspaceSave({ forceVerify = false } = {}) {
+    const doc = documentId;
+    const auth = authGeneration;
+    const activation = pageActivationGeneration;
     const ownerGen = workspaceOwnerGeneration;
+    const current = () => currentSave === current && doc === documentId && auth === authGeneration &&
+        activation === pageActivationGeneration && ownerGen === workspaceOwnerGeneration && !pageHidden && workspaceActive;
+    currentSave = current;
     if (!workspaceActive) {
         recoverySaveState = "no-workspace";
         projectRendererRecovery();
@@ -2011,19 +2032,15 @@ function startWorkspaceSave({ forceVerify = false } = {}) {
         projectRendererRecovery();
         return Promise.resolve({ confirmed: false, reason: "persistence-unregistered" });
     }
-    if (!forceVerify && inFlightSave && inFlightSave.ownerGen === ownerGen) {
-        return inFlightSave.promise;
-    }
     recoverySaveState = "saving";
     projectRendererRecovery();
     let rawPromise;
     try {
-        rawPromise = Promise.resolve(workspaceHooks.flushPersistence(Boolean(forceVerify)));
+        rawPromise = Promise.resolve(workspaceHooks.flushPersistence(Boolean(forceVerify), current));
     } catch {
         rawPromise = Promise.resolve({ confirmed: false, reason: "flush-threw" });
     }
-    const entry = { ownerGen, promise: null };
-    entry.promise = rawPromise.then(
+    return rawPromise.then(
         (res) => {
             const confirmed = Boolean(res && res.confirmed === true);
             const reason = typeof res?.reason === "string" ? res.reason : (confirmed ? "confirmed" : "unconfirmed");
@@ -2031,20 +2048,19 @@ function startWorkspaceSave({ forceVerify = false } = {}) {
         },
         () => ({ confirmed: false, reason: "flush-rejected" }),
     ).then((outcome) => {
-        if (inFlightSave === entry) inFlightSave = null;
+        if (!current()) return { confirmed: false, reason: "save-superseded" };
         // Late success after a timeout updates status only; NEVER auto-navigates.
-        if (rendererFailure && ownerGen === workspaceOwnerGeneration && workspaceActive) {
+        if (rendererFailure) {
             recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
             projectRendererRecovery();
         }
         return outcome;
     });
-    inFlightSave = entry;
-    return entry.promise;
 }
 
 function waitForWorkspaceSaveWithCap({ forceVerify = false, timeoutMs = RECOVERY_SAVE_WAIT_MS, signal } = {}) {
     const savePromise = startWorkspaceSave({ forceVerify });
+    const current = currentSave;
     return new Promise((resolve) => {
         let settled = false;
         const abort = () => finish({ confirmed: false, reason: "cancelled" });
@@ -2053,7 +2069,11 @@ function waitForWorkspaceSaveWithCap({ forceVerify = false, timeoutMs = RECOVERY
             settled = true;
             clearTimeout(timer);
             signal?.removeEventListener("abort", abort);
-            resolve(value);
+            if (value.timedOut && current() && rendererFailure) {
+                recoverySaveState = "unconfirmed";
+                projectRendererRecovery();
+            }
+            resolve({ ...value, current });
         };
         const timer = setTimeout(() => finish({ confirmed: false, reason: "save-wait-timeout", timedOut: true }), timeoutMs);
         signal?.addEventListener("abort", abort, { once: true });
@@ -2092,8 +2112,7 @@ function handleRecoveryAction(mode) {
 
     if (mode === "retry-save") {
         void waitForWorkspaceSaveWithCap({ forceVerify: true }).then((outcome) => {
-            if (!isStillValid()) return;
-            recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
+            if (!isStillValid() || !outcome.current()) return;
             activeReloadLock = null;
             projectRendererRecovery();
         });
@@ -2108,8 +2127,8 @@ function handleRecoveryAction(mode) {
         return;
     }
 
-    void waitForWorkspaceSaveWithCap({ forceVerify: false }).then((outcome) => {
-        if (!isStillValid()) return;
+    void waitForWorkspaceSaveWithCap({ forceVerify: true }).then((outcome) => {
+        if (!isStillValid() || !outcome.current()) return;
         if (outcome.confirmed) {
             dispatchCommittedNavigation(lockId, () => location.reload());
             return;
@@ -2134,7 +2153,7 @@ function recordRendererFailure(generation, rawReason) {
     invalidateHandoff();
     cancelSpeculativeFonts();
     if (workspaceActive) {
-        void startWorkspaceSave({ forceVerify: false });
+        void waitForWorkspaceSaveWithCap({ forceVerify: false });
     } else {
         recoverySaveState = "no-workspace";
     }
@@ -2461,7 +2480,7 @@ function submitWith(gate, operation) {
 
 async function confirmedLogin(result) {
     if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
-    const gen = ++authGeneration;
+    const gen = advanceAuthGeneration();
     pendingHandoff = null;
     cancelSpeculativeFonts();
     let status;
@@ -2629,7 +2648,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
         }
         return;
     }
-    const gen = ++authGeneration;
+    const gen = advanceAuthGeneration();
     pendingHandoff = null;
     cancelSpeculativeFonts();
     view?.cancelSessionRetry?.();
@@ -2706,7 +2725,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
     if (!workspaceActive || activeBfCacheRecheck) return activeBfCacheRecheck;
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
-    const gen = ++authGeneration;
+    const gen = advanceAuthGeneration();
     pendingHandoff = null;
     showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
     const run = (async () => {
@@ -2808,7 +2827,7 @@ function handlePageHide() {
     pageActivationGeneration++;
     invalidateNavigationLock();
     pendingHandoff = null;
-    authGeneration++;
+    advanceAuthGeneration();
     cancelSpeculativeFonts();
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
@@ -2823,6 +2842,7 @@ function handlePageHide() {
 function handlePageShow(event) {
     if (!event?.persisted) return;
     pageActivationGeneration++;
+    invalidateWorkspaceSave();
     pageHidden = false;
     if (workspaceActive) {
         void recheckActiveWorkspaceAfterBfCache(1_000);
@@ -2920,7 +2940,7 @@ globalThis.kodexBrowserAuth = {
         if (nextActive !== wasActive || hooks !== workspaceHooks) {
             const mountedTransition = !wasActive && nextActive;
             workspaceOwnerGeneration++;
-            inFlightSave = null;
+            invalidateWorkspaceSave();
             if (mountedTransition && updateCheck && !updateCheck.paused && !updateCheck.expired &&
                 (updateCheck.phase === "probing" || updateCheck.phase === "preparing")) {
                 updateCheck.owner = workspaceOwnerGeneration;

@@ -27,8 +27,9 @@ public actual fun HistoryIndexContent(
     viewModel: HistoryIndexViewModel, side: HistoryIndexSide, renderer: HistoryIndexRenderer,
     navigation: HistoryIndexNavigation?,
 ) {
-    val window = viewModel.window.collectAsState().value
-    val loadFailure = viewModel.loadFailure.collectAsState().value
+    val window = key(viewModel) { viewModel.window.collectAsState().value }
+    val loadFailure = key(viewModel) { viewModel.loadFailure.collectAsState().value }
+    val currentViewModel = rememberUpdatedState(viewModel)
     val supplied = navigation ?: LocalHistoryIndexNavigation.current
     val currentNavigation = rememberUpdatedState(supplied)
     val owned = supplied?.takeIf { it.owner === viewModel }
@@ -44,6 +45,12 @@ public actual fun HistoryIndexContent(
     DisposableEffect(viewModel, owned) {
         mounted = true
         onDispose { mounted = false }
+    }
+    val retry: () -> Unit = {
+        if (mounted && currentViewModel.value === viewModel && viewModel.isActive &&
+            viewModel.window.value.generation == window.generation &&
+            loadFailure != null && viewModel.loadFailure.value == loadFailure
+        ) viewModel.retry()
     }
     renderer.List(
         viewModel, window,
@@ -65,7 +72,7 @@ public actual fun HistoryIndexContent(
         if (hasParent) addParentAction(HistoryIndexParentAnchor.Creation)
         if (loadFailure != null && loadFailure.isOlderPage) {
             list.FailureRow {
-                renderer.Failure("History index error: ${loadFailure.message}", viewModel::retry)
+                renderer.Failure("History index error: ${loadFailure.message}", retry)
             }
         }
         // Existing hosts allocate one lazy slot per entry. Give them a single slot per group;
@@ -102,7 +109,7 @@ public actual fun HistoryIndexContent(
         }
         if (loadFailure != null && !loadFailure.isOlderPage) {
             list.FailureRow {
-                renderer.Failure("History index error: ${loadFailure.message}", viewModel::retry)
+                renderer.Failure("History index error: ${loadFailure.message}", retry)
             }
         }
         if (hasCompletion) addParentAction(HistoryIndexParentAnchor.Completion)

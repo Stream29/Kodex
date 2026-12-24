@@ -21,69 +21,68 @@ public actual suspend fun runTuiApplication(
     application: KodexApplication,
     localSignInNotice: String?,
     signOut: (suspend () -> TuiSignOutResult)?,
-): TuiSignOutResult? = coroutineScope {
-    var renderFailure: Throwable? = null
-    var result: TuiSignOutResult? = null
-    lateinit var mosaic: Job
-    var signOutJob: Job? = null
-    val state = MutableStateFlow(LocalClientSignOutState())
-    val action = localSignInNotice?.let { notice ->
-        val confirm: (() -> Unit)? = signOut?.let { runSignOut ->
-            {
-                val previous = state.value
-                if (!previous.pending && state.compareAndSet(previous, LocalClientSignOutState(pending = true))) {
-                    signOutJob = launch {
-                        val completed = try {
-                            runSignOut()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            state.value = LocalClientSignOutState(
-                                error = "Could not clear the saved login. Check that the local configuration is valid and writable, then retry.",
-                            )
-                            return@launch
+): TuiSignOutResult? {
+    var issued = false
+    val onIssued: () -> Unit = { issued = true }
+    return AutoCloseable { if (issued) resetTerminalTitle() }.use {
+        coroutineScope {
+            var result: TuiSignOutResult? = null
+            lateinit var mosaic: Job
+            var signOutJob: Job? = null
+            val state = MutableStateFlow(LocalClientSignOutState())
+            val action = localSignInNotice?.let { notice ->
+                val confirm: (() -> Unit)? = signOut?.let { runSignOut ->
+                    {
+                        val previous = state.value
+                        if (!previous.pending && state.compareAndSet(previous, LocalClientSignOutState(pending = true))) {
+                            signOutJob = launch {
+                                val completed = try {
+                                    runSignOut()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    state.value = LocalClientSignOutState(
+                                        error = "Could not clear the saved login. Check that the local configuration is valid and writable, then retry.",
+                                    )
+                                    return@launch
+                                }
+                                result = completed
+                                mosaic.cancel()
+                            }
                         }
-                        result = completed
-                        mosaic.cancel()
                     }
                 }
+                LocalClientSignOut(notice, confirm, state)
             }
-        }
-        LocalClientSignOut(notice, confirm, state)
-    }
-    val expiry = launch {
-        val reason = application.authenticationExpired.filterNotNull().first()
-        error("Authentication expired. Run `kodex config login`, then restart this TUI.\n$reason")
-    }
-    try {
-        mosaic = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            runMosaic(mouseTracking = MouseTracking.AnyEvents, screen = TerminalScreen.Alternate) {
-                val toasts by application.toasts.collectAsState()
-                CompositionLocalProvider(LocalClientSignOutAction provides action) {
-                    SessionTreeCliScreen(
-                        viewModel = application.viewModel,
-                        newLineKey = application.newLineKey,
-                        sidebarSettings = application.sidebarSettings,
-                        onOperationFailure = application.reportUnhandledError,
-                        toasts = toasts,
-                        dismissToast = application::dismissToast,
-                    )
+            val expiry = launch {
+                val reason = application.authenticationExpired.filterNotNull().first()
+                error("Authentication expired. Run `kodex config login`, then restart this TUI.\n$reason")
+            }
+            try {
+                mosaic = launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    runMosaic(mouseTracking = MouseTracking.AnyEvents, screen = TerminalScreen.Alternate) {
+                        val toasts by application.toasts.collectAsState()
+                        CompositionLocalProvider(
+                            LocalClientSignOutAction provides action,
+                            LocalOnTerminalTitleIssued provides onIssued,
+                        ) {
+                            SessionTreeCliScreen(
+                                viewModel = application.viewModel,
+                                newLineKey = application.newLineKey,
+                                sidebarSettings = application.sidebarSettings,
+                                onOperationFailure = application.reportUnhandledError,
+                                toasts = toasts,
+                                dismissToast = application::dismissToast,
+                            )
+                        }
+                    }
                 }
+                mosaic.join()
+                signOutJob?.join()
+            } finally {
+                expiry.cancel()
             }
-        }
-        mosaic.join()
-        signOutJob?.join()
-    } catch (failure: Throwable) {
-        renderFailure = failure
-        throw failure
-    } finally {
-        expiry.cancel()
-        try {
-            resetTerminalTitle()
-        } catch (cleanupFailure: Throwable) {
-            val primary = renderFailure ?: throw cleanupFailure
-            if (primary !== cleanupFailure) primary.addSuppressed(cleanupFailure)
+            result
         }
     }
-    result
 }

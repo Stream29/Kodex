@@ -5,6 +5,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
@@ -135,10 +136,8 @@ private class DefaultEnvironmentSettingsViewModel(
         visible: List<EnvironmentDescriptor>,
     ): EnvironmentSettingsDialog = when (dialog) {
         EnvironmentSettingsDialog.Hidden -> EnvironmentSettingsDialog.Hidden
-        is EnvironmentSettingsDialog.Editing -> {
-            val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId }
-            if (latest == null) EnvironmentSettingsDialog.Hidden else dialog.copy(environment = latest)
-        }
+        is EnvironmentSettingsDialog.Editing ->
+            if (visible.any { it.environmentId == dialog.environmentId }) dialog else EnvironmentSettingsDialog.Hidden
         is EnvironmentSettingsDialog.Deleting -> {
             val latest = visible.firstOrNull { it.environmentId == dialog.environment.environmentId }
             if (latest == null) EnvironmentSettingsDialog.Hidden else dialog.copy(environment = latest)
@@ -244,7 +243,7 @@ private class DefaultEnvironmentSettingsViewModel(
         val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         mutableDialog.value = EnvironmentSettingsDialog.Editing(
             token = issueToken(),
-            environment = latest,
+            environmentId = latest.environmentId,
             displayName = latest.displayName,
         )
     }
@@ -264,16 +263,12 @@ private class DefaultEnvironmentSettingsViewModel(
         if (!active) return
         val current = mutableDialog.value as? EnvironmentSettingsDialog.Editing ?: return
         if (current.token != token || current.saving) return
-        val trimmed = current.displayName.trim()
-        val validationError = when {
-            trimmed.isEmpty() -> "Display name cannot be blank."
-            trimmed.length > 128 -> "Display name must be 128 characters or fewer."
-            else -> null
-        }
-        if (validationError != null) {
+        val normalized = try {
+            requireNotNull(normalizeOptionalEnvironmentDisplayName(current.displayName))
+        } catch (invalid: IllegalArgumentException) {
             mutableDialog.update { dialog ->
                 if (dialog is EnvironmentSettingsDialog.Editing && dialog.token == token) {
-                    dialog.copy(error = validationError)
+                    dialog.copy(error = invalid.message ?: invalid.toString())
                 } else {
                     dialog
                 }
@@ -287,10 +282,10 @@ private class DefaultEnvironmentSettingsViewModel(
                 dialog
             }
         }
-        val targetId = current.environment.environmentId
+        val targetId = current.environmentId
         scope.launch {
             try {
-                dependencies.rename(targetId, trimmed)
+                dependencies.rename(targetId, normalized)
                 mutableDialog.update { dialog ->
                     if (dialog is EnvironmentSettingsDialog.Editing && dialog.token == token) {
                         EnvironmentSettingsDialog.Hidden

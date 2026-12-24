@@ -23,5 +23,5 @@ public expect fun ApplicationMenusContent(
     renderer: ApplicationMenuRenderer,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
-    onCopyText: ((text: String, toast: String) -> Unit)? = null,
+    onCopyText: ((text: String) -> Unit)? = null,
 ): Unit

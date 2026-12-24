@@ -29,7 +29,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
@@ -71,6 +70,7 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
+import io.github.stream29.kodex.app.ui.isDarkSurface
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.Flow
@@ -172,11 +172,6 @@ private class ComposeHistoryItemRenderer(
         value: String, elapsed: Duration, style: HistoryTextStyle, role: HistoryHeadingRole,
     ) {
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style, role)
-    }
-    @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
-        ComposeReasoningHeading(expanded, onClick) {
-            ItemHeading(title, elapsed, HistoryTextStyle.Dim, HistoryHeadingRole.Reasoning)
-        }
     }
     @Composable override fun ReasoningHeading(
         title: String, summary: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit,
@@ -298,11 +293,7 @@ private class ComposeHistoryItemRenderer(
                     if (userMessageItem != null) {
                         val userMessage = (userMessageItem.message as HistoryMessageEvent.User).commit
                         Column(Modifier.fillMaxWidth()) {
-                            UserMessageBubble(
-                                parts = userMessage.toUserBubbleParts(),
-                                elapsed = userMessageItem.elapsed,
-                                author = userMessage.subagentHistoryTitle(),
-                            )
+                            UserMessageBubble(message = userMessage, elapsed = userMessageItem.elapsed)
                             userMessageItem.turnDuration?.let { TurnMarker(it) }
                         }
                     } else {
@@ -390,7 +381,7 @@ private class ComposeHistoryItemRenderer(
                     HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
                 }
                 HistoryCollapsedPreviewText(
-                    text = item.message,
+                    text = if (expanded) item.message else item.message.asSingleLineCollapsedPreview(),
                     expanded = expanded,
                     modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp),
                     color = colors.onSurface,
@@ -443,11 +434,7 @@ private class ComposeHistoryItemRenderer(
                         overflow = TextOverflow.Ellipsis,
                         color = color,
                     )
-                    Text(
-                        elapsed.formatWebElapsedSuffix(),
-                        color = elapsedColor,
-                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                    )
+                    HistoryElapsed(elapsed, elapsedColor)
                 }
             }
         }
@@ -485,7 +472,7 @@ private class ComposeHistoryItemRenderer(
 
 @Composable
 internal fun historyWaitingColor(): Color =
-    if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFFFFCF77) else Color(0xFF805500)
+    if (MaterialTheme.colorScheme.isDarkSurface) Color(0xFFFFCF77) else Color(0xFF805500)
 
 @Composable
 internal fun historyToolColor(status: String, neutral: Color): Color = when (status) {
@@ -501,12 +488,6 @@ private class HistoryOriginKey(private val item: HistoryItemViewModel) {
     override fun hashCode(): Int = 0
 }
 
-internal sealed interface UserBubblePart {
-    data class Text(val value: String) : UserBubblePart
-    data class Image(val value: String) : UserBubblePart
-    data class Metadata(val value: String) : UserBubblePart
-}
-
 private val UserBubbleShape = RoundedCornerShape(
     topStart = 16.dp,
     topEnd = 16.dp,
@@ -514,39 +495,17 @@ private val UserBubbleShape = RoundedCornerShape(
     bottomEnd = 4.dp,
 )
 
-private fun StableUserMessage.toUserBubbleParts(): List<UserBubblePart> =
-    content.mapNotNull { part ->
-        when (part) {
-            is ContentItem.InputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
-            is ContentItem.OutputText -> part.text.takeIf(String::isNotBlank)?.let(UserBubblePart::Text)
-            is ContentItem.InputImage -> if (part.imageUrl.startsWith("data:", ignoreCase = true)) {
-                UserBubblePart.Image(part.imageUrl)
-            } else UserBubblePart.Metadata(
-                "Image: ${part.imageUrl.safeUserMediaReference()} ${part.detail?.name?.lowercase() ?: "auto"}",
-            )
-        }
-    }
-
-private fun String.safeUserMediaReference(): String = when {
-    startsWith("data:", ignoreCase = true) -> "[inline data, $length characters]"
-    length > 160 -> take(157) + "..."
-    else -> this
-}
-
 @Composable
-internal fun UserMessageBubble(
-    parts: List<UserBubblePart>,
-    elapsed: Duration? = null,
-    modifier: Modifier = Modifier,
-    author: String? = null,
-) {
+private fun UserMessageBubble(message: StableUserMessage, elapsed: Duration) {
+    val author = message.subagentHistoryTitle()
+    val hasContent = message.content.any { it.isVisibleHistoryPart() }
     val colors = MaterialTheme.colorScheme
-    val elapsedLabel = elapsed?.takeIf { parts.isNotEmpty() && it > Duration.ZERO }?.formatWebElapsedSuffix()?.trim()
+    val elapsedLabel = elapsed.takeIf { hasContent && it > Duration.ZERO }?.formatWebElapsedSuffix()?.trim()
     val role = if (author == null) "User message" else "Subagent message"
     val roleDescription = if (elapsedLabel != null) "$role, $elapsedLabel" else role
     val contentColor = if (author == null) colors.onSecondaryContainer else colors.onTertiaryContainer
     BoxWithConstraints(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 8.dp, vertical = 4.dp)
             .semantics { contentDescription = roleDescription },
@@ -557,7 +516,7 @@ internal fun UserMessageBubble(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(3.dp),
         ) {
-            if (parts.isEmpty() && author == null) {
+            if (!hasContent && author == null) {
                 Text(EmptyUserHistoryMessage, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             } else {
                 Surface(
@@ -574,23 +533,32 @@ internal fun UserMessageBubble(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             author?.let { Text(it, style = MaterialTheme.typography.labelLarge) }
-                            if (parts.isEmpty()) Text(EmptyUserHistoryMessage, style = MaterialTheme.typography.bodySmall)
-                            parts.forEach { part ->
+                            if (!hasContent) {
+                                Text(EmptyUserHistoryMessage, style = MaterialTheme.typography.bodySmall)
+                            } else message.content.forEach { part ->
+                                if (!part.isVisibleHistoryPart()) return@forEach
                                 when (part) {
-                                    is UserBubblePart.Text -> Text(
-                                        text = part.value,
+                                    is ContentItem.InputText -> Text(
+                                        text = part.text,
                                         style = MaterialTheme.typography.bodyLarge,
                                         color = contentColor,
                                     )
-                                    is UserBubblePart.Image -> AssistantMarkdownImage(
-                                        MarkdownImage("attachment", "Image attachment", MarkdownImage.Source.Embedded(part.value)),
-                                        inline = false,
+                                    is ContentItem.OutputText -> Text(
+                                        text = part.text,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = contentColor,
                                     )
-                                    is UserBubblePart.Metadata -> Text(
-                                        text = part.value,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = contentColor.copy(alpha = 0.82f),
-                                    )
+                                    is ContentItem.InputImage -> {
+                                        val label = part.historyReferenceLabelOrNull()
+                                        if (label != null) Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = contentColor.copy(alpha = 0.82f),
+                                        ) else AssistantMarkdownImage(
+                                            MarkdownImage("attachment", "Image attachment", MarkdownImage.Source.Embedded(part.imageUrl)),
+                                            inline = false,
+                                        )
+                                    }
                                 }
                             }
                         }

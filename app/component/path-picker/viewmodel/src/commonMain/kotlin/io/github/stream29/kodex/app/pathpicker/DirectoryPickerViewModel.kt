@@ -27,12 +27,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-private data class DirectoryPickerRequestStamp(
-    val environmentId: String,
-    val revision: Long,
-    val owner: DirectoryPickerViewModelImpl,
-)
-
 internal class DirectoryPickerViewModelImpl(
     initialDirectory: String,
     private val dependencies: DirectoryPickerDependencies,
@@ -53,7 +47,7 @@ internal class DirectoryPickerViewModelImpl(
         ),
     )
     private val effectChannel = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
-    private val confirmingRequestStamp = MutableStateFlow<DirectoryPickerRequestStamp?>(null)
+    private val confirmingRequestId = MutableStateFlow<Long?>(null)
 
     override val state: StateFlow<DirectoryPickerState> = mutableState.asStateFlow()
     override val effects: Flow<DirectoryPickerEffect> = effectChannel.receiveAsFlow()
@@ -72,9 +66,6 @@ internal class DirectoryPickerViewModelImpl(
         }
         launchLoad(checkNotNull(mutableState.value.loadState as? DirectoryPickerLoadState.Loading))
     }
-
-    private fun stampFor(revision: Long): DirectoryPickerRequestStamp =
-        DirectoryPickerRequestStamp(environmentId = environmentId, revision = revision, owner = this)
 
     override fun navigateTo(directory: String) {
         request(
@@ -118,11 +109,11 @@ internal class DirectoryPickerViewModelImpl(
     override fun confirm() {
         if (!scope.isActive) return
         val current = mutableState.value.loadState
-        val stamp = stampFor(current.requestId)
+        val requestId = current.requestId
         while (scope.isActive) {
-            val confirming = confirmingRequestStamp.value
-            if (confirming == stamp) return
-            if (confirmingRequestStamp.compareAndSet(confirming, stamp)) break
+            val confirming = confirmingRequestId.value
+            if (confirming == requestId) return
+            if (confirmingRequestId.compareAndSet(confirming, requestId)) break
         }
         if (!scope.isActive) return
         scope.launch {
@@ -130,8 +121,8 @@ internal class DirectoryPickerViewModelImpl(
                 when (val validated = browser.validate(current.requestedDirectory)) {
                     is DirectoryValidationResult.Directory -> {
                         if (!validated.path.isRepresentablePath()) {
-                            publish(stamp, current.failed(unsupportedPathSpelling))
-                        } else if (scope.isActive && stampFor(mutableState.value.loadState.requestId) == stamp) {
+                            publishValidationFailure(current.failed(unsupportedPathSpelling))
+                        } else if (scope.isActive && mutableState.value.loadState.requestId == requestId) {
                             if (recentDirectories != null) {
                                 recentDirectories.recordConfirmed(environmentId, validated.path)
                                 val latestRecent = recentDirectories.recentFor(environmentId)
@@ -147,14 +138,14 @@ internal class DirectoryPickerViewModelImpl(
                     }
 
                     is DirectoryValidationResult.Failure ->
-                        publish(stamp, current.failed(validated.reason, validated.parentDirectory))
+                        publishValidationFailure(current.failed(validated))
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                publish(stamp, current.failed(directoryCallFailure(failure)))
+                publishValidationFailure(current.failed(directoryCallFailure(failure)))
             } finally {
-                confirmingRequestStamp.compareAndSet(stamp, null)
+                confirmingRequestId.compareAndSet(requestId, null)
             }
         }
     }
@@ -191,12 +182,13 @@ internal class DirectoryPickerViewModelImpl(
     }
 
     private fun launchLoad(request: DirectoryPickerLoadState.Loading) {
-        val stamp = stampFor(request.requestId)
         scope.launch {
             val completed = try {
                 when (val result = browser.load(request.requestedDirectory)) {
                     is EnvironmentDirectoryPage ->
-                        if (result.truncated) request.failed(DirectoryQueryFailure.LimitExceeded, result.parentPath)
+                        if (result.truncated) request.failed(
+                            DirectoryValidationResult.Failure(DirectoryQueryFailure.LimitExceeded, result.parentPath),
+                        )
                         else if (!result.directory.isRepresentablePath() ||
                             result.parentPath?.isRepresentablePath() == false ||
                             result.entries.any { !it.path.isRepresentablePath() }
@@ -205,26 +197,31 @@ internal class DirectoryPickerViewModelImpl(
                             requestId = request.requestId,
                             requestedDirectory = request.requestedDirectory,
                             directory = result.directory,
-                            children = result.entries.map { it.path },
+                            children = result.entries.toList(),
                             parentDirectory = result.parentPath,
-                            childNames = result.entries.associate { it.path to it.name },
                         )
 
-                    is DirectoryValidationResult.Failure -> request.failed(result.reason, result.parentDirectory)
+                    is DirectoryValidationResult.Failure -> request.failed(result)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 request.failed(directoryCallFailure(failure))
             }
-            publish(stamp, completed)
+            mutableState.update { current ->
+                if (scope.isActive && current.loadState == request) {
+                    current.copy(loadState = completed)
+                } else {
+                    current
+                }
+            }
         }
     }
 
-    private fun publish(stamp: DirectoryPickerRequestStamp, completed: DirectoryPickerLoadState) {
+    private fun publishValidationFailure(failed: DirectoryPickerLoadState.Failed) {
         mutableState.update { current ->
-            if (scope.isActive && stampFor(current.loadState.requestId) == stamp) {
-                current.copy(loadState = completed)
+            if (scope.isActive && current.loadState.requestId == failed.requestId) {
+                current.copy(loadState = failed)
             } else {
                 current
             }
@@ -246,12 +243,14 @@ private val unsupportedPathSpelling =
 private fun String.isRepresentablePath(): Boolean = isNotEmpty() && '\u0000' !in this
 
 private fun DirectoryPickerLoadState.failed(
-    reason: DirectoryQueryFailure,
-    parentDirectory: String?,
-): DirectoryPickerLoadState.Failed =
-    if (parentDirectory?.isRepresentablePath() == false) failed(unsupportedPathSpelling)
-    else failed(
-        when (reason) {
+    result: DirectoryValidationResult.Failure,
+): DirectoryPickerLoadState.Failed {
+    val details = result.details?.takeIf(String::isNotBlank)
+    if (result.parentDirectory?.isRepresentablePath() == false) {
+        return failed(unsupportedPathSpelling, details = details?.let { "${unsupportedPathSpelling.detail}\n$it" })
+    }
+    return failed(
+        when (result.reason) {
             DirectoryQueryFailure.HomeDirectoryUnavailable -> DirectoryPickerFailure.HomeDirectoryUnavailable
             DirectoryQueryFailure.NotDirectory -> DirectoryPickerFailure.NotDirectory(requestedDirectory)
             DirectoryQueryFailure.InvalidPath -> DirectoryPickerFailure.FileSystem("Invalid directory path.")
@@ -263,14 +262,17 @@ private fun DirectoryPickerLoadState.failed(
             DirectoryQueryFailure.EnvironmentOffline -> DirectoryPickerFailure.FileSystem("The selected daemon is offline.")
             DirectoryQueryFailure.EnvironmentRevoked -> DirectoryPickerFailure.FileSystem("The selected daemon has been revoked.")
         },
-        parentDirectory,
+        result.parentDirectory,
+        details,
     )
+}
 
 private fun DirectoryPickerLoadState.failed(
     failure: DirectoryPickerFailure,
     parentDirectory: String? = null,
+    details: String? = null,
 ): DirectoryPickerLoadState.Failed =
-    DirectoryPickerLoadState.Failed(requestId, requestedDirectory, failure, parentDirectory)
+    DirectoryPickerLoadState.Failed(requestId, requestedDirectory, failure, parentDirectory, details)
 
 public actual fun createDirectoryPickerViewModel(
     initialDirectory: String,

@@ -60,6 +60,12 @@ public expect fun UiAction(
     role: UiActionRole = UiActionRole.Normal,
 ): Unit
 
+/** A key match, not permission to edit, submit or consume an event. */
+public enum class EnterMatch { Submit, NewLine, Unmatched }
+
+/** Classifies ordinary Enter by Ctrl and Shift against this key and its paired newline key. */
+public expect fun SubmitKey.matchEnter(ctrl: Boolean, shift: Boolean): EnterMatch
+
 /**
  * Edits externally owned text and its active UTF-16 cursor. Selection, composition, undo,
  * focus and viewport remain in the renderer. Equal external values must not reset IME composition.

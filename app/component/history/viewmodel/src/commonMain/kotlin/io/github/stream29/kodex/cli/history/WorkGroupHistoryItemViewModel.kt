@@ -224,20 +224,10 @@ internal class OpenWorkGroupHistoryItemViewModelImpl(
 
     fun updateOpenState(
         range: PositionSpan,
-        expanded: Boolean,
-        committedWorkCount: Int,
-        pendingWorkCount: Int,
-        progressNoteCount: Int,
-        elapsed: Duration,
+        state: WorkGroupHistoryItemState.Open,
     ) {
         currentRange = range
-        mutableState.value = WorkGroupHistoryItemState.Open(
-            expanded = expanded,
-            committedWorkCount = committedWorkCount,
-            pendingWorkCount = pendingWorkCount,
-            progressNoteCount = progressNoteCount,
-            elapsed = elapsed,
-        )
+        mutableState.value = state
     }
 
     override fun expand() {

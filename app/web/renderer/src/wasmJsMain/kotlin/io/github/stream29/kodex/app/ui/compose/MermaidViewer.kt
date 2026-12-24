@@ -11,17 +11,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
 import io.github.stream29.kodex.app.ui.BrowserFocusHost
 import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.app.ui.isDarkSurface
 import kotlin.js.JsAny
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.HTMLIFrameElement
 import org.w3c.dom.events.KeyboardEvent
@@ -35,26 +33,27 @@ internal class EnlargedMermaid(
     val placement = EnvironmentHtmlPlacement()
     var sourceMode by mutableStateOf(false)
     override var needsFocus by mutableStateOf(true)
-    var retry by mutableIntStateOf(0)
     var error by mutableStateOf<String?>(null)
     var displayed by mutableStateOf(false)
         private set
-    var actionsReady by mutableStateOf(false)
-        private set
+    var actionPort by mutableStateOf<MermaidViewerPort?>(null)
     var bridge: MermaidViewerPort? = null
     var focusHost: BrowserFocusHost? = null
     val diagramVisible get() = !sourceMode && error == null
 
     fun begin(port: MermaidViewerPort, background: String): Double {
         // Keep the previous picture and its Escape handler until the new display is acknowledged.
-        actionsReady = false
+        actionPort = null
         return port.begin(background)
     }
 
     fun rendered(code: String?) {
-        error = code
+        if (code != null) {
+            actionPort = null
+            dismiss()
+        }
         displayed = code == null
-        actionsReady = displayed
+        error = code
     }
 
     override fun dismiss() {
@@ -63,20 +62,25 @@ internal class EnlargedMermaid(
 }
 
 @Composable
-internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var copied by remember { mutableStateOf<Boolean?>(null) }
+internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: () -> Unit, canView: () -> Boolean) {
+    val (copy, feedback) = key(viewer) { rememberMermaidCopy(viewer.source, "Clipboard unavailable") }
+    val port = viewer.actionPort
+    fun dispatch(action: String) {
+        if (enabled && port != null && port === viewer.actionPort && port === viewer.bridge &&
+            viewer.diagramVisible && viewer.placement.bounds() != null && canView()
+        ) port.view(action)
+    }
     Column(Modifier.fillMaxSize()) {
         MediaViewerToolbar(
             viewer = viewer,
             enabled = enabled,
             showViewportActions = viewer.diagramVisible,
-            viewportActionsEnabled = viewer.actionsReady && viewer.diagramVisible,
+            viewportActionsEnabled = port != null && viewer.placement.bounds() != null,
             onClose = onClose,
-            onFit = { viewer.bridge?.view("fit") },
-            onActualSize = { viewer.bridge?.view("actual") },
-            onZoomOut = { viewer.bridge?.view("zoomOut") },
-            onZoomIn = { viewer.bridge?.view("zoomIn") },
+            onFit = { dispatch("fit") },
+            onActualSize = { dispatch("actual") },
+            onZoomOut = { dispatch("zoomOut") },
+            onZoomIn = { dispatch("zoomIn") },
         ) {
             val diagram = viewer.diagramVisible
             if (viewer.error == null) {
@@ -85,10 +89,10 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
                     if (diagram) viewer.dismiss()
                 }) { Text(if (diagram) "Source" else "Diagram") }
             }
-            CompactTextButton({
-                scope.launch(start = CoroutineStart.UNDISPATCHED) { copied = copyBrowserText(viewer.source) }
-            }) { Text("Copy source") }
-            copied?.let { Text(if (it) "Copied" else "Clipboard unavailable", style = MaterialTheme.typography.labelSmall) }
+            CompactTextButton(copy) { Text("Copy source") }
+        }
+        feedback?.let {
+            Text(it, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.labelSmall)
         }
         HorizontalDivider()
         val failure = viewer.error
@@ -97,9 +101,10 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
                 Text(mermaidErrorMessage(failure), color = MaterialTheme.colorScheme.error)
                 if (isMermaidRetryableError(failure)) {
                     CompactTextButton({
-                        viewer.sourceMode = false
-                        viewer.error = null
-                        viewer.retry++
+                        if (viewer.bridge == null && viewer.error == failure) {
+                            viewer.sourceMode = false
+                            viewer.error = null
+                        }
                     }) { Text("Retry") }
                 }
             }
@@ -124,34 +129,41 @@ internal fun MermaidViewer(viewer: EnlargedMermaid, enabled: Boolean, onClose: (
 /** Kept outside the drawer key so relocating the toolbar never detaches the live vector document. */
 @Composable
 internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncovered: Boolean, onClose: () -> Unit) {
+    if (viewer.error != null) return
     val host = LocalBrowserFocusHost.current
-    val surface = MaterialTheme.colorScheme.surface
-    val dark = surface.luminance() < 0.5f
-    val background = "#" + (surface.toArgb() and 0xffffff).toString(16).padStart(6, '0')
+    val colors = MaterialTheme.colorScheme
+    val dark = colors.isDarkSurface
+    val background = "#" + (colors.surface.toArgb() and 0xffffff).toString(16).padStart(6, '0')
     val bounds = viewer.placement.bounds().takeIf { uncovered && viewer.diagramVisible }
     val latestClose by rememberUpdatedState(onClose)
     val visible by rememberUpdatedState(bounds != null)
-    key(viewer, viewer.retry) {
-        val active = remember { BooleanArray(1) { true } }
+    key(viewer) {
         val port = remember {
-            createMermaidViewerPort(MermaidViewerDocument, background, {
-                if (active[0] && visible && viewer.diagramVisible && viewer.placement.bounds() != null) latestClose()
+            lateinit var mounted: MermaidViewerPort
+            fun active() = viewer.bridge === mounted && viewer.error == null
+            mounted = createMermaidViewerPort(MermaidViewerDocument, background, {
+                if (active() && visible && viewer.diagramVisible && viewer.placement.bounds() != null) latestClose()
             }, { code ->
-                if (active[0]) viewer.rendered(code)
+                if (active()) viewer.rendered(code)
+            }, { usable ->
+                if (active()) viewer.actionPort = if (usable) mounted else null
             })
+            mounted
         }
-        DisposableEffect(port, host) {
+        DisposableEffect(port) {
             viewer.bridge = port
-            viewer.focusHost = host
             onDispose {
-                active[0] = false
-                if (viewer.bridge === port) viewer.bridge = null
-                if (viewer.focusHost === host) viewer.focusHost = null
+                if (viewer.bridge === port) {
+                    viewer.actionPort = null
+                    viewer.bridge = null
+                    viewer.focusHost = null
+                }
                 port.close()
             }
         }
+        SideEffect { if (viewer.bridge === port) viewer.focusHost = host }
         LaunchedEffect(port, dark, background) {
-            if (viewer.error != null) return@LaunchedEffect
+            if (viewer.bridge !== port || viewer.error != null) return@LaunchedEffect
             val seq = viewer.begin(port, background)
             try {
                 val result = MermaidSandbox.renderSvg(viewer.source, dark)
@@ -159,7 +171,9 @@ internal fun MermaidViewerFrame(viewer: EnlargedMermaid, origin: Offset, uncover
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                if (active[0]) viewer.rendered((failure as? MermaidRenderException)?.code ?: "RENDER")
+                if (viewer.bridge === port && viewer.error == null) {
+                    viewer.rendered((failure as? MermaidRenderException)?.code ?: "RENDER")
+                }
             }
         }
         HtmlElementView(
@@ -184,7 +198,7 @@ internal external interface MermaidViewerPort : JsAny {
 }
 
 // One port per mounting. A newer render invalidates a pending display but not Escape on the old picture.
-@JsFun("""(template, background, requestClose, result) => {
+@JsFun("""(template, background, requestClose, result, viewport) => {
     const frame = document.createElement('iframe');
     frame.setAttribute('sandbox', 'allow-scripts');
     frame.setAttribute('data-kodex-mermaid', 'viewer');
@@ -197,7 +211,8 @@ internal external interface MermaidViewerPort : JsAny {
     const viewerGen = (random[0] & 0xfffff) * 4294967296 + random[1] + 1;
     const nonce = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(24))));
     let port, ready = false, closed = false, visible = false, pending, displayed = 0, timer, frozen = false;
-    let version = {viewerGen, renderSeq:1, themeBg:background, preserveViewport:false};
+    let sequence = 0, showId = 0;
+    let version = {viewerGen, renderSeq:1, themeBg:background};
     function close() {
         closed = true;
         pending = null;
@@ -233,7 +248,7 @@ internal external interface MermaidViewerPort : JsAny {
     }
     function flush() {
         if (!ready || closed) return;
-        port.postMessage({...version, type:'setVisible', visible});
+        port.postMessage({...version, type:'setVisible', visible, showId});
         if (pending) {
             timeout();
             port.postMessage({...version, type:'display', svg:pending});
@@ -258,9 +273,12 @@ internal external interface MermaidViewerPort : JsAny {
                 if (visible && frame.isConnected && frame.getRootNode().activeElement === frame) requestClose();
                 return;
             }
-            if (data.renderSeq !== version.renderSeq || data.themeBg !== version.themeBg ||
-                data.preserveViewport !== version.preserveViewport) return;
+            if (data.renderSeq !== version.renderSeq || data.themeBg !== version.themeBg) return;
             if (data.type === 'viewerError') return fail('INVALID_OUTPUT');
+            if (data.type === 'viewport' && visible && data.showId === showId &&
+                displayed > 0 && displayed === sequence && typeof data.usable === 'boolean') {
+                return viewport(data.usable);
+            }
             if (data.type === 'displayed' && Number.isFinite(data.scale) && data.scale > 0) {
                 cancelTimeout();
                 displayed = data.renderSeq;
@@ -270,16 +288,18 @@ internal external interface MermaidViewerPort : JsAny {
         frame.contentWindow.postMessage({...version, type:'attach'}, '*', [channel.port2]);
     };
     frame.srcdoc = template.replaceAll('__NONCE__', nonce);
-    timeout();
-    addEventListener('pagehide', hide);
-    addEventListener('pageshow', show);
-    let sequence = 0;
     return {
         frame, close,
         begin(themeBg) {
+            if (closed) return 0;
+            if (!sequence) {
+                addEventListener('pagehide', hide);
+                addEventListener('pageshow', show);
+                if (!ready) timeout();
+            }
             if (ready) cancelTimeout();
             pending = null;
-            version = {viewerGen, renderSeq:++sequence, themeBg, preserveViewport:sequence > 1};
+            version = {viewerGen, renderSeq:++sequence, themeBg};
             return sequence;
         },
         display(seq, svg) {
@@ -288,10 +308,16 @@ internal external interface MermaidViewerPort : JsAny {
             flush();
         },
         setVisible(value) {
-            if (value !== visible) { visible = value; flush(); }
+            if (closed || value === visible) return;
+            visible = value;
+            if (visible) ++showId;
+            else viewport(false);
+            flush();
         },
         view(action) {
-            if (!closed && ready && visible && displayed === sequence) port.postMessage({...version, type:'view', action});
+            if (!closed && ready && visible && frame.isConnected && displayed > 0 && displayed === sequence) {
+                port.postMessage({...version, type:'view', action});
+            }
         }
     };
 }""")
@@ -300,6 +326,7 @@ internal external fun createMermaidViewerPort(
     background: String,
     requestClose: () -> Unit,
     result: (String?) -> Unit,
+    viewport: (Boolean) -> Unit,
 ): MermaidViewerPort
 
 @JsFun("(event) => event.composedPath()[0] instanceof HTMLCanvasElement")

@@ -70,12 +70,7 @@ public actual fun NewSessionScreen(
         Column(modifier = Modifier.width(groupWidth).verticalScroll(scroll)) {
             if (showTitle) Text(title, textStyle = TuiTheme.typography.title)
             if (showDescription) Text(description, textStyle = TuiTheme.typography.supporting)
-            val submit: (Long) -> Unit = { revision ->
-                val current = viewModel.composer.state.value
-                if (!viewModel.submitting.value && viewModel.submissionBlock.value == null &&
-                    current.revision == revision && current.text.isNotBlank()
-                ) onSubmit(revision)
-            }
+            val submit: (Long) -> Unit = { viewModel.forwardDraftSubmitIfEligible(it, onSubmit) }
             NewSessionDraft(viewModel, newLineKey, submit, maximumEditorLines = editorRows) { content ->
                 Box(Modifier.width(groupWidth).newSessionComposerBorder(bordered, borderColor)) { content() }
             }

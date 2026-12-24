@@ -52,7 +52,6 @@ public expect suspend fun <R> withFrontendApplication(
     backendUrl: String? = null,
     initialSidebarSeed: SidebarLocalSeed? = null,
     initialWorkspaceSeed: WorkspaceLocalSeed? = null,
-    clearLocalBrowserData: (suspend () -> Unit)? = null,
     onUpgradeRequired: ((Throwable) -> Boolean)? = null,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R
@@ -68,7 +67,6 @@ public class FrontendApplicationContext internal constructor(
     public val backendUrl: String?,
     public val initialSidebarSeed: SidebarLocalSeed? = null,
     public val initialWorkspaceSeed: WorkspaceLocalSeed? = null,
-    public val clearLocalBrowserData: (suspend () -> Unit)? = null,
     public val reportUnhandledError: (Throwable) -> Unit,
     public val authenticationExpired: StateFlow<String?>,
     public val onAuthExpired: (Throwable) -> Unit,

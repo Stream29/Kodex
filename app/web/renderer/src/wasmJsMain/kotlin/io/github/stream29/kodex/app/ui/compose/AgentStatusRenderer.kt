@@ -49,9 +49,12 @@ internal fun rememberComposeAgentStatusRenderer(
     }
 }
 
+/** @param historyState Null for terminal output, which has no conversation gesture to revoke. */
 @Composable
-internal fun rememberComposeAgentHistorySeparatorRenderer(): AgentHistorySeparatorRenderer =
-    remember { ComposeAgentHistorySeparatorRenderer() }
+internal fun rememberComposeAgentHistorySeparatorRenderer(
+    historyState: ComposeHistoryViewState? = null,
+): AgentHistorySeparatorRenderer =
+    remember(historyState) { ComposeAgentHistorySeparatorRenderer(historyState) }
 
 @Composable
 internal fun RuntimeConfigurationFields(
@@ -271,10 +274,16 @@ internal class ComposeDraftStatusRenderer(
     }
 }
 
-private class ComposeAgentHistorySeparatorRenderer : AgentHistorySeparatorRenderer {
+/** @property historyState Null keeps the terminal separator's original scroll action. */
+private class ComposeAgentHistorySeparatorRenderer(
+    private val historyState: ComposeHistoryViewState?,
+) : AgentHistorySeparatorRenderer {
     @Composable
     override fun Separator(label: String?, showScrollToLatest: Boolean, onScrollToLatest: () -> Unit) {
-        ComposeHistorySeparator(label, showScrollToLatest, "Scroll to latest", onScrollToLatest)
+        ComposeHistorySeparator(label, showScrollToLatest, "Scroll to latest") {
+            historyState?.revokeMountedGesture?.invoke()
+            onScrollToLatest()
+        }
     }
 }
 

@@ -52,12 +52,14 @@ import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.LocalHistorySubagentNavigation
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
+import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
@@ -136,8 +138,21 @@ private fun GraphicalApplication(
     } else {
         projectedReferenceEnvironments.also { referenceEnvironmentsHolder[0] = it }
     }
-    val filesEnvironment = environments.firstOrNull { it.environmentId.value == filesState?.location?.environmentId }
     val previewEnvironment = environments.firstOrNull { it.environmentId.value == previewFile?.location?.environmentId }
+    val previewTitle = when (previewState) {
+        EnvironmentPreviewState.Empty -> "Preview"
+        is EnvironmentPreviewState.Review -> "Review"
+        is EnvironmentPreviewState.File -> {
+            val load = previewState.loadState
+            val posix = if (load is EnvironmentFileLoadState.Loaded) {
+                isPosixCanonicalPath(load.payload.canonicalPath)
+            } else when (previewEnvironment?.osPlatform) {
+                OsPlatform.Linux, OsPlatform.Macos -> true
+                OsPlatform.Windows, null -> false
+            }
+            environmentFileName(previewState.location.path, posix)
+        }
+    }
     val leftExpanded = configuration.activeLeft != null
     val rightTool = configuration.activeRight
     val rightContent = when (rightTool) {
@@ -299,9 +314,6 @@ private fun GraphicalApplication(
                             viewModel.initializeEnvironmentFiles()
                         }
                     }
-                    val previewShown = rightShown && rightTool == ToolWindowId.Preview
-                    val htmlPreviewShown = previewShown && previewFile?.documentMode == DocumentPreviewMode.Render && htmlBundle != null
-                    val enlargedHtml = htmlPreviewShown && previewFile.expandedInApp
                     val currentRightShown by rememberUpdatedState(rightShown)
                     val composeEnlargedSnapshot = EnlargedPreviewHostSnapshot(
                         popupClosed = frame.popup == ApplicationPopupState.Closed,
@@ -315,6 +327,8 @@ private fun GraphicalApplication(
                         previewFile = previewFile,
                         previewActivation = previewActivation,
                     )
+                    val htmlPreviewShown = composeEnlargedSnapshot.htmlPreviewShown
+                    val enlargedHtml = composeEnlargedSnapshot.enlargedHtml
                     fun liveEnlargedSnapshot(): EnlargedPreviewHostSnapshot = EnlargedPreviewHostSnapshot(
                         popupClosed = viewModel.popup.value == ApplicationPopupState.Closed,
                         menuClosed = overlays.menu == null,
@@ -543,7 +557,7 @@ private fun GraphicalApplication(
                             ) {
                                 EnvironmentPreviewPane(
                                     previewState, preview, fileReader, referenceEnvironments, htmlPlacement,
-                                    previewEnvironment?.displayName,
+                                    previewEnvironment?.displayName, previewTitle,
                                     onCollapse = {
                                         if (enlargedHtml) togglePreviewExpansion()
                                         else collapsePanel(ToolWindowSide.Right)
@@ -564,6 +578,9 @@ private fun GraphicalApplication(
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
                             if (configuration.activeLeft == ToolWindowId.Files) {
                                 if (files != null && filesState != null && preview != null) {
+                                    val filesEnvironment = filesState.location?.let { location ->
+                                        environments.firstOrNull { it.environmentId.value == location.environmentId }
+                                    }
                                     EnvironmentFilesPane(
                                         state = filesState,
                                         selectedFile = previewFile,
@@ -583,10 +600,13 @@ private fun GraphicalApplication(
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
-                                    ComposeTasksCatalog(catalog, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId },
-                                        leftControlInset,
+                                    TasksCatalogContent(
+                                        catalog, frame.navigation.selectedTab?.let { readSummary(it.agentId)?.rootAgentId },
                                         onCopyId = copyId,
-                                        onCollapse = { collapsePanel(ToolWindowSide.Left) }, onFailure = onOperationFailure)
+                                        onCollapse = { collapsePanel(ToolWindowSide.Left) },
+                                        onFailure = onOperationFailure,
+                                        renderer = rememberComposeSessionGroupsRenderer(leftControlInset),
+                                    )
                                 } else {
                                     Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }
@@ -946,7 +966,10 @@ private fun GraphicalApplication(
                             ) {
                                 when (activeEnlarged) {
                                     EnlargedHtml -> previewPanel()
-                                    is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close)
+                                    is EnlargedMermaid -> MermaidViewer(activeEnlarged, enabled, close) {
+                                        val live = liveEnlargedSnapshot()
+                                        live.overlayInteractive && enlargedController.validMedia(live) === activeEnlarged
+                                    }
                                     is EnlargedImage -> ImageViewer(
                                         viewer = activeEnlarged,
                                         enabled = enabled,
@@ -966,12 +989,9 @@ private fun GraphicalApplication(
                         key(previewFile.location, previewFile.htmlBundleRoot) {
                             EnvironmentHtmlOverlay(
                                 srcdoc = htmlBundle.srcdoc,
-                                title = environmentFileName(previewFile.location.path),
+                                title = previewTitle,
                                 placement = htmlPlacement,
-                                visible = rightShown && rightTool == ToolWindowId.Preview &&
-                                    activeEnlarged !is EnlargedMedia &&
-                                    previewFile.documentMode == DocumentPreviewMode.Render &&
-                                    overlaysUncovered,
+                                visible = htmlPreviewShown && activeEnlarged !is EnlargedMedia && overlaysUncovered,
                             )
                         }
                     }
@@ -1031,9 +1051,16 @@ private fun GraphicalApplication(
                 onOperationFailure, openExternalUrl,
             )
             if (pendingPreviewReplacement) {
+                val saveState = (preview.state.value as? EnvironmentPreviewState.File)?.editSession?.saveState
+                val unknown = saveState is EnvironmentSaveState.OutcomeUnknown
                 EnvironmentDraftConfirmation(
-                    "Discard unsaved changes?",
-                    "Your draft has not been saved. Discard it to continue.",
+                    if (unknown) "Leave without checking?" else "Discard this draft?",
+                    if (unknown) {
+                        "The save may have finished or may finish later. Discarding closes the file and clears " +
+                            "your draft and the details needed to check the save. It cannot cancel or undo the write."
+                    } else {
+                        "This removes your local draft. It does not undo disk writes."
+                    },
                     confirmLabel = "Discard changes",
                     onKeepEditing = { preview.resolveReplacement(discard = false) },
                     onConfirm = { preview.resolveReplacement(discard = true) },

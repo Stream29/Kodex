@@ -50,3 +50,21 @@ public interface HistoryListRenderer : HistoryContentRenderer {
 public expect fun AgentHistoryContent(
     model: AgentHistoryViewModel, renderer: HistoryListRenderer,
 )
+
+/**
+ * Remembers a per-mount intent to return to the latest edge after user input scrolls toward newer history.
+ *
+ * The returned input function is bound to the displayed [window] and does not write follow state immediately.
+ *
+ * @param effect Null if this composition has no published navigation effect. The model may still
+ * be resolving a navigation target.
+ * @param measuredAtLatest Read-only probe. Null means no usable measurement yet; false means the
+ * list was measured away from latest, and true means it was measured at latest.
+ */
+@Composable
+public expect fun rememberHistoryLatestReturn(
+    model: AgentHistoryViewModel,
+    window: HistoryItemWindow,
+    effect: HistoryScrollEffect?,
+    measuredAtLatest: () -> Boolean?,
+): (towardLatest: Boolean) -> Unit

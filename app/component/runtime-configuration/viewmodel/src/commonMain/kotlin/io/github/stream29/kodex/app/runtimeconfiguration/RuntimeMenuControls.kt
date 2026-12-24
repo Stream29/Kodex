@@ -78,7 +78,9 @@ private fun buildGeminiRoot(
     val label = provider.label.ifBlank { provider.protocol.displayLabel() }
     return RuntimeMenuOption.Branch(
         key = provider.providerId,
-        label = if (provider.models.isEmpty()) "$label (no verified models in this version; refresh or reselect)" else label,
+        label = if (provider.models.isEmpty()) "$label (no candidates; refresh or reselect)" else label,
+        description = if (provider.models.isEmpty()) null else
+            "Tool calls and continuation unverified. Requests may fail, incur charges or return unexpected content.",
         selected = active != null,
         initialChildKey = active?.model?.takeIf { model -> provider.models.any { it.model == model } }
             ?: provider.defaultModel ?: provider.models.firstOrNull()?.model ?: provider.providerId,

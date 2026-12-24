@@ -44,8 +44,6 @@ import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.parseEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.parseHumanTokenCount
-import io.github.stream29.kodex.openai.validateExtraModelIds
-import io.github.stream29.kodex.openai.validateModelOverrideRules
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -376,9 +374,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun dismissDialog(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog
-        if (currentDialogToken() != token || current.isMutationInFlight()) return
+        if (admissibleDialogOrNull(token) == null) return
         mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
     }
 
@@ -394,17 +390,24 @@ private class DefaultProvidersSettingsViewModel(
         is ProvidersDialog.DeleteAcpClient -> deleting
     }
 
+    private fun admissibleDialogOrNull(token: Long): ProvidersDialog? {
+        if (!active) return null
+        val current = mutableState.value.dialog
+        return current.takeIf { currentDialogToken() == token && !current.isMutationInFlight() }
+    }
+
+    private inline fun <reified D : ProvidersDialog> admissibleDialog(token: Long): D? =
+        admissibleDialogOrNull(token) as? D
+
     override fun reloadDialog(token: Long) {
         if (!active) return
-        when (val dlg = mutableState.value.dialog) {
+        when (mutableState.value.dialog) {
             is ProvidersDialog.EditConnection -> {
-                if (dlg.token != token) return
-                val provider = findProvider(dlg.providerId) ?: run {
-                    navigateToOverview()
-                    return
-                }
+                val current = admissibleDialog<ProvidersDialog.EditConnection>(token) ?: return
+                if (!current.generationConflict) return
+                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
                 mutableState.value = mutableState.value.copy(
-                    dialog = dlg.copy(
+                    dialog = current.copy(
                         expectedGeneration = provider.generation,
                         draft = provider.toConnectionDraft(),
                         saving = false,
@@ -414,13 +417,11 @@ private class DefaultProvidersSettingsViewModel(
                 )
             }
             is ProvidersDialog.EditImageModel -> {
-                if (dlg.token != token) return
-                val provider = findProvider(dlg.providerId) ?: run {
-                    navigateToOverview()
-                    return
-                }
+                val current = admissibleDialog<ProvidersDialog.EditImageModel>(token) ?: return
+                if (!current.generationConflict) return
+                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
                 mutableState.value = mutableState.value.copy(
-                    dialog = dlg.copy(
+                    dialog = current.copy(
                         expectedGeneration = provider.generation,
                         imageModel = provider.imageModel.orEmpty(),
                         saving = false,
@@ -430,61 +431,43 @@ private class DefaultProvidersSettingsViewModel(
                 )
             }
             is ProvidersDialog.EditRule -> {
-                if (dlg.token != token || dlg.saving) return
-                val provider = findProvider(dlg.providerId) ?: run {
-                    navigateToOverview()
-                    return
-                }
-                val staleSnapshot = provider.generation < dlg.expectedGeneration ||
-                    (dlg.generationConflict && provider.generation == dlg.expectedGeneration)
-                if (staleSnapshot) {
-                    if (dlg.generationConflict) {
-                        mutableState.value = mutableState.value.copy(
-                            dialog = dlg.copy(
-                                error = ProviderReloadWaitingMessage,
-                                generationConflict = true,
-                            ),
-                        )
-                    }
-                    return
-                }
-                val ruleIndex = dlg.ruleIndex
-                if (ruleIndex == null) {
-                    mutableState.value = mutableState.value.copy(
-                        dialog = dlg.copy(
-                            expectedGeneration = provider.generation,
-                            baseRules = provider.modelOverrides,
-                            saving = false,
-                            error = null,
-                            generationConflict = false,
-                        ),
-                    )
-                } else if (ruleIndex in provider.modelOverrides.indices) {
-                    mutableState.value = mutableState.value.copy(
-                        dialog = dlg.copy(
-                            expectedGeneration = provider.generation,
-                            baseRules = provider.modelOverrides,
-                            draft = provider.modelOverrides[ruleIndex].toRuleDraft(),
-                            saving = false,
-                            error = null,
-                            generationConflict = false,
-                        ),
-                    )
-                } else {
+                val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
+                if (!current.generationConflict) return
+                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
+                val ruleIndex = current.ruleIndex
+                if (ruleIndex != null && ruleIndex !in provider.modelOverrides.indices) {
                     mutableState.value = mutableState.value.copy(
                         dialog = ProvidersDialog.Hidden,
                         detailError = "Override rule was removed elsewhere.",
                     )
-                }
-            }
-            is ProvidersDialog.AddExtraModel -> {
-                if (dlg.token != token) return
-                val provider = findProvider(dlg.providerId) ?: run {
-                    navigateToOverview()
                     return
                 }
+                val nextDialog = if (ruleIndex == null) {
+                    current.copy(
+                        expectedGeneration = provider.generation,
+                        baseRules = provider.modelOverrides,
+                        saving = false,
+                        error = null,
+                        generationConflict = false,
+                    )
+                } else {
+                    current.copy(
+                        expectedGeneration = provider.generation,
+                        baseRules = provider.modelOverrides,
+                        draft = provider.modelOverrides[ruleIndex].toRuleDraft(),
+                        saving = false,
+                        error = null,
+                        generationConflict = false,
+                    )
+                }
+                mutableState.value = mutableState.value.copy(dialog = nextDialog)
+            }
+            is ProvidersDialog.AddExtraModel -> {
+                val current = admissibleDialog<ProvidersDialog.AddExtraModel>(token) ?: return
+                if (!current.generationConflict) return
+                val provider = providerForReload(current.providerId, current.expectedGeneration, current.token) ?: return
                 mutableState.value = mutableState.value.copy(
-                    dialog = dlg.copy(
+                    dialog = current.copy(
                         expectedGeneration = provider.generation,
                         saving = false,
                         error = null,
@@ -534,9 +517,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateAddApiKeyDraft(token: Long, transform: (AddApiKeyDraft) -> AddApiKeyDraft) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.AddApiKey>(token) ?: return
         val protocol = current.draft.protocol
         val allowed = protocol.maxCapabilities()
         val updated = transform(current.draft)
@@ -553,9 +534,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun saveAddApiKey(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.AddApiKey>(token) ?: return
         val draft = current.draft
         val label = draft.label.trim()
         if (label.isEmpty()) {
@@ -630,9 +609,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateConnectionDraft(token: Long, transform: (ConnectionDraft) -> ConnectionDraft) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditConnection ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditConnection>(token) ?: return
         val updated = transform(current.draft).copy(protocol = current.draft.protocol)
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(draft = updated, error = null),
@@ -640,19 +617,17 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun saveConnectionDraft(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditConnection ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditConnection>(token) ?: return
         val draft = current.draft
         val label = draft.label.trim()
         if (label.isEmpty()) {
-            setEditConnectionError(token, "Provider label is required.", generationConflict = false)
+            showProviderUpdateError(token, "Provider label is required.")
             return
         }
         val baseUrl = if (draft.protocol.isApiKey && draft.protocol != ProviderProtocol.GeminiInteractions) {
             val trimmed = draft.baseUrl.trim()
             if (trimmed.isEmpty()) {
-                setEditConnectionError(token, "Base URL is required.", generationConflict = false)
+                showProviderUpdateError(token, "Base URL is required.")
                 return
             }
             trimmed
@@ -664,47 +639,29 @@ private class DefaultProvidersSettingsViewModel(
         } else {
             null
         }
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        label = label,
-                        baseUrl = baseUrl,
-                        apiKey = apiKey,
-                        geminiStore = draft.geminiStore.takeIf { draft.protocol == ProviderProtocol.GeminiInteractions },
-                    ),
+        val providerId = current.providerId
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not update connection settings.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    label = label,
+                    baseUrl = baseUrl,
+                    apiKey = apiKey,
+                    geminiStore = draft.geminiStore.takeIf { draft.protocol == ProviderProtocol.GeminiInteractions },
                 )
-                if (!active) return@launch
+            },
+            onSuccess = { _ ->
                 val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
                 mutableState.value = mutableState.value.copy(
                     dialog = nextDialog,
-                    testStates = mutableState.value.testStates - current.providerId,
-                    catalogRefreshStates = removeCatalogRefresh(current.providerId),
+                    testStates = mutableState.value.testStates - providerId,
+                    catalogRefreshStates = removeCatalogRefresh(providerId),
                 )
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setEditConnectionError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setEditConnectionError(
-                            token,
-                            failure.diagnosticMessage("Could not update connection settings."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+        )
     }
 
     override fun openEditImageModel(providerId: String) {
@@ -724,54 +681,27 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateImageModelDraft(token: Long, imageModel: String) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditImageModel ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditImageModel>(token) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(imageModel = imageModel, error = null),
         )
     }
 
     override fun saveImageModel(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditImageModel ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditImageModel>(token) ?: return
         val normalized = current.imageModel.trim().takeIf(String::isNotEmpty)
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        imageModel = ProviderImageModelPatch(normalized),
-                    ),
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not update image model.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = current.providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    imageModel = ProviderImageModelPatch(normalized),
                 )
-                if (!active) return@launch
-                if (currentDialogToken() == token) {
-                    mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setEditImageModelError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setEditImageModelError(
-                            token,
-                            failure.diagnosticMessage("Could not update image model."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+            onSuccess = { _ -> closeDialogIfCurrent(token) },
+        )
     }
 
     // --- Cloud Providers: Instant CAS Controls ---
@@ -846,69 +776,35 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateAddExtraModelDraft(token: Long, modelId: String) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddExtraModel ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.AddExtraModel>(token) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(modelId = modelId, error = null),
         )
     }
 
     override fun saveAddExtraModel(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.AddExtraModel ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.AddExtraModel>(token) ?: return
         val provider = findProvider(current.providerId) ?: run {
             navigateToOverview()
             return
         }
         val trimmed = current.modelId.trim()
         if (trimmed.isEmpty()) {
-            setAddExtraModelError(token, "Model ID is required.", generationConflict = false)
+            showProviderUpdateError(token, "Model ID is required.")
             return
         }
-        val nextIds = provider.extraModelIds + OpenAiModelId(trimmed)
-        try {
-            validateExtraModelIds(nextIds)
-        } catch (invalid: IllegalArgumentException) {
-            setAddExtraModelError(token, invalid.message ?: "Invalid extra model ID.", generationConflict = false)
-            return
-        }
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        extraModelIds = nextIds,
-                    ),
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not add extra model ID.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = current.providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    extraModelIds = provider.extraModelIds + OpenAiModelId(trimmed),
                 )
-                if (!active) return@launch
-                if (currentDialogToken() == token) {
-                    mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setAddExtraModelError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setAddExtraModelError(
-                            token,
-                            failure.diagnosticMessage("Could not add extra model ID."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+            onSuccess = { _ -> closeDialogIfCurrent(token) },
+        )
     }
 
     override fun removeExtraModelId(providerId: String, modelId: OpenAiModelId) {
@@ -964,119 +860,66 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateRuleDraft(token: Long, transform: (RuleDraft) -> RuleDraft) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(draft = transform(current.draft), error = null),
         )
     }
 
     override fun saveRuleDraft(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
-        val parsed = parseRuleDraft(current.draft)
-        val parsedRule = parsed.rule
-        if (parsedRule == null) {
-            setEditRuleError(token, checkNotNull(parsed.error), generationConflict = false)
-            return
-        }
-        val nextRules = current.baseRules.toMutableList()
-        val index = current.ruleIndex
-        if (index == null) {
-            nextRules += parsedRule
-        } else {
-            nextRules[index] = parsedRule
-        }
-        try {
-            validateModelOverrideRules(nextRules)
-        } catch (invalid: IllegalArgumentException) {
-            setEditRuleError(token, invalid.message ?: "Invalid override rules.", generationConflict = false)
-            return
-        }
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        modelOverrides = nextRules,
-                    ),
+        val nextRules = current.editedRules(
+            onInvalid = { message -> showProviderUpdateError(token, message) },
+        ) { rules, rule ->
+            val index = current.ruleIndex
+            if (index == null) rules += rule else rules[index] = rule
+        } ?: return
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not save override rule.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = current.providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    modelOverrides = nextRules,
                 )
-                if (!active) return@launch
-                if (currentDialogToken() == token) {
-                    mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setEditRuleError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setEditRuleError(
-                            token,
-                            failure.diagnosticMessage("Could not save override rule."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+            onSuccess = { _ -> closeDialogIfCurrent(token) },
+        )
     }
 
     override fun moveRuleInDialog(token: Long, delta: Int) {
-        if (!active || delta == 0) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
-        if (current.token != token || current.saving) return
+        if (delta == 0) return
+        val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         val index = current.ruleIndex ?: return
         if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
-        val existing = current.baseRules
         val targetIndex = index + delta
-        if (targetIndex !in existing.indices) return
-        val parsed = parseRuleDraft(current.draft)
-        val parsedRule = parsed.rule
-        if (parsedRule == null) {
-            setEditRuleError(token, checkNotNull(parsed.error), generationConflict = false)
-            return
-        }
-        val nextRules = existing.toMutableList()
-        nextRules[index] = parsedRule
-        val moved = nextRules.removeAt(index)
-        nextRules.add(targetIndex, moved)
-        try {
-            validateModelOverrideRules(nextRules)
-        } catch (invalid: IllegalArgumentException) {
-            setEditRuleError(token, invalid.message ?: "Invalid override rules.", generationConflict = false)
-            return
-        }
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                val updated = dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        modelOverrides = nextRules,
-                    ),
+        if (targetIndex !in current.baseRules.indices) return
+        val nextRules = current.editedRules(
+            onInvalid = { message -> showProviderUpdateError(token, message) },
+        ) { rules, rule ->
+            rules[index] = rule
+            val moved = rules.removeAt(index)
+            rules.add(targetIndex, moved)
+        } ?: return
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not reorder override rule.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = current.providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    modelOverrides = nextRules,
                 )
-                if (!active) return@launch
+            },
+            onSuccess = { updated ->
                 val after = mutableState.value.dialog as? ProvidersDialog.EditRule
                 if (after != null && after.token == token) {
                     val nextDialog = if (targetIndex in updated.modelOverrides.indices) {
@@ -1093,72 +936,30 @@ private class DefaultProvidersSettingsViewModel(
                     }
                     mutableState.value = mutableState.value.copy(dialog = nextDialog)
                 }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setEditRuleError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setEditRuleError(
-                            token,
-                            failure.diagnosticMessage("Could not reorder override rule."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+        )
     }
 
     override fun removeRuleInDialog(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditRule>(token) ?: return
         val index = current.ruleIndex ?: return
         if (findProvider(current.providerId) == null) {
             navigateToOverview()
             return
         }
         val nextRules = current.baseRules.toMutableList().apply { removeAt(index) }
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = true, error = null, generationConflict = false),
-        )
-        scope.launch {
-            try {
-                dataSource.updateProvider(
-                    UpdateProviderRequest(
-                        id = current.providerId,
-                        expectedGeneration = current.expectedGeneration,
-                        modelOverrides = nextRules,
-                    ),
+        submitProviderUpdate(
+            token = token,
+            fallbackError = "Could not remove override rule.",
+            buildRequest = {
+                UpdateProviderRequest(
+                    id = current.providerId,
+                    expectedGeneration = current.expectedGeneration,
+                    modelOverrides = nextRules,
                 )
-                if (!active) return@launch
-                if (currentDialogToken() == token) {
-                    mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && currentDialogToken() == token) {
-                    if (failure.isProviderGenerationConflict()) {
-                        setEditRuleError(token, ProviderGenerationConflictMessage, generationConflict = true)
-                    } else {
-                        setEditRuleError(
-                            token,
-                            failure.diagnosticMessage("Could not remove override rule."),
-                            generationConflict = false,
-                        )
-                        dataSource.reportFailure(failure)
-                    }
-                } else if (!failure.isProviderGenerationConflict()) {
-                    dataSource.reportFailure(failure)
-                }
-            }
-        }
+            },
+            onSuccess = { _ -> closeDialogIfCurrent(token) },
+        )
     }
 
     // --- Cloud Providers: Diagnostics, Usage & Delete ---
@@ -1350,9 +1151,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun confirmDeleteProvider(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.DeleteProvider ?: return
-        if (current.token != token || current.deleting) return
+        val current = admissibleDialog<ProvidersDialog.DeleteProvider>(token) ?: return
         val deletedId = current.provider.id
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(deleting = true, error = null),
@@ -1464,9 +1263,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun updateAcpClientDraft(token: Long, transform: (AcpClientEditorDraft) -> AcpClientEditorDraft) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditAcpClient ?: return
-        if (current.token != token || current.saving) return
+        val current = admissibleDialog<ProvidersDialog.EditAcpClient>(token) ?: return
         val updated = transform(current.draft)
         val guarded = if (!current.draft.isNew) {
             updated.copy(
@@ -1482,9 +1279,8 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun saveAcpClientDraft(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.EditAcpClient ?: return
-        if (current.token != token || current.saving || current.probing) return
+        val current = admissibleDialog<ProvidersDialog.EditAcpClient>(token) ?: return
+        if (current.probing) return
         val draft = current.draft
         val name = draft.name.trim()
         if (name.isEmpty()) {
@@ -1664,9 +1460,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun confirmDeleteAcpClient(token: Long) {
-        if (!active) return
-        val current = mutableState.value.dialog as? ProvidersDialog.DeleteAcpClient ?: return
-        if (current.token != token || current.deleting) return
+        val current = admissibleDialog<ProvidersDialog.DeleteAcpClient>(token) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(deleting = true, error = null),
         )
@@ -1812,6 +1606,63 @@ private class DefaultProvidersSettingsViewModel(
         }
     }
 
+    private fun submitProviderUpdate(
+        token: Long,
+        fallbackError: String,
+        buildRequest: () -> UpdateProviderRequest,
+        onSuccess: (ProviderSummary) -> Unit,
+    ) {
+        val request = try {
+            buildRequest()
+        } catch (invalid: IllegalArgumentException) {
+            showProviderUpdateError(token, invalid.message ?: "Invalid provider update.")
+            return
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            handleProviderUpdateFailure(token, failure, fallbackError)
+            return
+        }
+        updateProviderEditDialog(token) { it.copy(saving = true, error = null) }
+        scope.launch {
+            try {
+                val updated = dataSource.updateProvider(request)
+                if (!active) return@launch
+                onSuccess(updated)
+            } catch (cancelled: CancellationException) {
+                if (active) {
+                    updateProviderEditDialog(token) { it.copy(saving = false) }
+                }
+                throw cancelled
+            } catch (failure: Throwable) {
+                handleProviderUpdateFailure(token, failure, fallbackError)
+            }
+        }
+    }
+
+    private fun handleProviderUpdateFailure(
+        token: Long,
+        failure: Throwable,
+        fallbackError: String,
+    ) {
+        if (failure.isProviderGenerationConflict()) {
+            if (active) {
+                updateProviderEditDialog(token) {
+                    it.copy(
+                        saving = false,
+                        error = ProviderGenerationConflictMessage,
+                        generationConflict = true,
+                    )
+                }
+            }
+            return
+        }
+        if (active) {
+            showProviderUpdateError(token, failure.diagnosticMessage(fallbackError))
+        }
+        dataSource.reportFailure(failure)
+    }
+
     private fun startUsageObservation(state: ProvidersSettingsState, next: OAuthUsageObservation?) {
         stopUsageObservation()
         observedOAuthUsage = next
@@ -1896,42 +1747,80 @@ private class DefaultProvidersSettingsViewModel(
         is ProvidersDialog.DeleteAcpClient -> dlg.token
     }
 
+    private fun showProviderUpdateError(token: Long, message: String) {
+        updateProviderEditDialog(token) { it.copy(saving = false, error = message) }
+    }
+
+    private fun closeDialogIfCurrent(token: Long) {
+        if (currentDialogToken() == token) {
+            mutableState.value = mutableState.value.copy(dialog = ProvidersDialog.Hidden)
+        }
+    }
+
+    private fun providerForReload(
+        providerId: String,
+        expectedGeneration: Long,
+        token: Long,
+    ): ProviderSummary? {
+        val provider = findProvider(providerId) ?: run {
+            navigateToOverview()
+            return null
+        }
+        if (provider.generation <= expectedGeneration) {
+            updateProviderEditDialog(token) {
+                it.copy(error = ProviderReloadWaitingMessage, generationConflict = true)
+            }
+            return null
+        }
+        return provider
+    }
+
+    private fun updateProviderEditDialog(
+        token: Long,
+        transform: (ProviderEditDialogState) -> ProviderEditDialogState,
+    ) {
+        val next = when (val current = mutableState.value.dialog) {
+            is ProvidersDialog.EditConnection -> if (current.token == token) {
+                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
+                current.copy(
+                    saving = state.saving,
+                    error = state.error,
+                    generationConflict = state.generationConflict,
+                )
+            } else null
+            is ProvidersDialog.EditImageModel -> if (current.token == token) {
+                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
+                current.copy(
+                    saving = state.saving,
+                    error = state.error,
+                    generationConflict = state.generationConflict,
+                )
+            } else null
+            is ProvidersDialog.EditRule -> if (current.token == token) {
+                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
+                current.copy(
+                    saving = state.saving,
+                    error = state.error,
+                    generationConflict = state.generationConflict,
+                )
+            } else null
+            is ProvidersDialog.AddExtraModel -> if (current.token == token) {
+                val state = transform(ProviderEditDialogState(current.saving, current.error, current.generationConflict))
+                current.copy(
+                    saving = state.saving,
+                    error = state.error,
+                    generationConflict = state.generationConflict,
+                )
+            } else null
+            else -> null
+        } ?: return
+        mutableState.value = mutableState.value.copy(dialog = next)
+    }
+
     private fun setAddApiKeyError(token: Long, message: String) {
         val current = mutableState.value.dialog as? ProvidersDialog.AddApiKey ?: return
         if (current.token != token) return
         mutableState.value = mutableState.value.copy(dialog = current.copy(saving = false, error = message))
-    }
-
-    private fun setEditConnectionError(token: Long, message: String, generationConflict: Boolean) {
-        val current = mutableState.value.dialog as? ProvidersDialog.EditConnection ?: return
-        if (current.token != token) return
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = false, error = message, generationConflict = generationConflict),
-        )
-    }
-
-    private fun setEditImageModelError(token: Long, message: String, generationConflict: Boolean) {
-        val current = mutableState.value.dialog as? ProvidersDialog.EditImageModel ?: return
-        if (current.token != token) return
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = false, error = message, generationConflict = generationConflict),
-        )
-    }
-
-    private fun setEditRuleError(token: Long, message: String, generationConflict: Boolean) {
-        val current = mutableState.value.dialog as? ProvidersDialog.EditRule ?: return
-        if (current.token != token) return
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = false, error = message, generationConflict = generationConflict),
-        )
-    }
-
-    private fun setAddExtraModelError(token: Long, message: String, generationConflict: Boolean) {
-        val current = mutableState.value.dialog as? ProvidersDialog.AddExtraModel ?: return
-        if (current.token != token) return
-        mutableState.value = mutableState.value.copy(
-            dialog = current.copy(saving = false, error = message, generationConflict = generationConflict),
-        )
     }
 
     private fun setEditAcpError(token: Long, message: String) {
@@ -1946,6 +1835,12 @@ private class DefaultProvidersSettingsViewModel(
         mutableState.value = mutableState.value.copy(detailError = message)
     }
 }
+
+private data class ProviderEditDialogState(
+    val saving: Boolean,
+    val error: String?,
+    val generationConflict: Boolean,
+)
 
 private const val ProviderReloadWaitingMessage: String =
     "Waiting for the latest provider snapshot. Try reloading again."
@@ -1977,6 +1872,19 @@ private fun ProviderModelOverrideRule.toRuleDraft(): RuleDraft = RuleDraft(
     usablePercentText = effectiveContextWindowPercent?.toString().orEmpty(),
     autoCompactionLimitText = autoCompactionTokenLimit?.toString().orEmpty(),
 )
+
+private fun ProvidersDialog.EditRule.editedRules(
+    onInvalid: (String) -> Unit,
+    edit: (MutableList<ProviderModelOverrideRule>, ProviderModelOverrideRule) -> Unit,
+): List<ProviderModelOverrideRule>? {
+    val parsed = parseRuleDraft(draft)
+    val parsedRule = parsed.rule
+    if (parsedRule == null) {
+        onInvalid(checkNotNull(parsed.error))
+        return null
+    }
+    return baseRules.toMutableList().also { edit(it, parsedRule) }
+}
 
 public actual fun parseRuleDraft(draft: RuleDraft): ParsedRuleDraft {
     val pattern = draft.pattern.trim()

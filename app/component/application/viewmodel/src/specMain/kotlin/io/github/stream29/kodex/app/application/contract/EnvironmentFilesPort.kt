@@ -70,13 +70,23 @@ public interface EnvironmentFilesPort : EnvironmentFileReader {
         maxEntries: Int = 500,
     ): EnvironmentDirectoryPage
 
-    /** Replace the exact file read, only if its original bytes still match [expectedSha256]. */
+    /**
+     * Replace [canonicalPath] on the original device [environmentId] with [bytes] only if the
+     * existing file still resolves to [canonicalPath] and matches [expectedSha256], the SHA-256
+     * of the original bytes.
+     * Verify [EnvironmentFileWriteResult.Written] against this submission before accepting it.
+     * Cancellation may abort local transport but does not guarantee rollback on the device.
+     * An exception does not prove the write was skipped. Without confirmation, treat the
+     * outcome as unknown and never retry automatically.
+     *
+     * @throws kotlinx.coroutines.CancellationException when cancellation of this call is observed.
+     * @throws Exception when request or receipt processing (including decoding) fails without a result.
+     */
     public suspend fun writeText(
         environmentId: String,
         canonicalPath: String,
         expectedSha256: String,
         bytes: ByteArray,
-        submittedSha256: String,
     ): EnvironmentFileWriteResult
 
     /** Dispatches once on user request; a started result does not mean the file was displayed. */
@@ -88,6 +98,11 @@ public interface EnvironmentFilesPort : EnvironmentFileReader {
 }
 
 public sealed interface EnvironmentFileWriteResult {
+    /**
+     * The server's decoded receipt, not proof of a match. Implementations must not fill in or
+     * replace fields with request values. Consumers must compare the canonical path, byte count
+     * and SHA-256 with the submitted path and bytes. Treat any mismatch as [OutcomeUnknown].
+     */
     public data class Written(
         val canonicalPath: String, val bytesWritten: Long, val contentSha256: String,
     ) : EnvironmentFileWriteResult
@@ -102,8 +117,15 @@ public sealed interface EnvironmentFileWriteResult {
 
 public enum class EnvironmentFileConflictReason { NotFound, RevisionMismatch }
 
+/**
+ * Actual metadata observed for a conditional write conflict
+ * ([EnvironmentFileWriteResult.Conflict.actualStat]). [canonicalPath] carries only the canonical
+ * target proven by that observation, or null when absent or unproven; it is never filled from the
+ * request path and must not be normalized.
+ */
 public data class EnvironmentFileStat(
     val exists: Boolean, val kind: EnvironmentEntryKind?, val sizeBytes: Long?, val sha256: String?,
+    val canonicalPath: String? = null,
 )
 
 /** The read receiver proved that the requested path is absent or no longer a readable file. */

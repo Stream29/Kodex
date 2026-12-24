@@ -68,6 +68,12 @@ public actual val geminiInteractionModels: Map<OpenAiModelId, ModelInfo> = run {
         row(OpenAiModelId("gemini-4-neon"), "Gemini 4 Neon", extended),
         row(OpenAiModelId("gemini-helium"), "Gemini Helium", listOf(ReasoningEffort.Minimal) + extended),
         row(OpenAiModelId("gemini-4-carbon"), "Gemini 4 Carbon", common, ReasoningEffort.Medium),
+        ModelInfo(
+            slug = OpenAiModelId("gemini-3.8-flash"),
+            displayName = "Gemini 3.8 Flash",
+            defaultReasoningLevel = ReasoningEffort.Medium,
+            supportedReasoningLevels = common.map { ReasoningEffortPreset(it, it.wireName) },
+        ),
     ).associateBy { it.slug }
 }
 
@@ -80,15 +86,20 @@ public actual fun ProviderCatalogEntry.chooseGemini(
     model: OpenAiModelId?,
     reasoningEffort: ReasoningEffort?,
 ): AgentProviderConfig.Gemini? {
-    if (provider.protocol != ProviderProtocol.GeminiInteractions || ProviderCapability.Llm !in provider.capabilities) return null
-    val row = exactModelOrNull(baseModels, model ?: GeminiDefaultModel, provider.modelOverrides) ?: return null
+    val row = geminiRow(model ?: GeminiDefaultModel) ?: return null
     if (reasoningEffort != null && row.availableReasoningEfforts().none { it == reasoningEffort }) return null
     return AgentProviderConfig.Gemini(provider.id, row.slug, reasoningEffort)
 }
 
+private fun ProviderCatalogEntry.geminiRow(model: OpenAiModelId): ModelInfo? {
+    if (provider.protocol != ProviderProtocol.GeminiInteractions || ProviderCapability.Llm !in provider.capabilities) return null
+    // Only a live Gemini catalog publishes rows, including the initial Hydrogen fallback.
+    return exactModelOrNull(baseModels, model)
+}
+
 public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> =
     if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        exactModelOrNull(baseModels, model, provider.modelOverrides)?.availableReasoningEfforts().orEmpty()
+        geminiRow(model)?.availableReasoningEfforts().orEmpty()
     } else provider.protocol.responsesProtocol?.let { protocol ->
         exactModelOrNull(baseModels, model)?.availableReasoningEfforts(protocol)
     }.orEmpty()

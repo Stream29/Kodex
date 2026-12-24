@@ -30,6 +30,8 @@ public class SubagentReads(
     public val list: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot,
 )
 
+public const val InitialSubagentsIdleLimit: Int = 20
+
 public sealed interface SubagentsSidebarState {
     public data object Closed : SubagentsSidebarState
     public data object Draft : SubagentsSidebarState
@@ -46,7 +48,7 @@ public sealed interface SubagentsSidebarState {
         public val groups: Map<TaskSessionStatus, List<AgentId>>,
         public val suffixes: Map<AgentId, String>,
         public val includeCompleted: Boolean = true,
-        public val idleLimit: Int = 20,
+        public val idleLimit: Int = InitialSubagentsIdleLimit,
         public val hiddenIdleCount: Int = 0,
         public val collapsedEnvironments: Set<TaskEnvironmentKey> = emptySet(),
         public val failure: Failed? = null,

@@ -23,7 +23,7 @@ public expect fun SessionGroupsContent(
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)? = null,
+    onCopyId: ((text: String) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
 )
 

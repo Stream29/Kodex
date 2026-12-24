@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +52,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
+import io.github.stream29.kodex.cli.sessioncatalog.catalogWarningLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.delay
 
@@ -126,8 +128,11 @@ private class ComposeSessionGroupsRenderer(
                     )
                 }
             }
+            val list = rememberLazyListState()
+            val clock = rememberCatalogClock(list)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
+                state = list,
                 contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
@@ -168,7 +173,7 @@ private class ComposeSessionGroupsRenderer(
                                 )
                                 .padding(end = endControlInset.value),
                         ) {
-                            CatalogRow(row, fallback, { onOpen(row) }) {
+                            CatalogRow(row, clock, row.lazyKey(), fallback, { onOpen(row) }) {
                                 groupHover.value = null
                                 onContextMenu(row, it)
                             }
@@ -199,7 +204,7 @@ private class ComposeSessionGroupsRenderer(
         onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
-        onCopyId: ((AgentId) -> Unit)?,
+        onCopyId: (() -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onResume: ((AgentId) -> Unit)?,
@@ -234,12 +239,7 @@ private fun SessionEnvironmentHeader(
     endControlInset: Dp,
 ) {
     val colors = MaterialTheme.colorScheme
-    val isWarningStatus = header.status == EnvironmentStatus.Offline || header.status == EnvironmentStatus.Revoked
-    val statusSuffix = when (header.status) {
-        EnvironmentStatus.Offline -> "(offline)"
-        EnvironmentStatus.Revoked -> "(revoked)"
-        EnvironmentStatus.Online, null -> null
-    }
+    val warningLabel = header.status.catalogWarningLabel
     Row(
         Modifier.fillMaxWidth()
             .padding(top = 2.dp, end = endControlInset)
@@ -256,11 +256,7 @@ private fun SessionEnvironmentHeader(
                     add(if (header.expanded) "Expanded" else "Collapsed")
                     if (header.hasDisplayRunning) add("Running")
                     if (header.hasError) add("Error")
-                    when (header.status) {
-                        EnvironmentStatus.Offline -> add("Offline")
-                        EnvironmentStatus.Revoked -> add("Revoked")
-                        else -> Unit
-                    }
+                    warningLabel?.let { add(it) }
                 }.joinToString("; ")
             },
             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
@@ -276,16 +272,16 @@ private fun SessionEnvironmentHeader(
             Text(
                 header.title,
                 Modifier.weight(1f),
-                color = if (isWarningStatus) colors.error else colors.onSurface,
+                color = if (warningLabel != null) colors.error else colors.onSurface,
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (statusSuffix != null) {
+            if (warningLabel != null) {
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    statusSuffix,
+                    "(${warningLabel.lowercase()})",
                     color = colors.error,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
@@ -336,7 +332,7 @@ private fun SessionGroupHeader(
 ) {
     val colors = MaterialTheme.colorScheme
     val fullPath = header.cwd
-    val resolvedStatus = header.environmentStatus
+    val warningLabel = header.environmentStatus.catalogWarningLabel
     val subtitleText = header.subtitle?.takeIf(String::isNotBlank)
     val hoverOwner = remember { Any() }
     var rowBounds by remember { mutableStateOf<Rect?>(null) }
@@ -380,11 +376,7 @@ private fun SessionGroupHeader(
                         add(if (header.expanded) "Expanded" else "Collapsed")
                         if (header.hasDisplayRunning) add("Running")
                         if (header.hasError) add("Error")
-                        when (resolvedStatus) {
-                            EnvironmentStatus.Offline -> add("Offline")
-                            EnvironmentStatus.Revoked -> add("Revoked")
-                            else -> Unit
-                        }
+                        warningLabel?.let { add(it) }
                     }.joinToString("; ")
                 },
                 colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),

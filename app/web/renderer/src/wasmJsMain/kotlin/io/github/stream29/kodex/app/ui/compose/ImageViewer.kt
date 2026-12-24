@@ -128,13 +128,8 @@ internal fun ImageViewer(
 
     LaunchedEffect(viewer, densityValue) {
         viewer.viewport.onDensityChanged()
-    }
-    LaunchedEffect(viewer, densityValue, canvasIntSize) {
         val size = canvasIntSize ?: return@LaunchedEffect
-        val d = densityValue.toDouble()
-        if (d > 0.0) {
-            viewer.viewport.onViewportChanged(size.width.toDouble() / d, size.height.toDouble() / d)
-        }
+        viewer.viewport.onCanvasSize(size, densityValue)
     }
     LaunchedEffect(viewer, enabled) {
         if (!enabled) viewer.viewport.clearPointers()
@@ -193,10 +188,7 @@ internal fun ImageViewer(
                     .semantics { contentDescription = viewer.title }
                     .onSizeChanged { size ->
                         canvasIntSize = size
-                        val d = currentDensity.toDouble()
-                        if (d > 0.0) {
-                            viewer.viewport.onViewportChanged(size.width.toDouble() / d, size.height.toDouble() / d)
-                        }
+                        viewer.viewport.onCanvasSize(size, currentDensity)
                     }
                     .pointerInput(viewer) {
                         awaitPointerEventScope {
@@ -312,4 +304,9 @@ internal fun ImageViewer(
             }
         }
     }
+}
+
+private fun MediaViewportController.onCanvasSize(size: IntSize, density: Float) {
+    val d = density.toDouble()
+    if (d > 0.0) onViewportChanged(size.width.toDouble() / d, size.height.toDouble() / d)
 }

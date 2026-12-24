@@ -34,7 +34,6 @@ public actual class RpcGlobalEditor actual constructor(
     private val rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
     startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)?,
-    clearLocalBrowserData: (suspend () -> Unit)?,
 ) : GlobalSettingsViewModel {
     private val loginStarter: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt =
         startLogin ?: { target, scope -> startHttpOAuth(rpc, target, scope) }
@@ -100,7 +99,6 @@ public actual class RpcGlobalEditor actual constructor(
             global,
             global.settings.projectState { it.newLineKey },
             ::acceptWrite,
-            clearLocalBrowserData,
         ),
         scope,
     )

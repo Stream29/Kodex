@@ -2,13 +2,13 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.canDelete
-import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.ui.formatCopiedSessionId
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 public actual fun sessionGroupRows(
@@ -21,7 +21,7 @@ public actual fun SessionGroupsContent(
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)?,
+    onCopyId: ((text: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val focused = rememberUpdatedState(focus)
@@ -48,9 +48,8 @@ public actual fun SessionGroupsContent(
     )
 }
 
-internal fun sessionIdCopyAction(copy: (text: String, toast: String) -> Unit): (AgentId) -> Unit = { id ->
-    val text = formatCopiedSessionId(id)
-    copy(text, formatCopiedIdToast(text))
+internal fun sessionIdCopyAction(copy: (text: String) -> Unit): (AgentId) -> Unit = { id ->
+    copy(formatCopiedSessionId(id))
 }
 
 @Composable
@@ -82,15 +81,12 @@ public actual fun SessionCatalogPanel(
     current: (SessionGroupRow.Entry) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
-    val latestFailure by rememberUpdatedState(onFailure)
+    val latestFailure = rememberUpdatedState(onFailure)
+    val latestCopy by rememberUpdatedState(onCopyId)
     val isCurrent by rememberUpdatedState(current)
     var menu by remember { mutableStateOf<SessionGroupMenu?>(null) }
     fun runCommand(command: suspend () -> Unit) {
-        scope.launch {
-            try { command() }
-            catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Exception) { latestFailure(failure) }
-        }
+        scope.launch { reportCommandFailure(latestFailure) { command() } }
     }
     renderer.Panel(
         rows, title, showArchived, showArchivedLabel, showScheduled, onShowArchived, onShowScheduled,
@@ -98,27 +94,44 @@ public actual fun SessionCatalogPanel(
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onLimit,
         { row -> runCommand { if (isCurrent(row)) { menu = null; onOpen(row.agentId) } } },
-        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row.agentId, origin) },
+        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row, origin) },
         onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
         onToggleTaskEnvironment, onIdleLimit, onRetry, onCollapse,
     )
     menu?.let { captured ->
-        val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf { row -> row.agentId == captured.id } }
+        val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf(captured::matches) }
         val valid = row != null && captured.origin.isPlaced
-        fun dismiss() { if (menu === captured) menu = null }
+        fun dismiss(): Boolean {
+            if (menu !== captured) return false
+            menu = null
+            return true
+        }
         LaunchedEffect(captured, valid) { if (!valid) dismiss() }
         if (row != null && valid) {
             val reader = LocalAgentSummaryReader.current
+            fun admit(): Boolean {
+                if (menu !== captured) return false
+                val eligible = captured.origin.isPlaced && isCurrent(row)
+                return dismiss() && eligible
+            }
             fun consume(command: suspend (AgentId) -> Unit) {
-                if (menu !== captured || !captured.origin.isPlaced || !isCurrent(row)) return
-                dismiss()
+                if (!admit()) return
                 runCommand { if (isCurrent(row)) command(row.agentId) }
             }
-            renderer.ContextMenu(row, captured.origin, ::dismiss,
+            fun copyId() {
+                if (!scope.isActive) return
+                val copy = latestCopy
+                if (copy == null) {
+                    dismiss()
+                    return
+                }
+                if (admit()) reportCommandFailure(latestFailure) { copy(row.agentId) }
+            }
+            renderer.ContextMenu(row, captured.origin, { dismiss() },
                 onRename = onRename?.let { action -> { consume(action) } },
                 onDelete = onDelete?.let { action -> { if (reader.canDelete(row.agentId)) consume(action) } },
                 deleteEnabled = reader.canDelete(row.agentId),
-                onCopyId = onCopyId?.let { copy -> { id -> if (id == row.agentId) consume { copy(it) } } },
+                onCopyId = onCopyId?.let { ::copyId },
                 copyIdLabel = copyIdLabel,
                 onSetArchived = onSetArchived?.let { action ->
                     { id, archived -> if (id == row.agentId) consume { action(it, archived) } }
@@ -131,4 +144,14 @@ public actual fun SessionCatalogPanel(
     }
 }
 
-private class SessionGroupMenu(val id: AgentId, val origin: SessionCatalogMenuOrigin)
+private class SessionGroupMenu(val target: SessionGroupRow.Entry, val origin: SessionCatalogMenuOrigin) {
+    fun matches(row: SessionGroupRow.Entry): Boolean =
+        row.agentId == target.agentId && row.environmentId == target.environmentId &&
+            row.taskStatus == target.taskStatus && (target.taskStatus != null || row.cwd == target.cwd)
+}
+
+private inline fun reportCommandFailure(latestFailure: State<(Throwable) -> Unit>, command: () -> Unit) {
+    try { command() }
+    catch (cancelled: CancellationException) { throw cancelled }
+    catch (failure: Exception) { latestFailure.value(failure) }
+}

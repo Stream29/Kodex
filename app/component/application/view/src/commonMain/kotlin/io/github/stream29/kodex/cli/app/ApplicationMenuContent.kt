@@ -2,9 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.formatCopiedId
-import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
-import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import io.github.stream29.kodex.app.sessioncatalog.contract.isIdleForDeletion
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -38,7 +37,7 @@ public actual fun applicationTabMenuEntries(
     createdAt: String?,
     updatedAt: String?,
     deleteEnabled: Boolean,
-    onCopyText: ((text: String, toast: String) -> Unit)?,
+    onCopyText: ((text: String) -> Unit)?,
     onRename: () -> Unit,
     onClose: () -> Unit,
     onResume: () -> Unit,
@@ -87,8 +86,7 @@ public actual fun applicationTabMenuEntries(
         }
     }))
     add(ApplicationMenuEntry.Action("copy-id", "Copy ${kind.lowercase()} ID", enabled = onCopyText != null) {
-        val text = formatCopiedId(agentId, role)
-        onCopyText?.invoke(text, formatCopiedIdToast(text))
+        onCopyText?.invoke(formatCopiedId(agentId, role))
     })
     if (role == AgentTabRole.Root && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
     add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))
@@ -156,7 +154,7 @@ public actual fun ApplicationTabMenuContent(
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
     deleteEnabled: Boolean,
-    onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
+    onCopyText: ((ApplicationTabMenuTarget, text: String) -> Unit)?,
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
     closeOthersEnabled: Boolean,
@@ -189,7 +187,7 @@ public actual fun ApplicationTabMenuContent(
             current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
         }
     val isRoot = role == AgentTabRole.Root
-    val name = summary?.displayTitle() ?: "Agent #${current.target.agentId}"
+    val name = summary.displayTitleOrFallback(current.target.agentId)
     val sessionLifecycle = if (isRoot) summary?.lifecycle?.value else null
     val completion = summary?.durablePosition?.completion
     val turnState = binding?.turnState?.collectAsState()?.value
@@ -206,7 +204,7 @@ public actual fun ApplicationTabMenuContent(
         createdAt = created,
         updatedAt = updated,
         deleteEnabled = deleteEnabled && summary.isIdleForDeletion,
-        onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
+        onCopyText = onCopyText?.let { copy -> { text -> if (isCurrent()) copy(current, text) } },
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
         onResume = {

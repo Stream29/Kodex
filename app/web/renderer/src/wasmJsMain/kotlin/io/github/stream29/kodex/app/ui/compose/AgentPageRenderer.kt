@@ -28,7 +28,6 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
 import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
@@ -57,7 +56,7 @@ internal fun rememberComposeAgentPageRenderer(
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
     val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
     val currentConfigExpanded = rememberUpdatedState(sessionConfigExpanded)
-    val separator = rememberComposeAgentHistorySeparatorRenderer()
+    val separator = rememberComposeAgentHistorySeparatorRenderer(historyState)
     return remember(historyState, onOpenHistoryContextMenu, onOpenStreamingHistoryContextMenu, separator, composerFocus, agent) {
         ComposeAgentPageRenderer(
             historyState = historyState,
@@ -362,9 +361,7 @@ private class ComposeAgentPageScope(
             focusHandle = composerFocus,
             editor = {
                 Column {
-                    CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
-                        ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
-                    }
+                    ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
                     if (inputs.providerSelectionRequired) {
                         Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)
                     }

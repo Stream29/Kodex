@@ -46,6 +46,7 @@ internal fun EnvironmentPreviewPane(
     referenceEnvironments: List<ReferenceEnvironment>,
     htmlPlacement: EnvironmentHtmlPlacement,
     environmentName: String?,
+    title: String,
     onCollapse: () -> Unit,
     onToggleExpanded: () -> Unit,
     focusExpansionButton: Boolean,
@@ -63,26 +64,20 @@ internal fun EnvironmentPreviewPane(
         }
     }
     val patch = review?.patches?.getOrNull(review.selectedIndex)
-    val title = when (state) {
-        EnvironmentPreviewState.Empty -> "Preview"
-        is EnvironmentPreviewState.File -> environmentFileName(state.location.path)
-        is EnvironmentPreviewState.Review -> "Review"
-    }
-    val owner = file?.identity ?: file?.location ?: review?.let { it.sourceAgentId to it.turnLabel }
-    var detailsOpen by remember(owner) { mutableStateOf(false) }
+    val detailsOwner = file?.location ?: review?.let { it.sourceAgentId to it.turnLabel }
+    var detailsOpen by remember(detailsOwner) { mutableStateOf(false) }
     val session = file?.editSession
     val identity = file?.identity
     val input = if (session != null && identity != null) remember(identity) { EnvironmentDocumentInput() } else null
-    var focusDocumentOnEdit by remember(owner) { mutableStateOf(false) }
+    var focusDocumentOnEdit by remember(identity ?: detailsOwner) { mutableStateOf(false) }
     val saveState = session?.saveState
     val saving = saveState is EnvironmentSaveState.Saving
     val conflict = saveState is EnvironmentSaveState.Failed && saveState.isConflict
-    val readOnly = saving || session?.isReconciling == true
+    val readOnly = session?.isBusy == true
     val obscured = isUiEditorObscured()
     fun currentEdit(): EnvironmentEditSession? = (viewModel.state.value as? EnvironmentPreviewState.File)
         ?.takeIf { it.identity == identity }?.editSession
-    fun isEditReadOnly(): Boolean =
-        currentEdit()?.let { it.saveState is EnvironmentSaveState.Saving || it.isReconciling } != false
+    fun isEditReadOnly(): Boolean = currentEdit()?.isBusy != false
     fun updateDraft(text: String): Long? {
         if (identity != null && currentEdit()?.draftText != text) viewModel.updateDraft(identity, text)
         return currentEdit()?.takeIf { it.draftText == text }?.draftRevision
@@ -143,7 +138,7 @@ internal fun EnvironmentPreviewPane(
                     Text("Edit", style = MaterialTheme.typography.labelSmall)
                 }
             }
-            if (session == null && file != null && (html || payload?.kind == EnvironmentFileKind.Markdown)) {
+            if (file?.switchableDocumentPayload != null) {
                 EnvironmentModeControl(file.documentMode, viewModel::setMode)
             }
             if (file != null && canEnlarge) {
@@ -242,10 +237,15 @@ internal fun EnvironmentPreviewPane(
                     )
                 }
             } else {
-                state.readOnlyReason?.let { EnvironmentPaneMessage(it) }
+                if (payload?.textContent != null &&
+                    (payload.kind == EnvironmentFileKind.Text || payload.kind == EnvironmentFileKind.Markdown)
+                ) {
+                    state.readOnlyReason?.let { EnvironmentPaneMessage(it) }
+                }
                 key(state.location, state.documentMode) {
                     EnvironmentFileBody(
                         file = state,
+                        title = title,
                         viewModel = viewModel,
                         fileReader = fileReader,
                         referenceEnvironments = referenceEnvironments,
@@ -462,6 +462,7 @@ private fun EnvironmentReviewSelector(
 @Composable
 private fun EnvironmentFileBody(
     file: EnvironmentPreviewState.File,
+    title: String,
     viewModel: EnvironmentPreviewViewModel,
     fileReader: EnvironmentFileReader?,
     referenceEnvironments: List<ReferenceEnvironment>,
@@ -482,46 +483,40 @@ private fun EnvironmentFileBody(
                     val text = payload.textContent
                     if (text == null) EnvironmentPaneMessage("Text is unavailable.")
                     else key(text) {
-                        val baseDirectory = environmentDirectoryName(payload.canonicalPath)
-                        val openLocation: (EnvironmentFileLocation) -> Unit = remember(
-                            viewModel,
-                            file.location.environmentId,
-                            file.htmlBundleRoot,
-                        ) {
-                            previewMarkdownOpenLocation(viewModel, file.location.environmentId, file.htmlBundleRoot)
-                        }
+                        val posix = isPosixCanonicalPath(payload.canonicalPath)
+                        val parent = environmentDirectoryName(payload.canonicalPath, posix)
+                        // The reference parser can mistake a literal POSIX backslash for a UNC separator.
+                        val baseDirectory = if (posix && '\\' in parent) "" else parent
+                        val sourceId = file.location.environmentId
+                        val sourceRoot = file.htmlBundleRoot
                         val openReference: (String) -> Boolean = remember(
+                            viewModel,
                             referenceEnvironments,
-                            file.location.environmentId,
+                            sourceId,
+                            sourceRoot,
                             baseDirectory,
-                            openLocation,
                         ) {
-                            previewMarkdownLinkOpener(
-                                referenceEnvironments = referenceEnvironments,
-                                defaultEnvironmentId = file.location.environmentId,
-                                baseDirectory = baseDirectory,
-                                openLocation = openLocation,
-                            )
+                            previewMarkdownLinkOpener(referenceEnvironments, sourceId, baseDirectory) { location ->
+                                viewModel.openFile(location, location.markdownHtmlBundleRoot(sourceId, sourceRoot))
+                            }
                         }
                         val images = remember(
                             fileReader,
+                            viewModel,
                             referenceEnvironments,
-                            file.location.environmentId,
-                            file.htmlBundleRoot,
+                            sourceId,
+                            sourceRoot,
                             baseDirectory,
-                            openLocation,
                         ) {
                             fileReader?.let { reader ->
                                 markdownImageEnvironment(
                                     reader = reader,
                                     environments = referenceEnvironments,
-                                    defaultEnvironmentId = file.location.environmentId,
+                                    defaultEnvironmentId = sourceId,
                                     baseDirectory = baseDirectory,
-                                    open = openLocation,
+                                    htmlBundleRoot = sourceRoot,
+                                    openFile = viewModel::openFile,
                                     refreshVisibleImages = false,
-                                    htmlBundleRootFor = { location ->
-                                        file.htmlBundleRoot?.takeIf { location.environmentId == file.location.environmentId }
-                                    },
                                 )
                             }
                         }
@@ -546,7 +541,7 @@ private fun EnvironmentFileBody(
                 }
                 EnvironmentFileKind.Image -> EnvironmentImagePreview(
                     bitmap = decodedImageBitmap,
-                    title = environmentFileName(file.location.path),
+                    title = title,
                     onEnlarge = onEnlargeImageFile,
                 )
                 EnvironmentFileKind.TooLarge -> EnvironmentPaneMessage(payload.reason ?: "This file is too large to preview.")
@@ -676,16 +671,13 @@ private fun EnvironmentImagePreview(
     }
 }
 
-internal fun environmentFileName(path: String): String =
-    path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
+internal fun isPosixCanonicalPath(path: String): Boolean = path.startsWith('/') && !path.startsWith("//")
 
-internal fun previewMarkdownOpenLocation(
-    viewModel: EnvironmentPreviewViewModel,
-    currentEnvironmentId: String,
-    currentHtmlBundleRoot: String?,
-): (EnvironmentFileLocation) -> Unit = { location ->
-    val htmlBundleRoot = currentHtmlBundleRoot?.takeIf { location.environmentId == currentEnvironmentId }
-    viewModel.openFile(location, htmlBundleRoot = htmlBundleRoot)
+private fun Char.isEnvironmentSeparator(posix: Boolean): Boolean = this == '/' || (!posix && this == '\\')
+
+internal fun environmentFileName(path: String, posix: Boolean = false): String {
+    val trimmed = path.trimEnd { it.isEnvironmentSeparator(posix) }
+    return trimmed.substring(trimmed.indexOfLast { it.isEnvironmentSeparator(posix) } + 1).ifBlank { path }
 }
 
 internal fun previewMarkdownLinkOpener(
@@ -703,10 +695,10 @@ internal fun previewMarkdownLinkOpener(
     true
 }
 
-internal fun environmentDirectoryName(path: String): String {
-    val separator = maxOf(path.lastIndexOf('/'), path.lastIndexOf('\\'))
+internal fun environmentDirectoryName(path: String, posix: Boolean): String {
+    val separator = path.indexOfLast { it.isEnvironmentSeparator(posix) }
     return when {
-        separator == 0 || (separator == 2 && path[1] == ':') -> path.take(separator + 1)
+        separator == 0 || (!posix && separator == 2 && path[1] == ':') -> path.take(separator + 1)
         separator > 0 -> path.take(separator)
         else -> ""
     }

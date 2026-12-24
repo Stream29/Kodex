@@ -11,9 +11,21 @@ import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.openai.ContentItem
 
 public const val EmptyUserHistoryMessage: String = "[Empty user message]"
 public expect fun StableUserMessage.subagentHistoryTitle(): String?
+
+/** Pure history visibility: both text kinds must be nonblank (never trimmed); every image is visible. */
+public expect fun ContentItem.isVisibleHistoryPart(): Boolean
+
+/**
+ * Pure display label, without fetching or decoding. Returns null exactly for a case-insensitive
+ * `data:` prefix, even for invalid data; the receiver retains the original imageUrl.
+ * Otherwise returns `Image: <reference> <detail>` with lowercase detail or `auto` if absent.
+ * For imageUrl.length > 160, the reference is imageUrl.take(157) plus `...`; otherwise it is unchanged.
+ */
+public expect fun ContentItem.InputImage.historyReferenceLabelOrNull(): String?
 
 /** Main-history subagent navigation bound to one captured [AgentHistoryViewModel], decoupled from History Index. */
 public class HistorySubagentNavigation(

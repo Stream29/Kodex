@@ -24,9 +24,10 @@ public sealed interface SessionGroupRow {
     public data object Retry : SessionGroupRow
     public data class TaskHeader(
         public val status: TaskSessionStatus,
-        public val title: String,
         public val count: Int = 0,
-    ) : SessionGroupRow
+    ) : SessionGroupRow {
+        public val title: String get() = status.displayTitle
+    }
 
     public data class EnvironmentHeader(
         public val environmentId: String,
@@ -107,6 +108,17 @@ public sealed interface SessionGroupRow {
     public data class IdleLimit(public val hiddenCount: Int?) : SessionGroupRow
 }
 
+/**
+ * @receiver Null when the environment descriptor is unavailable.
+ * @property catalogWarningLabel Null when the title needs no environment warning, not a guarantee that the environment is online.
+ */
+public inline val EnvironmentStatus?.catalogWarningLabel: String?
+    get() = when (this) {
+        EnvironmentStatus.Offline -> "Offline"
+        EnvironmentStatus.Revoked -> "Revoked"
+        EnvironmentStatus.Online, null -> null
+    }
+
 /** Leaf projection. A root never exposes completion, even when the same ID is open in a tab. */
 public class CatalogPresentation(public val row: SessionGroupRow.Entry, public val summary: AgentSummary) {
     public val agentId: AgentId get() = row.agentId
@@ -134,7 +146,7 @@ public expect fun sessionCatalogMenuActions(
     onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: (() -> Unit)?,
     copyIdLabel: String,
     onResume: ((AgentId) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
@@ -179,10 +191,10 @@ public interface SessionGroupsRenderer {
         onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
-        onCopyId: ((AgentId) -> Unit)?,
+        onCopyId: (() -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onResume: ((AgentId) -> Unit)? = null,
+        onResume: ((AgentId) -> Unit)?,
     )
 
 }

@@ -18,7 +18,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -26,6 +25,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.ui.isDarkSurface
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -41,12 +41,24 @@ internal fun mermaidErrorMessage(code: String): String = when (code) {
 }
 
 @Composable
+internal fun rememberMermaidCopy(source: String, failureText: String): Pair<() -> Unit, String?> {
+    val scope = rememberCoroutineScope()
+    var feedback by remember { mutableStateOf<String?>(null) }
+    val copy: () -> Unit = {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            feedback = if (copyBrowserText(source)) "Copied" else failureText
+        }
+    }
+    return copy to feedback
+}
+
+@Composable
 internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: MermaidCache) {
     val colors = MaterialTheme.colorScheme
     val viewport = LocalMarkdownViewport.current
     val block = remember(viewport) { MarkdownDiagramPosition() }
     DisposableEffect(viewport, block) { onDispose { viewport?.remove(block) } }
-    val key = MermaidKey(source, colors.surface.luminance() < 0.5f, LocalDensity.current.density.coerceAtMost(2f))
+    val key = MermaidKey(source, colors.isDarkSurface, LocalDensity.current.density.coerceAtMost(2f))
     var showSource by remember { mutableStateOf(false) }
     val visible = block.visibility == MermaidVisibility.Visible
     val requested = !showSource && block.visibility != MermaidVisibility.Outside
@@ -82,8 +94,7 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
     }
     val enlarge = LocalEnlargeMermaid.current
     val requester = remember { FocusRequester() }
-    val scope = rememberCoroutineScope()
-    var copied by remember { mutableStateOf<Boolean?>(null) }
+    val (copy, feedback) = rememberMermaidCopy(source, "Copy failed. Select the source to copy it.")
     Column(
         Modifier.fillMaxWidth().padding(vertical = 6.dp).background(colors.surfaceContainer)
             .onGloballyPositioned { coordinates ->
@@ -101,9 +112,7 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
                     CompactTextButton({ subscription?.retry() }) { Text("Retry") }
                 }
                 MermaidModeButton("Source", sourceVisible) { if (!sourceVisible) showSource = true }
-                CompactTextButton({
-                    scope.launch(start = CoroutineStart.UNDISPATCHED) { copied = copyBrowserText(source) }
-                }) { Text("Copy") }
+                CompactTextButton(copy) { Text("Copy") }
                 if (enlarge != null && !sourceRejected) {
                     CompactTextButton({ enlarge(source, requester) }, Modifier.focusRequester(requester)) { Text("Enlarge") }
                 }
@@ -114,11 +123,8 @@ internal fun AssistantMermaidBlock(source: String, style: TextStyle, cache: Merm
                     Modifier.padding(horizontal = 8.dp), color = colors.error, style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            copied?.let {
-                Text(
-                    if (it) "Copied" else "Copy failed. Select the source to copy it.",
-                    Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall,
-                )
+            feedback?.let {
+                Text(it, Modifier.padding(horizontal = 8.dp), style = MaterialTheme.typography.bodySmall)
             }
             if (!sourceVisible) {
                 if (simplifiedLabels) {

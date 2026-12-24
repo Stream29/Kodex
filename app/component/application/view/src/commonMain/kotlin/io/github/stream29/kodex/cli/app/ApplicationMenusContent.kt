@@ -27,7 +27,7 @@ public actual fun ApplicationMenusContent(
     renderer: ApplicationMenuRenderer,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
-    onCopyText: ((text: String, toast: String) -> Unit)?,
+    onCopyText: ((text: String) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val currentAgent by rememberUpdatedState(selectedAgent)
@@ -111,7 +111,7 @@ public actual fun ApplicationMenusContent(
         },
         deleteEnabled = tabOpening != null && reader.canDelete(tabOpening.target.agentId),
         onCopyText = onCopyText?.let {
-            { request, text, toast -> copy?.let { clipboard -> if (consumeTab(request)) clipboard(text, toast) } }
+            { request, text -> copy?.let { clipboard -> if (consumeTab(request)) clipboard(text) } }
         },
         onSetArchived = { request, archived ->
             tabCommand(request) { tab ->

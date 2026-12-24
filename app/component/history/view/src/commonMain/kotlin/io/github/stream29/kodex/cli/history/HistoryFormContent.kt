@@ -20,10 +20,11 @@ public actual fun HistoryRequestUserInputContent(
 public actual fun StableAskUserEvent.requestUserInputHistoryRows(
     elapsed: Duration?,
 ): List<RequestUserInputHistoryRowModel> = buildList {
+    val elapsedSuffix = elapsed?.historyElapsedSuffix().orEmpty()
     if (arguments.questions.isEmpty()) {
         add(
             RequestUserInputHistoryRowModel(
-                value = "Answered question" + elapsed.historySuffix(),
+                value = "Answered question" + elapsedSuffix,
                 role = RequestUserInputHistoryRowRole.Header,
             ),
         )
@@ -33,7 +34,7 @@ public actual fun StableAskUserEvent.requestUserInputHistoryRows(
             add(
                 RequestUserInputHistoryRowModel(
                     value = (if (question.header.isBlank()) question.question else "${question.header}: ${question.question}") +
-                        if (index == 0) elapsed.historySuffix() else "",
+                        if (index == 0) elapsedSuffix else "",
                     role = RequestUserInputHistoryRowRole.Header,
                 ),
             )
@@ -138,9 +139,6 @@ internal fun freeFormRows(value: String): List<RequestUserInputHistoryRowModel> 
             kind = HistoryFormValueKind.FreeText,
         ),
     )
-
-internal fun Duration?.historySuffix(): String =
-    this?.let { duration -> " +${duration.roundToMilliseconds()}" }.orEmpty()
 
 public actual fun Duration.roundToMilliseconds(): Duration {
     if (!isFinite()) return this

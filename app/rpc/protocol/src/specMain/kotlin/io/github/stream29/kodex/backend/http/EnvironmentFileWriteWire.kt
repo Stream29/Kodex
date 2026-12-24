@@ -27,6 +27,7 @@ public data class EnvironmentFileStatWire(
     public val kind: EnvironmentFileKindWire?,
     public val sizeBytes: Long?,
     public val sha256: String?,
+    public val canonicalPath: String? = null,
 )
 
 @Serializable

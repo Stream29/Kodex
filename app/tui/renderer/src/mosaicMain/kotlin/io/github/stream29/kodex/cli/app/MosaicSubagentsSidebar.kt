@@ -17,7 +17,7 @@ public actual fun MosaicSubagentsSidebar(
     renderer: MosaicSessionGroupsRenderer,
     onCollapse: () -> Unit,
     reportFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)?,
+    onCopyId: ((text: String) -> Unit)?,
 ) {
     if (viewModel != null) {
         SubagentsSidebarContent(viewModel, renderer, reportFailure, onCopyId, onCollapse)

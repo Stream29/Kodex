@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.history
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
@@ -28,7 +29,7 @@ internal fun typedStreamingKind(output: HistoryStreamingOutput): HistoryStreamin
 /** Resume the same flow at the first unapplied offset; never join payload from different flows. */
 internal suspend fun HistoryStreamingSource.collectOutput(
     isRetryableFailure: (Throwable) -> Boolean,
-    onExpired: suspend () -> Unit,
+    onExpired: (TurnStream) -> Unit,
     publish: suspend (HistoryStreamingOutput) -> Unit,
 ) {
     turnState.map { ((it as? TurnState.Active)?.phase as? TurnPhase.RequestLlm)?.stream }
@@ -87,7 +88,7 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                     throw cancelled
                 } catch (failure: Exception) {
                     if (isStreamNotRetained(failure)) {
-                        onExpired()
+                        onExpired(stream)
                         return@collectLatest
                     }
                     if (isRetiredStreamFailure(failure)) return@collectLatest

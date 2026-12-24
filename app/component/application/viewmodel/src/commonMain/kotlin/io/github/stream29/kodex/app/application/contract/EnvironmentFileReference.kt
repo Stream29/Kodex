@@ -29,13 +29,8 @@ public actual fun <T> resolveEnvironmentFileReference(
             decoded[0] == '/' && decoded[1].isAsciiLetter() && decoded[2] == ':' && decoded[3] == '/'
         val absolute = if (defaultWindows != false && windowsDriveInFileUri) decoded.drop(1) else decoded
         val resolved = EnvironmentPath.parse(absolute) ?: return null
-        if (defaultWindows != null && resolved.windows != defaultWindows) return null
-        if (resolved.windows && resolved.segments.any { ':' in it }) return null
-        if (resolved.segments.isEmpty()) return null
-        if (parsedBase != null && resolved.windows == parsedBase.windows &&
-            resolved.toString().equals(parsedBase.toString(), ignoreCase = resolved.windows)
-        ) return null
-        return EnvironmentFileLocation(defaultEnvironmentId, resolved.toString())
+        val path = resolved.validatedAbsolutePath(defaultWindows, parsedBase) ?: return null
+        return EnvironmentFileLocation(defaultEnvironmentId, path)
     }
 
     // 2. Strip a trailing literal :line before percent-decoding (%3A remains a literal filename colon).
@@ -64,7 +59,6 @@ public actual fun <T> resolveEnvironmentFileReference(
             val resolvedPath = resolveTargetPath(
                 targetWindows = targetWindows,
                 parsedBase = if (sameAsDefault) parsedBase else null,
-                allowRelative = sameAsDefault,
                 rawPath = rest,
             ) ?: return null
             return EnvironmentFileLocation(targetEnvironmentId, resolvedPath)
@@ -81,16 +75,22 @@ public actual fun <T> resolveEnvironmentFileReference(
     val resolvedPath = resolveTargetPath(
         targetWindows = defaultWindows,
         parsedBase = parsedBase,
-        allowRelative = true,
         rawPath = pathWithoutLine,
     ) ?: return null
     return EnvironmentFileLocation(defaultEnvironmentId, resolvedPath)
 }
 
+/**
+ * Resolves [rawPath] for the selected target environment.
+ *
+ * @param targetWindows null when the target platform is unknown.
+ * @param parsedBase null when the target has no usable base directory.
+ * @return null when no acceptable target path is obtained; a rejected absolute target is not
+ * reinterpreted as relative.
+ */
 private fun resolveTargetPath(
     targetWindows: Boolean?,
     parsedBase: EnvironmentPath?,
-    allowRelative: Boolean,
     rawPath: String,
 ): String? {
     val decoded = localPath(rawPath) ?: return null
@@ -98,16 +98,7 @@ private fun resolveTargetPath(
         return resolveHomeAnchoredPath(decoded, targetWindows)
     }
     val parsedAbsolute = EnvironmentPath.parse(decoded)
-    if (parsedAbsolute != null) {
-        if (targetWindows != null && parsedAbsolute.windows != targetWindows) return null
-        if (parsedAbsolute.windows && parsedAbsolute.segments.any { ':' in it }) return null
-        if (parsedAbsolute.segments.isEmpty()) return null
-        if (parsedBase != null && parsedAbsolute.windows == parsedBase.windows &&
-            parsedAbsolute.toString().equals(parsedBase.toString(), ignoreCase = parsedAbsolute.windows)
-        ) return null
-        return parsedAbsolute.toString()
-    }
-    if (!allowRelative) return null
+    if (parsedAbsolute != null) return parsedAbsolute.validatedAbsolutePath(targetWindows, parsedBase)
     val base = parsedBase ?: return null
     if (targetWindows != null && base.windows != targetWindows) return null
     val resolved = base.resolveRelativePath(decoded, allowColon = !base.windows) ?: return null
@@ -115,6 +106,27 @@ private fun resolveTargetPath(
         return null
     }
     return resolved.toString()
+}
+
+/**
+ * Validates an already parsed absolute target against the target platform, colon rules, and base directory.
+ *
+ * @param targetWindows null when the target platform is unknown.
+ * @param parsedBase null when the target has no usable base directory.
+ * @return null when the identified absolute target is rejected, otherwise its normalized path string.
+ */
+private fun EnvironmentPath.validatedAbsolutePath(
+    targetWindows: Boolean?,
+    parsedBase: EnvironmentPath?,
+): String? {
+    if (targetWindows != null && windows != targetWindows) return null
+    if (windows && segments.any { ':' in it }) return null
+    if (segments.isEmpty()) return null
+    val path = toString()
+    if (parsedBase != null && windows == parsedBase.windows &&
+        path.equals(parsedBase.toString(), ignoreCase = windows)
+    ) return null
+    return path
 }
 
 private fun resolveHomeAnchoredPath(decoded: String, targetWindows: Boolean?): String? {

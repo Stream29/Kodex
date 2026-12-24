@@ -54,7 +54,6 @@ private class DefaultApplicationPreferencesViewModel(
             leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
             rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
             newLineKey = dependencies.newLineKey.value,
-            canClearLocalBrowserData = dependencies.clearLocalBrowserData != null,
         )
     }
 
@@ -75,48 +74,6 @@ private class DefaultApplicationPreferencesViewModel(
         }
     }
     override fun setSubmitKey(submitKey: SubmitKey) { setNewLineKey(submitKey.newLineKey) }
-
-    override fun clearLocalBrowserData() {
-        if (!active) return
-        val action = dependencies.clearLocalBrowserData ?: return
-        if (mutable.value.clearingLocalBrowserData) return
-        mutable.update {
-            it.copy(
-                clearingLocalBrowserData = true,
-                clearLocalBrowserDataError = null,
-                clearLocalBrowserDataCompleted = false,
-            )
-        }
-        scope.launch {
-            try {
-                action()
-                if (active) {
-                    mutable.update {
-                        it.copy(
-                            clearingLocalBrowserData = false,
-                            clearLocalBrowserDataError = null,
-                            clearLocalBrowserDataCompleted = true,
-                        )
-                    }
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active) {
-                    val detail = failure.message?.takeIf(String::isNotBlank)
-                        ?: failure::class.simpleName
-                        ?: "Could not clear local browser data."
-                    mutable.update {
-                        it.copy(
-                            clearingLocalBrowserData = false,
-                            clearLocalBrowserDataError = detail,
-                            clearLocalBrowserDataCompleted = false,
-                        )
-                    }
-                }
-            }
-        }
-    }
 
     private fun safely(action: () -> Unit) {
         try {

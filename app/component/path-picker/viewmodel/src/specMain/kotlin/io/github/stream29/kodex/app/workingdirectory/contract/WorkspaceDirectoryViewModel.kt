@@ -11,6 +11,20 @@ public data class WorkspaceDirectoryDraft(
     public val picker: DirectoryPickerViewModel,
     public val submitting: Boolean = false,
     public val error: String? = null,
+    /**
+     * Workspace-registry snapshot for drafts created by
+     * [io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel].
+     * Initial draft creation and a successful environment switch read the workspace registry's
+     * list for the draft's environment after creating its child picker, or use an empty list when
+     * no registry was injected. Restoring recent directories or confirming a directory does not
+     * refresh this value.
+     *
+     * To present the current recent list, loading state, and filter, read `recentDirectories`,
+     * `loadState`, and `filterQuery` from the same
+     * [DirectoryPickerState][io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState]
+     * collected from `draft.picker.state`. This is not a deep-copy guarantee; callers may still
+     * construct drafts directly or `copy` them.
+     */
     public val recentDirectories: List<String> = emptyList(),
 )
 

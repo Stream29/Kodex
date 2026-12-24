@@ -68,8 +68,8 @@ internal fun EnvironmentFilesPane(
         } else {
             val previewRoot = (state.directories[location.rootDirectory] as? EnvironmentDirectoryState.Loaded)
                 ?.page?.directory ?: location.rootDirectory
-            val rows = remember(state) { state.visibleRows(location.rootDirectory) }
             key(location.environmentId, location.rootDirectory) {
+                val rows = remember(state.expanded, state.directories) { state.visibleRows(location.rootDirectory) }
                 LazyColumn(
                     Modifier.fillMaxWidth().weight(1f).padding(end = controlInset),
                     contentPadding = PaddingValues(start = 5.dp, end = 5.dp, bottom = 8.dp),
@@ -83,10 +83,7 @@ internal fun EnvironmentFilesPane(
                             )
                             is EnvironmentTreeRow.Entry -> {
                                 val entry = row.entry
-                                val selected = selectedFile?.let { file ->
-                                    file.location.environmentId == location.environmentId &&
-                                        (file.location.path == entry.path || file.identity?.canonicalPath == entry.path)
-                                } == true
+                                val selected = selectedFile?.matchesAddress(location.environmentId, entry.path) == true
                                 val directory = entry.kind == EnvironmentEntryKind.Directory
                                 EnvironmentEntryRow(row, selected, entry.path in state.expanded) {
                                     if (directory) onToggleDirectory(entry.path)
@@ -101,47 +98,55 @@ internal fun EnvironmentFilesPane(
     }
 }
 
+private data class Position(val parent: Position?, val path: String)
+
 private sealed interface EnvironmentTreeRow {
-    val key: String
-    data class Entry(val entry: EnvironmentEntry, val depth: Int) : EnvironmentTreeRow {
-        override val key: String get() = "entry:${entry.path}"
-    }
+    val key: Any
+    data class Entry(val entry: EnvironmentEntry, val depth: Int, override val key: Position) : EnvironmentTreeRow
     data class Notice(
-        val directory: String, val depth: Int, val text: String, val retryPath: String? = null,
+        val owner: Position, val depth: Int, val text: String, val retryPath: String? = null,
         val kind: String,
     ) : EnvironmentTreeRow {
-        override val key: String get() = "$kind:$directory"
+        override val key = owner to kind
     }
 }
 
 private fun EnvironmentFilesState.visibleRows(root: String): List<EnvironmentTreeRow> = buildList {
-    fun appendDirectory(path: String, depth: Int) {
-        when (val directory = directories[path]) {
+    val ancestors = mutableSetOf<String>()
+    fun appendDirectory(owner: Position, depth: Int) {
+        when (val directory = directories[owner.path]) {
             null, EnvironmentDirectoryState.Loading ->
-                add(EnvironmentTreeRow.Notice(path, depth, "Loading directory…", kind = "loading"))
+                add(EnvironmentTreeRow.Notice(owner, depth, "Loading directory…", kind = "loading"))
             is EnvironmentDirectoryState.Failed ->
-                add(EnvironmentTreeRow.Notice(path, depth, directory.message, path, "failed"))
+                add(EnvironmentTreeRow.Notice(owner, depth, directory.message, owner.path, "failed"))
             is EnvironmentDirectoryState.Loaded -> {
                 val page = directory.page
-                if (page.entries.isEmpty() && !page.truncated) {
-                    add(EnvironmentTreeRow.Notice(path, depth, "Empty directory", kind = "empty"))
+                if (!ancestors.add(page.directory)) {
+                    add(EnvironmentTreeRow.Notice(owner, depth, "Directory already shown above", kind = "cycle"))
+                    return
                 }
-                for (entry in page.entries) {
-                    add(EnvironmentTreeRow.Entry(entry, depth))
-                    if (entry.kind == EnvironmentEntryKind.Directory && entry.path in expanded) {
-                        appendDirectory(entry.path, depth + 1)
+                try {
+                    if (page.entries.isEmpty() && !page.truncated) {
+                        add(EnvironmentTreeRow.Notice(owner, depth, "Empty directory", kind = "empty"))
                     }
-                }
-                if (page.truncated) {
-                    val summary = "Showing ${page.entries.size} of ${page.totalCount} entries"
-                    add(EnvironmentTreeRow.Notice(
-                        path, depth, summary, kind = "truncated",
-                    ))
+                    for (entry in page.entries) {
+                        val position = Position(owner, entry.path)
+                        add(EnvironmentTreeRow.Entry(entry, depth, position))
+                        if (entry.kind == EnvironmentEntryKind.Directory && entry.path in expanded) {
+                            appendDirectory(position, depth + 1)
+                        }
+                    }
+                    if (page.truncated) {
+                        val summary = "Showing ${page.entries.size} of ${page.totalCount} entries"
+                        add(EnvironmentTreeRow.Notice(owner, depth, summary, kind = "truncated"))
+                    }
+                } finally {
+                    ancestors.remove(page.directory)
                 }
             }
         }
     }
-    appendDirectory(root, 0)
+    appendDirectory(Position(null, root), 0)
 }
 
 private fun environmentIndent(depth: Int): Dp = 12.dp * depth.coerceAtMost(8)

@@ -6,7 +6,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 public enum class DirectoryPickerRowRole { Parent, Directory, Text, Error, Action }
 
-/** Ephemeral rendering parameters, never a second directory/selection authority or a storage cache. */
+/**
+ * [label] is display text, including any unreadable prefix. Only [onActivate] grants an action.
+ * With an enabled, loaded, nonempty filter, exactly one row has [focusForFilter]: the first
+ * actionable Directory or a non-actionable Text hint. Count all Directory rows, even disabled ones.
+ */
 public data class DirectoryPickerRow(
     public val key: String,
     public val label: String,
@@ -18,7 +22,8 @@ public data class DirectoryPickerRow(
 public data class DirectoryPickerPresentation(
     public val title: String,
     public val directory: String,
-    public val listingIdentity: String?,
+    /** Opaque navigation identity within this mount, stable across loading and its result. */
+    public val requestKey: Any,
     public val filter: String,
     public val rows: List<DirectoryPickerRow>,
     public val selectLabel: String,

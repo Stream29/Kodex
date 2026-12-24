@@ -2,9 +2,11 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.InitialTasksIdleLimit
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 public actual fun tasksCatalogRows(
@@ -12,7 +14,7 @@ public actual fun tasksCatalogRows(
     selected: AgentId?,
     environments: List<EnvironmentDescriptor>,
     isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
-): List<SessionGroupRow> = tasksCatalogRowsImpl(state, selected, environments, isEnvironmentExpanded)
+): List<SessionGroupRow> = taskSessionGroupRows(state, selected, environments, InitialTasksIdleLimit, isEnvironmentExpanded)
 
 @Composable
 public actual fun TasksCatalogContent(
@@ -20,7 +22,7 @@ public actual fun TasksCatalogContent(
     selected: AgentId?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)?,
+    onCopyId: ((text: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val state by viewModel.state.collectAsState()
@@ -46,8 +48,25 @@ public actual fun TasksCatalogContent(
             status != null &&
                 currentState.isEnvironmentExpanded(TaskEnvironmentKey(status, row.environmentId)) &&
                 currentState.groups.orEmpty().any { group ->
-                    group.status == status && group.rows.any { it.agentId == row.agentId }
+                    group.status == status && group.rows.any {
+                        it.agentId == row.agentId && it.environmentId == row.environmentId
+                    }
                 }
         },
     )
+}
+
+@Composable
+public actual fun SessionGroupRow.TaskEnvironmentHeader.foldedHints(): FoldedTaskHints {
+    if (expanded) return FoldedTaskHints(running = false, error = false)
+    val reader = LocalAgentSummaryReader.current
+    var running = false
+    var error = false
+    for (memberId in memberIds) {
+        val summary = reader.readSummary(memberId)
+        if (summary?.displayRunning == true) running = true
+        if (summary?.hasError == true) error = true
+        if (running && error) break
+    }
+    return FoldedTaskHints(running = running, error = error)
 }

@@ -7,26 +7,81 @@ import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.flow.StateFlow
 
+/**
+ * A changed table is committed before all synchronous observers are notified. The first failure
+ * carries subsequent distinct failures as suppressed exceptions. The factory determines whether
+ * this aggregate escapes the publishing operation. Equal tables never trigger a retry.
+ */
 public interface AgentSummaryStore {
     public val summaries: StateFlow<Map<AgentId, AgentSummary>>
+
+    /**
+     * Replays the current table synchronously before registration. Close the handle to unsubscribe.
+     * @throws Throwable directly from initial replay, without registration or failure reporting.
+     */
     public fun subscribe(observer: (Map<AgentId, AgentSummary>) -> Unit): AutoCloseable
+
+    /** @throws Throwable if publication fails to notify observers and no handler returns normally. */
     public fun openTab(owner: Any, seed: AgentSummary): Unit
+
+    /**
+     * Retains the tab and metadata but makes execution facts unknown and rejects further writes
+     * to this missing instance. Unknown owners and repeated reports have no effect.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
     public fun missing(owner: Any): Unit
+
+    /** @throws Throwable if notification fails without a normally returning handler. */
     public fun closeTab(owner: Any): Unit
+
+    /** @throws Throwable if notification fails without a normally returning handler. */
     public fun closeTabs(owners: Collection<Any>): Unit
+
     public fun bind(owner: Any, incarnation: Any): Unit
+
+    /** @throws Throwable if notification fails without a normally returning handler. */
     public fun live(owner: Any, incarnation: Any, fields: AgentSummary): Unit
-    public fun rename(id: AgentId, name: String): Unit
-    public fun lifecycle(id: AgentId, lifecycle: SessionLifecycle): Unit
+
+    /**
+     * Marks the root and known members missing in one publication and returns their IDs.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
     public fun deleteRoot(id: AgentId): Set<AgentId>
+
+    /** @throws Throwable if notification fails without a normally returning handler. */
     public fun releaseCatalog(owner: Any): Unit
+
+    /** Obtain a ticket immediately before read or command I/O and close it on every exit. */
     public fun beginRead(): SummaryRead
 }
 
-/** Register immediately before I/O and close in finally. A closed ticket can never publish again. */
+/**
+ * Valid from registration until close. Closed tickets ignore confirmations and accept no rows.
+ * Confirm a successful command once on its original ticket. Confirmations require a present,
+ * non-missing summary and cannot cross explicit absence or root deletion. Ordinary eviction
+ * followed by reload is allowed. Only the confirmed field advances, in confirmation order,
+ * protecting it from reads started before confirmation.
+ */
 public interface SummaryRead : AutoCloseable {
     public val startSeq: Long
+
+    /**
+     * Returns accepted IDs. [missing] excludes rows from this batch without marking tabs missing.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
     public fun commit(rows: List<AgentSummary>, catalog: Any? = null, missing: Set<AgentId> = emptySet(), retained: Set<AgentId> = emptySet()): Set<AgentId>
+
+    /**
+     * Confirms the name sent by a successful rename.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
+    public fun rename(id: AgentId, name: String): Unit
+
+    /**
+     * Confirms the returned lifecycle for the matching root even if the command changed nothing.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
+    public fun lifecycle(id: AgentId, lifecycle: SessionLifecycle): Unit
 }
 
 public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSummary = AgentSummary(
@@ -37,10 +92,21 @@ public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSu
     updatedAt = Known(updatedAt), createdAt = Known(createdAt), online = online,
 )
 
+/** @throws Throwable if notification fails without a normally returning handler. */
 public fun SummaryRead.subagents(owner: Any, snapshot: SubagentsSnapshot): Set<AgentId> = commit(buildList {
     snapshot.parent?.let { add(it.summary()) }
     snapshot.selected?.let { add(it.summary(snapshot.selectedSessionLifecycle)) }
     snapshot.children.forEach { add(it.summary()) }
 }, owner)
 
+/** Publishing operations throw the aggregate observer failure after notifying all observers. */
 public expect fun createAgentSummaryStore(): AgentSummaryStore
+
+/**
+ * Publishing operations deliver the aggregate once to [onObserverFailure] after notifying all
+ * observers and return their normal result. Initial subscription replay is not intercepted.
+ * The handler runs under the store lock and must not block, reenter the store or throw.
+ * If it throws, the publishing operation throws the original failure with the handler failure
+ * suppressed unless both are the same object.
+ */
+public expect fun createAgentSummaryStore(onObserverFailure: (Throwable) -> Unit): AgentSummaryStore

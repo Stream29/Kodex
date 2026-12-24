@@ -105,7 +105,6 @@ internal class RpcApplicationPreferencesDependencies(
     private val global: RpcGlobalSettings,
     override val newLineKey: StateFlow<NewLineKey>,
     private val accept: (suspend () -> Unit) -> Unit,
-    override val clearLocalBrowserData: (suspend () -> Unit)? = null,
 ) : ApplicationPreferencesDependencies {
     override val widths: StateFlow<Pair<Int, Int>> = global.sidebarWidths
     override fun setLeftWidth(columns: Int) { global.resizeSidebar(ToolWindowSide.Left, columns.toDouble()) }

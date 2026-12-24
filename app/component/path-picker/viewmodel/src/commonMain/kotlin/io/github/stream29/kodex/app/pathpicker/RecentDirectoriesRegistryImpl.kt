@@ -40,10 +40,15 @@ private class DefaultRecentDirectoriesRegistry(
     private val mutableState = MutableStateFlow(sanitizeMap(initialByEnvironment))
     override val state: StateFlow<Map<String, List<String>>> = mutableState.asStateFlow()
 
-    private val touchedEnvironments = linkedSetOf<String>()
+    // Only keys between confirmation and write-back takeover; interruptions keep their gap.
+    private val pending = linkedSetOf<String>()
     private val mutableLocalPersistenceState = MutableStateFlow<Map<String, List<String>>?>(null)
     override val localPersistenceState: StateFlow<Map<String, List<String>>?> =
         mutableLocalPersistenceState.asStateFlow()
+
+    private val publishedKeys get() = mutableLocalPersistenceState.value.orEmpty().keys
+
+    private fun isTouched(id: String) = id in publishedKeys || id in pending
 
     override fun recentFor(environmentId: String): List<String> {
         val envId = environmentId.trim()
@@ -54,18 +59,22 @@ private class DefaultRecentDirectoriesRegistry(
     override fun recordConfirmed(environmentId: String, canonicalDirectory: String) {
         val envId = environmentId.trim()
         if (envId.isEmpty() || !isValidRecentDirectoryPath(canonicalDirectory)) return
-        touchedEnvironments += envId
+        if (envId !in publishedKeys) pending += envId
         val updated = mutableState.updateAndGet { current ->
-            val nextList = boundRecentDirectories(
-                listOf(canonicalDirectory) + current[envId].orEmpty(),
-                maxPerEnvironment,
-            )
+            val existing = current[envId].orEmpty()
+            if (existing.firstOrNull() == canonicalDirectory) return@updateAndGet current
+            val nextList = boundRecentDirectories(listOf(canonicalDirectory) + existing, maxPerEnvironment)
             current + (envId to nextList)
         }
-        mutableLocalPersistenceState.value = buildMap {
-            for (touched in touchedEnvironments) {
-                put(touched, updated[touched].orEmpty())
-            }
+        val keys = publishedKeys
+        val snapshot = buildMap {
+            for (id in keys) put(id, updated[id].orEmpty())
+            for (id in pending) if (id !in keys) put(id, updated[id].orEmpty())
+        }
+        try {
+            mutableLocalPersistenceState.value = snapshot
+        } finally {
+            pending.removeAll { it in publishedKeys }
         }
     }
 
@@ -76,7 +85,7 @@ private class DefaultRecentDirectoriesRegistry(
     ) {
         val envId = environmentId.trim()
         if (envId.isEmpty()) return
-        if (onlyIfUntouched && envId in touchedEnvironments) return
+        if (onlyIfUntouched && isTouched(envId)) return
         val bounded = boundRecentDirectories(directories, maxPerEnvironment)
         mutableState.updateAndGet { current ->
             if (bounded.isEmpty()) current - envId else current + (envId to bounded)
@@ -92,7 +101,7 @@ private class DefaultRecentDirectoriesRegistry(
         mutableState.updateAndGet { current ->
             val next = LinkedHashMap(current)
             for ((envId, dirs) in sanitized) {
-                if (onlyIfUntouched && envId in touchedEnvironments) continue
+                if (onlyIfUntouched && isTouched(envId)) continue
                 next[envId] = dirs
             }
             next

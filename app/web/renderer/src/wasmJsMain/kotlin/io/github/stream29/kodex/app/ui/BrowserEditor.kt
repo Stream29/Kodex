@@ -18,7 +18,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.focus.FocusRequester
@@ -215,10 +214,11 @@ private fun BrowserFormEditor(
                         onselect = { publish() }
                         onkeydown = { event ->
                             val current = policy
-                            if (current.liveReadOnly()) bridge.lockReadOnly(control)
+                            val locked = current.liveReadOnly()
+                            if (locked) bridge.lockReadOnly(control)
                             when (event.key) {
                                 "ArrowUp", "ArrowDown" -> bridge.routeVerticalFocus(event, control, current.multiline)
-                                "Enter" -> bridge.routeEnter(event, control, current, change, submit)
+                                "Enter" -> bridge.routeEnter(event, control, current, locked, change, submit)
                                 "Tab", "Escape" -> bridge.routeNavigation(event, control, current.enabled, bridge.composing) { backAction }
                             }
                         }
@@ -434,7 +434,7 @@ internal fun BrowserEditableControl.configureInteraction(
     element.setAttribute("aria-label", label)
     element.style.color = (if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f)).css()
     element.style.setProperty("caret-color", colors.primary.css())
-    element.style.setProperty("color-scheme", if (colors.surface.luminance() < 0.5f) "dark" else "light")
+    element.style.setProperty("color-scheme", if (colors.isDarkSurface) "dark" else "light")
     if (this is TextAreaControl) element.style.setProperty("scrollbar-color", "${colors.outlineVariant.css()} transparent")
     element.style.setProperty("--kodex-sel-bg", colors.primaryContainer.css())
     element.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
@@ -454,12 +454,10 @@ internal data class EditorPolicy(
 internal enum class EditorEnterAction { Native, Suppress, Submit }
 
 internal fun editorEnterAction(
-    event: KeyboardEvent, policy: EditorPolicy, composing: Boolean, enterSubmitted: Boolean,
+    event: KeyboardEvent, policy: EditorPolicy, locked: Boolean, composing: Boolean, enterSubmitted: Boolean,
 ): EditorEnterAction {
-    if (event.key != "Enter" || !policy.enabled ||
-        composing || event.isComposing || event.keyCode == 229
-    ) return EditorEnterAction.Native
-    if (policy.liveReadOnly()) return EditorEnterAction.Suppress
+    if (!policy.enabled || composing || event.isComposing || event.keyCode == 229) return EditorEnterAction.Native
+    if (locked) return EditorEnterAction.Suppress
     if (policy.sendHint && event.defaultPrevented) return EditorEnterAction.Native
     if (event.altKey || event.metaKey) return EditorEnterAction.Suppress
 
@@ -468,13 +466,13 @@ internal fun editorEnterAction(
     // carries a non-empty code and Rime candidate confirmation arrives as key="Unidentified", keyCode=229.
     val softSend = policy.sendHint && event.code.isEmpty() && event.keyCode == 13 &&
         !event.shiftKey && !event.ctrlKey
-    val submit = softSend || (!event.shiftKey && event.ctrlKey == (policy.submitKey == SubmitKey.CtrlEnter))
-    if (submit) {
-        return if (policy.sendHint && (enterSubmitted || event.repeat)) EditorEnterAction.Suppress
-        else EditorEnterAction.Submit
+    val match = if (softSend) EnterMatch.Submit else policy.submitKey.matchEnter(event.ctrlKey, event.shiftKey)
+    return when (match) {
+        EnterMatch.Submit -> if (policy.sendHint && (enterSubmitted || event.repeat)) EditorEnterAction.Suppress
+            else EditorEnterAction.Submit
+        EnterMatch.NewLine -> if (policy.multiline) EditorEnterAction.Native else EditorEnterAction.Suppress
+        EnterMatch.Unmatched -> EditorEnterAction.Suppress
     }
-    val newline = policy.multiline && !event.ctrlKey && event.shiftKey == (policy.submitKey == SubmitKey.Enter)
-    return if (newline) EditorEnterAction.Native else EditorEnterAction.Suppress
 }
 
 private data class AdaptiveMeasureConfig(
@@ -875,12 +873,11 @@ internal class BrowserEditorBridge(val scene: SceneFocusScope?, private val focu
     }
 
     fun routeEnter(
-        event: KeyboardEvent, input: BrowserEditableControl, policy: EditorPolicy,
+        event: KeyboardEvent, input: BrowserEditableControl, policy: EditorPolicy, locked: Boolean,
         change: (String, Int) -> Long?, submit: (String, Int) -> Unit,
     ) {
         if (!alive) return
-        if (policy.liveReadOnly()) lockReadOnly(input)
-        when (editorEnterAction(event, policy, composing, enterSubmitted = enterReleaseTask != null)) {
+        when (editorEnterAction(event, policy, locked, composing, enterSubmitted = enterReleaseTask != null)) {
             EditorEnterAction.Native -> Unit
             EditorEnterAction.Suppress -> event.preventDefault()
             EditorEnterAction.Submit -> {

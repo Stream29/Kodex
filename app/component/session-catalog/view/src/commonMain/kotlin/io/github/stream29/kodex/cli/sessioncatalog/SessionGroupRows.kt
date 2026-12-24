@@ -20,13 +20,13 @@ public actual fun sessionCatalogMenuActions(
     onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: (() -> Unit)?,
     copyIdLabel: String,
     onResume: ((AgentId) -> Unit)?,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
 ): List<SessionCatalogMenuAction> = buildList {
     val id = row.agentId
-    onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, { it(id) })) }
+    onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, it)) }
     if (row.summary.role == io.github.stream29.kodex.app.session.contract.AgentTabRole.Root) {
         onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
         onSetArchived?.let { archiveAction ->
@@ -145,21 +145,24 @@ internal fun SessionGroupsState.rows(
     }
 }
 
-internal fun tasksCatalogRowsImpl(
+public actual fun taskSessionGroupRows(
     state: TasksCatalogState,
     selected: AgentId?,
-    environments: List<EnvironmentDescriptor> = emptyList(),
-    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean = state::isEnvironmentExpanded,
+    environments: List<EnvironmentDescriptor>,
+    initialIdleLimit: Int,
+    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
 ): List<SessionGroupRow> {
+    val canShowMore = state.hiddenIdleCount > 0
+    val canShowLess = state.idleLimit > initialIdleLimit
     val taskGroups = state.groups?.filter {
-        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (state.hiddenIdleCount > 0 || state.idleLimit > 20))
+        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (canShowMore || canShowLess))
     } ?: return state.failure?.rows() ?: listOf(SessionGroupRow.Loading)
     if (taskGroups.isEmpty()) return state.failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
     return buildList {
         state.failure?.let { addAll(it.rows()) }
         for (group in taskGroups) {
-            add(SessionGroupRow.TaskHeader(group.status, group.title, group.rows.size))
+            add(SessionGroupRow.TaskHeader(group.status, group.rows.size))
             val rowsByEnv = group.rows.groupBy { it.environmentId }
             rowsByEnv.forEach envRows@{ (envId, envEntries) ->
                 val descriptor = envById[envId]
@@ -193,8 +196,8 @@ internal fun tasksCatalogRowsImpl(
                 }
             }
             if (group.status == TaskSessionStatus.Idle) {
-                if (state.hiddenIdleCount > 0) add(SessionGroupRow.IdleLimit(state.hiddenIdleCount))
-                if (state.idleLimit > 20) add(SessionGroupRow.IdleLimit(null))
+                if (canShowMore) add(SessionGroupRow.IdleLimit(state.hiddenIdleCount))
+                if (canShowLess) add(SessionGroupRow.IdleLimit(null))
             }
         }
     }

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryVi
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.isEnvironmentUnavailable
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerContent
+import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerContentImpl
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerEnvironmentOption
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerWorkspacePresentation
@@ -57,9 +58,14 @@ public actual fun WorkingDirectoryContent(
                 status = entry.status,
             )
         }
-        DirectoryPickerContent(
+        DirectoryPickerContentImpl(
             viewModel = picker, renderer = renderer, onDismissRequest = onDismissRequest, closeOnDispose = false,
             environmentLabel = environment?.directoryLabel() ?: UnknownEnvironmentLabel,
+            admit = {
+                val current = viewModel.draft.value
+                lifetime.present && viewModel.isActive && current.picker === picker && !current.submitting &&
+                    !viewModel.isEnvironmentUnavailable(current.environmentId, viewModel.environments.value)
+            },
             workspace = DirectoryPickerWorkspacePresentation(
                 choices = options,
                 onChooseEnvironment = if (viewModel.canChangeEnvironment) viewModel::chooseEnvironment else null,

@@ -38,7 +38,6 @@ public actual suspend fun <R> withFrontendApplication(
     backendUrl: String?,
     initialSidebarSeed: SidebarLocalSeed?,
     initialWorkspaceSeed: WorkspaceLocalSeed?,
-    clearLocalBrowserData: (suspend () -> Unit)?,
     onUpgradeRequired: ((Throwable) -> Boolean)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = assembleFrontendApplication(
@@ -48,7 +47,6 @@ public actual suspend fun <R> withFrontendApplication(
     backendUrl,
     initialSidebarSeed,
     initialWorkspaceSeed,
-    clearLocalBrowserData,
     onUpgradeRequired,
     render,
 )
@@ -220,7 +218,6 @@ private suspend fun <R> assembleFrontendApplication(
     backendUrl: String?,
     initialSidebarSeed: SidebarLocalSeed?,
     initialWorkspaceSeed: WorkspaceLocalSeed?,
-    clearLocalBrowserData: (suspend () -> Unit)?,
     onUpgradeRequired: ((Throwable) -> Boolean)?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
@@ -273,7 +270,6 @@ private suspend fun <R> assembleFrontendApplication(
             backendUrl = backendUrl,
             initialSidebarSeed = initialSidebarSeed,
             initialWorkspaceSeed = initialWorkspaceSeed,
-            clearLocalBrowserData = clearLocalBrowserData,
             reportUnhandledError = reportUnhandledError,
             authenticationExpired = authenticationExpired.asStateFlow(),
             onAuthExpired = onAuthExpired,

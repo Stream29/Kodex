@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -34,7 +35,6 @@ import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.ui.*
-import kotlin.time.Clock
 
 @Composable
 internal fun ComposeSchedulesCatalog(
@@ -43,7 +43,7 @@ internal fun ComposeSchedulesCatalog(
     onFailure: (Throwable) -> Unit,
     selected: AgentId? = null,
     environments: List<EnvironmentDescriptor> = emptyList(),
-    onCopyId: ((String, String) -> Unit)? = null,
+    onCopyId: ((String) -> Unit)? = null,
     onCollapse: (() -> Unit)? = null,
 ) = key(viewModel) {
     val inventory = remember(environments) { environments.associateBy { it.environmentId.value } }
@@ -67,8 +67,11 @@ internal fun ComposeSchedulesCatalog(
             if (state.loadError != null) {
                 UiAction("Retry", actions::refresh)
             }
+            val list = rememberLazyListState()
+            val clock = rememberCatalogClock(list)
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
+                state = list,
                 contentPadding = PaddingValues(start = 4.dp, end = 4.dp + endInset, top = 4.dp, bottom = 4.dp),
             ) {
                 state.loadError?.let { item(key = "load-error") { UiText(it, UiTextRole.Error) } }
@@ -103,10 +106,11 @@ internal fun ComposeSchedulesCatalog(
                         }
                         if (!dirExpanded) continue
                         for (session in directory.sessions) {
-                            item(key = "session:${session.rootAgentId}") {
+                            val rowKey = "session:${session.rootAgentId}"
+                            item(key = rowKey) {
                                 Box(Modifier.sidebarTreeGuides(2, colors.outline).padding(start = SidebarLevel3Indent)) {
                                     ScheduleSessionRow(session, session.rootAgentId == selected, actions, fallback, restoration,
-                                        environmentName, inventory[envId]?.status)
+                                        environmentName, inventory[envId]?.status, clock, rowKey)
                                 }
                             }
                             if (!session.expanded) continue
@@ -188,6 +192,7 @@ private fun ScheduleGroupHeading(
 private fun ScheduleSessionRow(
     session: ScheduleSessionGroup, selected: Boolean, actions: SchedulesCatalogActions,
     fallback: FocusRequester, restoration: RowMenuFocusRestoration, environmentName: String, status: EnvironmentStatus?,
+    clock: CatalogClock, rowKey: String,
 ) {
     val reader = LocalAgentSummaryReader.current
     val summary = reader.readSummary(session.rootAgentId) ?: return
@@ -210,7 +215,7 @@ private fun ScheduleSessionRow(
             ToolWindowIconButton("$toggleLabel for ${summary.displayTitle()}", disclosureIcon(session.expanded), toggle, size = 22.dp)
         },
     ) {
-        val time = summary.visibleUpdatedAt()?.let { sidebarRelativeTime(it, Clock.System.now()) }
+        val time = clock.sidebarRelativeTime(summary, rowKey)
         val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
         SidebarSessionTitle(summary.displayTitle(), summary.displayRunning == true, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
         SidebarSessionStatus(
@@ -224,19 +229,20 @@ private fun ScheduleSessionRow(
     }
     menu?.let { opening ->
         val projection = actions.sessionMenu(session, summary, environmentName, offline)
-        ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
-            projection.actions.filter { it.enabled }.map { it.key }) { focus, run ->
-            projection.lines.forEachIndexed { index, line ->
-                UiText(line, if (index == 0) UiTextRole.Title else UiTextRole.Supporting)
-            }
-            projection.actions.forEach { action ->
-                key(action.key) {
-                    SidebarMenuAction(action.label, {
-                        val live = reader.readSummary(session.rootAgentId)
-                        if (live != null) actions.sessionMenu(session, live, environmentName, offline).actions
-                            .firstOrNull { it.key == action.key && it.enabled }?.let { run(it.onClick) }
-                    },
-                        focus(action.key), action.destructive, action.enabled)
+        key(opening) {
+            ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
+                projection.actions.filter { it.enabled }.map { it.key }) { focus, admit ->
+                projection.lines.forEachIndexed { index, line ->
+                    UiText(line, if (index == 0) UiTextRole.Title else UiTextRole.Supporting)
+                }
+                projection.actions.forEach { action ->
+                    key(action.key) {
+                        SidebarMenuAction(action.label, {
+                            if (menu === opening && opening.isPlaced) {
+                                actions.sessionCommand(session.rootAgentId, action.key)?.let(admit)
+                            }
+                        }, focus(action.key), action.destructive, action.enabled)
+                    }
                 }
             }
         }

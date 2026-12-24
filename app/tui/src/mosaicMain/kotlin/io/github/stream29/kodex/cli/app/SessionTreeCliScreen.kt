@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
@@ -97,9 +98,9 @@ public actual fun SessionTreeCliScreen(
     val currentNewLineKey by newLineKey.collectAsState()
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
     val tabProjection = frame.tabs
-    val copyText: (String, String) -> Unit = { text, message ->
+    val copyText: (String) -> Unit = { text ->
         print(terminalClipboardControlSequence(text))
-        viewModel.toastHost?.show(message, FrontendToastSeverity.Info)
+        viewModel.toastHost?.show(formatCopiedIdToast(text), FrontendToastSeverity.Info)
     }
     val tabStates = tabProjection.tabs
     val selectedAgent = frame.selectedAgent

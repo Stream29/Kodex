@@ -329,16 +329,9 @@ internal fun AccessDialogHost(
                     role = UiActionRole.Primary)
             }
         }
-        is AccessDialog.Confirm -> root.Modal(SettingsModalFrame.Access, dialog.title, dismiss) {
-            UiText(dialog.message)
-            UiActions {
-                fields.AccessAction("Cancel", dismiss, autoFocus = true)
-                fields.AccessAction(dialog.confirmLabel, onClick = {
-                    dismiss()
-                    dialog.confirm()
-                }, role = UiActionRole.Destructive)
-            }
-        }
+        is AccessDialog.Confirm -> root.DestructiveConfirm(
+            fields, dialog.title, dialog.message, dialog.confirmLabel, dismiss, dialog.confirm,
+        )
     }
     if (viewModel != null) reveal?.let { issued ->
         val close = viewModel::dismissTokenReveal

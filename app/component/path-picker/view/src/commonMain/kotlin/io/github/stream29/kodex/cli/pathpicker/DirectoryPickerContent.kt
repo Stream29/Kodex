@@ -11,10 +11,29 @@ public actual fun DirectoryPickerContent(
     environmentLabel: String?,
     workspace: DirectoryPickerWorkspacePresentation?,
 ) {
+    DirectoryPickerContentImpl(
+        viewModel, renderer, onDismissRequest, onDirectorySelected, closeOnDispose,
+        environmentLabel, workspace, admit = { true },
+    )
+}
+
+@Composable
+internal fun DirectoryPickerContentImpl(
+    viewModel: DirectoryPickerViewModel, renderer: DirectoryPickerRenderer,
+    onDismissRequest: () -> Unit, onDirectorySelected: (String) -> Unit, closeOnDispose: Boolean,
+    environmentLabel: String?, workspace: DirectoryPickerWorkspacePresentation?,
+    admit: () -> Boolean,
+) {
     val state = key(viewModel) { viewModel.state.collectAsState().value }
     val currentSelected by rememberUpdatedState(onDirectorySelected)
     val currentViewModel by rememberUpdatedState(viewModel)
-    DisposableEffect(viewModel) { onDispose { if (closeOnDispose) viewModel.close() } }
+    val mounted = remember(viewModel) { mutableStateOf(true) }
+    DisposableEffect(viewModel) {
+        onDispose {
+            mounted.value = false
+            if (closeOnDispose) viewModel.close()
+        }
+    }
     LaunchedEffect(viewModel) {
         viewModel.effects.collect { effect ->
             when (effect) {
@@ -24,45 +43,82 @@ public actual fun DirectoryPickerContent(
     }
     // Switching daemons replaces the browser but leaves the same modal mounted.
     key(if (workspace == null) viewModel else Unit) {
-        val children = state.visibleChildren
         val unavailable = workspace?.currentEnvironmentUnavailable == true
         val query = if (unavailable) "" else state.filterQuery
         val canNavigate = !unavailable && workspace?.selectionEnabled != false
-        val rows = buildList {
-            workspace?.error?.let { add(DirectoryPickerRow("workspace-failure", it, DirectoryPickerRowRole.Error)) }
-            if (unavailable) return@buildList
-            if (state.canNavigateUp) add(DirectoryPickerRow(
-                "parent", "..", DirectoryPickerRowRole.Parent, if (canNavigate) viewModel::navigateUp else null,
-            ))
-            when (val load = state.loadState) {
-                is DirectoryPickerLoadState.Loading ->
-                    add(DirectoryPickerRow("loading", "Loading directories…", DirectoryPickerRowRole.Text))
-                is DirectoryPickerLoadState.Failed -> {
-                    add(DirectoryPickerRow("failure-heading", "Unable to read directory", DirectoryPickerRowRole.Error))
-                    add(DirectoryPickerRow("failure", load.failure.message(), DirectoryPickerRowRole.Error))
-                    add(DirectoryPickerRow(
-                        "retry", "Retry", DirectoryPickerRowRole.Action, if (canNavigate) viewModel::retry else null,
-                    ))
-                }
-                is DirectoryPickerLoadState.Ready -> if (children.isEmpty()) {
-                    add(DirectoryPickerRow(
-                        "empty", if (query.isEmpty()) "No child directories" else "No matching directories", DirectoryPickerRowRole.Text,
-                    ))
-                } else children.forEach { child ->
-                    add(DirectoryPickerRow(
-                        "directory:$child", "${load.childNames.getValue(child).ifEmpty { child }}/", DirectoryPickerRowRole.Directory,
-                        onActivate = if (canNavigate) ({ viewModel.navigateTo(child) }) else null,
-                        focusForFilter = query.isNotEmpty() && child == children.first(),
-                    ))
+        val currentAdmission by rememberUpdatedState(admit)
+        val enabled by rememberUpdatedState(canNavigate)
+        val load = state.loadState
+        val requestKey = remember(viewModel, load.requestId) { Any() }
+
+        // Edits can arrive before recomposition. Select may span a load, but row actions cannot.
+        fun currentRequest(): DirectoryPickerState? {
+            if (!mounted.value || currentViewModel !== viewModel || !canNavigate || !enabled || !currentAdmission()) return null
+            return viewModel.state.value.takeIf { it.loadState.requestId == load.requestId }
+        }
+        fun rowAction(action: () -> Unit): (() -> Unit)? {
+            if (!canNavigate) return null
+            return {
+                val latest = currentRequest()
+                if (latest != null && latest.loadState === load && latest.filterQuery == query) action()
+            }
+        }
+        // Keep the action stable for the same target, but replace it with a new failure carrier.
+        val navigateUp = remember(viewModel, load, query, canNavigate) {
+            if (state.canNavigateUp) rowAction(viewModel::navigateUp) else null
+        }
+        val retry = remember(viewModel, load, query, canNavigate) {
+            if (load is DirectoryPickerLoadState.Failed) rowAction(viewModel::retry) else null
+        }
+        val rows = remember(viewModel, load, query, canNavigate, unavailable, workspace?.error) {
+            buildList {
+                workspace?.error?.let { add(DirectoryPickerRow("workspace-failure", it, DirectoryPickerRowRole.Error)) }
+                if (unavailable) return@buildList
+                if (state.canNavigateUp) add(DirectoryPickerRow(
+                    "parent:${state.parentDirectory}", "..", DirectoryPickerRowRole.Parent, navigateUp,
+                ))
+                when (load) {
+                    is DirectoryPickerLoadState.Loading ->
+                        add(DirectoryPickerRow("loading", "Loading directories…", DirectoryPickerRowRole.Text))
+                    is DirectoryPickerLoadState.Failed -> {
+                        add(DirectoryPickerRow(
+                            "failure-heading", "Unable to read directory: ${load.requestedDirectory}", DirectoryPickerRowRole.Error,
+                        ))
+                        val message = load.details?.takeIf(String::isNotBlank) ?: load.failure.message()
+                        add(DirectoryPickerRow("failure", message, DirectoryPickerRowRole.Error))
+                        add(DirectoryPickerRow("retry", "Retry", DirectoryPickerRowRole.Action, retry))
+                    }
+                    is DirectoryPickerLoadState.Ready -> {
+                        val children = state.visibleChildren
+                        val filtering = query.isNotEmpty()
+                        val firstReadable = if (filtering) children.indexOfFirst { it.readable } else -1
+                        if (children.isEmpty() || filtering && firstReadable < 0) {
+                            val hint = when {
+                                !filtering -> "No child directories"
+                                children.isEmpty() -> "No matching directories"
+                                else -> "No readable matches"
+                            }
+                            add(DirectoryPickerRow(
+                                "empty", hint, DirectoryPickerRowRole.Text, focusForFilter = canNavigate && filtering,
+                            ))
+                        }
+                        children.forEachIndexed { index, child ->
+                            val path = child.path
+                            val label = "${child.pickerName}/"
+                            add(DirectoryPickerRow(
+                                "directory:$path", if (child.readable) label else "Not readable: $label",
+                                DirectoryPickerRowRole.Directory,
+                                onActivate = if (child.readable) rowAction { viewModel.navigateTo(path) } else null,
+                                focusForFilter = canNavigate && index == firstReadable,
+                            ))
+                        }
+                    }
                 }
             }
         }
         val resolvedEnvLabel = environmentLabel?.takeIf(String::isNotBlank)
         val choices = workspace?.choices.orEmpty()
         val showEnvironmentField = choices.isNotEmpty() || unavailable
-        val loadedDirectory = (state.loadState as? DirectoryPickerLoadState.Ready)?.directory
-        val listingIdentity = if (workspace == null) loadedDirectory else
-            loadedDirectory?.let { "${viewModel.environmentId}\u0000$it" }
         renderer.Dialog(
             DirectoryPickerPresentation(
                 title = if (choices.isEmpty()) "Select directory" else "Select workspace",
@@ -72,7 +128,7 @@ public actual fun DirectoryPickerContent(
                         workspaceDirectoryButtonLabel(resolvedEnvLabel, state.currentDirectory)
                     else -> state.currentDirectory
                 },
-                listingIdentity = listingIdentity,
+                requestKey = requestKey,
                 filter = query,
                 rows = rows,
                 selectLabel = "Select",
@@ -86,15 +142,17 @@ public actual fun DirectoryPickerContent(
             ),
             onDismiss = onDismissRequest,
             onEscape = {
-                if (unavailable || viewModel.state.value.filterQuery.isEmpty()) onDismissRequest() else viewModel.clearFilter()
+                val latest = viewModel.state.value
+                if (unavailable || latest.filterQuery.isEmpty()) onDismissRequest()
+                else if (currentRequest() != null) viewModel.clearFilter()
             },
-            onConfirm = { if (canNavigate) viewModel.confirm() },
-            onNavigateUp = { if (canNavigate) viewModel.navigateUp() },
-            onFilter = { if (canNavigate) viewModel.updateFilter(it) },
-            onFilterLetter = { if (canNavigate) viewModel.updateFilter(viewModel.state.value.filterQuery + it) },
+            onConfirm = { if (currentRequest()?.filterQuery == query) viewModel.confirm() },
+            onNavigateUp = navigateUp ?: {},
+            onFilter = { if (currentRequest() != null) viewModel.updateFilter(it) },
+            onFilterLetter = { letter -> currentRequest()?.let { viewModel.updateFilter(it.filterQuery + letter) } },
             onBackspace = {
-                val current = viewModel.state.value.filterQuery
-                if (!canNavigate || current.isEmpty()) false else { viewModel.updateFilter(current.dropLast(1)); true }
+                val current = currentRequest()?.filterQuery
+                if (current.isNullOrEmpty()) false else { viewModel.updateFilter(current.dropLast(1)); true }
             },
         )
     }
@@ -102,6 +160,6 @@ public actual fun DirectoryPickerContent(
 
 private fun DirectoryPickerFailure.message(): String = when (this) {
     DirectoryPickerFailure.HomeDirectoryUnavailable -> "Cannot resolve ~ because the user home directory was not found."
-    is DirectoryPickerFailure.NotDirectory -> "Not a directory: $directory"
+    is DirectoryPickerFailure.NotDirectory -> "Directory validation failed"
     is DirectoryPickerFailure.FileSystem -> detail
 }

@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.app.ApplicationPopupRenderer
 import io.github.stream29.kodex.cli.app.ApplicationSessionDeleteContent
@@ -103,21 +104,19 @@ public actual suspend fun openBrowserExternalUrl(url: String): Boolean = when (v
 
 internal suspend fun copyBrowserText(value: String): Boolean =
     suspendCancellableCoroutine { continuation ->
-        copyWebClipboard(value) { ok -> if (continuation.isActive) continuation.resume(ok) }
+        copyWebClipboard(value, { ok -> if (continuation.isActive) continuation.resume(ok) }) { false }
     }
 
 @Composable
 internal fun rememberBrowserIdCopy(
     toastHost: FrontendToastHost?,
-    writeText: suspend (String) -> Boolean = ::copyBrowserText,
-): (String, String) -> Unit {
+): (String) -> Unit {
     val scope = rememberCoroutineScope()
-    val write = rememberUpdatedState(writeText)
-    return remember<(String, String) -> Unit>(scope, toastHost) {
-        { text, copied ->
+    return remember<(String) -> Unit>(scope, toastHost) {
+        { text ->
             // Start the Clipboard API call in the input dispatch to preserve browser user activation.
             scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                if (write.value(text)) toastHost?.show(copied, FrontendToastSeverity.Info)
+                if (copyBrowserText(text)) toastHost?.show(formatCopiedIdToast(text), FrontendToastSeverity.Info)
                 else toastHost?.show("Could not copy ID", FrontendToastSeverity.Error)
             }
         }
@@ -125,15 +124,15 @@ internal fun rememberBrowserIdCopy(
 }
 
 @JsFun(
-    """(value, done) => {
+    """(value, done, onUnavailable) => {
         try {
             if (navigator.clipboard && navigator.clipboard.writeText) {
                 navigator.clipboard.writeText(value).then(() => done(true), () => done(false));
-            } else { done(false); }
+            } else { done(onUnavailable()); }
         } catch (_) { done(false); }
     }""",
 )
-private external fun copyWebClipboard(value: String, done: (Boolean) -> Unit)
+internal external fun copyWebClipboard(value: String, done: (Boolean) -> Unit, onUnavailable: () -> Boolean)
 
 @Composable
 internal fun ApplicationDialog(title: String, onClose: () -> Unit, showTitle: Boolean = true, content: @Composable () -> Unit) {

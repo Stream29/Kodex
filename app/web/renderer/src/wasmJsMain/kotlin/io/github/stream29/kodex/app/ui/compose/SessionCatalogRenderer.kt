@@ -51,8 +51,6 @@ import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuActions
 import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuInformationLines
 import kotlinx.datetime.TimeZone
 import kotlin.math.roundToInt
-import kotlin.time.Instant
-import kotlin.time.Clock
 
 @Composable
 internal fun CatalogContextMenu(
@@ -63,7 +61,7 @@ internal fun CatalogContextMenu(
     onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: (() -> Unit)?,
     copyIdLabel: String,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
     onResume: ((AgentId) -> Unit)? = null,
@@ -215,13 +213,14 @@ internal fun FocusRequester.requestMenuFocus(): Boolean =
 @Composable
 internal fun CatalogRow(
     row: SessionGroupRow.Entry,
+    clock: CatalogClock,
+    rowKey: String,
     fallback: FocusRequester,
     onOpen: () -> Unit,
     onMenu: (SessionCatalogMenuOrigin) -> Unit,
 ) {
     val summary = readSummary(row.agentId) ?: return
     val entry = CatalogPresentation(row, summary)
-    val time = summary.visibleUpdatedAt()?.let { sidebarRelativeTime(it, Clock.System.now()) }
     SidebarMenuRow(
         title = entry.title, identity = entry.agentId, fallback = fallback, onOpen = onOpen,
         selected = row.selected, onMenu = onMenu,
@@ -238,7 +237,7 @@ internal fun CatalogRow(
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, summary.displayRunning == true, time)
+        SidebarSessionTitle(entry.title, summary.displayRunning == true, clock.sidebarRelativeTime(summary, rowKey))
         SidebarCompletionLabel(entry.completionLabel, entry.completion)
         SidebarSessionStatus(
             awaitingReply = summary.hasPendingAsk == true,
@@ -410,17 +409,6 @@ internal class ComposeCatalogOrigin(
     val bounds: Rect? get() = anchor.bounds
     override val isPlaced: Boolean
         get() = bounds?.let { it.width > 0 && it.height > 0 } == true
-}
-
-internal fun sidebarRelativeTime(timestamp: Instant, now: Instant): String {
-    val age = now - timestamp
-    return when {
-        age.inWholeMinutes < 1 -> "Now"
-        age.inWholeHours < 1 -> "${age.inWholeMinutes}m"
-        age.inWholeDays < 1 -> "${age.inWholeHours}h"
-        age.inWholeDays < 365 -> "${age.inWholeDays}d"
-        else -> "${age.inWholeDays / 365}y"
-    }
 }
 
 private class CatalogMenuPosition(private val bounds: Rect, private val point: Offset?) : PopupPositionProvider {

@@ -618,18 +618,18 @@ private fun rememberAssistantMarkdownComponents(
                     images = images,
                 )
             },
-            custom = { type, model ->
+            custom = render@{ type, model ->
                 if (type == BLOCK_MATH || type == UNCLOSED_BLOCK_MATH || type == EMPTY_BLOCK_MATH) {
                     val item = math.blockByNode[model.node]
-                    val layout = item?.let { math.layouts[it.spec] }
-                    if (item != null && layout != null) {
-                        AssistantMarkdownMathBlock(layout, item.math.source)
-                    } else {
-                        val source = item?.math?.source ?: remember(model.node, model.content) {
-                            displayMathSource(model.content, model.node)
-                        }
-                        Text(source, style = model.typography.paragraph, color = MaterialTheme.colorScheme.onSurface)
+                    val source = item?.math?.source ?: remember(model.node, model.content) {
+                        displayMathSource(model.content, model.node)
                     }
+                    if (item != null) {
+                        val scroll = key(item.math.tex) { rememberScrollState() }
+                        val layout = math.layouts[item.spec]
+                        if (layout != null) return@render AssistantMarkdownMathBlock(layout, source, scroll)
+                    }
+                    Text(source, style = model.typography.paragraph, color = MaterialTheme.colorScheme.onSurface)
                 } else {
                     // In 0.45.0 the non-null custom callback consumes every unknown type.
                     val components = LocalMarkdownComponents.current

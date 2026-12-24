@@ -87,25 +87,6 @@ private fun pathMatchKey(root: EnvironmentFilesRootKey, normalizedPath: String):
     return if (windows) normalizedPath.lowercase() else normalizedPath
 }
 
-private fun isStrictDescendantPath(
-    root: EnvironmentFilesRootKey,
-    parentNormalized: String,
-    candidateNormalized: String,
-): Boolean {
-    val parsedParent = EnvironmentPath.parse(parentNormalized)
-    val parsedCandidate = EnvironmentPath.parse(candidateNormalized)
-    if (parsedParent != null && parsedCandidate != null) {
-        return parsedCandidate in parsedParent && parsedCandidate.segments.size > parsedParent.segments.size
-    }
-    val windows = EnvironmentPath.parse(root.rootDirectory)?.windows == true
-    val parent = if (windows) parentNormalized.lowercase() else parentNormalized
-    val candidate = if (windows) candidateNormalized.lowercase() else candidateNormalized
-    if (candidate == parent) return false
-    val prefixForward = if (parent.endsWith('/')) parent else "$parent/"
-    val prefixBack = if (parent.endsWith('\\')) parent else "$parent\\"
-    return candidate.startsWith(prefixForward) || candidate.startsWith(prefixBack)
-}
-
 internal class EnvironmentFilesViewModelImpl(
     private val scope: CoroutineScope,
     private val port: EnvironmentFilesPort,
@@ -113,6 +94,7 @@ internal class EnvironmentFilesViewModelImpl(
 ) : EnvironmentFilesViewModel {
     private data class Root(val environmentId: String, val directory: String)
     private data class Request(val job: Job)
+    private data class RestoreKey(val rootKey: EnvironmentFilesRootKey, val matchKey: String)
 
     private val mutableState = MutableStateFlow(EnvironmentFilesState())
     override val state = mutableState.asStateFlow()
@@ -120,8 +102,8 @@ internal class EnvironmentFilesViewModelImpl(
     override val localExpandedPersistence = mutableLocalExpandedPersistence.asStateFlow()
     private val trees = mutableMapOf<Root, EnvironmentFilesState>()
     private val requests = mutableMapOf<String, Request>()
-    private val restoreRequests = mutableMapOf<String, Request>()
-    private val pendingRestoreCandidates = mutableMapOf<EnvironmentFilesRootKey, LinkedHashMap<String, String>>()
+    private val restoreRequests = mutableMapOf<RestoreKey, Request>()
+    private val pendingRestoreCandidates = mutableMapOf<EnvironmentFilesRootKey, LinkedHashSet<String>>()
 
     private fun isRootTouched(rootKey: EnvironmentFilesRootKey): Boolean =
         mutableLocalExpandedPersistence.value?.containsKey(rootKey) == true
@@ -143,14 +125,18 @@ internal class EnvironmentFilesViewModelImpl(
                 value != EnvironmentDirectoryState.Loading
             })
         }
-        cancelAllRequests()
+        val detached = requests.values.toList() + detachRestoreRequests()
+        requests.clear()
         val next = trees.remove(newRoot)?.copy(location = location) ?: EnvironmentFilesState(location)
         mutableState.value = next
-        if (next.directories[location.rootDirectory] == null) {
+        detached.forEach { it.job.cancel() }
+        val current = state.value
+        if (current.location?.key() != newRoot) return
+        if (current.directories[location.rootDirectory] == null) {
             read(location, location.rootDirectory)
         } else {
             ensureExpandedChildrenLoaded(location, location.rootDirectory)
-            verifyPendingRestoreSubtree(location, location.rootDirectory)
+            verifyPendingRestoreSubtree(location)
         }
     }
 
@@ -188,11 +174,15 @@ internal class EnvironmentFilesViewModelImpl(
         } else {
             emptyList()
         }
-        mutableState.value = nextState
+        if (state.value === current) mutableState.value = nextState
         cancelledRestoreRequests.forEach { it.job.cancel() }
-        if (expanding) {
-            if (current.directories[path] == null) read(location, path)
-            else ensureExpandedChildrenLoaded(location, path)
+        val latest = state.value
+        if (expanding && latest.location?.key() == location.key() && path in latest.expanded) {
+            when (latest.directories[path]) {
+                null -> read(location, path)
+                EnvironmentDirectoryState.Loading -> if (path !in requests) read(location, path)
+                else -> ensureExpandedChildrenLoaded(location, path)
+            }
         }
     }
 
@@ -205,7 +195,7 @@ internal class EnvironmentFilesViewModelImpl(
         val location = state.value.location ?: return
         val activeRootKey = location.normalizedRootKey() ?: return
         if (activeRootKey in stagedRoots && (!onlyIfUntouched || !isRootTouched(activeRootKey))) {
-            verifyPendingRestoreSubtree(location, location.rootDirectory)
+            verifyPendingRestoreSubtree(location)
         }
     }
 
@@ -216,19 +206,44 @@ internal class EnvironmentFilesViewModelImpl(
         if (path != location.rootDirectory && path !in current.expanded) return
         val targets = current.visibleExpandedSubtree(path)
         val targetSet = targets.toSet()
-        val evict = if (path == location.rootDirectory) {
-            current.directories.keys - targetSet
+        val visibleExpanded = if (path == location.rootDirectory) {
+            targetSet
         } else {
-            current.cachedSubtree(path) - targetSet
+            current.visibleExpandedSubtree(location.rootDirectory).toSet()
         }
-        if (evict.isNotEmpty()) {
-            evict.forEach {
-                requests.remove(it)?.job?.cancel()
-                restoreRequests.remove(it)?.job?.cancel()
+        val stale = if (path == location.rootDirectory) {
+            current.directories.keys
+        } else {
+            current.cachedSubtree(path)
+        }
+        val evict = stale - targetSet - visibleExpanded
+        val detached = mutableListOf<Request>()
+        for (invalidatedPath in targetSet + evict) {
+            requests.remove(invalidatedPath)?.let { detached += it }
+        }
+        val invalidatedDirectories = buildMap {
+            for ((directoryPath, directoryState) in current.directories) {
+                when {
+                    directoryPath in targetSet -> put(directoryPath, EnvironmentDirectoryState.Loading)
+                    directoryPath in evict -> Unit
+                    else -> put(directoryPath, directoryState)
+                }
             }
-            mutableState.value = current.copy(directories = current.directories - evict)
+            for (target in targets) {
+                put(target, EnvironmentDirectoryState.Loading)
+            }
         }
-        targets.forEach { read(location, it) }
+        mutableState.value = current.copy(directories = invalidatedDirectories)
+        detached.forEach { it.job.cancel() }
+        for (target in targets) {
+            val latest = state.value
+            val latestLocation = latest.location ?: return
+            if (latestLocation.key() != location.key()) return
+            if (target != latestLocation.rootDirectory && target !in latest.expanded) continue
+            if (latest.directories[target] != EnvironmentDirectoryState.Loading) continue
+            if (target in requests) continue
+            read(latestLocation, target)
+        }
     }
 
     private fun stageRestoreCandidates(
@@ -236,33 +251,31 @@ internal class EnvironmentFilesViewModelImpl(
         onlyIfUntouched: Boolean,
     ): Set<EnvironmentFilesRootKey> {
         val staged = linkedSetOf<EnvironmentFilesRootKey>()
+        val detached = mutableListOf<Request>()
         for ((rawRoot, rawPaths) in byRoot) {
             val rootKey = normalizeEnvironmentFilesRootKey(rawRoot.environmentId, rawRoot.rootDirectory) ?: continue
             if (onlyIfUntouched && isRootTouched(rootKey)) continue
-            val map = linkedMapOf<String, String>()
+            val keys = linkedSetOf<String>()
             for (rawPath in rawPaths) {
-                if (map.size >= MaxPersistedEnvironmentFileExpandedPaths) break
+                if (keys.size >= MaxPersistedEnvironmentFileExpandedPaths) break
                 val normalizedPath = normalizeEnvironmentFileExpandedPath(rootKey, rawPath) ?: continue
-                val key = pathMatchKey(rootKey, normalizedPath)
-                if (key !in map) {
-                    map[key] = normalizedPath
-                }
+                keys += pathMatchKey(rootKey, normalizedPath)
             }
-            if (map.isEmpty()) {
+            if (keys.isEmpty()) {
                 pendingRestoreCandidates.remove(rootKey)
             } else {
-                pendingRestoreCandidates[rootKey] = map
+                pendingRestoreCandidates[rootKey] = keys
                 staged += rootKey
             }
+            val withdrawnKeys = restoreRequests.keys.filter { restoreKey ->
+                restoreKey.rootKey == rootKey && (keys.isEmpty() || restoreKey.matchKey !in keys)
+            }
+            for (withdrawnKey in withdrawnKeys) {
+                restoreRequests.remove(withdrawnKey)?.let { detached += it }
+            }
         }
+        detached.forEach { it.job.cancel() }
         return staged
-    }
-
-    private fun cancelAllRequests() {
-        val cancelled = requests.values.toList()
-        requests.clear()
-        cancelled.forEach { it.job.cancel() }
-        detachRestoreRequests().forEach { it.job.cancel() }
     }
 
     private fun detachRestoreRequests(): List<Request> {
@@ -272,8 +285,26 @@ internal class EnvironmentFilesViewModelImpl(
     }
 
     private fun read(location: EnvironmentFilesLocation, path: String) {
-        requests.remove(path)?.job?.cancel()
-        publish(path, EnvironmentDirectoryState.Loading)
+        if (path in requests) return
+        val next = registerRead(location, path)
+        // A collector can change roots or refresh synchronously on seeing Loading.
+        if (state.value.directories[path] != EnvironmentDirectoryState.Loading) {
+            publish(path, EnvironmentDirectoryState.Loading)
+        }
+        if (requests[path] !== next) return
+        val current = state.value
+        if (current.location?.key() != location.key() ||
+            current.directories[path] != EnvironmentDirectoryState.Loading ||
+            (path != location.rootDirectory && path !in current.expanded)
+        ) {
+            requests.remove(path)
+            next.job.cancel()
+            return
+        }
+        next.job.start()
+    }
+
+    private fun registerRead(location: EnvironmentFilesLocation, path: String): Request {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
                 EnvironmentDirectoryState.Loaded(port.listEntries(location.environmentId, path))
@@ -282,112 +313,210 @@ internal class EnvironmentFilesViewModelImpl(
             } catch (failure: Exception) {
                 EnvironmentDirectoryState.Failed(describeFrontendFailure(failure))
             }
-            if (isActive && requests[path]?.job === coroutineContext[Job]) {
-                requests.remove(path)
-                publish(path, result)
-                if (result is EnvironmentDirectoryState.Loaded) {
-                    ensureExpandedChildrenLoaded(location, path)
-                    verifyPendingRestoreSubtree(location, path)
-                }
+            val currentJob = coroutineContext[Job]
+            if (!isActive || requests[path]?.job !== currentJob) return@launch
+            requests.remove(path)
+            if (state.value.location?.key() != location.key()) return@launch
+            publish(path, result)
+            if (state.value.location?.key() != location.key()) return@launch
+            verifyPendingRestoreSubtree(location)
+            if (result is EnvironmentDirectoryState.Loaded &&
+                state.value.location?.key() == location.key()
+            ) {
+                ensureExpandedChildrenLoaded(location, path)
             }
         }
-        requests[path] = Request(job)
-        job.start()
+        return Request(job).also { requests[path] = it }
     }
 
-    private fun verifyPendingRestoreSubtree(location: EnvironmentFilesLocation, root: String) {
+    private fun verifyPendingRestoreSubtree(location: EnvironmentFilesLocation) {
         val rootKey = location.normalizedRootKey() ?: return
         if (isRootTouched(rootKey)) {
             pendingRestoreCandidates.remove(rootKey)
+            val detached = restoreRequests.keys
+                .filter { it.rootKey == rootKey }
+                .mapNotNull { restoreRequests.remove(it) }
+            detached.forEach { it.job.cancel() }
             return
         }
         val candidates = pendingRestoreCandidates[rootKey] ?: return
         if (candidates.isEmpty()) {
-            pendingRestoreCandidates.remove(rootKey)
+            if (pendingRestoreCandidates[rootKey] === candidates) pendingRestoreCandidates.remove(rootKey)
             return
         }
+        val snapshot = state.value
+        if (snapshot.location?.key() != location.key() ||
+            snapshot.location.normalizedRootKey() != rootKey
+        ) return
+
+        val rootPath = location.rootDirectory
         val visited = mutableSetOf<String>()
-        fun visit(parentPath: String) {
-            if (!visited.add(parentPath)) return
-            val current = state.value
-            if (current.location?.normalizedRootKey() != rootKey || isRootTouched(rootKey)) return
-            if (pendingRestoreCandidates[rootKey] !== candidates) return
-            val loaded = current.directories[parentPath] as? EnvironmentDirectoryState.Loaded ?: return
-            val parentNormalized = if (parentPath == location.rootDirectory) {
-                rootKey.rootDirectory
-            } else {
-                normalizeEnvironmentFileExpandedPath(rootKey, parentPath) ?: rootKey.rootDirectory
-            }
-            val reachableReadableDirs = mutableListOf<String>()
+        val readablePaths = mutableSetOf<String>()
+        val readableByKey = mutableMapOf<String, MutableList<String>>()
+        val invalidKeys = mutableSetOf<String>()
+        val admittedKeys = mutableSetOf<String>()
+        val expandedSim = snapshot.expanded.toMutableSet()
+        var unknownPage = false
+        var truncated = false
+
+        fun visit(path: String) {
+            if (!visited.add(path)) return
+            val loaded = snapshot.directories[path] as? EnvironmentDirectoryState.Loaded ?: return
+            if (loaded.page.truncated) truncated = true
             for (entry in loaded.page.entries) {
-                if (state.value.location?.normalizedRootKey() != rootKey || isRootTouched(rootKey)) return
-                if (pendingRestoreCandidates[rootKey] !== candidates) return
-                val normalizedEntry = normalizeEnvironmentFileExpandedPath(rootKey, entry.path) ?: continue
-                val matchKey = pathMatchKey(rootKey, normalizedEntry)
-                val inCandidates = matchKey in candidates
-                val isExpanded = entry.path in state.value.expanded
-                if (!inCandidates && !isExpanded) continue
+                val normalizedEntry = normalizeEnvironmentFileExpandedPath(rootKey, entry.path)
+                val matchKey = normalizedEntry?.let { pathMatchKey(rootKey, it) }
                 if (entry.kind != EnvironmentEntryKind.Directory || !entry.readable) {
-                    if (inCandidates) candidates.remove(matchKey)
-                    pruneDescendantCandidates(rootKey, candidates, normalizedEntry)
+                    if (matchKey != null && matchKey in candidates) invalidKeys += matchKey
                     continue
                 }
-                if (isExpanded) {
-                    reachableReadableDirs += normalizedEntry
-                    if (inCandidates) candidates.remove(matchKey)
-                    visit(entry.path)
-                    continue
+                if (matchKey != null && matchKey in candidates && readablePaths.add(entry.path)) {
+                    readableByKey.getOrPut(matchKey) { mutableListOf() }.add(entry.path)
                 }
-                when (state.value.directories[entry.path]) {
-                    is EnvironmentDirectoryState.Loaded -> {
-                        candidates.remove(matchKey)
-                        admitRestoredDirectory(rootKey, entry.path, loadedPage = null)
-                        if (entry.path in state.value.expanded) {
-                            reachableReadableDirs += normalizedEntry
-                            visit(entry.path)
-                        }
+                if (entry.path in expandedSim) {
+                    if (snapshot.directories[entry.path] is EnvironmentDirectoryState.Loaded) {
+                        visit(entry.path)
+                    } else {
+                        unknownPage = true
                     }
-                    is EnvironmentDirectoryState.Failed -> {
-                        candidates.remove(matchKey)
-                        pruneDescendantCandidates(rootKey, candidates, normalizedEntry)
-                    }
-                    EnvironmentDirectoryState.Loading -> {
-                        reachableReadableDirs += normalizedEntry
-                    }
-                    null -> {
-                        reachableReadableDirs += normalizedEntry
-                        if (entry.path !in restoreRequests && entry.path !in requests) {
-                            readForRestore(location, rootKey, entry.path, normalizedEntry, matchKey)
-                        }
+                } else if (matchKey != null && matchKey in candidates) {
+                    val status = snapshot.directories[entry.path]
+                    if (status is EnvironmentDirectoryState.Loaded &&
+                        matchKey !in admittedKeys &&
+                        expandedSim.size < MaxPersistedEnvironmentFileExpandedPaths
+                    ) {
+                        admittedKeys += matchKey
+                        expandedSim += entry.path
+                        visit(entry.path)
                     }
                 }
             }
-            // Prune any candidates under this parent that do not exist or whose intermediate
-            // directory is not explicitly recorded and readable (e.g. deleted on disk).
-            if (!loaded.page.truncated && pendingRestoreCandidates[rootKey] === candidates && candidates.isNotEmpty()) {
-                val missingKeys = candidates.entries.filter { (_, candidateNormalized) ->
-                    isStrictDescendantPath(rootKey, parentNormalized, candidateNormalized) &&
-                        reachableReadableDirs.none { dir ->
-                            pathMatchKey(rootKey, dir) == pathMatchKey(rootKey, candidateNormalized) ||
-                                isStrictDescendantPath(rootKey, dir, candidateNormalized)
-                        }
-                }.map { it.key }
-                missingKeys.forEach { candidates.remove(it) }
+        }
+
+        when (snapshot.directories[rootPath]) {
+            is EnvironmentDirectoryState.Loaded -> visit(rootPath)
+            else -> unknownPage = true
+        }
+
+        val toConsume = linkedSetOf<String>()
+        val plannedRestores = linkedMapOf<String, String>()
+        var pendingReadable = false
+
+        for (key in candidates) {
+            val paths = readableByKey[key] ?: continue
+            var resolved = false
+            var waiting = false
+            var missingPath: String? = null
+            for (path in paths) {
+                val status = snapshot.directories[path]
+                if (path in expandedSim || status is EnvironmentDirectoryState.Loaded) {
+                    resolved = true
+                    break
+                }
+                if (status is EnvironmentDirectoryState.Loading || path in requests) {
+                    waiting = true
+                } else if (status == null && missingPath == null) {
+                    missingPath = path
+                }
+            }
+            if (resolved) {
+                toConsume += key
+                continue
+            }
+            if (waiting || RestoreKey(rootKey, key) in restoreRequests) {
+                pendingReadable = true
+                continue
+            }
+            if (missingPath != null) {
+                plannedRestores[key] = missingPath
+                pendingReadable = true
+                continue
+            }
+            toConsume += key
+        }
+
+        val hasPendingEvidence = unknownPage || pendingReadable
+        for (key in candidates) {
+            if (key in toConsume || readableByKey.containsKey(key)) continue
+            if (key in invalidKeys) {
+                if (!hasPendingEvidence) toConsume += key
+            } else if (!hasPendingEvidence && !truncated) {
+                toConsume += key
             }
         }
-        visit(root)
-        if (candidates.isEmpty() && pendingRestoreCandidates[rootKey] === candidates) {
-            pendingRestoreCandidates.remove(rootKey)
+
+        val current = state.value
+        if (pendingRestoreCandidates[rootKey] !== candidates ||
+            current.location?.key() != location.key() ||
+            current.location.normalizedRootKey() != rootKey ||
+            isRootTouched(rootKey)
+        ) return
+
+        // Consume and detach before publication or cancellation can re-enter with a new candidate set.
+        val detachedRestores = mutableListOf<Request>()
+        for (key in toConsume) {
+            if (candidates.remove(key)) {
+                restoreRequests.remove(RestoreKey(rootKey, key))?.let { detachedRestores += it }
+            }
         }
+        if (candidates.isEmpty()) pendingRestoreCandidates.remove(rootKey)
+        if (admittedKeys.isNotEmpty()) {
+            mutableState.value = current.copy(expanded = expandedSim)
+        }
+        detachedRestores.forEach { it.job.cancel() }
+
+        if (admittedKeys.isNotEmpty() && state.value.location?.key() == location.key()) {
+            ensureExpandedChildrenLoaded(location, rootPath)
+        }
+
+        for ((key, entryPath) in plannedRestores) {
+            if (pendingRestoreCandidates[rootKey] !== candidates) return
+            val latest = state.value
+            if (latest.location?.key() != location.key() || isRootTouched(rootKey)) return
+            if (key !in candidates) continue
+            if (latest.directories[entryPath] != null || entryPath in requests) continue
+            val restoreKey = RestoreKey(rootKey, key)
+            if (restoreKey in restoreRequests) continue
+            if (!isReachableReadableEntry(location, rootKey, entryPath, key)) continue
+            readForRestore(location, rootKey, entryPath, key)
+        }
+    }
+
+    private fun isReachableReadableEntry(
+        location: EnvironmentFilesLocation,
+        rootKey: EnvironmentFilesRootKey,
+        entryPath: String,
+        matchKey: String,
+    ): Boolean {
+        val current = state.value
+        if (current.location?.key() != location.key() ||
+            current.location.normalizedRootKey() != rootKey ||
+            isRootTouched(rootKey)
+        ) return false
+        val visited = mutableSetOf<String>()
+        fun visit(path: String): Boolean {
+            if (!visited.add(path)) return false
+            val loaded = current.directories[path] as? EnvironmentDirectoryState.Loaded ?: return false
+            for (entry in loaded.page.entries) {
+                if (entry.kind != EnvironmentEntryKind.Directory || !entry.readable) continue
+                if (entry.path == entryPath) {
+                    val normalized = normalizeEnvironmentFileExpandedPath(rootKey, entry.path) ?: continue
+                    if (pathMatchKey(rootKey, normalized) == matchKey) return true
+                }
+                if (entry.path in current.expanded && visit(entry.path)) return true
+            }
+            return false
+        }
+        return visit(location.rootDirectory)
     }
 
     private fun readForRestore(
         location: EnvironmentFilesLocation,
         rootKey: EnvironmentFilesRootKey,
         entryPath: String,
-        normalizedEntry: String,
         matchKey: String,
     ) {
+        val restoreKey = RestoreKey(rootKey, matchKey)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
                 port.listEntries(location.environmentId, entryPath)
@@ -396,40 +525,48 @@ internal class EnvironmentFilesViewModelImpl(
             } catch (_: Exception) {
                 null
             }
-            if (!isActive || restoreRequests[entryPath]?.job !== coroutineContext[Job]) return@launch
-            restoreRequests.remove(entryPath)
-            if (state.value.location?.normalizedRootKey() != rootKey || isRootTouched(rootKey)) {
+            val currentJob = coroutineContext[Job]
+            if (!isActive || restoreRequests[restoreKey]?.job !== currentJob) return@launch
+            restoreRequests.remove(restoreKey)
+            val current = state.value
+            if (current.location?.key() != location.key() ||
+                current.location.normalizedRootKey() != rootKey ||
+                isRootTouched(rootKey)
+            ) return@launch
+            val candidates = pendingRestoreCandidates[rootKey]
+            if (candidates == null || matchKey !in candidates) {
+                verifyPendingRestoreSubtree(location)
                 return@launch
             }
-            val candidates = pendingRestoreCandidates[rootKey] ?: return@launch
-            if (candidates.remove(matchKey) == null) return@launch
+            if (!isReachableReadableEntry(location, rootKey, entryPath, matchKey)) {
+                verifyPendingRestoreSubtree(location)
+                return@launch
+            }
+            val currentCandidates = pendingRestoreCandidates[rootKey] ?: return@launch
+            if (!currentCandidates.remove(matchKey)) return@launch
+            if (pendingRestoreCandidates[rootKey] === currentCandidates && currentCandidates.isEmpty()) {
+                pendingRestoreCandidates.remove(rootKey)
+            }
             if (loaded != null) {
                 admitRestoredDirectory(rootKey, entryPath, EnvironmentDirectoryState.Loaded(loaded))
-                if (entryPath in state.value.expanded) {
-                    verifyPendingRestoreSubtree(location, entryPath)
-                } else if (candidates.isEmpty() && pendingRestoreCandidates[rootKey] === candidates) {
-                    pendingRestoreCandidates.remove(rootKey)
-                }
-            } else {
-                // Missing or inaccessible directory on re-check: silently skip it and its descendants.
-                pruneDescendantCandidates(rootKey, candidates, normalizedEntry)
-                if (candidates.isEmpty() && pendingRestoreCandidates[rootKey] === candidates) {
-                    pendingRestoreCandidates.remove(rootKey)
+                if (state.value.location?.key() == location.key()) {
+                    ensureExpandedChildrenLoaded(location, location.rootDirectory)
                 }
             }
+            verifyPendingRestoreSubtree(location)
         }
-        restoreRequests[entryPath] = Request(job)
+        restoreRequests[restoreKey] = Request(job)
         job.start()
     }
 
     private fun admitRestoredDirectory(
         rootKey: EnvironmentFilesRootKey,
         path: String,
-        loadedPage: EnvironmentDirectoryState.Loaded?,
+        loadedPage: EnvironmentDirectoryState.Loaded,
     ) {
         val current = state.value
         if (current.location?.normalizedRootKey() != rootKey || isRootTouched(rootKey)) return
-        val nextDirectories = if (loadedPage != null) current.directories + (path to loadedPage) else current.directories
+        val nextDirectories = current.directories + (path to loadedPage)
         val nextExpanded = if (path in current.expanded || current.expanded.size >= MaxPersistedEnvironmentFileExpandedPaths) {
             current.expanded
         } else {
@@ -438,29 +575,27 @@ internal class EnvironmentFilesViewModelImpl(
         mutableState.value = current.copy(expanded = nextExpanded, directories = nextDirectories)
     }
 
-    private fun pruneDescendantCandidates(
-        rootKey: EnvironmentFilesRootKey,
-        candidates: MutableMap<String, String>,
-        parentNormalized: String,
-    ) {
-        val keysToRemove = candidates.entries
-            .filter { (_, candidateNormalized) -> isStrictDescendantPath(rootKey, parentNormalized, candidateNormalized) }
-            .map { it.key }
-        keysToRemove.forEach { candidates.remove(it) }
-    }
-
     private fun ensureExpandedChildrenLoaded(location: EnvironmentFilesLocation, root: String) {
+        val locationKey = location.key()
         val visited = mutableSetOf<String>()
         fun visit(path: String) {
             if (!visited.add(path)) return
             val current = state.value
+            val currentLocation = current.location ?: return
+            if (currentLocation.key() != locationKey) return
+            if (path != currentLocation.rootDirectory && path !in current.expanded) return
             val loaded = current.directories[path] as? EnvironmentDirectoryState.Loaded ?: return
             for (entry in loaded.page.entries) {
-                if (entry.kind == EnvironmentEntryKind.Directory && entry.readable && entry.path in current.expanded) {
-                    if (state.value.directories[entry.path] == null) {
-                        read(location, entry.path)
-                    } else {
-                        visit(entry.path)
+                val latest = state.value
+                val latestLocation = latest.location ?: return
+                if (latestLocation.key() != locationKey) return
+                if (latest.directories[path] !== loaded) return
+                if (path != latestLocation.rootDirectory && path !in latest.expanded) return
+                if (entry.kind == EnvironmentEntryKind.Directory && entry.readable && entry.path in latest.expanded) {
+                    when (latest.directories[entry.path]) {
+                        null -> read(location, entry.path)
+                        EnvironmentDirectoryState.Loading -> if (entry.path !in requests) read(location, entry.path)
+                        else -> visit(entry.path)
                     }
                 }
             }
@@ -502,9 +637,5 @@ internal class EnvironmentFilesViewModelImpl(
     private fun EnvironmentFilesLocation.normalizedRootKey(): EnvironmentFilesRootKey? =
         normalizeEnvironmentFilesRootKey(environmentId, rootDirectory)
 
-    private fun EnvironmentFilesLocation.key(): Root {
-        val normalized = normalizedRootKey()
-        return if (normalized != null) Root(normalized.environmentId, normalized.rootDirectory)
-        else Root(environmentId, rootDirectory)
-    }
+    private fun EnvironmentFilesLocation.key() = Root(environmentId, rootDirectory)
 }

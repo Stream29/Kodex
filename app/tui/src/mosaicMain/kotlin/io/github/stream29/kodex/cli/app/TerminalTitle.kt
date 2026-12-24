@@ -24,7 +24,7 @@ internal fun writeTerminalTitle(
     write(terminalTitleControlSequence(title))
 }
 
-/** Restores the terminal title when the CLI host exits. */
+/** Clears the terminal title when the CLI host exits. */
 public actual fun resetTerminalTitle(): Unit {
     writeTerminalTitle("")
 }
@@ -36,8 +36,10 @@ internal fun TerminalTitleEffect(
 ) {
     val title = terminalTitleText(tabs.size, tabs.count { readSummary(it.agentId)?.displayRunning == true })
     val currentWrite = rememberUpdatedState(write)
+    val onIssued = LocalOnTerminalTitleIssued.current
     DisposableEffect(title) {
         writeTerminalTitle(title, currentWrite.value)
+        onIssued?.invoke()
         onDispose {}
     }
 }

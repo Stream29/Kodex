@@ -10,6 +10,8 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlin.time.Duration.Companion.milliseconds
 
+private val SubagentsQuery.sidebarIdleLimit: Int get() = idleLimit ?: InitialSubagentsIdleLimit
+
 internal class SubagentsSidebarViewModelImpl(
     scope: CoroutineScope,
     private val catalog: SubagentReads,
@@ -23,7 +25,7 @@ internal class SubagentsSidebarViewModelImpl(
     override val state = mutableState.asStateFlow()
     override val environments = catalog.environments
     private var visible = false
-    private val queryState = MutableStateFlow(SubagentsQuery(idleLimit = 20))
+    private val queryState = MutableStateFlow(SubagentsQuery(idleLimit = InitialSubagentsIdleLimit))
     private val query get() = queryState.value
     override val includeCompleted = queryState.map { it.includeCompleted }.distinctUntilChanged()
     private var collapsedEnvironments: Set<TaskEnvironmentKey> = initialFolds?.collapsedEnvironments.orEmpty()
@@ -63,7 +65,7 @@ internal class SubagentsSidebarViewModelImpl(
                 groups = shown.groupBy({ it.status }, { it.agentId }),
                 suffixes = shown.filter { !it.name.isNullOrBlank() && names.getValue(it.name) > 1 }
                     .associate { it.agentId to " #${it.agentId.value}" },
-                includeCompleted = query.includeCompleted, idleLimit = query.idleLimit ?: 20,
+                includeCompleted = query.includeCompleted, idleLimit = query.sidebarIdleLimit,
                 hiddenIdleCount = result.hiddenIdleCount, collapsedEnvironments = collapsedEnvironments,
             )
             lastSuccess = Snapshot(request.query, revision, ready)
@@ -99,13 +101,13 @@ internal class SubagentsSidebarViewModelImpl(
     }
 
     override fun setIncludeCompleted(enabled: Boolean) = updateQuery(query.copy(includeCompleted = enabled))
-    override fun showMoreIdle() = updateQuery(query.copy(idleLimit = (query.idleLimit ?: 20).coerceAtMost(Int.MAX_VALUE - 25) + 25))
-    override fun showLessIdle() = updateQuery(query.copy(idleLimit = 20))
+    override fun showMoreIdle() = updateQuery(query.copy(idleLimit = query.sidebarIdleLimit.coerceAtMost(Int.MAX_VALUE - 25) + 25))
+    override fun showLessIdle() = updateQuery(query.copy(idleLimit = InitialSubagentsIdleLimit))
 
     private fun updateQuery(next: SubagentsQuery) {
         if (query == next) return
         queryState.value = next
-        updateReady { it.copy(includeCompleted = next.includeCompleted, idleLimit = next.idleLimit ?: 20) }
+        updateReady { it.copy(includeCompleted = next.includeCompleted, idleLimit = next.sidebarIdleLimit) }
         active.value?.let { active.value = Request(it.tab, next) }
     }
 

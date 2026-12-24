@@ -7,6 +7,14 @@ public enum class TuiSignOutResult { Cleared, AlreadyAbsent, Replaced }
 /**
  * Presents the frontend Application and its notifications in a terminal.
  * The caller owns the Application, including its subscriptions and shutdown.
+ *
+ * Once all child jobs finish, this invocation attempts to clear the title exactly
+ * once if any agent-count title write returned normally. A failed first write
+ * is not retried and does not trigger cleanup on its own.
+ *
+ * A cleanup failure propagates unless the scope already failed or was cancelled.
+ * In that case the scope exception remains primary and a distinct cleanup
+ * exception is suppressed.
  */
 public expect suspend fun runTuiApplication(
     application: KodexApplication,

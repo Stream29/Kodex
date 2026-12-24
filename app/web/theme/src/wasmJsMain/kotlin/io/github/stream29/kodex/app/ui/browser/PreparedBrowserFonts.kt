@@ -543,6 +543,39 @@ internal class DomFontCoordinator(
         scheduleRegistration(DOM_SC_FONT_FAMILY, scBuffer, digest, "100 900")
 
     fun scheduleRegistration(family: String, buffer: JsAny, digest: String, weight: String? = null) {
+        scheduleFamilyRegistration(family, digest) { onSuccess, onError ->
+            ops.loadAndAddFontFace(
+                family = family,
+                buffer = buffer,
+                weightDescriptor = weight,
+                digest = digest,
+                onSuccess = onSuccess,
+                onError = onError,
+            )
+        }
+    }
+
+    /** Independently fetches and registers the Math DOM font without ever blocking SC or Compose. */
+    fun scheduleMathRegistration(spec: ResolvedFontAssetSpec) {
+        val digest = spec.digest
+        scheduleFamilyRegistration(DOM_MATH_FONT_FAMILY, digest) { onSuccess, onError ->
+            ops.fetchAndLoadFontFace(
+                family = DOM_MATH_FONT_FAMILY,
+                url = spec.url,
+                expectedBytes = spec.expectedBytes,
+                strictBytes = spec.strictBytes,
+                digest = digest,
+                onSuccess = onSuccess,
+                onError = onError,
+            )
+        }
+    }
+
+    private fun scheduleFamilyRegistration(
+        family: String,
+        digest: String,
+        start: (onSuccess: () -> Unit, onError: (String) -> Unit) -> Unit,
+    ) {
         val current = familyStates[family]
         if (current is DomFontFamilyState.Loaded && current.digest == digest) return
         if (current is DomFontFamilyState.Loading && current.digest == digest) return
@@ -555,48 +588,13 @@ internal class DomFontCoordinator(
             return
         }
         familyStates[family] = DomFontFamilyState.Loading(digest)
-        ops.loadAndAddFontFace(
-            family = family,
-            buffer = buffer,
-            weightDescriptor = weight,
-            digest = digest,
-            onSuccess = {
-                familyStates[family] = DomFontFamilyState.Loaded(digest)
-            },
-            onError = { reason ->
-                familyStates[family] = DomFontFamilyState.Failed(digest, reason)
-            },
-        )
-    }
-
-    /** Independently fetches and registers the Math DOM font without ever blocking SC or Compose. */
-    fun scheduleMathRegistration(spec: ResolvedFontAssetSpec) {
-        val digest = spec.digest
-        val current = familyStates[DOM_MATH_FONT_FAMILY]
-        if (current is DomFontFamilyState.Loaded && current.digest == digest) return
-        if (current is DomFontFamilyState.Loading && current.digest == digest) return
-        if (!ops.isDomFontApiAvailable()) {
-            familyStates[DOM_MATH_FONT_FAMILY] = DomFontFamilyState.Failed(digest, "DOM FontFace API unavailable.")
-            return
+        val onSuccess: () -> Unit = {
+            familyStates[family] = DomFontFamilyState.Loaded(digest)
         }
-        if (ops.hasLoadedFontFamily(DOM_MATH_FONT_FAMILY)) {
-            familyStates[DOM_MATH_FONT_FAMILY] = DomFontFamilyState.Loaded(digest)
-            return
+        val onError: (String) -> Unit = { reason ->
+            familyStates[family] = DomFontFamilyState.Failed(digest, reason)
         }
-        familyStates[DOM_MATH_FONT_FAMILY] = DomFontFamilyState.Loading(digest)
-        ops.fetchAndLoadFontFace(
-            family = DOM_MATH_FONT_FAMILY,
-            url = spec.url,
-            expectedBytes = spec.expectedBytes,
-            strictBytes = spec.strictBytes,
-            digest = digest,
-            onSuccess = {
-                familyStates[DOM_MATH_FONT_FAMILY] = DomFontFamilyState.Loaded(digest)
-            },
-            onError = { reason ->
-                familyStates[DOM_MATH_FONT_FAMILY] = DomFontFamilyState.Failed(digest, reason)
-            },
-        )
+        start(onSuccess, onError)
     }
 }
 
@@ -1158,17 +1156,12 @@ internal class DocumentBrowserFontOwner(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (firstFailure: Throwable) {
-            if (!spec.fromManifest || !repairedThisAttempt.add(kind)) {
-                throw IllegalStateException("Could not load ${spec.logicalPath}.", firstFailure)
-            }
-            val repair = ops.repairAsset(spec.logicalPath)
-            if (!repair.ok) {
-                throw IllegalStateException("Could not load ${spec.logicalPath}.", firstFailure)
-            }
+            val cacheReload = repairStartupAssetForRetry(kind, spec, repairedThisAttempt)
+                ?: throw IllegalStateException("Could not load ${spec.logicalPath}.", firstFailure)
             try {
                 ops.fetchStartupFont(
                     spec = spec,
-                    cacheReload = !repair.repaired,
+                    cacheReload = cacheReload,
                     registerController = registerController,
                     onReceivedBytes = onProgress,
                 )
@@ -1178,6 +1171,24 @@ internal class DocumentBrowserFontOwner(
                 throw IllegalStateException("Could not load ${spec.logicalPath} after repair.", secondFailure)
             }
         }
+    }
+
+    /**
+     * Repairs [spec] at most once for [kind] during this load attempt.
+     *
+     * @return the `cacheReload` flag for the retrying fetch, or `null` when this attempt must not
+     *   refetch because the asset is not manifest-backed, was already repaired for this kind, or
+     *   the repair did not succeed.
+     */
+    private suspend fun repairStartupAssetForRetry(
+        kind: StartupFontKind,
+        spec: ResolvedFontAssetSpec,
+        repairedThisAttempt: MutableSet<StartupFontKind>,
+    ): Boolean? {
+        if (!spec.fromManifest || !repairedThisAttempt.add(kind)) return null
+        val repair = ops.repairAsset(spec.logicalPath)
+        if (!repair.ok) return null
+        return !repair.repaired
     }
 
     private suspend fun buildWithBoundedParseRepair(
@@ -1198,24 +1209,17 @@ internal class DocumentBrowserFontOwner(
                 val badKind = parseFailure.kind
                 val badSpec = specs.getValue(badKind)
                 validatedStartupBuffers.remove(badSpec.url)
-                if (!badSpec.fromManifest || !repairedThisAttempt.add(badKind)) {
-                    throw parseFailure
-                }
-                val repair = ops.repairAsset(badSpec.logicalPath)
-                if (!repair.ok) {
-                    throw parseFailure
-                }
+                val cacheReload = repairStartupAssetForRetry(badKind, badSpec, repairedThisAttempt)
+                    ?: throw parseFailure
                 val healed = ops.fetchStartupFont(
                     spec = badSpec,
-                    cacheReload = !repair.repaired,
+                    cacheReload = cacheReload,
                     registerController = registerController,
                     onReceivedBytes = {},
                 )
                 validatedStartupBuffers[badSpec.url] = healed
                 initialBuffers[badKind] = healed
-                if (badSpec.fromManifest) {
-                    ops.donateStartupFontBuffer(badSpec.logicalPath, healed.buffer)
-                }
+                ops.donateStartupFontBuffer(badSpec.logicalPath, healed.buffer)
             }
         }
     }

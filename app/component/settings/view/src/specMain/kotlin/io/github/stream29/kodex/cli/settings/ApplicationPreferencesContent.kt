@@ -16,5 +16,4 @@ public expect fun ApplicationPreferencesContent(
     viewModel: ApplicationPreferencesViewModel,
     renderer: SettingsRenderer,
     showSidebarWidths: Boolean = true,
-    onRequestClearLocalBrowserData: (() -> Unit)? = null,
 ): Unit

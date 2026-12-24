@@ -189,7 +189,9 @@ internal class ApplicationViewModelImpl(
                 newSession.environments.collect { inventory ->
                     val location = files.state.value.location ?: return@collect
                     val name = inventory.firstOrNull { it.environmentId.value == location.environmentId }?.displayName
-                    files.selectLocation(location.copy(environmentName = name))
+                    if (location.environmentName != name) {
+                        files.selectLocation(location.copy(environmentName = name))
+                    }
                 }
             }
         }

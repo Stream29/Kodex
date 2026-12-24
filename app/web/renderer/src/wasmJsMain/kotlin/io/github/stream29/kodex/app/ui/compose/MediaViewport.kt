@@ -39,18 +39,7 @@ internal data class MediaViewportTransform(
     val scale: Double,
     val tx: Double,
     val ty: Double,
-) {
-    fun contentToViewport(qx: Double, qy: Double): MediaViewportPoint =
-        MediaViewportPoint(scale * qx + tx, scale * qy + ty)
-
-    fun viewportToContent(px: Double, py: Double): MediaViewportPoint =
-        MediaViewportPoint((px - tx) / scale, (py - ty) / scale)
-}
-
-internal sealed interface MediaViewportState {
-    data object Fit : MediaViewportState
-    data class Free(val scale: Double, val tx: Double, val ty: Double) : MediaViewportState
-}
+)
 
 internal enum class MediaWheelDeltaMode {
     Pixel,
@@ -76,8 +65,7 @@ internal class MediaViewportController(
         }
     }
 
-    var state by mutableStateOf<MediaViewportState>(MediaViewportState.Fit)
-        private set
+    private var freeTransform by mutableStateOf<MediaViewportTransform?>(null)
     var lastValidViewportCssSize by mutableStateOf<MediaViewportCssSize?>(null)
         private set
     var usable by mutableStateOf(false)
@@ -85,17 +73,11 @@ internal class MediaViewportController(
 
     private val activePointers = linkedMapOf<Long, MediaViewportPoint>()
 
-    val activePointerCount: Int
-        get() = activePointers.size
-
     fun isTrackingPointer(id: Long): Boolean = id in activePointers
 
     fun currentTransform(): MediaViewportTransform? {
         val viewport = lastValidViewportCssSize ?: return null
-        return when (val current = state) {
-            MediaViewportState.Fit -> computeFitTransform(viewport)
-            is MediaViewportState.Free -> MediaViewportTransform(current.scale, current.tx, current.ty)
-        }
+        return transformFor(viewport)
     }
 
     fun onViewportChanged(widthCssPx: Double, heightCssPx: Double) {
@@ -110,13 +92,11 @@ internal class MediaViewportController(
         lastValidViewportCssSize = next
         if (previous != null && (previous.width != next.width || previous.height != next.height)) {
             clearPointers()
-            val current = state
-            if (current is MediaViewportState.Free) {
-                state = current.copy(
-                    tx = current.tx + (next.width - previous.width) / 2.0,
-                    ty = current.ty + (next.height - previous.height) / 2.0,
-                )
-            }
+            val current = freeTransform ?: return
+            freeTransform = current.copy(
+                tx = current.tx + (next.width - previous.width) / 2.0,
+                ty = current.ty + (next.height - previous.height) / 2.0,
+            )
         }
     }
 
@@ -129,32 +109,33 @@ internal class MediaViewportController(
     }
 
     fun fit(): Boolean {
-        if (!usable || lastValidViewportCssSize == null) return false
-        state = MediaViewportState.Fit
+        usableViewport() ?: return false
+        freeTransform = null
         return true
     }
 
     fun actualSize(): Boolean {
         val viewport = usableViewport() ?: return false
+        val current = transformFor(viewport)
         val cx = viewport.width / 2.0
         val cy = viewport.height / 2.0
-        return applyTransform(1.0, cx, cy, cx, cy)
+        return applyTransform(current, 1.0, cx, cy)
     }
 
     fun zoomIn(): Boolean {
         val viewport = usableViewport() ?: return false
-        val current = currentTransform() ?: return false
+        val current = transformFor(viewport)
         val cx = viewport.width / 2.0
         val cy = viewport.height / 2.0
-        return applyTransform(current.scale * MediaViewportConstants.StepFactor, cx, cy, cx, cy)
+        return applyTransform(current, current.scale * MediaViewportConstants.StepFactor, cx, cy)
     }
 
     fun zoomOut(): Boolean {
         val viewport = usableViewport() ?: return false
-        val current = currentTransform() ?: return false
+        val current = transformFor(viewport)
         val cx = viewport.width / 2.0
         val cy = viewport.height / 2.0
-        return applyTransform(current.scale / MediaViewportConstants.StepFactor, cx, cy, cx, cy)
+        return applyTransform(current, current.scale / MediaViewportConstants.StepFactor, cx, cy)
     }
 
     fun onWheel(
@@ -171,11 +152,11 @@ internal class MediaViewportController(
             MediaWheelDeltaMode.Line -> MediaViewportConstants.WheelLinePx
             MediaWheelDeltaMode.Page -> viewport.height
         }
-        val current = currentTransform() ?: return false
+        val current = transformFor(viewport)
         val exponent = -deltaY * unit / MediaViewportConstants.WheelDecay
         if (!exponent.isFinite()) return false
         val requestedScale = current.scale * exp(exponent)
-        return applyTransform(requestedScale, anchorX, anchorY, anchorX, anchorY)
+        return applyTransform(current, requestedScale, anchorX, anchorY)
     }
 
     fun pointerDown(id: Long, x: Double, y: Double): Boolean {
@@ -187,14 +168,6 @@ internal class MediaViewportController(
         if (activePointers.size >= 2) return false
         activePointers[id] = MediaViewportPoint(x, y)
         return true
-    }
-
-    fun pointerMove(id: Long, x: Double, y: Double): Boolean {
-        if (!usable || id !in activePointers || !x.isFinite() || !y.isFinite()) return false
-        val before = gesture() ?: return false
-        activePointers[id] = MediaViewportPoint(x, y)
-        val after = gesture() ?: return false
-        return applyGestureStep(before, after)
     }
 
     fun pointerMove(updates: Map<Long, MediaViewportPoint>): Boolean {
@@ -221,20 +194,19 @@ internal class MediaViewportController(
         clearPointers()
     }
 
-    fun applyTransform(
+    private fun applyTransform(
+        current: MediaViewportTransform,
         requestedScale: Double,
         ax: Double,
         ay: Double,
         bx: Double = ax,
         by: Double = ay,
     ): Boolean {
-        if (!usable) return false
         if (!requestedScale.isFinite() || requestedScale <= 0.0 ||
             !ax.isFinite() || !ay.isFinite() || !bx.isFinite() || !by.isFinite()
         ) {
             return false
         }
-        val current = currentTransform() ?: return false
         val s = current.scale
         if (!s.isFinite() || s <= 0.0) return false
         val minBound = min(MediaViewportConstants.MinScale, s)
@@ -243,7 +215,7 @@ internal class MediaViewportController(
         val nextTx = bx + (current.tx - ax) * nextScale / s
         val nextTy = by + (current.ty - ay) * nextScale / s
         if (!nextScale.isFinite() || !nextTx.isFinite() || !nextTy.isFinite()) return false
-        state = MediaViewportState.Free(nextScale, nextTx, nextTy)
+        freeTransform = MediaViewportTransform(nextScale, nextTx, nextTy)
         return true
     }
 
@@ -255,13 +227,14 @@ internal class MediaViewportController(
         } else {
             current.scale
         }
-        return applyTransform(requestedScale, before.centerX, before.centerY, after.centerX, after.centerY)
+        return applyTransform(current, requestedScale, before.centerX, before.centerY, after.centerX, after.centerY)
     }
 
     private fun usableViewport(): MediaViewportCssSize? =
         if (usable) lastValidViewportCssSize else null
 
-    private fun computeFitTransform(viewport: MediaViewportCssSize): MediaViewportTransform {
+    private fun transformFor(viewport: MediaViewportCssSize): MediaViewportTransform {
+        freeTransform?.let { return it }
         val scale = min(viewport.width / contentWidth, viewport.height / contentHeight)
         val tx = (viewport.width - contentWidth * scale) / 2.0
         val ty = (viewport.height - contentHeight * scale) / 2.0

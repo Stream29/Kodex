@@ -254,7 +254,7 @@ internal object MosaicUiRenderer : UiRenderer {
         }
         val contentCache = remember(
             input, sync, label, multiline, maximumLines, enabled, readOnly, autoFocus,
-            focusRequester, submitKey, onSubmit, onChange,
+            focusRequester, submitKey,
         ) {
             UiEditorContentCache { width, maximumHeight ->
                 {

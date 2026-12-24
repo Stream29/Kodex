@@ -2,10 +2,21 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 
 @Composable
 public actual fun AgentHistoryContent(
@@ -111,6 +122,45 @@ public actual fun AgentHistoryContent(
             }
         }
     }
+}
+
+@Composable
+public actual fun rememberHistoryLatestReturn(
+    model: AgentHistoryViewModel,
+    window: HistoryItemWindow,
+    effect: HistoryScrollEffect?,
+    measuredAtLatest: () -> Boolean?,
+): (towardLatest: Boolean) -> Unit {
+    var pendingLatestReturn by remember(model, window.generation) { mutableStateOf(false) }
+    val currentMeasuredAtLatest = rememberUpdatedState(measuredAtLatest)
+    SideEffect {
+        if (effect != null) pendingLatestReturn = false
+    }
+    val onInput: (towardLatest: Boolean) -> Unit = { towardLatest ->
+        pendingLatestReturn = towardLatest && window.hasNewer &&
+            model.pendingScrollEffect.value == null
+    }
+    if (pendingLatestReturn && !window.hasNewer && effect == null) {
+        LaunchedEffect(model, window) {
+            while (true) {
+                model.loadState.first { it == AgentHistoryLoadState.Ready }
+                val measured = snapshotFlow { currentMeasuredAtLatest.value() }
+                    .filterNotNull()
+                    .first()
+                if (!isActive || !pendingLatestReturn) return@LaunchedEffect
+                if (model.historyItems.value !== window || window.hasNewer) return@LaunchedEffect
+                if (model.pendingScrollEffect.value != null) {
+                    pendingLatestReturn = false
+                    return@LaunchedEffect
+                }
+                if (model.loadState.value != AgentHistoryLoadState.Ready) continue
+                pendingLatestReturn = false
+                if (measured) model.setFollowsLatest(window, true)
+                return@LaunchedEffect
+            }
+        }
+    }
+    return onInput
 }
 
 internal sealed interface ProjectedStreamingRow {

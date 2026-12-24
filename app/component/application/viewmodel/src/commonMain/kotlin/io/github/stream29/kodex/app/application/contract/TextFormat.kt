@@ -44,7 +44,6 @@ internal fun ByteArray.environmentSha256(): String = SHA256().digest(this).toHex
 internal const val EnvironmentTextLimitMessage = "Text exceeds the 512 KiB editing limit after UTF-8 encoding."
 
 internal data class LoadedTextSnapshot(
-    val identity: FileIdentity,
     val format: TextFormat,
     val baseText: String,
     val baseSha256: String,
@@ -57,13 +56,14 @@ internal sealed interface EnvironmentTextAdmission {
     data class ReadOnly(val reason: String, val verified: Boolean = true) : EnvironmentTextAdmission
 }
 
-internal fun EnvironmentFilePayload.textAdmission(environmentId: String): EnvironmentTextAdmission {
+internal fun EnvironmentFilePayload.textAdmission(): EnvironmentTextAdmission {
     fun readOnly(message: String) = EnvironmentTextAdmission.ReadOnly(message)
     fun unverified(message: String) = EnvironmentTextAdmission.ReadOnly(message, verified = false)
-    if (kind == EnvironmentFileKind.TooLarge || sizeBytes > EnvironmentTextMaxBytes) {
+    val isText = kind == EnvironmentFileKind.Text || kind == EnvironmentFileKind.Markdown
+    if (kind == EnvironmentFileKind.TooLarge || (isText && sizeBytes > EnvironmentTextMaxBytes)) {
         return readOnly(reason ?: EnvironmentTextLimitMessage)
     }
-    if ((kind != EnvironmentFileKind.Text && kind != EnvironmentFileKind.Markdown) || binaryContent != null) {
+    if (!isText || binaryContent != null) {
         return readOnly(reason ?: "Only plain UTF-8 text and Markdown files can be edited.")
     }
     val raw = textContent ?: return unverified("Complete file text is unavailable.")
@@ -83,6 +83,6 @@ internal fun EnvironmentFilePayload.textAdmission(environmentId: String): Enviro
     val format = TextFormat.detect(raw)
         ?: return readOnly("Mixed line endings or bare carriage returns cannot be edited safely.")
     return EnvironmentTextAdmission.Editable(
-        LoadedTextSnapshot(FileIdentity(environmentId, canonicalPath), format, format.editableText(raw), digest),
+        LoadedTextSnapshot(format, format.editableText(raw), digest),
     )
 }

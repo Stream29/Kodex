@@ -2,16 +2,13 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.withFrameNanos
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.drawBehind
@@ -24,7 +21,6 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -75,10 +71,17 @@ internal class MosaicHistoryListRenderer(
 
         val displayedWindow = rememberUpdatedState(historyItems)
         val displayedPrefix = rememberUpdatedState(transientPrefix)
-        var pendingLatestReturn by remember(model, viewState, historyItems.generation) { mutableStateOf(false) }
-        SideEffect {
-            if (pendingScrollEffect != null) pendingLatestReturn = false
+        val onLatestReturn = key(viewState) {
+            rememberHistoryLatestReturn(
+                model = model,
+                window = historyItems,
+                effect = pendingScrollEffect,
+                measuredAtLatest = {
+                    if (listState.layoutInfo.totalItemsCount > 0) !listState.canScrollForward else null
+                },
+            )
         }
+        val currentOnLatestReturn = rememberUpdatedState(onLatestReturn)
         HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
             layout.historyPageFocusItem(displayedWindow.value, displayedPrefix.value, towardTop)
                 ?.let(entryFocusRequesters::get)
@@ -92,15 +95,11 @@ internal class MosaicHistoryListRenderer(
                     interaction.consumedDelta != 0 &&
                     (interaction.source == ScrollInputSource.Pointer || interaction.source == ScrollInputSource.Keyboard)
                 ) {
+                    currentOnLatestReturn.value(interaction.consumedDelta > 0)
                     if (interaction.consumedDelta < 0) {
-                        pendingLatestReturn = false
                         model.setFollowsLatest(current, false)
-                    } else {
-                        pendingLatestReturn = current.hasNewer && model.pendingScrollEffect.value == null
-                        if (!listState.canScrollForward && !current.hasNewer) {
-                            pendingLatestReturn = false
-                            model.setFollowsLatest(current, true)
-                        }
+                    } else if (!listState.canScrollForward && !current.hasNewer) {
+                        model.setFollowsLatest(current, true)
                     }
                 }
             }
@@ -110,16 +109,8 @@ internal class MosaicHistoryListRenderer(
             }
         }
         LaunchedEffect(model, viewState, historyItems, transientPrefix) {
-            snapshotFlow { Triple(listState.layoutInfo, pendingLatestReturn, model.loadState.value) }.collect { (layout, returning, load) ->
+            snapshotFlow { listState.layoutInfo }.collect { layout ->
                 model.reportViewport(historyItems, layout.visibleHistoryItems(historyItems, transientPrefix))
-                if (returning && !historyItems.hasNewer && load == AgentHistoryLoadState.Ready &&
-                    model.historyItems.value === historyItems &&
-                    model.pendingScrollEffect.value == null &&
-                    layout.totalItemsCount > 0
-                ) {
-                    pendingLatestReturn = false
-                    if (!listState.canScrollForward) model.setFollowsLatest(historyItems, true)
-                }
             }
         }
         LaunchedEffect(model, viewState, followsLatest, pendingScrollEffect) {
@@ -152,7 +143,7 @@ internal class MosaicHistoryListRenderer(
                     val position = (0 until historyItems.size).firstOrNull {
                         historyItems.peek(it) === target.item
                     } ?: return@LaunchedEffect
-                    val expectedKey = historyItems.keyAt(position)
+                    val expectedKey = historyItems.committedKeyAt(position)
                     val rowIndex = transientPrefix + position
                     listState.scrollToItem(rowIndex)
                     withFrameNanos {}
@@ -250,11 +241,19 @@ private class MosaicHistoryListScope(private val original: io.github.stream29.ko
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
         content: @Composable (HistoryItemViewModel) -> Unit,
     ) {
-        original.items(window.size, window::keyAt, { contentType(window.peek(it)) }) { position ->
+        original.items(window.size, window::committedKeyAt, { contentType(window.peek(it)) }) { position ->
             HistoryNestedRow(window.nestingDepthAt(position)) { content(window[position]) }
         }
     }
 }
+
+private data class CommittedRowKey(
+    val generation: Long,
+    val rowKey: Any,
+)
+
+private fun HistoryItemWindow.committedKeyAt(position: Int): CommittedRowKey =
+    CommittedRowKey(generation, keyAt(position))
 
 private fun LazyListLayoutInfo.visibleHistoryItems(
     window: HistoryItemWindow,
@@ -267,9 +266,8 @@ private fun LazyListItemInfo.historyItem(
     window: HistoryItemWindow,
     firstCommittedIndex: Int,
 ): HistoryItemViewModel? {
-    (key as? HistoryItemViewModel)?.let { return it }
     val position = index - firstCommittedIndex
-    if (position in 0 until window.size && window.keyAt(position) == key) return window.peek(position)
+    if (position in 0 until window.size && window.committedKeyAt(position) == key) return window.peek(position)
     return null
 }
 

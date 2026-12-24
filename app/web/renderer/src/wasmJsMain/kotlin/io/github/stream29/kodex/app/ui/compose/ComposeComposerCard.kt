@@ -13,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
 import io.github.stream29.kodex.app.ui.WithAdaptiveEditor
 import io.github.stream29.kodex.app.ui.WithUiEditorFocus
@@ -86,7 +87,7 @@ internal fun ComposeComposerCard(
                     Box(Modifier.weight(1f).heightIn(min = variant.minimumEditorHeight)) {
                         WithUiEditorFocus(effectiveFocus) {
                             WithAdaptiveEditor(borderless = true, onFocusChanged = { editorFocused = it }) {
-                                editor()
+                                CompositionLocalProvider(LocalBrowserEditorSendHint provides true, content = editor)
                             }
                         }
                     }

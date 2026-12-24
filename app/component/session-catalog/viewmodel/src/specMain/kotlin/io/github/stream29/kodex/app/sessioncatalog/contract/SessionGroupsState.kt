@@ -150,13 +150,15 @@ public data class TaskSessionGroup(
     public val title: String get() = status.displayTitle
 }
 
+public const val InitialTasksIdleLimit: Int = 20
+
 /** Null groups means loading; otherwise all four groups are present in priority order. */
 public data class TasksCatalogState(
     public val groups: List<TaskSessionGroup>? = null,
     public val showArchived: Boolean = false,
     public val showScheduled: Boolean = false,
     public val manualEnvironmentExpansion: Map<TaskEnvironmentKey, Boolean> = emptyMap(),
-    public val idleLimit: Int = 20,
+    public val idleLimit: Int = InitialTasksIdleLimit,
     public val hiddenIdleCount: Int = 0,
     public val failure: Throwable? = null,
 ) {

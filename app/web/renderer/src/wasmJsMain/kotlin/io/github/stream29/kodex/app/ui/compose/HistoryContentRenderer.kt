@@ -52,7 +52,6 @@ import kotlin.time.Duration
 
 internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
 internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
-internal val LocalInsideReasoningHeading = staticCompositionLocalOf { false }
 internal val LocalInsideStreamingItem = staticCompositionLocalOf { false }
 internal val LocalHistoryNestingDepth = staticCompositionLocalOf { 0 }
 
@@ -69,13 +68,9 @@ internal fun Modifier.historyNestingGuides(depth: Int, color: Color): Modifier {
 
 internal fun Duration.formatWebDuration(): String {
     if (isInfinite()) return toString()
-    val rounded = roundToMilliseconds()
-    val roundedMillis = abs(rounded.inWholeMilliseconds)
-    if (roundedMillis == 0L) return "0s"
-    if (roundedMillis < 1_000L) return rounded.toString()
-    val negative = isNegative()
     val millis = abs(inWholeMilliseconds)
-    val prefix = if (negative) "-" else ""
+    if (millis < 1_000L) return roundToMilliseconds().toString()
+    val prefix = if (isNegative()) "-" else ""
     if (millis < 60_000L) {
         val tenths = (millis / 100.0).roundToLong()
         val whole = tenths / 10
@@ -99,12 +94,7 @@ internal fun Duration.formatWebDuration(): String {
     }
 }
 
-internal fun Duration.formatWebElapsedSuffix(): String {
-    if (!isInfinite() && abs(inWholeMilliseconds) in 1L..999L) {
-        return historyElapsedSuffix()
-    }
-    return " +${formatWebDuration()}"
-}
+internal fun Duration.formatWebElapsedSuffix(): String = " +${formatWebDuration()}"
 
 @Composable
 internal fun rememberComposeHistoryContentRenderer(
@@ -141,7 +131,7 @@ private class ComposeHistoryContentRenderer(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (isThink && !LocalInsideReasoningHeading.current) {
+            if (isThink) {
                 Box(
                     Modifier.width(20.dp * LocalDensity.current.fontScale),
                     contentAlignment = Alignment.CenterStart,
@@ -613,13 +603,6 @@ private class ComposeHistoryContentRenderer(
         }
     }
 
-    @Composable private fun HistoryElapsed(elapsed: Duration?, color: Color) {
-        if (elapsed != null) MaterialText(
-            elapsed.formatWebElapsedSuffix(), color = color,
-            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-        )
-    }
-
     @Composable private fun HistoryDisclosureDetails(content: @Composable () -> Unit) {
         CompositionLocalProvider(LocalInsideToolDetails provides true, LocalPrimaryEntryFocus provides null) {
             Column(
@@ -657,6 +640,13 @@ private class ComposeHistoryContentRenderer(
             }
         }
     }
+}
+
+@Composable internal fun HistoryElapsed(elapsed: Duration?, color: Color) {
+    if (elapsed != null) MaterialText(
+        elapsed.formatWebElapsedSuffix(), color = color,
+        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+    )
 }
 
 @Composable

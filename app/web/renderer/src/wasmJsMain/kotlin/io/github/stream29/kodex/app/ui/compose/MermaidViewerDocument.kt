@@ -28,7 +28,7 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
         let current = initial, shown = 0, visible = false, fit = true, scale = 1, x = 0, y = 0, w, h, vw, vh;
         const send = (type, v = current) => port.postMessage({
             type, viewerGen:v.viewerGen, renderSeq:v.renderSeq, themeBg:v.themeBg,
-            preserveViewport:v.preserveViewport, scale, code:type === 'viewerError' ? 'INVALID_OUTPUT' : undefined
+            scale, code:type === 'viewerError' ? 'INVALID_OUTPUT' : undefined
         });
         const usable = () => visible && innerWidth > ${MediaViewportConstants.MinUsableViewportCssPx} && innerHeight > ${MediaViewportConstants.MinUsableViewportCssPx};
         function release() {
@@ -59,18 +59,33 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
             next = Math.max(Math.min(${MediaViewportConstants.MinScale}, scale), Math.min(Math.max(${MediaViewportConstants.MaxScale}, scale), next));
             x = bx + (x - ax) * next / scale;
             y = by + (y - ay) * next / scale;
-            const changed = scale !== next;
             scale = next;
             paint();
-            if (changed) send('scaleChanged');
+        }
+        let showId, reported;
+        function reportViewport() {
+            if (!visible || !shown) return;
+            const value = usable();
+            if (reported === value) return;
+            reported = value;
+            port.postMessage({...current, type:'viewport', showId, usable:value});
+        }
+        function repaint() {
+            if (!usable() || (vw != null && vh != null && (innerWidth !== vw || innerHeight !== vh))) release();
+            paint();
         }
         const resize = new ResizeObserver(() => {
-            if (!usable()) return release();
-            if (vw != null && vh != null && (innerWidth !== vw || innerHeight !== vh)) release();
-            const old = scale;
-            paint();
-            if (old !== scale) send('scaleChanged');
+            reportViewport();
+            repaint();
         });
+        function observeShown() {
+            if (!visible || !shown) return;
+            // Reset the observer's last delivered size as well as our boolean baseline.
+            resize.disconnect();
+            resize.observe(document.body);
+            reported = undefined;
+            reportViewport();
+        }
         addEventListener('wheel', e => {
             e.preventDefault();
             if (!usable() || !shown || !Number.isFinite(e.deltaY) || e.deltaY === 0) return;
@@ -107,9 +122,11 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
         port.onmessage = ({data:v}) => {
             if (v?.viewerGen !== initial.viewerGen || !Number.isSafeInteger(v.renderSeq) || v.renderSeq < shown) return;
             if (v.type === 'setVisible') {
+                const wasVisible = visible;
                 visible = v.visible === true;
+                showId = v.showId;
                 if (!visible) { resize.disconnect(); release(); }
-                else { resize.observe(document.body); paint(); }
+                else if (!wasVisible && shown) { repaint(); observeShown(); }
             } else if (v.type === 'display' && v.renderSeq > shown) {
                 try {
                     const image = verifyPassiveSvg(v.svg);
@@ -119,7 +136,6 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
                     const shadow = layer.attachShadow({ mode: 'closed' });
                     shadow.appendChild(image.node);
                     document.documentElement.style.backgroundColor = v.themeBg;
-                    if (!v.preserveViewport || !shown) fit = true;
                     stage.style.width = image.width + 'px';
                     stage.style.height = image.height + 'px';
                     stage.replaceChildren(layer);
@@ -127,13 +143,14 @@ main{position:absolute;left:0;top:0;transform-origin:0 0;pointer-events:none;ove
                     surfaceShadow = shadow;
                     w = image.width;
                     h = image.height;
-                    current = {viewerGen:v.viewerGen, renderSeq:v.renderSeq, themeBg:v.themeBg, preserveViewport:v.preserveViewport};
+                    current = {viewerGen:v.viewerGen, renderSeq:v.renderSeq, themeBg:v.themeBg};
                     shown = v.renderSeq;
-                    paint();
+                    repaint();
                     send('displayed');
+                    observeShown();
                 } catch { send('viewerError', v); }
             } else if (v.type === 'view' && shown === v.renderSeq && usable()) {
-                if (v.action === 'fit') { fit = true; paint(); send('scaleChanged'); }
+                if (v.action === 'fit') { fit = true; paint(); }
                 else {
                     const next = {actual:1, zoomIn:scale*${MediaViewportConstants.StepFactor}, zoomOut:scale/${MediaViewportConstants.StepFactor}}[v.action];
                     if (Number.isFinite(next)) transform(next, innerWidth/2, innerHeight/2);

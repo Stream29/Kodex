@@ -5,9 +5,12 @@ import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsRoute
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
+import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.newsessiondefaults.NewSessionDefaultsContent
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
@@ -42,6 +45,14 @@ public actual fun SettingsContent(
         val mcpState = viewModel.global.mcpSettings.state.collectAsState().value
         val allEnvironments = viewModel.global.environmentSettings.allEnvironments.collectAsState().value
         val failure = viewModel.global.operationFailure.collectAsState().value
+        val clear = if (selectedPage == SettingsPage.General) {
+            LocalBrowserDataClear.current?.let { action ->
+                if (viewModel.global.applicationPreferences.state.collectAsState().value.closed) null
+                else remember(action) { BrowserClearPresentation(viewModel, action) }
+            }
+        } else null
+        if (clear != null) DisposableEffect(clear) { onDispose(clear::dispose) }
+        val currentClear by rememberUpdatedState(clear)
         val currentOpenLogin by rememberUpdatedState(onOpenLogin)
         val loginAvailable by rememberUpdatedState(capabilities.providerLogin)
         val routeKey: Any = when (selectedPage) {
@@ -54,6 +65,7 @@ public actual fun SettingsContent(
             else -> Unit
         }
         val onEscape: () -> Unit = {
+            currentClear?.dismiss()
             val handled = when (selectedPage) {
                 SettingsPage.Providers -> viewModel.global.providersSettings.handleEscape()
                 SettingsPage.Environments -> viewModel.global.environmentSettings.handleEscape()
@@ -65,13 +77,15 @@ public actual fun SettingsContent(
         LaunchedEffect(viewModel.global) {
             viewModel.global.effects.collect { effect ->
                 when (effect) {
-                    is GlobalSettingsEffect.OpenLogin -> if (loginAvailable) currentOpenLogin(effect.target)
+                    is GlobalSettingsEffect.OpenLogin -> if (loginAvailable) {
+                        currentClear?.dismiss()
+                        currentOpenLogin(effect.target)
+                    }
                 }
             }
         }
         renderer.PreparePage(selectedPage)
         val fields = renderer.fields
-        var confirmClearLocalData by remember(viewModel, selectedPage) { mutableStateOf(false) }
         val access = viewModel.access?.takeIf { selectedPage == SettingsPage.Access }
         val accessPresentation = if (selectedPage == SettingsPage.Access) remember { AccessPagePresentation() } else null
         val tokenReveal = access?.tokenReveal?.collectAsState()?.value
@@ -80,17 +94,25 @@ public actual fun SettingsContent(
             selectedPage,
             routeKey,
             navigationEntries,
-            viewModel::selectPage,
-            onDismissRequest,
+            { page ->
+                currentClear?.dismiss()
+                viewModel.selectPage(page)
+            },
+            {
+                currentClear?.dismiss()
+                onDismissRequest()
+            },
             onEscape,
             banner = { failure?.let { renderer.FailureBanner(it, viewModel.global::dismissOperationFailure) } },
         ) {
             when (selectedPage) {
-                SettingsPage.General -> ApplicationPreferencesContent(
-                    viewModel.global.applicationPreferences, fields.preferences,
-                    showSidebarWidths = capabilities.sidebarWidths,
-                    onRequestClearLocalBrowserData = { confirmClearLocalData = true },
-                )
+                SettingsPage.General -> {
+                    ApplicationPreferencesContent(
+                        viewModel.global.applicationPreferences, fields.preferences,
+                        showSidebarWidths = capabilities.sidebarWidths,
+                    )
+                    if (clear != null) key(clear) { clear.Section(fields.preferences) }
+                }
                 SettingsPage.Environments -> EnvironmentSettingsPage(viewModel.global.environmentSettings, fields.preferences)
                 SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
                     ContextSourceSettingsContent(viewModel.global.contextSourceSettings, fields.preferences)
@@ -138,35 +160,7 @@ public actual fun SettingsContent(
         when (selectedPage) {
             SettingsPage.General -> {
                 renderer.Menus(SettingsFieldGroup.Preferences)
-                if (confirmClearLocalData) {
-                    val dismissClear = { confirmClearLocalData = false }
-                    renderer.Modal(SettingsModalFrame.Access, "Clear local browser data?", dismissClear) {
-                        UiText(
-                            "This permanently clears all Kodex data stored in this browser, including unsent drafts, " +
-                                "open workspace tabs, new-session overrides, and sidebar or preview preferences. " +
-                                "Cloud sessions and backend settings are not affected.",
-                        )
-                        UiActions {
-                            fields.preferences.Action(
-                                "Cancel",
-                                dismissClear,
-                                enabled = true,
-                                autoFocus = true,
-                                role = UiActionRole.Normal,
-                            )
-                            fields.preferences.Action(
-                                "Clear local browser data",
-                                onClick = {
-                                    dismissClear()
-                                    viewModel.global.applicationPreferences.clearLocalBrowserData()
-                                },
-                                enabled = true,
-                                autoFocus = false,
-                                role = UiActionRole.Destructive,
-                            )
-                        }
-                    }
-                }
+                clear?.Confirmation(renderer)
             }
             SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
                 ContextSourceSettingsDialogHost(viewModel.global.contextSourceSettings, fields.preferences) { title, dismiss, content ->
@@ -212,6 +206,98 @@ public actual fun SettingsContent(
         McpSettingsDialogHost(viewModel.global.mcpSettings, renderer.mcp, viewModel.global.environmentSettings.environments)
         HookSettingsDialogHost(viewModel.global.hookSettings, renderer.hooks)
         if (capabilities.frontendErrorHooks) HookSettingsDialogHost(viewModel.global.frontendErrorHooks, renderer.hooks)
+    }
+}
+
+private const val ClearListedData = "Clear listed data"
+
+private val BrowserDataClearUi.available: Boolean
+    get() = this is BrowserDataClearUi.Idle || this is BrowserDataClearUi.Feedback
+
+/** One mounted General page and one host action. Only the dialog belongs to Settings. */
+private class BrowserClearPresentation(
+    private val owner: SettingsViewModel,
+    private val action: BrowserDataClearAction,
+) {
+    private var mounted = true
+    private var pending by mutableStateOf<Any?>(null)
+
+    fun dismiss() { pending = null }
+
+    fun dispose() {
+        mounted = false
+        dismiss()
+    }
+
+    private fun available(): Boolean = mounted && owner.selectedPage.value == SettingsPage.General &&
+        !owner.global.applicationPreferences.state.value.closed && action.state.value.available
+
+    @Composable
+    fun Section(fields: SettingsRenderer) {
+        val ui = action.state.collectAsState().value
+        if (!ui.available) SideEffect { dismiss() }
+        fields.Section(title = "Local browser data") {
+            UiProse(action.notice, UiTextRole.Supporting)
+            when (ui) {
+                is BrowserDataClearUi.Feedback -> UiProse(ui.text, ui.role)
+                is BrowserDataClearUi.Stopped -> {
+                    ui.feedback?.let { UiProse(it.text, it.role) }
+                    UiProse(ui.reason, UiTextRole.Error)
+                }
+                BrowserDataClearUi.Idle, BrowserDataClearUi.Running -> Unit
+            }
+            fields.Action(
+                label = if (ui == BrowserDataClearUi.Running) "Clearing listed data…" else ClearListedData,
+                onClick = { if (pending == null && available()) pending = Any() },
+                enabled = ui.available,
+                autoFocus = false,
+                role = UiActionRole.Destructive,
+            )
+        }
+    }
+
+    @Composable
+    fun Confirmation(root: SettingsRootRenderer) {
+        val ticket = pending ?: return
+        key(ticket) {
+            // DestructiveConfirm invokes dismiss synchronously before confirm, even on a stale click.
+            // Each dismiss must overwrite this result, including a second dismiss after Cancel.
+            var consumed = false
+            root.DestructiveConfirm(
+                root.fields.preferences,
+                title = "Clear the listed browser data?",
+                message = action.notice,
+                confirmLabel = ClearListedData,
+                onDismiss = {
+                    consumed = pending === ticket
+                    if (consumed) dismiss()
+                },
+                onConfirm = {
+                    if (consumed && available()) action.confirm(owner)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+internal fun SettingsRootRenderer.DestructiveConfirm(
+    actions: SettingsRenderer,
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    Modal(SettingsModalFrame.Access, title, onDismiss) {
+        UiText(message)
+        UiActions {
+            actions.Action("Cancel", onDismiss, enabled = true, autoFocus = true, role = UiActionRole.Normal)
+            actions.Action(confirmLabel, onClick = {
+                onDismiss()
+                onConfirm()
+            }, enabled = true, autoFocus = false, role = UiActionRole.Destructive)
+        }
     }
 }
 

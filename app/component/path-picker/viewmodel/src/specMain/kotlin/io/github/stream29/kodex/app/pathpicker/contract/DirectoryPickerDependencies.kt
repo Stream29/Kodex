@@ -30,7 +30,8 @@ public interface DirectoryPickerBrowser {
     public suspend fun validate(directory: String): DirectoryValidationResult
 
     /**
-     * Returns the daemon's complete ordered listing, including its parent and display names.
+     * Returns the complete ordered page of direct child directories and the supplied parent.
+     * Original paths are unique. Readability is a snapshot, not a guarantee for later calls.
      * Transport failures and cancellation propagate; domain failures are returned.
      */
     public suspend fun load(directory: String): EnvironmentEntriesResult

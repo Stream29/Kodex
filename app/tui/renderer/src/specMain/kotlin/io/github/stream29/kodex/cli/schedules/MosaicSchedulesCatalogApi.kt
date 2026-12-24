@@ -28,6 +28,6 @@ public expect fun BoxScope.rememberMosaicSchedulesSidebar(
     environments: List<EnvironmentDescriptor>,
     onCollapse: (() -> Unit)?,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((String, String) -> Unit)? = null,
+    onCopyId: ((String) -> Unit)? = null,
     onOpenInteractiveOverlay: () -> Unit = {},
 ): MosaicSchedulesCatalogRenderer

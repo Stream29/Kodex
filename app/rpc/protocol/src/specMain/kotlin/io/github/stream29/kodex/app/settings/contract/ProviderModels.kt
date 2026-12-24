@@ -162,6 +162,7 @@ public data class ProviderSummary(
 
 /**
  * Per-provider isolated model catalog snapshot carrying base models on the wire.
+ * Gemini base rows are selectable candidates, not proof of tool support.
  * Effective published models are derived via [ProviderCatalogEntry.models].
  */
 @Serializable
@@ -193,6 +194,7 @@ public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
 public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
 public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
 
+/** Exact Gemini metadata supplements, not a membership filter for remote candidates. */
 public expect val geminiInteractionModels: Map<OpenAiModelId, ModelInfo>
 
 public expect fun ProviderCatalogEntry.chooseGemini(
@@ -319,7 +321,7 @@ public data class TestProviderConnectionResult(
     public val modelCount: Int = 0,
     public val latencyMs: Long = 0L,
     public val message: String? = null,
-    /** Gemini checks refresh the compatible catalog. Only a successful check reports a count. */
+    /** Only a successful Gemini refresh reports its candidate count, which may be zero. */
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     public val catalogOutcome: ModelCatalogRefreshOutcome? = null,

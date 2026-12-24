@@ -23,7 +23,14 @@ public data class EnvironmentEditSession(
     val saveState: EnvironmentSaveState = EnvironmentSaveState.Idle,
     val notice: String? = null,
     val isReconciling: Boolean = false,
-)
+) {
+    /**
+     * Editing and replacement are blocked only while saving, checking disk or reloading.
+     * An unknown save outcome or a conflict alone does not make the session busy.
+     */
+    public val isBusy: Boolean
+        get() = saveState is EnvironmentSaveState.Saving || isReconciling
+}
 
 public sealed interface EnvironmentSaveFailureKind {
     public data object NotSent : EnvironmentSaveFailureKind
@@ -38,7 +45,6 @@ public sealed interface EnvironmentSaveState {
         val baseSha256: String,
         val submittedText: String,
         val submittedSha256: String,
-        val submittedRevision: Long,
     ) : EnvironmentSaveState
 
     public data class Failed(val kind: EnvironmentSaveFailureKind, val message: String) : EnvironmentSaveState {
@@ -97,6 +103,14 @@ public sealed interface EnvironmentPreviewState {
             get() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload?.let {
                 FileIdentity(location.environmentId, it.canonicalPath)
             }
+
+        /**
+         * @property switchableDocumentPayload The loaded payload when this snapshot can switch
+         * between Render and Raw (a loaded Markdown or HTML document outside edit mode);
+         * `null` when this snapshot cannot switch modes.
+         */
+        public val switchableDocumentPayload: EnvironmentFilePayload?
+            get() = loadedPayload?.takeIf { editSession == null && it.kind.isDocument }
     }
 
     public data class Review(
@@ -108,6 +122,19 @@ public sealed interface EnvironmentPreviewState {
         val selectedIndex: Int,
     ) : EnvironmentPreviewState
 }
+
+/** Matches the requested or loaded canonical path in this environment, not a write identity check. */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun EnvironmentPreviewState.File.matchesAddress(environmentId: String, path: String): Boolean =
+    location.environmentId == environmentId && (location.path == path || identity?.canonicalPath == path)
+
+/** @property loadedPayload The loaded payload, or `null` only when loading has not succeeded. */
+internal inline val EnvironmentPreviewState.File.loadedPayload: EnvironmentFilePayload?
+    get() = (loadState as? EnvironmentFileLoadState.Loaded)?.payload
+
+/** Whether this kind is a Markdown or HTML document. */
+internal inline val EnvironmentFileKind.isDocument: Boolean
+    get() = this == EnvironmentFileKind.Html || this == EnvironmentFileKind.Markdown
 
 /**
  * One temporary application slot, separate from the Files tree and session selection. Changing
@@ -121,17 +148,31 @@ public interface EnvironmentPreviewViewModel {
     public val state: StateFlow<EnvironmentPreviewState>
 
     /**
-     * Advances for accepted opens, including same-file activation and attempts that need draft
-     * confirmation. Observe at the app surface to select Preview, not to toggle it.
+     * Advances for accepted opens (including same-file activation) and whenever a replacement
+     * needs confirmation, including exit with an unknown save outcome. Resolving the request
+     * does not change the count. Observe at the app surface to select Preview, not to toggle it.
      */
     public val activationRequests: StateFlow<Long>
 
-    /** Observed at the application surface, even when the Preview pane is not mounted. */
+    /**
+     * A dirty draft or an unknown save outcome requires confirmation before replacing the file
+     * or leaving edit mode, even if the draft matches the original text. While pending, edits,
+     * saves, disk checks and further opens or exits are ignored. Observe at the application
+     * surface even when the Preview pane is not mounted.
+     */
     public val pendingReplacement: StateFlow<Boolean>
 
+    /**
+     * Reopening the same file activates it without rereading unless loaded HTML needs a different
+     * root. Replacement may wait for [pendingReplacement] confirmation.
+     *
+     * @param htmlBundleRoot Resource root, or `null` for no root. During a read, HTML uses the
+     * latest accepted root; other kinds keep the root that started the read. After a read failure,
+     * reopening keeps the error and records the latest root for an explicit [retryFile].
+     */
     public fun openFile(location: EnvironmentFileLocation, htmlBundleRoot: String? = null)
 
-    /** Replaces the slot with the supplied recorded turn, not the currently selected session. */
+    /** Opens the supplied recorded turn, not the current session, after any [pendingReplacement] confirmation. */
     public fun openReview(
         sourceAgentId: AgentId,
         sourceTitle: String,
@@ -140,7 +181,11 @@ public interface EnvironmentPreviewViewModel {
         patches: List<EnvironmentReviewPatch>,
     )
 
-    /** Opens the Review with the requested patch selected, including after draft confirmation. */
+    /**
+     * Selects the requested patch, falling back to the first for an invalid index.
+     * Implementations that defer opening for confirmation must capture the selection with the
+     * turn; the default open-then-select sequence only works for immediate opens.
+     */
     public fun openReview(
         sourceAgentId: AgentId,
         sourceTitle: String,
@@ -193,7 +238,7 @@ public interface EnvironmentPreviewViewModel {
     /** Sends exactly the displayed HTML target. Duplicate clicks while awaiting a result are ignored. */
     public fun openHtmlLocally()
 
-    /** Explicitly rereads the current file without reactivating the pane or replaying device open. */
+    /** Rereads the slot's current location with its current root without reactivating the pane or replaying device open. */
     public fun retryFile()
 
     public fun beginEdit()
@@ -202,7 +247,19 @@ public interface EnvironmentPreviewViewModel {
     /** Captures the current editor value and queues its conditional write as one interaction. */
     public fun saveText(identity: FileIdentity, text: String)
 
+    /**
+     * Requests confirmation for a dirty draft or an unknown save outcome. Normally returns to
+     * reading the same file. Discarding an unchecked save on exit changes [state] from
+     * [EnvironmentPreviewState.File] to [EnvironmentPreviewState.Empty] without rereading.
+     */
     public fun exitEdit()
+
+    /**
+     * With [discard] false, cancels only the pending request, preserving the draft and save
+     * evidence for [reconcileSave]. With it true, drops both and applies the original exit,
+     * file or Review request once. Neither choice cancels, undoes or retries a write.
+     * Ignored when no request is pending.
+     */
     public fun resolveReplacement(discard: Boolean)
 
     /** Rereads an unconfirmed save without resending it. */

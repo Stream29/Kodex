@@ -1,5 +1,5 @@
 @file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, kotlin.js.ExperimentalWasmJsInterop::class)
 
 package io.github.stream29.kodex.app.ui.compose
 
@@ -32,6 +32,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEvent
+import androidx.compose.ui.input.pointer.changedToDownIgnoreConsumed
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
@@ -48,6 +51,11 @@ import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.first
+import androidx.compose.ui.unit.Velocity
+import kotlinx.browser.window as browserWindow
+import kotlinx.coroutines.currentCoroutineContext
+import org.w3c.dom.events.Event
+import org.w3c.dom.pointerevents.PointerEvent as BrowserPointerEvent
 
 internal val LocalHistoryEntryFocus = staticCompositionLocalOf<MutableMap<HistoryItemViewModel, FocusRequester>?> { null }
 private val LocalHistoryStreamingMarkdown = staticCompositionLocalOf<HistoryStreamingMarkdown?> { null }
@@ -65,13 +73,18 @@ internal fun retainedStreamingMarkdownHost(): AssistantStreamingMarkdownHost? {
     return stream.parts.getOrPut(part, ::AssistantStreamingMarkdownHost)
 }
 
+/**
+ * @property owner Null until the first mount. Unmounting does not transfer ownership.
+ * @property revokeMountedGesture Null while the list is unmounted. The callback revokes gesture
+ * attribution without cancelling the framework's scroll job.
+ */
 public actual class ComposeHistoryViewState actual constructor() {
     internal val list = LazyListState()
     internal val markdownModes = AssistantMarkdownModes()
     internal val markdownCache = AssistantMarkdownCache()
     private var streamingMarkdown: HistoryStreamingMarkdown? = null
     internal var owner: AgentHistoryViewModel? = null
-    internal var mount: Any? = null
+    internal var revokeMountedGesture: (() -> Unit)? = null
 
     internal fun retainStreamingMarkdown(generation: Long, identity: Any?) {
         val key = HistoryStreamingIdentity(identity)
@@ -102,7 +115,7 @@ private fun AgentHistoryViewModel.currentStreaming(): HistoryStreamingItem? =
 internal fun ComposeHistoryViewState.canToggleStoredMarkdown(
     model: AgentHistoryViewModel, generation: Long, index: Long, item: HistoryItemViewModel,
 ): Boolean {
-    if (owner !== model || mount == null || !model.contains(generation, index)) return false
+    if (owner !== model || revokeMountedGesture == null || !model.contains(generation, index)) return false
     val message = item as? MessageHistoryItemViewModel ?: return false
     if (message.index != index || message.message !is HistoryMessageEvent.Assistant) return false
     val current = model.currentWindow()
@@ -112,7 +125,7 @@ internal fun ComposeHistoryViewState.canToggleStoredMarkdown(
 internal fun ComposeHistoryViewState.canToggleStreamingMarkdown(
     model: AgentHistoryViewModel, generation: Long, item: HistoryStreamingItem.Output,
 ): Boolean {
-    if (owner !== model || mount == null || model.currentWindow().generation != generation) return false
+    if (owner !== model || revokeMountedGesture == null || model.currentWindow().generation != generation) return false
     val current = model.currentStreaming() as? HistoryStreamingItem.Output ?: return false
     if (!current.hasAssistantMessage() || !item.hasAssistantMessage() || !current.sameStreamAs(item)) return false
     return item.typed != null || markdownModes.streamIsEligible(generation, item.streamIdentity())
@@ -130,6 +143,101 @@ public actual fun rememberComposeHistoryListRenderer(
     val editable = rememberUpdatedState(canEditHistory)
     val streamingMenu = rememberUpdatedState(onOpenStreamingMenu)
     return remember(state, base) { ComposeHistoryListRenderer(state, base, callback, editable, streamingMenu) }
+}
+
+/**
+ * @property candidate Null when no trusted primary touch is eligible for handoff. A matching
+ * pointerup can hand off to a fling only during that event's DOM dispatch.
+ * @property fling Null when no vertical fling owns touch attribution for this list.
+ */
+private class HistoryGesture(
+    private val valid: () -> Boolean,
+    private val onScroll: (Boolean) -> Unit,
+) : NestedScrollConnection {
+    private var candidate: BrowserPointerEvent? = null
+    private var fling: Job? = null
+
+    fun revoke() {
+        candidate = null
+        fling = null
+    }
+
+    // A second pointer may hit the native editor instead of the Compose canvas.
+    fun captureDown(event: Event) {
+        if (event is BrowserPointerEvent && event.isTrusted) candidate = null
+    }
+
+    fun observe(event: PointerEvent) {
+        if (!valid() || event.type == PointerEventType.Scroll || event.type == PointerEventType.PanStart ||
+            event.type == PointerEventType.PanMove || event.type == PointerEventType.PanEnd
+        ) return revoke()
+        val native = event.nativeEvent as? BrowserPointerEvent
+        if (candidate?.type == "pointerup") candidate = null
+        if (native != null && native.isTrusted && native.type == "pointerdown") {
+            revoke()
+            if (native.pointerType == "touch" && native.isPrimary && event.changes.any {
+                    it.id.value == native.pointerId.toLong() && it.changedToDownIgnoreConsumed()
+                }
+            ) candidate = native
+            return
+        }
+        val down = candidate ?: return
+        if (native?.type == "pointercancel") {
+            candidate = null
+        } else if (event.type == PointerEventType.Release || native?.type == "pointerup" ||
+            event.changes.any { it.id.value == down.pointerId.toLong() && it.changedToUpIgnoreConsumed() }
+        ) {
+            candidate = native?.takeIf { up ->
+                up.isTrusted && up.pointerType == "touch" && up.isPrimary && up.type == "pointerup" &&
+                    up.pointerId == down.pointerId && event.changes.any {
+                        it.id.value == up.pointerId.toLong() && it.changedToUpIgnoreConsumed()
+                    }
+            }
+        }
+    }
+
+    override suspend fun onPreFling(available: Velocity): Velocity {
+        if (!valid()) revoke()
+        if (available.x != 0f || available.y == 0f) return Velocity.Zero
+        fling = null
+        val release = candidate
+        if (release?.type == "pointerup") {
+            candidate = null
+            // The scene drains the drag stop before this DOM dispatch returns.
+            if (release.currentTarget != null) {
+                val job = currentCoroutineContext().job
+                fling = job
+                job.invokeOnCompletion { finish(job) }
+            }
+        }
+        return Velocity.Zero
+    }
+
+    private fun finish(job: Job) {
+        if (fling === job) fling = null
+    }
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+        finish(currentCoroutineContext().job)
+        return Velocity.Zero
+    }
+
+    fun hasTouchFling(): Boolean {
+        if (!valid()) revoke()
+        return fling?.isActive == true
+    }
+
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        if (consumed.y == 0f) return Offset.Zero
+        // Descendants scroll horizontally only; the vertical page is an ancestor.
+        // Thus only this list's decay contributes vertical SideEffect consumption here.
+        if (source == NestedScrollSource.UserInput) {
+            fling = null
+            if (!valid()) revoke()
+        } else if (source != NestedScrollSource.SideEffect || !hasTouchFling()) return Offset.Zero
+        onScroll(consumed.y < 0f)
+        return Offset.Zero
+    }
 }
 
 private class ComposeHistoryListRenderer(
@@ -154,13 +262,57 @@ private class ComposeHistoryListRenderer(
         val effectiveLatestKey = if (firstCommittedIndex == 0 && window.size > 0 && latestKey === window.peek(0)) {
             CommittedRowKey(window.generation, window.keyAt(0))
         } else latestKey
-        val currentLatestKey by rememberUpdatedState(effectiveLatestKey)
-        var pendingLatestReturn by remember(model, state, window.generation) { mutableStateOf(false) }
         val reading = remember(model, state, window.generation) { HistoryReadingPosition() }
         val currentReading by rememberUpdatedState(reading)
         val focus = remember(model, state, window.generation) { HistoryViewportFocus() }
         val scene = LocalSceneFocusScope.current
         var clampedTargetItem by remember(model, state, window.generation) { mutableStateOf<HistoryItemViewModel?>(null) }
+        val onLatestReturn = key(state) {
+            rememberHistoryLatestReturn(
+                model = model,
+                window = window,
+                effect = effect,
+                measuredAtLatest = {
+                    val layout = list.layoutInfo
+                    val measuredLatest = effectiveLatestKey != null &&
+                        layout.visibleItemsInfo.any { it.index == 0 && it.key == effectiveLatestKey }
+                    val measuredCommitted = layout.visibleItemsInfo.any {
+                        committedItemFor(it, window, firstCommittedIndex) != null
+                    }
+                    when {
+                        !measuredLatest && !measuredCommitted -> null
+                        measuredLatest && list.firstVisibleItemIndex == 0 &&
+                            list.firstVisibleItemScrollOffset == 0 -> true
+                        else -> false
+                    }
+                },
+            )
+        }
+        val handleHistoryScroll: (towardLatest: Boolean) -> Unit = { towardLatest ->
+            clampedTargetItem = null
+            onLatestReturn(towardLatest)
+            model.setFollowsLatest(
+                window,
+                !window.hasNewer && isAtLatest(list, effectiveLatestKey),
+            )
+        }
+        val currentHandleHistoryScroll = key(model, state, window.generation) {
+            rememberUpdatedState(handleHistoryScroll)
+        }
+        val currentLatestKey by rememberUpdatedState(effectiveLatestKey)
+        val gesture = remember(model, state, window.generation) {
+            val generation = window.generation
+            HistoryGesture(
+                valid = {
+                    state.owner === model && state.revokeMountedGesture != null &&
+                        model.currentWindow().generation == generation && model.pendingScrollEffect.value == null
+                },
+                onScroll = { towardLatest ->
+                    if (model.currentWindow() === currentWindow) currentHandleHistoryScroll.value(towardLatest)
+                },
+            )
+        }
+        val currentGesture by rememberUpdatedState(gesture)
         fun compensateAnchorHeightIfNeeded() {
             val activeReading = currentReading
             if (activeReading.compensating) return
@@ -208,17 +360,17 @@ private class ComposeHistoryListRenderer(
         }
         DisposableEffect(model, state) {
             check(state.owner == null || state.owner === model) { "History widget state belongs to another owner" }
-            check(state.mount == null) { "History widget state is already mounted" }
-            val mount = Any()
+            check(state.revokeMountedGesture == null) { "History widget state is already mounted" }
+            val mount = { currentGesture.revoke() }
             state.owner = model
-            state.mount = mount
+            state.revokeMountedGesture = mount
             onDispose {
-                if (state.mount === mount) state.mount = null
+                if (state.revokeMountedGesture === mount) state.revokeMountedGesture = null
                 model.reportViewport(model.currentWindow(), emptyList())
             }
         }
         SideEffect {
-            if (effect != null) pendingLatestReturn = false
+            if (effect != null) gesture.revoke()
             val previousWindow = reading.window
             if ((previousWindow !== window || reading.firstCommittedIndex != firstCommittedIndex) &&
                 !followsLatest && effect == null
@@ -272,8 +424,8 @@ private class ComposeHistoryListRenderer(
             reading.window = window
             reading.firstCommittedIndex = firstCommittedIndex
         }
-        LaunchedEffect(model, state, window, effect, effectiveLatestKey, firstCommittedIndex) {
-            snapshotFlow { Triple(list.layoutInfo, pendingLatestReturn, model.loadState.value) }.collect { (layout, returning, load) ->
+        LaunchedEffect(model, state, window, firstCommittedIndex) {
+            snapshotFlow { list.layoutInfo }.collect { layout ->
                 val firstIndex = list.firstVisibleItemIndex
                 val anchor = layout.visibleItemsInfo.firstOrNull { it.index == firstIndex }
                 val visible = layout.visibleItemsInfo.mapNotNull { committedItemFor(it, window, firstCommittedIndex) }
@@ -289,24 +441,15 @@ private class ComposeHistoryListRenderer(
                     reading.measuredAnchor = anchor
                 }
                 model.reportViewport(window, visible)
-                // The last newer page can arrive after the input animation has already stopped.
-                // Consume the intent once the new provider is measured, even if it inserted
-                // unread rows below the reading anchor and therefore cannot enable follow.
-                val measuredLatest = effectiveLatestKey != null &&
-                    layout.visibleItemsInfo.any { it.index == 0 && it.key == effectiveLatestKey }
-                if (returning && !window.hasNewer && load == AgentHistoryLoadState.Ready &&
-                    model.currentWindow() === window &&
-                    model.pendingScrollEffect.value == null && (visible.isNotEmpty() || measuredLatest)
-                ) {
-                    pendingLatestReturn = false
-                    if (measuredLatest && isAtLatest(list, effectiveLatestKey)) model.setFollowsLatest(window, true)
-                }
             }
         }
         LaunchedEffect(model, state, window, followsLatest, effect, firstCommittedIndex) {
             if (followsLatest && !window.hasNewer && effect == null) {
                 clampedTargetItem = null
-                list.requestScrollToItem(0)
+                // Even a no-op request cancels decay while the outer page may still be scrolling.
+                if (!gesture.hasTouchFling() || !isAtLatest(list, currentLatestKey)) {
+                    list.requestScrollToItem(0)
+                }
             } else if (!followsLatest && effect == null) {
                 val anchored = clampedTargetItem
                 val targetPos = if (anchored == null) null else (0 until window.size).firstOrNull { window.peek(it) === anchored }
@@ -356,19 +499,6 @@ private class ComposeHistoryListRenderer(
                 model.acknowledgeScrollEffect(expected)
             }
         }
-        val gesture = remember(model, state, window.generation) {
-            object : NestedScrollConnection {
-                override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                    if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
-                        clampedTargetItem = null
-                        pendingLatestReturn = consumed.y < 0f && currentWindow.hasNewer &&
-                            model.pendingScrollEffect.value == null
-                        model.setFollowsLatest(currentWindow, !currentWindow.hasNewer && isAtLatest(list, currentLatestKey))
-                    }
-                    return Offset.Zero
-                }
-            }
-        }
         fun focusVisibleEdge(forward: Boolean) {
             if (focus.pressed || scene?.isTop == false || scene?.host?.browser?.allowsRecovery == false ||
                 model.pendingScrollEffect.value != null || model.currentWindow() !== currentWindow
@@ -409,14 +539,19 @@ private class ComposeHistoryListRenderer(
                 verticalArrangement = Arrangement.Top,
                 modifier = Modifier.fillMaxSize().nestedScroll(gesture)
                 .pointerInput(focus) {
+                    val capture: (Event) -> Unit = gesture::captureDown
                     try {
+                        browserWindow.addEventListener("pointerdown", capture, true)
                         awaitPointerEventScope {
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
                                 focus.pressed = event.changes.any { it.pressed }
+                                gesture.observe(event)
                             }
                         }
                     } finally {
+                        browserWindow.removeEventListener("pointerdown", capture, true)
+                        gesture.revoke()
                         focus.pressed = false
                     }
                 }
@@ -431,6 +566,7 @@ private class ComposeHistoryListRenderer(
                     if (if (direction > 0) !list.canScrollForward else !list.canScrollBackward)
                         return@onPreviewKeyEvent false
                     val generation = currentWindow.generation
+                    gesture.revoke()
                     focus.page?.cancel()
                     scope.launch {
                         focus.page = coroutineContext.job
@@ -438,10 +574,7 @@ private class ComposeHistoryListRenderer(
                         val consumed = list.scrollBy(direction * (viewport / 2f).coerceAtLeast(1f))
                         if (consumed == 0f || state.owner !== model || model.currentWindow().generation != generation)
                             return@launch
-                        clampedTargetItem = null
-                        pendingLatestReturn = consumed < 0f && currentWindow.hasNewer &&
-                            model.pendingScrollEffect.value == null
-                        model.setFollowsLatest(currentWindow, !currentWindow.hasNewer && isAtLatest(list, currentLatestKey))
+                        currentHandleHistoryScroll.value(consumed < 0f)
                         withFrameNanos { }
                         if (focus.row != null && currentWindow.generation == generation) focusVisibleEdge(direction > 0)
                     }

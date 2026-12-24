@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.InlineTextContent
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -61,13 +61,12 @@ internal class AssistantMarkdownMathLayout(
 internal fun AssistantMarkdownMathBlock(
     layout: AssistantMarkdownMathLayout,
     raw: String,
-    modifier: Modifier = Modifier,
+    scroll: ScrollState,
 ) {
     BoxWithConstraints(
-        modifier.fillMaxWidth().padding(vertical = 4.dp),
+        Modifier.fillMaxWidth().padding(vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val scroll = rememberScrollState()
         val wide = constraints.hasBoundedWidth && !layout.fitsInline(constraints.maxWidth)
         Box(
             (if (wide) Modifier.fillMaxWidth().horizontalScroll(scroll) else Modifier)
@@ -153,14 +152,13 @@ internal fun rememberAssistantMarkdownMathLayouts(
     val cache = remember(measurer, isDark) { AssistantMarkdownMathLayoutCache() }
     val currentWanted = rememberUpdatedState(wanted)
     LaunchedEffect(cache) {
-        snapshotFlow { cache.pending(currentWanted.value) }.collect { pending ->
-            if (pending.isEmpty()) return@collect
-            withFrameNanos { }
-            // Sample after waiting: a newer streaming frame may have superseded the tail,
-            // but its unchanged prefix can still make progress without restarting this job.
-            val requested = currentWanted.value
-            val batch = cache.pending(requested).take(AssistantMarkdownMathBatchSize)
-            cache.store(batch.associateWith { measureAssistantMarkdownMath(it, config, measurer, isDark) }, requested)
+        snapshotFlow { currentWanted.value }.collect {
+            while (cache.pending(currentWanted.value).isNotEmpty()) {
+                withFrameNanos { }
+                val requested = currentWanted.value
+                val batch = cache.pending(requested).take(AssistantMarkdownMathBatchSize)
+                cache.store(batch.associateWith { measureAssistantMarkdownMath(it, config, measurer, isDark) }, requested)
+            }
         }
     }
     return cache.ready(wanted)

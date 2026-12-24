@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
-import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.rememberCoroutineScope
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
@@ -20,7 +20,7 @@ public actual fun AgentParentNavigation(
     content: @Composable (label: String, onReturn: () -> Unit) -> Unit,
 ) {
     val role = readSummary(target.tab.agentId)?.role as? AgentTabRole.Subagent ?: return
-    val name = readSummary(role.parentId)?.displayTitle() ?: "Agent #${role.parentId.value}"
+    val name = readSummary(role.parentId).displayTitleOrFallback(role.parentId)
     val scope = rememberCoroutineScope()
     content("← $name") {
         scope.launch {

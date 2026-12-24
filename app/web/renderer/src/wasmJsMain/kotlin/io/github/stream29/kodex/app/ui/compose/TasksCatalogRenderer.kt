@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.ui.compose
 
-import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,24 +20,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
-import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-
-@Composable
-internal fun ComposeTasksCatalog(
-    viewModel: TasksCatalogViewModel, selected: AgentId?, endInset: Dp,
-    onCopyId: ((text: String, toast: String) -> Unit)? = null,
-    onCollapse: (() -> Unit)? = null,
-    onFailure: (Throwable) -> Unit,
-) {
-    TasksCatalogContent(viewModel, selected, rememberComposeSessionGroupsRenderer(endInset),
-        onFailure, onCopyId, onCollapse)
-}
+import io.github.stream29.kodex.cli.sessioncatalog.catalogWarningLabel
+import io.github.stream29.kodex.cli.sessioncatalog.foldedHints
 
 @Composable
 internal fun TaskGroupHeading(title: String, count: Int = 0, endControlInset: Dp = 0.dp) {
@@ -82,17 +68,9 @@ internal fun TaskEnvironmentHeaderRow(
     onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     endControlInset: Dp,
 ) {
-    val reader = LocalAgentSummaryReader.current
-    val running = !header.expanded && header.memberIds.any { reader.readSummary(it)?.displayRunning == true }
-    val error = !header.expanded && header.memberIds.any { reader.readSummary(it)?.hasError == true }
+    val hints = header.foldedHints()
     val colors = MaterialTheme.colorScheme
-    val isWarningStatus = header.environmentStatus == EnvironmentStatus.Offline ||
-        header.environmentStatus == EnvironmentStatus.Revoked
-    val statusSuffix = when (header.environmentStatus) {
-        EnvironmentStatus.Offline -> "(offline)"
-        EnvironmentStatus.Revoked -> "(revoked)"
-        EnvironmentStatus.Online, null -> null
-    }
+    val warningLabel = header.environmentStatus.catalogWarningLabel
     Row(
         Modifier.fillMaxWidth().padding(top = 1.dp, end = endControlInset),
         verticalAlignment = Alignment.CenterVertically,
@@ -104,13 +82,9 @@ internal fun TaskEnvironmentHeaderRow(
                 contentDescription = "${header.title} (${header.status.displayTitle})"
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")
-                    if (running) add("Running")
-                    if (error) add("Error")
-                    when (header.environmentStatus) {
-                        EnvironmentStatus.Offline -> add("Offline")
-                        EnvironmentStatus.Revoked -> add("Revoked")
-                        else -> Unit
-                    }
+                    if (hints.running) add("Running")
+                    if (hints.error) add("Error")
+                    warningLabel?.let { add(it) }
                 }.joinToString("; ")
             },
             colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface),
@@ -127,26 +101,26 @@ internal fun TaskEnvironmentHeaderRow(
             Text(
                 header.title,
                 Modifier.weight(1f),
-                color = if (isWarningStatus) colors.error else colors.onSurface,
+                color = if (warningLabel != null) colors.error else colors.onSurface,
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (statusSuffix != null) {
+            if (warningLabel != null) {
                 Spacer(Modifier.width(4.dp))
                 Text(
-                    statusSuffix,
+                    "(${warningLabel.lowercase()})",
                     color = colors.error,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 1,
                 )
             }
-            if (!header.expanded && running) {
+            if (hints.running) {
                 Spacer(Modifier.width(4.dp))
                 RunningSpinner()
             }
-            if (!header.expanded && error) {
+            if (hints.error) {
                 Spacer(Modifier.width(4.dp))
                 Text(
                     "Error",

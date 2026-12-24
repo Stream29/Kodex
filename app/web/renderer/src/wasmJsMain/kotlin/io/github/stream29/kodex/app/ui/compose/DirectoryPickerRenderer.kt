@@ -8,6 +8,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -19,6 +21,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -28,6 +35,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -47,9 +55,94 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.pathpicker.*
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun rememberComposeDirectoryPickerRenderer(): DirectoryPickerRenderer = remember { ComposeDirectoryPicker() }
+
+private class PickerTarget {
+    val requester = FocusRequester()
+    var focused by mutableStateOf(false)
+    var coordinates by mutableStateOf<LayoutCoordinates?>(null)
+    val observer = Modifier
+        .onFocusChanged { focused = it.hasFocus }
+        .onGloballyPositioned { coordinates = it }
+    val modifier = Modifier.focusRequester(requester).then(observer)
+
+    fun focus(): Boolean = coordinates?.isAttached == true && (focused || requester.requestFocus())
+}
+
+// Keep the expected edit until the collected projection catches up, including a
+// burst of edits which ends at the original value and emits no new projection.
+private class PickerPosition(filter: String, enabled: Boolean) {
+    var expected by mutableStateOf(filter)
+    var pending by mutableStateOf(if (enabled) Any() else null)
+
+    fun edit(value: String) {
+        expected = value
+        pending = Any()
+    }
+
+    fun cancel() {
+        pending = null
+    }
+}
+
+private val SceneFocusScope.admitsPicker
+    get() = isTop && enabled && host.browser?.allowsRecovery != false
+
+@Composable
+private fun PositionPicker(
+    scene: SceneFocusScope, position: PickerPosition, list: LazyListState,
+    filter: String, index: Int, row: DirectoryPickerRow?,
+    header: PickerTarget, select: PickerTarget, match: PickerTarget,
+) {
+    val intent = position.pending
+    val top = scene.isTop && scene.enabled
+    val current = scene.admitsPicker
+    val latestTarget by rememberUpdatedState(match)
+    LaunchedEffect(position, intent, current, top, filter, index, match) {
+        if (intent == null) return@LaunchedEffect
+        if (!scene.isTop || !scene.enabled) {
+            position.cancel()
+            return@LaunchedEffect
+        }
+        if (!current || position.expected != filter) return@LaunchedEffect
+        val permit = scene.host.revocationGeneration
+        fun valid() = scene.admitsPicker && scene.host.revocationGeneration == permit &&
+            position.pending === intent && latestTarget === match && position.expected == filter
+
+        var requestedFor: Pair<Int, Int>? = null
+        snapshotFlow {
+            val info = list.layoutInfo
+            val visible = row != null && info.visibleItemsInfo.any {
+                it.index == index && it.key == row.key && it.size > 0 &&
+                    it.offset < info.viewportEndOffset && it.offset + it.size > info.viewportStartOffset
+            }
+            Triple(info, visible, (if (filter.isEmpty()) select else if (visible) match else header).coordinates)
+        }.first { (info, visible, _) ->
+            if (!valid()) return@first true
+            if (info.viewportEndOffset <= info.viewportStartOffset) return@first false
+            val geometry = info.totalItemsCount to (info.viewportEndOffset - info.viewportStartOffset)
+            if (!visible && requestedFor != geometry && (row != null || list.canScrollBackward)) {
+                list.requestScrollToItem(index.coerceAtLeast(0))
+                requestedFor = geometry
+            }
+            if (filter.isNotEmpty() && !visible) header.focus()
+            when {
+                filter.isEmpty() -> select.focus() && !list.canScrollBackward
+                row == null -> header.focused && !list.canScrollBackward
+                else -> visible && match.focus()
+            }
+        }
+        // While loading, keep ownership but park on the header. Only this
+        // still-live intent may move on when a Ready target appears.
+        if (valid() && (filter.isEmpty() || row != null)) position.cancel()
+    }
+}
+
+private val Key.pickerActivation get() = this == Key.Enter || this == Key.NumPadEnter || this == Key.Spacebar
 
 private class ComposeDirectoryPicker : DirectoryPickerRenderer {
     @Composable
@@ -62,33 +155,39 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
             properties = DialogProperties(dismissOnBackPress = false, usePlatformDefaultWidth = false),
         ) {
             val list = rememberLazyListState()
-            val selectFocus = remember { FocusRequester() }
+            val scene = checkNotNull(LocalSceneFocusScope.current)
+            val manager = LocalFocusManager.current
+            val scope = rememberCoroutineScope()
             val unavailable = presentation.currentEnvironmentUnavailable
-            val firstMatchKey = presentation.rows.firstOrNull { it.focusForFilter }?.key
-            val firstMatchFocus = remember(firstMatchKey) { FocusRequester() }
-            val noMatch = presentation.filter.isNotEmpty() &&
-                presentation.rows.any { it.key == "empty" && it.role == DirectoryPickerRowRole.Text }
-            val noMatchFocus = remember(noMatch) { FocusRequester() }
-            val latestFilter by rememberUpdatedState(onFilter)
-            val latestFilterLetter by rememberUpdatedState(onFilterLetter)
-            val latestBackspace by rememberUpdatedState(onBackspace)
-            val latestConfirm by rememberUpdatedState(onConfirm)
+            val enabled = presentation.selectionEnabled && !unavailable
+            val request = presentation.requestKey
+            val filter = presentation.filter
+            val filtering = filter.isNotEmpty()
+            val index = presentation.rows.indexOfFirst { it.focusForFilter }
+            val target = presentation.rows.getOrNull(index)
+            val noMatch = target?.role == DirectoryPickerRowRole.Text
+            val parent = presentation.rows.firstOrNull { it.role == DirectoryPickerRowRole.Parent }?.onActivate
+            val position = remember(request, enabled) { PickerPosition(filter, enabled) }
+            val header = remember { PickerTarget() }
+            val select = remember(request, filter) { PickerTarget() }
+            val match = remember(request, filter, target?.key) { PickerTarget() }
+            val held = remember { mutableSetOf<Key>() }
+            var explicitSelect by remember(select) { mutableStateOf(false) }
+            val latestPosition by rememberUpdatedState(position)
+            LaunchedEffect(select, select.focused) {
+                if (!select.focused) explicitSelect = false
+            }
+            DisposableEffect(scene, scene.admitsPicker) {
+                onDispose { held.clear() }
+            }
+            DisposableEffect(position) {
+                onDispose { position.cancel() }
+            }
+            PositionPicker(scene, position, list, filter, index, target, header, select, match)
 
-            LaunchedEffect(presentation.listingIdentity, presentation.filter, firstMatchKey, noMatch, unavailable) {
-                list.requestScrollToItem(0)
-                val target = when {
-                    unavailable -> null
-                    presentation.filter.isEmpty() -> selectFocus
-                    firstMatchKey != null -> firstMatchFocus
-                    noMatch -> noMatchFocus
-                    else -> null
-                }
-                if (target != null) {
-                    repeat(2) {
-                        withFrameNanos { }
-                        if (try { target.requestFocus() } catch (_: IllegalStateException) { false }) return@LaunchedEffect
-                    }
-                }
+            fun consume(event: KeyEvent): Boolean {
+                held.add(event.key)
+                return true
             }
 
             Surface(
@@ -96,28 +195,76 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 modifier = Modifier
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
+                    .onPointerEvent(PointerEventType.Press, PointerEventPass.Initial) { position.cancel() }
+                    .onPointerEvent(PointerEventType.Scroll, PointerEventPass.Initial) { position.cancel() }
                     .onPreviewKeyEvent { event ->
-                        if (unavailable || event.type != KeyEventType.KeyDown || event.isCtrlPressed || event.isMetaPressed) {
+                        if (event.type == KeyEventType.KeyUp) return@onPreviewKeyEvent held.remove(event.key)
+                        if (event.type != KeyEventType.KeyDown || !scene.admitsPicker) return@onPreviewKeyEvent false
+                        if (event.key in held) return@onPreviewKeyEvent true
+                        if (event.isCtrlPressed || event.isMetaPressed) {
                             return@onPreviewKeyEvent false
                         }
                         when {
-                            event.isAltPressed && event.key == Key.DirectionUp &&
-                                presentation.rows.any { it.role == DirectoryPickerRowRole.Parent && it.onActivate != null } -> {
-                                onNavigateUp()
+                            event.isAltPressed && event.key == Key.DirectionUp && enabled && parent != null -> {
+                                parent()
                                 true
                             }
                             event.isAltPressed -> false
-                            event.key == Key.Backspace -> latestBackspace()
+                            event.key == Key.Tab || !event.isShiftPressed && event.key in listOf(
+                                Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight,
+                            ) -> {
+                                val direction = when (event.key) {
+                                    Key.DirectionUp -> FocusDirection.Up
+                                    Key.DirectionDown -> FocusDirection.Down
+                                    Key.DirectionLeft -> FocusDirection.Left
+                                    Key.DirectionRight -> FocusDirection.Right
+                                    else -> if (event.isShiftPressed) FocusDirection.Previous else FocusDirection.Next
+                                }
+                                if (manager.moveFocus(direction)) {
+                                    position.cancel()
+                                    explicitSelect = select.focused
+                                    true
+                                } else false
+                            }
+                            !enabled -> false
+                            event.key.pickerActivation -> when {
+                                position.pending != null || position.expected != filter ||
+                                    header.focused || noMatch && match.focused ||
+                                    filtering && select.focused && !explicitSelect -> consume(event)
+                                else -> false
+                            }
+                            event.key == Key.Backspace -> onBackspace().also {
+                                if (it) position.edit(position.expected.dropLast(1))
+                            }
                             else -> {
                                 val character = event.filterCharacterOrNull()
-                                if (character != null && presentation.selectionEnabled) {
-                                    latestFilterLetter(character)
+                                if (character != null) {
+                                    position.edit(position.expected + character)
+                                    onFilterLetter(character)
                                     true
                                 } else {
                                     false
                                 }
                             }
                         }
+                    }
+                    .onKeyEvent { event ->
+                        if (!scene.admitsPicker || !enabled || event.type != KeyEventType.KeyDown ||
+                            event.isShiftPressed || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                        ) return@onKeyEvent false
+                        val height = with(list.layoutInfo) { viewportEndOffset - viewportStartOffset }
+                        if (height <= 0) return@onKeyEvent false
+                        val distance = when {
+                            event.key == Key.PageDown && list.canScrollForward -> height
+                            event.key == Key.PageUp && list.canScrollBackward -> -height
+                            else -> return@onKeyEvent false
+                        }
+                        position.cancel()
+                        scope.launch {
+                            if (scene.admitsPicker && latestPosition === position && position.pending == null)
+                                list.scrollBy(distance.toFloat())
+                        }
+                        true
                     },
             ) {
                 Column(
@@ -144,14 +291,16 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                 UiText(presentation.directory, maximumLines = 1)
                             }
                         }
-                        Box(Modifier.focusRequester(selectFocus)) {
-                            UiAction(
-                                presentation.selectLabel,
-                                onClick = { latestConfirm() },
-                                enabled = presentation.selectionEnabled,
-                                autoFocus = true,
-                                role = UiActionRole.Primary,
-                            )
+                        key(request, filter) {
+                            Box(select.modifier.sceneFocusAnchor(enabled && !filtering)) {
+                                UiAction(
+                                    presentation.selectLabel,
+                                    onClick = onConfirm,
+                                    enabled = enabled,
+                                    autoFocus = false,
+                                    role = UiActionRole.Primary,
+                                )
+                            }
                         }
                     }
 
@@ -188,12 +337,18 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                         } else Row(
                             Modifier.fillMaxWidth()
                                 .background(filterHeaderBg)
+                                .sceneFocusAnchor(enabled && filtering, requester = header.requester)
+                                .then(header.observer)
+                                .kodexFocusRing(RoundedCornerShape(4.dp), enabled && filtering)
+                                .focusable(enabled && filtering)
                                 .padding(horizontal = 8.dp, vertical = 5.dp)
                                 .semantics {
                                     contentDescription = "Directory filter"
                                     editableText = AnnotatedString(presentation.filter)
                                     setText {
-                                        latestFilter(it.text)
+                                        if (!enabled || latestPosition !== position || !scene.admitsPicker) return@setText false
+                                        position.edit(it.text)
+                                        onFilter(it.text)
                                         true
                                     }
                                 },
@@ -220,9 +375,9 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
-                            if (presentation.filter.isNotEmpty()) {
+                            if (filtering && target != null) {
                                 Text(
-                                    text = if (noMatch) "0 matches" else "$matchCount ${if (matchCount == 1) "match" else "matches"}",
+                                    text = "$matchCount ${if (matchCount == 1) "match" else "matches"}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = if (noMatch) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                                 )
@@ -238,16 +393,17 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                 OnlineEnvironmentRow(option, presentation.onChooseEnvironment)
                             } else items(presentation.rows, key = DirectoryPickerRow::key) { row ->
                                 when (row.role) {
-                                    DirectoryPickerRowRole.Parent, DirectoryPickerRowRole.Directory -> {
+                                    DirectoryPickerRowRole.Parent, DirectoryPickerRowRole.Directory -> key(
+                                        request, filter, row.key, if (row.role == DirectoryPickerRowRole.Parent) parent else null,
+                                    ) {
                                         DirectoryListRow(
-                                            row = if (row.role == DirectoryPickerRowRole.Parent && row.onActivate != null)
-                                                row.copy(onActivate = onNavigateUp) else row,
-                                            focusRequester = if (row.focusForFilter) firstMatchFocus else null,
+                                            row, if (row.focusForFilter) match.modifier else Modifier,
+                                            onPressed = ::consume,
                                         )
                                     }
                                     DirectoryPickerRowRole.Text -> {
-                                        if (row.key == "empty" && noMatch) {
-                                            NoMatchDirectoryRow(label = row.label, focusRequester = noMatchFocus)
+                                        if (row.focusForFilter) {
+                                            NoMatchDirectoryRow(row.label, match.modifier)
                                         } else {
                                             Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
                                                 UiText(row.label, UiTextRole.Supporting)
@@ -259,9 +415,9 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                             UiText(row.label, UiTextRole.Error)
                                         }
                                     }
-                                    DirectoryPickerRowRole.Action -> UiAction(
-                                        row.label, onClick = { row.onActivate?.invoke() }, enabled = row.onActivate != null,
-                                    )
+                                    DirectoryPickerRowRole.Action -> key(request, filter, row.key, row.onActivate) {
+                                        UiAction(row.label, onClick = { row.onActivate?.invoke() }, enabled = row.onActivate != null)
+                                    }
                                 }
                             }
                             if (unavailable) items(presentation.rows, key = DirectoryPickerRow::key) { row ->
@@ -276,7 +432,10 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                 }
             }
             NavigationBackHandler(
-                state = rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = onEscape,
+                state = rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = {
+                    if (enabled && position.expected.isNotEmpty()) position.edit("") else position.cancel()
+                    onEscape()
+                },
             )
         }
     }
@@ -365,9 +524,10 @@ private fun OnlineEnvironmentRow(option: DirectoryPickerEnvironmentOption, onCho
 @Composable
 private fun DirectoryListRow(
     row: DirectoryPickerRow,
-    focusRequester: FocusRequester?,
+    target: Modifier,
+    onPressed: (KeyEvent) -> Boolean,
 ) {
-    val activate by rememberUpdatedState(row.onActivate)
+    val activate = row.onActivate
     var isHovered by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(4.dp)
@@ -377,16 +537,15 @@ private fun DirectoryListRow(
             .fillMaxWidth()
             .defaultMinSize(minHeight = 28.dp)
             .clip(shape)
-            .background(if (isHovered) colors.surfaceContainerHighest else Color.Transparent)
-            .kodexFocusRing(shape, enabled = row.onActivate != null)
-            .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .onPointerEvent(PointerEventType.Enter) { isHovered = true }
+            .background(if (activate != null && isHovered) colors.surfaceContainerHighest else Color.Transparent)
+            .kodexFocusRing(shape, enabled = activate != null)
+            .then(target)
+            .onPointerEvent(PointerEventType.Enter) { isHovered = activate != null }
             .onPointerEvent(PointerEventType.Exit) { isHovered = false }
             .onPreviewKeyEvent { event ->
-                if (event.type == KeyEventType.KeyDown &&
-                    (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.Spacebar)
-                ) {
-                    activate?.invoke()
+                if (activate != null && event.type == KeyEventType.KeyDown && event.key.pickerActivation) {
+                    onPressed(event)
+                    activate()
                     true
                 } else {
                     false
@@ -416,7 +575,7 @@ private fun DirectoryListRow(
 @Composable
 private fun NoMatchDirectoryRow(
     label: String,
-    focusRequester: FocusRequester,
+    target: Modifier,
 ) {
     val colors = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(4.dp)
@@ -431,12 +590,7 @@ private fun NoMatchDirectoryRow(
                 tone = FocusRingTone.Error,
                 idleBorder = BorderStroke(1.dp, colors.error.copy(alpha = 0.6f)),
             )
-            .focusRequester(focusRequester)
-            .onPreviewKeyEvent { event ->
-                // Consume Enter/Space when focused on no-match row so it never triggers parent Select.
-                event.type == KeyEventType.KeyDown &&
-                    (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.Spacebar)
-            }
+            .then(target)
             .focusable()
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,

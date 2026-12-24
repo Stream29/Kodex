@@ -17,13 +17,13 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
-import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.deepActiveElement
 import io.github.stream29.kodex.app.ui.focusWithoutScroll
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft
+import io.github.stream29.kodex.cli.app.forwardDraftSubmitIfEligible
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
@@ -68,19 +68,12 @@ internal fun ComposeNewSessionScreen(
                 val submitting by viewModel.submitting.collectAsState()
                 val composer = viewModel.composer
                 val draft by composer.state.collectAsState()
-                val submitRevision: (Long) -> Unit = { revision ->
-                    val current = composer.state.value
-                    if (!viewModel.submitting.value && viewModel.submissionBlock.value == null &&
-                        current.revision == revision && current.text.isNotBlank()
-                    ) onSubmit(revision)
-                }
+                val submitRevision: (Long) -> Unit = { viewModel.forwardDraftSubmitIfEligible(it, onSubmit) }
                 block?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 ComposeComposerCard(
                     variant = ComposerCardVariant.Hero,
                     editor = {
-                        CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
-                            NewSessionDraft(viewModel, newLineKey, onSubmit = submitRevision)
-                        }
+                        NewSessionDraft(viewModel, newLineKey, onSubmit = submitRevision)
                     },
                     trailingAction = {
                         ComposerPrimaryActionButton(
@@ -176,7 +169,7 @@ internal fun ComposeDaemonOnboarding(
 }
 
 private fun copyDaemonRegistrationCommand(command: String, done: (Boolean) -> Unit) {
-    copyRegistrationText(command, done) { copyRegistrationFallback(command) }
+    copyWebClipboard(command, done) { copyRegistrationFallback(command) }
 }
 
 internal fun copyRegistrationFallback(
@@ -204,18 +197,3 @@ internal fun copyRegistrationFallback(
 }
 
 private fun copySelection(): Boolean = js("document.execCommand('copy')")
-
-@JsFun(
-    """(command, done, fallback) => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(command).then(() => done(true), () => done(false));
-                return;
-            }
-            done(fallback());
-        } catch (_) {
-            done(false);
-        }
-    }""",
-)
-private external fun copyRegistrationText(command: String, done: (Boolean) -> Unit, fallback: () -> Boolean)

@@ -101,8 +101,8 @@ public actual class TextInputState actual constructor(initialValue: TextInputVal
 
         if (!vertical) preferredColumn = null
         val updated = current.copy(cursorOffset = target)
-        followCursor = true
         if (updated == current) return false
+        followCursor = true
         value = updated
         return true
     }
@@ -110,10 +110,10 @@ public actual class TextInputState actual constructor(initialValue: TextInputVal
     public actual fun placeCursor(offset: Int): Boolean {
         breakHistoryGroup()
         preferredColumn = null
-        followCursor = true
         val target = value.text.coerceToScalarBoundary(offset)
         val updated = value.copy(cursorOffset = target)
         if (updated == value) return false
+        followCursor = true
         value = updated
         return true
     }

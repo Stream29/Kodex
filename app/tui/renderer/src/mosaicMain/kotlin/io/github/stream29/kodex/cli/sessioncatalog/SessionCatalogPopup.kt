@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxWidth
@@ -29,6 +30,8 @@ import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 @Composable
 internal fun SessionCatalogRow(
     entry: CatalogPresentation,
+    rowKey: Any,
+    visibleKeys: State<Set<Any>>,
     maximumLabelColumns: Int,
     runningIndicatorFrame: String = RunningIndicatorFrames.first(),
     indentColumns: Int = 0,
@@ -40,6 +43,8 @@ internal fun SessionCatalogRow(
     val colors = TuiTheme.colorScheme
     TuiButton(
         label = entry.sessionBrowserLabel(
+            rowKey = rowKey,
+            visibleKeys = visibleKeys,
             maximumColumns = maximumLabelColumns,
             runningFrame = runningIndicatorFrame,
             errorColor = if (selected) Color.Unspecified else colors.error,
@@ -69,7 +74,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     onDismissRequest: () -> Unit,
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
-    onCopyId: ((AgentId) -> Unit)?,
+    onCopyId: (() -> Unit)?,
     copyIdLabel: String,
     onResume: ((AgentId) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
@@ -92,7 +97,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
             }
         }
         // Exact menu admission clears its own request. Generic pre-action dismissal
-        // would clear that identity before consume() and reject every valid command.
+        // would clear that identity before admission and reject every valid command.
         sessionCatalogMenuActions(
             entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onResume, onSetArchived,
         ).forEach { action ->

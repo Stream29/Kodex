@@ -2,11 +2,12 @@ package io.github.stream29.kodex.cli.components
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.ProvidableCompositionLocal
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.staticCompositionLocalOf
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
+import io.github.stream29.kodex.app.ui.EnterMatch
+import io.github.stream29.kodex.app.ui.matchEnter
 import io.github.stream29.kodex.cli.settings.SubmitKey
 
 public actual val LocalTextInputFocusRequester: ProvidableCompositionLocal<FocusRequester?> =
@@ -26,13 +27,6 @@ public actual fun ActionTextInput(
     focusRequester: FocusRequester?,
     isReadOnly: () -> Boolean,
 ) {
-    val latestReadOnly = rememberUpdatedState(readOnly)
-    val latestIsReadOnly = rememberUpdatedState(isReadOnly)
-    val latestOnSubmit = rememberUpdatedState(onSubmit)
-    val latestOnValueChanged = rememberUpdatedState(onValueChanged)
-    val latestSubmitKey = rememberUpdatedState(submitKey)
-    val latestMultiline = rememberUpdatedState(multiline)
-    fun isLocked(): Boolean = latestReadOnly.value || latestIsReadOnly.value()
     TextInput(
         state = state,
         layout = layout,
@@ -44,21 +38,21 @@ public actual fun ActionTextInput(
         focusRequester = focusRequester,
         onValueChanged = onValueChanged,
         isReadOnly = isReadOnly,
-        onKeyEvent = { event ->
-            when {
-                event.key != "Enter" || event.alt -> false
-                isLocked() -> true
-                !event.shift && event.ctrl == (latestSubmitKey.value == SubmitKey.CtrlEnter) -> {
-                    latestOnSubmit.value()
+        onKeyEvent = handle@{ event ->
+            if (event.key != "Enter" || event.alt) return@handle false
+            if (readOnly || isReadOnly()) return@handle true
+            when (submitKey.matchEnter(event.ctrl, event.shift)) {
+                EnterMatch.Submit -> {
+                    onSubmit()
                     true
                 }
-                !event.ctrl && event.shift == (latestSubmitKey.value == SubmitKey.Enter) -> {
-                    if (latestMultiline.value && state.edit(TextInputEdit.Insert("\n"))) {
-                        latestOnValueChanged.value?.invoke(state.value)
+                EnterMatch.NewLine -> {
+                    if (multiline && state.edit(TextInputEdit.Insert("\n"))) {
+                        onValueChanged?.invoke(state.value)
                     }
                     true
                 }
-                else -> false
+                EnterMatch.Unmatched -> false
             }
         },
     )

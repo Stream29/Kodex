@@ -11,5 +11,5 @@ public expect fun MosaicSubagentsSidebar(
     renderer: MosaicSessionGroupsRenderer,
     onCollapse: () -> Unit,
     reportFailure: (Throwable) -> Unit,
-    onCopyId: ((text: String, toast: String) -> Unit)? = null,
+    onCopyId: ((text: String) -> Unit)? = null,
 ): Unit

@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.web
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
 import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
+import io.github.stream29.kodex.env.protocol.isStrictUtf8
+import io.github.stream29.kodex.utils.images.ImageDimensions
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
@@ -13,13 +15,40 @@ private const val EnvironmentImageMaxSide = 4096
 private const val EnvironmentImageMaxPixels = 16_777_216L
 private const val BinaryMime = "application/octet-stream"
 
-internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Long): EnvironmentFilePayload {
-    val extension = path.environmentExtension()
+/** @property bmp Cached BMP dimensions, or `null` if the probe was skipped or found no valid dimensions. */
+private class EnvironmentFileType(path: String, bytes: ByteArray) {
+    private val extension = path.environmentExtension()
     val textMime = environmentTextMime(extension)
     val imageMime = environmentImageMime(extension)
     val fontMime = environmentFontMime(extension)
-    val detectedMedia = bytes.detectRawMediaMimeType()
+    private val rawMedia = bytes.detectRawMediaMimeType()
+    private val probeBmp = rawMedia == "image/bmp" && imageMime == null && fontMime == null
+    val bmp = if (probeBmp) bytes.bmpDimensions() else null
+    val detectedMedia = if (probeBmp && bmp == null) null else rawMedia
     val detectedFont = bytes.detectEnvironmentFontMime()
+    val isImage = imageMime != null || detectedMedia?.startsWith("image/") == true
+    val isFont = fontMime != null || detectedFont != null
+    val textKind: EnvironmentFileKind? = when {
+        isImage || isFont || detectedMedia != null -> null
+        extension == "md" || extension == "markdown" -> EnvironmentFileKind.Markdown
+        extension == "html" || extension == "htm" -> EnvironmentFileKind.Html
+        else -> EnvironmentFileKind.Text
+    }
+}
+
+internal fun hasWritableEnvironmentTextContent(path: String, bytes: ByteArray): Boolean =
+    when (EnvironmentFileType(path, bytes).textKind) {
+        EnvironmentFileKind.Text, EnvironmentFileKind.Markdown -> 0.toByte() !in bytes && isStrictUtf8(bytes)
+        else -> false
+    }
+
+internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Long): EnvironmentFilePayload {
+    val type = EnvironmentFileType(path, bytes)
+    val textMime = type.textMime
+    val imageMime = type.imageMime
+    val fontMime = type.fontMime
+    val detectedMedia = type.detectedMedia
+    val detectedFont = type.detectedFont
     val textLimit = minOf(maxBytes, EnvironmentTextMaxBytes)
     val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else maxBytes
     val mime = detectedMedia ?: detectedFont ?: textMime ?: imageMime ?: fontMime ?: BinaryMime
@@ -29,13 +58,13 @@ internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Lo
     fun unsupported(reason: String, mime: String = BinaryMime) =
         EnvironmentFilePayload(path, mime, EnvironmentFileKind.UnsupportedBinary, size, reason = reason)
 
-    if (imageMime != null || detectedMedia?.startsWith("image/") == true) {
+    if (type.isImage) {
         if (detectedMedia?.startsWith("image/") != true || (imageMime != null && detectedMedia != imageMime) ||
             textMime != null || fontMime != null
         ) {
             return unsupported("Image signature does not match the file type.", detectedMedia ?: BinaryMime)
         }
-        val dimensions = bytes.environmentImageDimensions(detectedMedia)
+        val dimensions = type.bmp ?: bytes.environmentImageDimensions(detectedMedia)
             ?: return unsupported("Invalid image dimensions or header.", detectedMedia)
         val (width, height) = dimensions
         if (width > EnvironmentImageMaxSide || height > EnvironmentImageMaxSide ||
@@ -51,7 +80,7 @@ internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Lo
             imageWidth = width, imageHeight = height,
         )
     }
-    if (fontMime != null || detectedFont != null) {
+    if (type.isFont) {
         if (fontMime == null || fontMime != detectedFont || bytes.size < 12) {
             return unsupported("Web font signature does not match the file type.")
         }
@@ -60,18 +89,14 @@ internal fun environmentFilePreview(path: String, bytes: ByteArray, maxBytes: Lo
             reason = "Fonts are available in HTML previews.",
         )
     }
-    if (detectedMedia != null || 0.toByte() in bytes) {
+    val kind = type.textKind
+    if (kind == null || 0.toByte() in bytes) {
         return unsupported("Binary files of this type cannot be previewed.", detectedMedia ?: BinaryMime)
     }
     val text = try {
         bytes.decodeEnvironmentText()
     } catch (_: CharacterCodingException) {
         return unsupported("File is not valid UTF-8.")
-    }
-    val kind = when (extension) {
-        "md", "markdown" -> EnvironmentFileKind.Markdown
-        "html", "htm" -> EnvironmentFileKind.Html
-        else -> EnvironmentFileKind.Text
     }
     return EnvironmentFilePayload(path, textMime ?: "text/plain", kind, size, textContent = text)
 }
@@ -132,17 +157,25 @@ private fun ByteArray.detectEnvironmentFontMime(): String? = when {
     else -> null
 }
 
-private fun ByteArray.environmentImageDimensions(mime: String): Pair<Int, Int>? = try {
+/**
+ * @return Header dimensions, or `null` if the detector does not recognize the signature,
+ * cannot parse the header, or finds invalid dimensions.
+ */
+private fun ByteArray.environmentImageDimensions(mime: String): ImageDimensions? = try {
     when (mime) {
-        "image/webp" -> detectWebpDimensions()?.let { it.width to it.height }
+        "image/webp" -> detectWebpDimensions()
         "image/bmp" -> bmpDimensions()
-        else -> detectImageInfo()?.dimensions?.let { it.width to it.height }
+        else -> detectImageInfo()?.dimensions
     }
 } catch (_: InvalidImageException) {
     null
 }
 
-private fun ByteArray.bmpDimensions(): Pair<Int, Int>? {
+/**
+ * @return Normalized BMP dimensions, or `null` for a short header, an out-of-bounds or unsupported
+ * DIB header, invalid dimensions, or a height whose absolute value cannot fit in an Int.
+ */
+private fun ByteArray.bmpDimensions(): ImageDimensions? {
     if (size < 26) return null
     val dibSize = littleEndian(14, 4)
     if (14L + dibSize > size) return null
@@ -156,8 +189,9 @@ private fun ByteArray.bmpDimensions(): Pair<Int, Int>? {
     }
 }
 
-private fun positiveDimensions(width: Int, height: Int): Pair<Int, Int>? =
-    if (width > 0 && height > 0) width to height else null
+/** @return Dimensions if both width and normalized height are positive, otherwise `null`. */
+private fun positiveDimensions(width: Int, height: Int): ImageDimensions? =
+    if (width > 0 && height > 0) ImageDimensions(width, height) else null
 
 private fun ByteArray.hasAscii(offset: Int, value: String): Boolean =
     size >= offset + value.length && value.indices.all { u8(offset + it) == value[it].code }

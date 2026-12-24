@@ -18,7 +18,7 @@ public actual fun <Q : Any, R> observeQuery(
     revisions = revisions,
     trailingWindow = trailingWindow,
     onFailure = onFailure,
-    fetch = { current, invalidationEpoch, previous, _ ->
+    fetch = { current, invalidationEpoch, previous, _, _ ->
         fetch(current, invalidationEpoch, previous)
     },
 )
@@ -29,24 +29,30 @@ internal fun <Q : Any, R> observeQueryWithInvalidation(
     revisions: SharedFlow<Long>,
     trailingWindow: Duration = Duration.ZERO,
     onFailure: suspend (Q, Throwable) -> Unit,
-    fetch: suspend (query: Q, invalidationEpoch: Long, previous: R?, invalidate: () -> Unit) -> R,
+    fetch: suspend (
+        query: Q, invalidationEpoch: Long, previous: R?, invalidate: () -> Unit, requestImmediateRefresh: () -> Unit,
+    ) -> R,
 ): ObservedQuerySlot<Q, R> = object : ObservedQuerySlot<Q, R> {
     private val forced = MutableStateFlow(0L)
     private val worker = scope.launch {
         var previous: R? = null
         var lastRevision: Long? = null
-        var epoch = 0L
+        // Revision and epoch must survive the same query handoff, including late invalidations.
+        val wanted = MutableStateFlow(0L)
         query.distinctUntilChanged().collectLatest { current ->
             if (current == null) {
                 previous = null
                 return@collectLatest
             }
             coroutineScope {
-                val wanted = MutableStateFlow(epoch)
-                lateinit var invalidate: () -> Unit
+                lateinit var requestImmediateRefresh: () -> Unit
+                val invalidate = {
+                    wanted.update { it + 1 }
+                    requestImmediateRefresh()
+                }
                 val scheduler = createTrailingRefreshScheduler(this, trailingWindow, initialActive = false, initialDirty = true) {
                     try {
-                        val result = fetch(current, wanted.value, previous, invalidate)
+                        val result = fetch(current, wanted.value, previous, invalidate, requestImmediateRefresh)
                         ensureActive()
                         previous = result
                     } catch (failure: Exception) {
@@ -54,10 +60,7 @@ internal fun <Q : Any, R> observeQueryWithInvalidation(
                         onFailure(current, failure)
                     }
                 }
-                invalidate = {
-                    wanted.update { it + 1 }
-                    scheduler.requestImmediateRefresh()
-                }
+                requestImmediateRefresh = scheduler::requestImmediateRefresh
                 launch(start = CoroutineStart.UNDISPATCHED) {
                     revisions.collect { revision ->
                         if (revision != lastRevision) {
@@ -72,7 +75,6 @@ internal fun <Q : Any, R> observeQueryWithInvalidation(
                 }
                 scheduler.setRefreshEnabled(true)
                 try { awaitCancellation() } finally {
-                    epoch = wanted.value
                     scheduler.close()
                 }
             }

@@ -54,6 +54,8 @@ import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiPopupPositionProvider
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.buttonWidth
+import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.components.items
 import io.github.stream29.kodex.cli.components.rememberLazyListState
@@ -64,7 +66,7 @@ import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.delay
 import kotlinx.datetime.TimeZone
@@ -120,6 +122,11 @@ private class MosaicSessionGroupsRendererImpl(
         val width = columns.value
         if (width == 0) return
         val listState = rememberLazyListState()
+        val visibleKeys = remember(listState) {
+            derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<Set<Any>>()) {
+                listState.layoutInfo.visibleItemsInfo.mapTo(mutableSetOf()) { it.key }
+            }
+        }
         val panelMenuAnchor = rememberTuiPopupAnchor()
         val archived = rememberUpdatedState(showArchived)
         val archivedLabel = rememberUpdatedState(showArchivedLabel)
@@ -179,7 +186,8 @@ private class MosaicSessionGroupsRendererImpl(
                         )
                         SessionGroupRow.Retry -> PanelAction("Retry", 0, onRetry)
                         is SessionGroupRow.TaskHeader -> EllipsizedText(
-                            "${row.title} (${row.count})", textStyle = TuiTheme.typography.headline,
+                            catalogHeaderLabel(width, prefix = "", name = row.title, suffix = " (${row.count})"),
+                            textStyle = TuiTheme.typography.headline,
                         )
                         is SessionGroupRow.EnvironmentHeader -> EnvironmentHeader(
                             row, width, runningFrame, onToggleEnvironment, onNewInEnvironment,
@@ -202,6 +210,8 @@ private class MosaicSessionGroupsRendererImpl(
                             } else {
                                 SessionCatalogRow(
                                     entry = CatalogPresentation(row, summary),
+                                    rowKey = row.mosaicKey(),
+                                    visibleKeys = visibleKeys,
                                     maximumLabelColumns = width - indent - 2,
                                     runningIndicatorFrame = frame,
                                     indentColumns = indent,
@@ -235,14 +245,11 @@ private class MosaicSessionGroupsRendererImpl(
         onNewInEnvironment: (String) -> Unit,
     ) {
         val colors = TuiTheme.colorScheme
-        val isWarning = row.status == EnvironmentStatus.Offline || row.status == EnvironmentStatus.Revoked
-        val statusSuffix = when (row.status) {
-            EnvironmentStatus.Offline -> " (offline)"
-            EnvironmentStatus.Revoked -> " (revoked)"
-            EnvironmentStatus.Online, null -> ""
-        }
+        val warningLabel = row.status.catalogWarningLabel
+        val statusSuffix = warningLabel?.let { " (${it.lowercase()})" }.orEmpty()
         val newFits = row.environmentId.isNotBlank() && width >= 7
-        val titleFits = width > if (newFits) 3 else 0
+        val titleWidth = width - if (newFits) buttonWidth("+") else 0
+        val titleFits = titleWidth > 0
         Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
             TuiPressable(
                 modifier = Modifier.weight(1f),
@@ -253,14 +260,15 @@ private class MosaicSessionGroupsRendererImpl(
                 val showError = !row.expanded && row.hasError
                 val errorSuffix = if (showError) " [Error]" else ""
                 val countSuffix = if (row.expanded) "" else " (${row.directoryCount})"
-                val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
-                    name = row.title.visiblePathText() + statusSuffix + errorSuffix + countSuffix,
-                    running = showSpinner,
-                    frame = if (showSpinner) runningFrame.value else "",
+                val label = catalogHeaderLabel(
+                    columns = titleWidth,
+                    prefix = (if (row.expanded) "▾ " else "▸ ") + if (showSpinner) runningFrame.value else "",
+                    name = row.title.visiblePathText(),
+                    suffix = statusSuffix + errorSuffix + countSuffix,
                 )
                 EllipsizedText(
                     value = label,
-                    color = if (isWarning || showError) colors.error else colors.onSurfaceVariant,
+                    color = if (warningLabel != null || showError) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(
                         hovered = hovered, pressed = pressed, focused = isFocused,
                         interactionStyle = TuiInteractionStyle.PreserveColors,
@@ -285,32 +293,28 @@ private class MosaicSessionGroupsRendererImpl(
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     ) {
         val colors = TuiTheme.colorScheme
-        val reader = LocalAgentSummaryReader.current
-        val isWarning = row.environmentStatus == EnvironmentStatus.Offline ||
-            row.environmentStatus == EnvironmentStatus.Revoked
-        val statusSuffix = when (row.environmentStatus) {
-            EnvironmentStatus.Offline -> " (offline)"
-            EnvironmentStatus.Revoked -> " (revoked)"
-            EnvironmentStatus.Online, null -> ""
-        }
+        val warningLabel = row.environmentStatus.catalogWarningLabel
+        val statusSuffix = warningLabel?.let { " (${it.lowercase()})" }.orEmpty()
         val countSuffix = " (${row.taskCount})"
+        val hints = row.foldedHints()
+        val showSpinner = hints.running
+        val showError = hints.error
         Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
             TuiPressable(
                 modifier = Modifier.weight(1f),
                 enabled = width > 0,
                 onClick = { onToggleTaskEnvironment(row.key) },
             ) { isFocused, hovered, pressed ->
-                val showSpinner = !row.expanded && row.memberIds.any { reader.readSummary(it)?.displayRunning == true }
-                val showError = !row.expanded && row.memberIds.any { reader.readSummary(it)?.hasError == true }
                 val errorSuffix = if (showError) " [Error]" else ""
-                val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
-                    name = row.title.visiblePathText() + statusSuffix + errorSuffix + countSuffix,
-                    running = showSpinner,
-                    frame = if (showSpinner) runningFrame.value else "",
+                val label = catalogHeaderLabel(
+                    columns = width,
+                    prefix = (if (row.expanded) "▾ " else "▸ ") + if (showSpinner) runningFrame.value else "",
+                    name = row.title.visiblePathText(),
+                    suffix = statusSuffix + errorSuffix + countSuffix,
                 )
                 EllipsizedText(
                     value = label,
-                    color = if (isWarning || showError) colors.error else colors.onSurfaceVariant,
+                    color = if (warningLabel != null || showError) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(
                         hovered = hovered, pressed = pressed, focused = isFocused,
                         interactionStyle = TuiInteractionStyle.PreserveColors,
@@ -442,7 +446,7 @@ private class MosaicSessionGroupsRendererImpl(
         onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
-        onCopyId: ((AgentId) -> Unit)?,
+        onCopyId: (() -> Unit)?,
         copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onResume: ((AgentId) -> Unit)?,
@@ -635,6 +639,17 @@ private fun PanelAction(label: String, indent: Int, onClick: () -> Unit) {
             color = TuiTheme.colorScheme.onSurfaceVariant,
             textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, focused = focused),
         )
+    }
+}
+
+private fun catalogHeaderLabel(columns: Int, prefix: String, name: String, suffix: String): String {
+    val remaining = columns - prefix.terminalCellWidth()
+    if (remaining <= 0) return prefix.takeFirstFittingTerminalWidth(columns)
+    val nameWidth = remaining - suffix.terminalCellWidth()
+    return if (nameWidth >= 0) {
+        prefix + name.ellipsizeToTerminalWidth(nameWidth) + suffix
+    } else {
+        prefix + (name + suffix).ellipsizeToTerminalWidth(remaining)
     }
 }
 

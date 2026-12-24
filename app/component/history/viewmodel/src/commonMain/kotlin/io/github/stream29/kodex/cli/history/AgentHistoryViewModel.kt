@@ -35,6 +35,7 @@ import io.github.stream29.kodex.agentstorage.contract.WindowQuery
 import io.github.stream29.kodex.agentstorage.contract.WorkItem
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -269,9 +270,17 @@ internal class AgentHistoryViewModelImpl(
     private val pendingNavigation = MutableStateFlow<PendingNavigation?>(null)
     private val mutableVisibleItems = MutableStateFlow<List<HistoryItemViewModel>>(emptyList())
 
-    private fun showReadProgress(progress: AgentHistoryLoadState) {
-        val failure = loadState.value as? AgentHistoryLoadState.Failed
-        if (failure?.cause?.let(agentState.isRetryableFailure) != true) mutableLoadState.value = progress
+    private val failures = MutableStateFlow<List<HistoryFailure>>(emptyList())
+    private val expiredStream = MutableStateFlow<TurnStream?>(null)
+
+    private fun observeFailures(navigation: Boolean) {
+        scope.launch {
+            observeReadRecovery(
+                failures.map { records -> records.firstOrNull { it.isNavigation == navigation } },
+                agentState.recoverySignal, agentState.coreReady,
+                { it.state.cause?.let(agentState.isRetryableFailure) == true },
+            ) { sendCommand(HistoryCommand.Retry(it)) }
+        }
     }
 
     init {
@@ -282,14 +291,8 @@ internal class AgentHistoryViewModelImpl(
         }
         scope.launch { projection.head.collect { refreshes.trySend(HistoryCommand.Refresh) } }
         scope.launch { projection.publishedCore.collect { sendCommand(HistoryCommand.CoreChanged) } }
-        scope.launch {
-            observeReadRecovery(
-                loadState.map { it as? AgentHistoryLoadState.Failed }, agentState.recoverySignal, agentState.coreReady,
-                { it.cause?.let(agentState.isRetryableFailure) == true },
-            ) { failed ->
-                if (!closed && loadState.value === failed) sendCommand(HistoryCommand.Retry)
-            }
-        }
+        observeFailures(navigation = false)
+        observeFailures(navigation = true)
         val typedSource = agentState.streaming
         if (typedSource != null) {
             scope.launch {
@@ -300,9 +303,12 @@ internal class AgentHistoryViewModelImpl(
                     frames > 0 || items > 0
                 }.distinctUntilChanged().collectLatest { visible ->
                     if (visible) {
-                        typedSource.collectOutput(agentState.isRetryableFailure, onExpired = {
-                            previews.trySend(HistoryCommand.StreamOutput(null))
-                            sendCommand(HistoryCommand.RefreshAfterExpiry)
+                        typedSource.collectOutput(agentState.isRetryableFailure, onExpired = { stream ->
+                            if (!closed && stream.revertClock.value == sourceGeneration) {
+                                previews.trySend(HistoryCommand.StreamOutput(null))
+                                expiredStream.value = stream
+                                refreshes.trySend(HistoryCommand.Refresh)
+                            }
                         }) { output ->
                             previews.trySend(HistoryCommand.StreamOutput(output))
                         }
@@ -355,13 +361,14 @@ internal class AgentHistoryViewModelImpl(
         scheduleAccessDemand()
     }
 
-    private fun accessRange(items: List<HistoryItemViewModel>): IntRange? {
+    private fun hasAccessIn(window: HistoryItemWindowImpl, range: IntRange): Boolean {
         val accessed = accessedItem.value
         val visible = mutableVisibleItems.value
-        val positions = items.indices.filter { position ->
-            items[position] === accessed || visible.any { it === items[position] }
+        for (index in range) {
+            val item = window.items[index]
+            if (item === accessed || visible.any { it === item }) return true
         }
-        return if (positions.isEmpty()) null else positions.first()..positions.last()
+        return false
     }
 
     private fun accessRangeInChunks(
@@ -392,14 +399,22 @@ internal class AgentHistoryViewModelImpl(
         return if (positions.isEmpty()) null else positions.first()..positions.last()
     }
 
-    private fun needsOlder(window: HistoryItemWindowImpl): Boolean =
-        window.size == 0 || accessRange(window.items)?.let { window.size - 1 - it.last < HistoryPaging.PrefetchDistance } == true
+    private fun needsOlder(window: HistoryItemWindowImpl): Boolean {
+        if (!window.hasOlder) return false
+        if (window.size == 0) return true
+        val k = minOf(window.size, HistoryPaging.PrefetchDistance)
+        return hasAccessIn(window, window.size - k until window.size)
+    }
 
-    private fun needsNewer(window: HistoryItemWindowImpl): Boolean =
-        (window.size == 0 && !window.hasOlder) ||
-            accessRange(window.items)?.let { it.first < HistoryPaging.PrefetchDistance } == true
+    private fun needsNewer(window: HistoryItemWindowImpl): Boolean {
+        if (!window.hasNewer) return false
+        if (window.size == 0) return !window.hasOlder
+        val k = minOf(window.size, HistoryPaging.PrefetchDistance)
+        return hasAccessIn(window, 0 until k)
+    }
 
     private fun scheduleAccessDemand() {
+        if (failures.value.any { it.isStaleNavigation() }) refreshes.trySend(HistoryCommand.Refresh)
         val window = mutableHistoryItems.value
         if (needsOlder(window)) registerOlderDemand(window)
         if (needsNewer(window)) registerNewerDemand(window)
@@ -469,6 +484,7 @@ internal class AgentHistoryViewModelImpl(
     override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) {
         if (!isCurrent(window) || (followsLatest && window.hasNewer)) return
         mutableFollowsLatest.value = followsLatest
+        if (!followsLatest && expiredStream.value != null) refreshes.trySend(HistoryCommand.Refresh)
     }
 
     override fun acknowledgeScrollEffect(effect: HistoryScrollEffect) {
@@ -531,10 +547,11 @@ internal class AgentHistoryViewModelImpl(
 
     override fun retry() {
         if (closed) return
-        if (mutableLoadState.value is AgentHistoryLoadState.Failed) {
-            commands.trySend(HistoryCommand.Retry)
-        }
+        val failed = failures.value.firstOrNull() ?: return
+        scope.launch { sendCommand(HistoryCommand.Retry(failed)) }
     }
+
+    private fun HistoryFailure.isStaleNavigation(): Boolean = action is PendingNavigation && !isCurrent(action.intent)
 
     override fun close() {
         closedState.value = true
@@ -585,7 +602,12 @@ internal class AgentHistoryViewModelImpl(
                     .filterIsInstance<ReasoningItemReasoningSummary.SummaryText>()
                     .map { it.text }
                 val summary = (if (summaries.any(String::isNotBlank)) summaries else reasoning.item.content.orEmpty()
-                    .filterIsInstance<ReasoningItemContent.ReasoningText>().map { it.text }).joinToString("\n\n")
+                    .map { part ->
+                        when (part) {
+                            is ReasoningItemContent.ReasoningText -> part.text
+                            is ReasoningItemContent.Text -> part.text
+                        }
+                    }).joinToString("\n\n")
                 ReasoningHistoryItemViewModel(descriptor.index, descriptor.elapsed, summary)
             }
 
@@ -863,7 +885,9 @@ internal class AgentHistoryViewModelImpl(
         var structureVersion = 0L
         var typedOutput: HistoryStreamingOutput? = null
         var lastInvalidatingIndex = 0L
-        var lastFailedAction: FailedHistoryAction? = null
+        var acceptedWindow = false
+        var navigationCompleted = false
+        var progress: AgentHistoryLoadState = AgentHistoryLoadState.Initializing
         var publishedStructure: HistoryWindowStructure? = null
 
         fun currentCore() = projection.publishedCore.value?.takeIf { it.head.revertClock.value == generation }?.core
@@ -918,30 +942,24 @@ internal class AgentHistoryViewModelImpl(
                 }
                 null
             } else {
+                val range = openWorkGroupSummary.positionRange
+                val state = WorkGroupHistoryItemState.Open(
+                    expanded = !openWorkGroupCollapsed,
+                    committedWorkCount = openWorkGroupSummary.itemCount,
+                    pendingWorkCount = openPendingCount,
+                    progressNoteCount = openWorkGroupSummary.progressNoteCount,
+                    elapsed = openWorkGroupSummary.elapsed,
+                )
                 val existing = openWorkGroupCache[sealedThrough]
                 if (existing != null) {
-                    existing.updateOpenState(
-                        range = openWorkGroupSummary.positionRange,
-                        expanded = !openWorkGroupCollapsed,
-                        committedWorkCount = openWorkGroupSummary.itemCount,
-                        pendingWorkCount = openPendingCount,
-                        progressNoteCount = openWorkGroupSummary.progressNoteCount,
-                        elapsed = openWorkGroupSummary.elapsed,
-                    )
+                    existing.updateOpenState(range = range, state = state)
                     existing
                 } else {
                     openWorkGroupCache.values.forEach(OpenWorkGroupHistoryItemViewModelImpl::release)
                     openWorkGroupCache.clear()
-                    val initial = WorkGroupHistoryItemState.Open(
-                        expanded = !openWorkGroupCollapsed,
-                        committedWorkCount = openWorkGroupSummary.itemCount,
-                        pendingWorkCount = openPendingCount,
-                        progressNoteCount = openWorkGroupSummary.progressNoteCount,
-                        elapsed = openWorkGroupSummary.elapsed,
-                    )
                     OpenWorkGroupHistoryItemViewModelImpl(
-                        initialRange = openWorkGroupSummary.positionRange,
-                        initialState = initial,
+                        initialRange = range,
+                        initialState = state,
                         context = itemContext(generation),
                         onSetExpanded = { expanded ->
                             commands.trySend(HistoryCommand.SetOpenWorkGroupExpanded(sealedThrough, generation, expanded))
@@ -973,10 +991,22 @@ internal class AgentHistoryViewModelImpl(
             }
         }
 
-        fun ready() {
-            lastFailedAction = null
-            mutableLoadState.value = AgentHistoryLoadState.Ready
+        fun live() = !closed && generation == sourceGeneration
+
+        fun publishLoad(records: List<HistoryFailure> = failures.value) {
+            if (!live()) return
+            val unblocked = failures.value.isNotEmpty() && records.isEmpty()
+            failures.value = records
+            mutableLoadState.value = records.firstOrNull()?.state ?: progress
+            if (unblocked) refreshes.trySend(HistoryCommand.Refresh)
         }
+
+        fun showReadProgress(state: AgentHistoryLoadState) {
+            progress = state
+            publishLoad()
+        }
+
+        fun expiry() = expiredStream.value?.takeIf { it.revertClock.value == generation }
 
         fun accept(result: AgentHistoryResult.Window, updateBoundary: Boolean = true) {
             publishedWindowHead = result.head
@@ -992,7 +1022,7 @@ internal class AgentHistoryViewModelImpl(
             structureVersion++
             pruneCaches(chunks.flatMap { it.projections })
             publish()
-            ready()
+            acceptedWindow = true
         }
 
         suspend fun read(query: WindowQuery): AgentHistoryResult.Window? {
@@ -1011,7 +1041,8 @@ internal class AgentHistoryViewModelImpl(
             return result
         }
 
-        fun install(result: AgentHistoryResult.Window, intent: HistoryNavigationIntent? = null) {
+        fun install(result: AgentHistoryResult.Window, covered: TurnStream?, intent: HistoryNavigationIntent? = null) {
+            if (!live() || (intent != null && !isCurrent(intent))) return
             val page = result.window
             val target = when (val resolution = page.targetResolution) {
                 is TargetResolution.Found -> resolution.row.toHistoryRowKey()
@@ -1030,7 +1061,8 @@ internal class AgentHistoryViewModelImpl(
             olderCursor = page.older.cursorOrNull
             newerCursor = page.newer.cursorOrNull
             accept(result)
-            if (closed || generation != sourceGeneration) return
+            if (covered != null) expiredStream.compareAndSet(covered, null)
+            if (!live() || (intent != null && !isCurrent(intent))) return
             val window = mutableHistoryItems.value
             val position = target?.let { key ->
                 (0 until window.size).firstOrNull { window.keyAt(it) == key }
@@ -1043,8 +1075,10 @@ internal class AgentHistoryViewModelImpl(
             }
             val destination = position?.let { HistoryScrollTarget.Item(window.peek(it)) }
                 ?: HistoryScrollTarget.Latest
-            if (intent != null) publishScrollEffect(intent, destination)
-            else if (position != null && navigationIntent == null) {
+            if (intent != null) {
+                publishScrollEffect(intent, destination)
+                navigationCompleted = true
+            } else if (position != null && navigationIntent == null) {
                 mutablePendingScrollEffect.value = HistoryScrollEffect(generation, destination)
             }
         }
@@ -1107,20 +1141,28 @@ internal class AgentHistoryViewModelImpl(
             append(projection.currentHead(), cursor, tail = false)
         }
 
-        suspend fun refresh() {
+        fun followingTail() = mutableFollowsLatest.value && newerCursor == null
+
+        var withdrawn = false
+
+        suspend fun refresh(forceLatest: Boolean) {
             val head = projection.currentHead()
             val previous = publishedWindowHead
-            if (previous == null) {
-                val seed = replacementWindow?.takeIf { it.head.revertClock.value == generation }
-                    ?: projection.initialWindow?.takeIf { it.head.revertClock.value == generation }
+            if (previous == null || forceLatest) {
+                val seed = if (forceLatest) null else {
+                    replacementWindow?.takeIf { it.head.revertClock.value == generation }
+                        ?: projection.initialWindow?.takeIf { it.head.revertClock.value == generation }
+                }
                 replacementWindow = null
+                val covered = if (seed == null) expiry() else null
                 val result = seed ?: read(InitialWindow.Latest(HistoryPaging.InitialLoadSize)) ?: return
-                install(result)
+                install(result, covered)
                 if (result.head.headIndex < projection.currentHead().headIndex) refreshes.trySend(HistoryCommand.Refresh)
                 return
             }
             if (head.headIndex <= previous.headIndex) return
-            if (!mutableFollowsLatest.value || newerCursor != null) {
+            if (!followingTail()) {
+                withdrawn = true
                 if (newerCursor == null) newerCursor = previous.headIndex
                 publish()
                 return
@@ -1134,9 +1176,10 @@ internal class AgentHistoryViewModelImpl(
             if (!isCurrent(intent)) return
             when (navigation) {
                 is PendingNavigation.JumpToLatest -> {
+                    val covered = expiry()
                     val result = read(InitialWindow.Latest(HistoryPaging.InitialLoadSize)) ?: return
                     if (!isCurrent(intent)) return
-                    install(result, intent)
+                    install(result, covered, intent)
                 }
                 is PendingNavigation.Seek -> {
                     var target = navigation.target
@@ -1147,6 +1190,7 @@ internal class AgentHistoryViewModelImpl(
                             HistoryPaging.InitialLoadSize / 2,
                             HistoryPaging.InitialLoadSize / 2,
                         )
+                        val covered = expiry()
                         val result = projection.read(query)
                         // Intent identity is the request sequence, including repeated seeks to the same key.
                         if (closed || !isCurrent(intent)) return
@@ -1167,21 +1211,21 @@ internal class AgentHistoryViewModelImpl(
                                     check(target.exactAnchor) {
                                         "Non-exact history target returned no window without continuation."
                                     }
-                                    ready()
+                                    navigationCompleted = true
                                     return
                                 }
                             }
                             is AgentHistoryResult.Window -> {
                                 when (val resolution = result.window.targetResolution) {
                                     is TargetResolution.Found -> {
-                                        install(result, intent)
+                                        install(result, covered, intent)
                                         return
                                     }
                                     TargetResolution.NotFound -> {
                                         check(!target.exactAnchor) {
                                             "Exact history target returned window on miss."
                                         }
-                                        install(result, intent)
+                                        install(result, covered, intent)
                                         return
                                     }
                                     is TargetResolution.ScanBudgetReached -> error(
@@ -1197,14 +1241,64 @@ internal class AgentHistoryViewModelImpl(
             }
         }
 
-        fun fail(action: FailedHistoryAction, failure: Throwable) {
-            if (failure is CancellationException) throw failure
-            if (closed || generation != sourceGeneration) return
-            if (action is FailedHistoryAction.Navigate && !isCurrent(action.navigation.intent)) return
-            lastFailedAction = action
-            mutableLoadState.value = AgentHistoryLoadState.Failed(HistoryReadFailure(failure).message, failure)
+        fun discardStaleNavigation() {
+            if (failures.value.any { it.isStaleNavigation() }) {
+                publishLoad(failures.value.filterNot { it.isNavigation })
+            }
         }
 
+        // Settle once, after both window publication and any target lookup. A missing
+        // resolved row can fail navigation even though the old cursors are already gone.
+        suspend fun perform(action: HistoryAction) {
+            if (!live()) return
+            acceptedWindow = false
+            navigationCompleted = false
+            withdrawn = false
+            var failed: HistoryFailure? = null
+            try {
+                when (action) {
+                    HistoryAction.Refresh -> refresh(forceLatest = false)
+                    HistoryAction.ExpiredLatest -> {
+                        withdrawn = !followingTail()
+                        if (withdrawn) expiry()?.let { expiredStream.compareAndSet(it, null) }
+                        else refresh(forceLatest = true)
+                    }
+                    HistoryAction.LoadOlder -> loadOlder()
+                    HistoryAction.LoadNewer -> loadNewer()
+                    is PendingNavigation -> navigate(action)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (!live()) return
+                if (action !is PendingNavigation || isCurrent(action.intent)) {
+                    failed = HistoryFailure(action, AgentHistoryLoadState.Failed(HistoryReadFailure(failure).message, failure))
+                }
+            }
+            if (!live()) return
+            if (acceptedWindow || navigationCompleted || (withdrawn && publishedWindowHead != null)) {
+                progress = AgentHistoryLoadState.Ready
+            }
+            val retained = failures.value.filterNot {
+                it.isStaleNavigation() || it.isNavigation == failed?.isNavigation ||
+                    (if (it.isNavigation) navigationCompleted else acceptedWindow || withdrawn)
+            }
+            publishLoad(if (failed == null) retained else listOf(failed) + retained)
+        }
+
+        suspend fun refreshIfUnblocked() {
+            val pending = expiry()
+            if (pending != null && !followingTail()) {
+                expiredStream.compareAndSet(pending, null)
+                if (failures.value.any { it.action === HistoryAction.ExpiredLatest }) {
+                    publishLoad(failures.value.filterNot { it.action === HistoryAction.ExpiredLatest })
+                }
+            }
+            if (failures.value.isNotEmpty()) return
+            perform(if (expiry() != null) HistoryAction.ExpiredLatest else HistoryAction.Refresh)
+        }
+
+        expiredStream.update { it?.takeIf { stream -> stream.revertClock.value == sourceGeneration } }
         if (activeGeneration != generation) {
             activeGeneration = generation
             withdrawNavigation(preserveGeneration = generation)
@@ -1213,19 +1307,19 @@ internal class AgentHistoryViewModelImpl(
             mutablePendingAcpExpansion.value = emptySet()
             syncStreamingCollapseScope(generation, streaming = null, liveTailDepth = 0)
             releaseAllCachedItems()
-            mutableLoadState.value = AgentHistoryLoadState.Initializing
+            publishLoad(emptyList())
             publish()
         }
         olderDemandPending.value = false
         newerDemandPending.value = false
         publishActiveTurnDuration()
-        try {
-            refresh()
-        } catch (failure: Throwable) {
-            fail(FailedHistoryAction.Refresh, failure)
-        }
-        scheduleAccessDemand()
-        while (!closed && generation == sourceGeneration) {
+        refreshIfUnblocked()
+        while (live()) {
+            val navigation = pendingNavigation.getAndUpdate { if (it?.intent?.generation == generation) null else it }
+            if (navigation != null && navigation.intent.generation == generation) perform(navigation)
+            if (!live()) return
+            discardStaleNavigation()
+            scheduleAccessDemand()
             val command = selectUnbiased<HistoryCommand?> {
                 refreshes.onReceiveCatching { it.getOrNull() }
                 commands.onReceiveCatching { it.getOrNull() }
@@ -1233,21 +1327,23 @@ internal class AgentHistoryViewModelImpl(
                 structureChanges.onReceiveCatching { if (it.isSuccess) HistoryCommand.StructureChanged else null }
             } ?: break
             if (closed || generation != sourceGeneration) return
-            var action: FailedHistoryAction = FailedHistoryAction.Refresh
+            if (pendingNavigation.value == null) discardStaleNavigation()
             try {
                 when (command) {
-                    HistoryCommand.Refresh -> if (lastFailedAction == null) refresh()
+                    HistoryCommand.Refresh -> refreshIfUnblocked()
                     HistoryCommand.CoreChanged -> {
                         publishActiveTurnDuration()
                         publish()
                     }
                     is HistoryCommand.LoadOlder -> {
-                        action = FailedHistoryAction.LoadOlder
-                        if (lastFailedAction == null && isCurrent(command.window) && needsOlder(command.window)) loadOlder()
+                        if (failures.value.isEmpty() && expiry() == null && isCurrent(command.window) && needsOlder(command.window)) {
+                            perform(HistoryAction.LoadOlder)
+                        }
                     }
                     is HistoryCommand.LoadNewer -> {
-                        action = FailedHistoryAction.LoadNewer
-                        if (lastFailedAction == null && isCurrent(command.window) && needsNewer(command.window)) loadNewer()
+                        if (failures.value.isEmpty() && expiry() == null && isCurrent(command.window) && needsNewer(command.window)) {
+                            perform(HistoryAction.LoadNewer)
+                        }
                     }
                     is HistoryCommand.SetOpenWorkGroupExpanded -> {
                         val currentSeal = boundary?.sealedThrough
@@ -1268,29 +1364,13 @@ internal class AgentHistoryViewModelImpl(
                         publish()
                     }
                     HistoryCommand.Navigate -> Unit
-                    HistoryCommand.Retry -> {
-                        val failed = lastFailedAction ?: continue
-                        action = failed
-                        when (failed) {
-                            FailedHistoryAction.Refresh -> refresh()
-                            FailedHistoryAction.LoadOlder -> loadOlder()
-                            FailedHistoryAction.LoadNewer -> loadNewer()
-                            is FailedHistoryAction.Navigate -> navigate(failed.navigation)
-                        }
-                        if (lastFailedAction === failed) ready()
-                        refreshes.trySend(HistoryCommand.Refresh)
-                    }
-                    HistoryCommand.RefreshAfterExpiry -> {
-                        typedOutput = null
-                        if (lastFailedAction == null && mutableFollowsLatest.value && newerCursor == null) {
-                            read(InitialWindow.Latest(HistoryPaging.InitialLoadSize))?.let { install(it) }
-                        }
-                        publish()
+                    is HistoryCommand.Retry -> {
+                        if (failures.value.any { it === command.failure }) perform(command.failure.action)
                     }
                     HistoryCommand.TurnChanged -> {
                         val phase = (agentState.streaming?.turnState?.value as? TurnState.Active)?.phase
                         val stream = (phase as? TurnPhase.RequestLlm)?.stream
-                        if (stream == null && typedOutput != null && lastFailedAction == null) refresh()
+                        if (stream == null && typedOutput != null) refreshIfUnblocked()
                         if (stream != typedOutput?.stream) typedOutput = null
                         publish()
                     }
@@ -1306,21 +1386,10 @@ internal class AgentHistoryViewModelImpl(
                     }
                     HistoryCommand.TickActiveTurnDuration -> publishActiveTurnDuration()
                 }
-            } catch (failure: Throwable) {
-                fail(action, failure)
             } finally {
                 if (command is HistoryCommand.LoadOlder) olderDemandPending.value = false
                 if (command is HistoryCommand.LoadNewer) newerDemandPending.value = false
             }
-            if (generation != sourceGeneration || closed) return
-            pendingNavigation.getAndUpdate { null }?.let { navigation ->
-                try {
-                    navigate(navigation)
-                } catch (failure: Throwable) {
-                    fail(FailedHistoryAction.Navigate(navigation), failure)
-                }
-            }
-            scheduleAccessDemand()
         }
     }
 
@@ -1539,21 +1608,24 @@ private sealed interface HistoryCommand {
     data class SetOpenWorkGroupExpanded(val sealedThrough: HistoryPosition?, val generation: Long, val expanded: Boolean) : HistoryCommand
     data object StructureChanged : HistoryCommand
     data object Navigate : HistoryCommand
-    data object Retry : HistoryCommand
+    data class Retry(val failure: HistoryFailure) : HistoryCommand
     data object TurnChanged : HistoryCommand
-    data object RefreshAfterExpiry : HistoryCommand
     data class StreamOutput(val output: HistoryStreamingOutput?) : HistoryCommand
     data object TickActiveTurnDuration : HistoryCommand
 }
 
-private sealed interface FailedHistoryAction {
-    data object Refresh : FailedHistoryAction
-    data object LoadOlder : FailedHistoryAction
-    data object LoadNewer : FailedHistoryAction
-    data class Navigate(val navigation: PendingNavigation) : FailedHistoryAction
+private sealed interface HistoryAction {
+    data object Refresh : HistoryAction
+    data object LoadOlder : HistoryAction
+    data object LoadNewer : HistoryAction
+    data object ExpiredLatest : HistoryAction
 }
 
-private sealed interface PendingNavigation {
+private class HistoryFailure(val action: HistoryAction, val state: AgentHistoryLoadState.Failed) {
+    val isNavigation: Boolean get() = action is PendingNavigation
+}
+
+private sealed interface PendingNavigation : HistoryAction {
     val intent: HistoryNavigationIntent
     data class JumpToLatest(override val intent: HistoryNavigationIntent) : PendingNavigation
     data class Seek(val target: Target, override val intent: HistoryNavigationIntent) : PendingNavigation

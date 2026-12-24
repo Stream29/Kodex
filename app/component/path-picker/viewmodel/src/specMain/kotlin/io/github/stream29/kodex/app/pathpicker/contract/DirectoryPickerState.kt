@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.pathpicker.contract
 
+import io.github.stream29.kodex.rpc.models.EnvironmentEntry
+
 /**
  * Atomic state for one independently owned directory-picker workflow.
  *
@@ -21,7 +23,7 @@ public data class DirectoryPickerState(
  *
  * [Loading] renders a progress state and does not expose parent navigation.
  * [Ready] renders [Ready.children] after filtering and exposes confirmation.
- * [Failed] renders [Failed.failure] while retaining the requested path and
+ * [Failed] prefers [Failed.details] over [Failed.failure] while retaining the requested path and
  * allows retry or dismissal. Confirmation is available in every state because
  * it independently validates the target; it does not require a loaded list.
  * An empty ready list must distinguish no child directories from no filter
@@ -54,15 +56,15 @@ public sealed interface DirectoryPickerLoadState {
         override val requestId: Long,
         override val requestedDirectory: String,
         public val directory: String,
-        /** Direct child directories in the stable order chosen by the browser. */
-        public val children: List<String>,
+        /**
+         * The ViewModel publishes a shallow snapshot of direct children in device order.
+         * Navigate with each entry's path as supplied, without parsing it.
+         */
+        public val children: List<EnvironmentEntry>,
         public val parentDirectory: String?,
-        /** Display names supplied by the directory capability, keyed by exact child. */
-        public val childNames: Map<String, String>,
     ) : DirectoryPickerLoadState {
         init {
             require(requestId > 0) { "A directory-picker request id must be positive." }
-            require(childNames.keys == children.toSet()) { "Every listed child must have exactly one display name." }
         }
     }
 
@@ -76,6 +78,8 @@ public sealed interface DirectoryPickerLoadState {
         /** Typed failure that the renderer must make recoverable or dismissible. */
         public val failure: DirectoryPickerFailure,
         public val parentDirectory: String? = null,
+        /** Nonblank diagnostic to display instead of the classification fallback, when supplied. */
+        public val details: String? = null,
     ) : DirectoryPickerLoadState {
         init {
             require(requestId > 0) { "A directory-picker request id must be positive." }
@@ -88,7 +92,7 @@ public sealed interface DirectoryPickerFailure {
     /** A path beginning with `~` was requested, but no user home was available. */
     public data object HomeDirectoryUnavailable : DirectoryPickerFailure
 
-    /** The resolved path does not identify an existing directory. */
+    /** Coarse validation failure; the directory may exist but be unreadable. */
     public data class NotDirectory(
         public val directory: String,
     ) : DirectoryPickerFailure
@@ -114,15 +118,19 @@ public val DirectoryPickerState.currentDirectory: String
         is DirectoryPickerLoadState.Failed -> loadState.requestedDirectory
     }
 
-/** Direct child directories matching the current case-insensitive filter. */
-public val DirectoryPickerState.visibleChildren: List<String>
+/** Filter and display name. Only an empty name falls back to the full path; whitespace is preserved. */
+public inline val EnvironmentEntry.pickerName: String
+    get() = name.ifEmpty { path }
+
+/**
+ * Ready children whose [pickerName] contains the query ignoring case, in device order.
+ * An empty query returns the original list. Loading and failed states expose no children.
+ */
+public inline val DirectoryPickerState.visibleChildren: List<EnvironmentEntry>
     get() {
-        val ready = loadState as? DirectoryPickerLoadState.Ready ?: return emptyList()
-        val children = ready.children
+        val children = (loadState as? DirectoryPickerLoadState.Ready)?.children ?: return emptyList()
         if (filterQuery.isEmpty()) return children
-        return children.filter { child ->
-            ready.childNames.getValue(child).ifEmpty { child }.contains(filterQuery, ignoreCase = true)
-        }
+        return children.filter { it.pickerName.contains(filterQuery, ignoreCase = true) }
     }
 
 /** Whether the current non-loading target has a navigable parent. */

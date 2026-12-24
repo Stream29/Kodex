@@ -68,13 +68,7 @@ internal fun HistoryMessageContentInternal(
             is HistoryMessageEvent.User -> {
                 val commit = event.commit
                 val author = commit.subagentHistoryTitle()
-                val empty = commit.content.none { part ->
-                    when (part) {
-                        is ContentItem.InputImage -> true
-                        is ContentItem.InputText -> part.text.isNotBlank()
-                        is ContentItem.OutputText -> part.text.isNotBlank()
-                    }
-                }
+                val empty = commit.content.none { it.isVisibleHistoryPart() }
                 if (author != null && renderer != null) renderer.SubagentMessage(author) {
                     if (empty) body(EmptyUserHistoryMessage, true)
                     else Message(author, commit.content, false, {}, body)
@@ -217,12 +211,13 @@ private fun Message(
     heading(label)
     content.forEachIndexed { index, part ->
         key(index) {
-            val text = when (part) {
-                is ContentItem.InputText -> part.text
-                is ContentItem.OutputText -> part.text
-                is ContentItem.InputImage -> "Image: ${part.imageUrl.safeReference()} ${part.detail?.name?.lowercase() ?: "auto"}"
-            }
-            if (text.isNotBlank()) {
+            if (part.isVisibleHistoryPart()) {
+                val text = when (part) {
+                    is ContentItem.InputText -> part.text
+                    is ContentItem.OutputText -> part.text
+                    is ContentItem.InputImage -> part.historyReferenceLabelOrNull()
+                        ?: part.historyImageLabel("[inline data, ${part.imageUrl.length} characters]")
+                }
                 if (assistantBody != null && part !is ContentItem.InputImage) assistantBody(text)
                 else body(text, supporting)
             }
@@ -230,8 +225,16 @@ private fun Message(
     }
 }
 
-private fun String.safeReference(): String = when {
-    startsWith("data:", ignoreCase = true) -> "[inline data, $length characters]"
-    length > 160 -> take(157) + "..."
-    else -> this
+public actual fun ContentItem.isVisibleHistoryPart(): Boolean = when (this) {
+    is ContentItem.InputText -> text.isNotBlank()
+    is ContentItem.OutputText -> text.isNotBlank()
+    is ContentItem.InputImage -> true
 }
+
+public actual fun ContentItem.InputImage.historyReferenceLabelOrNull(): String? {
+    if (imageUrl.startsWith("data:", ignoreCase = true)) return null
+    return historyImageLabel(if (imageUrl.length > 160) imageUrl.take(157) + "..." else imageUrl)
+}
+
+private fun ContentItem.InputImage.historyImageLabel(reference: String): String =
+    "Image: $reference ${detail?.name?.lowercase() ?: "auto"}"

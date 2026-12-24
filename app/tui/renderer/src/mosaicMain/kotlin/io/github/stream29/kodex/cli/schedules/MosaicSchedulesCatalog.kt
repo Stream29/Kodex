@@ -50,7 +50,7 @@ public actual fun BoxScope.rememberMosaicSchedulesSidebar(
     environments: List<EnvironmentDescriptor>,
     onCollapse: (() -> Unit)?,
     onFailure: (Throwable) -> Unit,
-    onCopyId: ((String, String) -> Unit)?,
+    onCopyId: ((String) -> Unit)?,
     onOpenInteractiveOverlay: () -> Unit,
 ): MosaicSchedulesCatalogRenderer {
     val report = rememberUpdatedState(onFailure)
@@ -69,7 +69,7 @@ private class SchedulesRenderer(
     private val model: SchedulesCatalogViewModel,
     private val inventory: State<Map<String, EnvironmentDescriptor>>,
     private val collapse: State<(() -> Unit)?>,
-    private val copy: State<((String, String) -> Unit)?>,
+    private val copy: State<((String) -> Unit)?>,
     private val openOverlay: State<() -> Unit>,
     private val onFailure: (Throwable) -> Unit,
 ) : MosaicSchedulesCatalogRenderer {
@@ -234,14 +234,11 @@ private class SchedulesRenderer(
                                     key = entry.key, enabled = entry.enabled, dismissOnClick = false,
                                     onClick = {
                                         if (menu === opening && opening.origin.isPlaced) {
-                                            val (liveEnvironmentId, live) = model.state.value.locateSession(target.rootAgentId)
-                                                ?: return@TuiPopupMenuItem
-                                            val latest = reader.readSummary(target.rootAgentId) ?: return@TuiPopupMenuItem
-                                            val current = actions.sessionMenu(live, latest, environmentName(liveEnvironmentId), offline(liveEnvironmentId, latest)).actions
-                                                .firstOrNull { it.key == entry.key && it.enabled }
+                                            val live = model.state.value.session(target.rootAgentId) ?: return@TuiPopupMenuItem
+                                            val command = actions.sessionCommand(live.rootAgentId, entry.key)
                                                 ?: return@TuiPopupMenuItem
                                             dismiss()
-                                            current.onClick()
+                                            command()
                                         }
                                     },
                                 ) { Text(entry.label, color = if (entry.destructive) TuiTheme.colorScheme.error else Color.Unspecified) }

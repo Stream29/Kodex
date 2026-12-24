@@ -212,25 +212,34 @@ internal class MosaicHistoryItemRenderer(
     }
 
     @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
-        val binding = LocalMosaicEntryBinding.current
-        TuiPressable(
-            onClick, Modifier.fillMaxWidth(),
-            focusRequester = binding?.focusRequester ?: focusRequester.takeIf { rootItem is ReasoningHistoryItemViewModel },
-            onSecondaryClick = binding?.onSecondaryClick,
-        ) { focused, hovered, pressed ->
-            HistoryItemHeader(
-                "${if (expanded) "v" else ">"} $title", elapsed, Modifier.fillMaxWidth(),
-                textStyle = tuiInteractionTextStyle(
-                    selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = HistoryTextStyle.Dim.mosaicStyle(),
-                ),
-            )
-        }
+        SummaryHeadingButton(
+            title, elapsed, expanded, onClick,
+            fallbackFocus = focusRequester.takeIf { rootItem is ReasoningHistoryItemViewModel },
+        )
     }
     @Composable override fun CompactionHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        SummaryHeadingButton(
+            title, elapsed, expanded, onClick,
+            fallbackFocus = focusRequester.takeIf { rootItem is ContextCompactionHistoryItemViewModel },
+        )
+    }
+
+    /**
+     * @param fallbackFocus Requester for the matching root item when the entry binding has none;
+     * `null` when the row is not that root item or has no requester, leaving only the entry binding
+     * requester or focus traversal.
+     */
+    @Composable private fun SummaryHeadingButton(
+        title: String,
+        elapsed: Duration,
+        expanded: Boolean,
+        onClick: () -> Unit,
+        fallbackFocus: FocusRequester?,
+    ) {
         val binding = LocalMosaicEntryBinding.current
         TuiPressable(
             onClick, Modifier.fillMaxWidth(),
-            focusRequester = binding?.focusRequester ?: focusRequester.takeIf { rootItem is ContextCompactionHistoryItemViewModel },
+            focusRequester = binding?.focusRequester ?: fallbackFocus,
             onSecondaryClick = binding?.onSecondaryClick,
         ) { focused, hovered, pressed ->
             HistoryItemHeader(

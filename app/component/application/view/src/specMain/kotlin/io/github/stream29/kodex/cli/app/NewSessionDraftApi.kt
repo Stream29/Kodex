@@ -19,3 +19,21 @@ public expect fun NewSessionDraft(
     maximumEditorLines: Int = 6,
     frame: @Composable (content: @Composable () -> Unit) -> Unit = { it() },
 ): Unit
+
+/**
+ * Each call reads the draft, then checks in order that submission is idle, no block exists,
+ * the draft matches [expectedRevision], and its text is not blank. Only then does it call
+ * [onSubmit] synchronously once with [expectedRevision]; otherwise it does nothing.
+ * Reads across flows are not atomic. This neither deduplicates events nor clears the draft.
+ *
+ * @throws Throwable Any exception from [onSubmit] propagates unchanged.
+ */
+public inline fun NewSessionViewModel.forwardDraftSubmitIfEligible(
+    expectedRevision: Long,
+    onSubmit: (Long) -> Unit,
+) {
+    val current = composer.state.value
+    if (!submitting.value && submissionBlock.value == null &&
+        current.revision == expectedRevision && current.text.isNotBlank()
+    ) onSubmit(expectedRevision)
+}

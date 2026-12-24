@@ -22,8 +22,12 @@ public data class SessionTabPresentation(public val identity: SessionTabIdentity
  * Atomic immutable snapshot consumed by the renderer. A null [selected] means
  * no open tab is selected (for example when New Session is active). When present it must identify
  * one item in [tabs]. Duplicate identities are rejected so exact callbacks
- * cannot be ambiguous.
+ * cannot be ambiguous. [tabs] and [selected] are validated once at construction;
+ * a published snapshot must not be mutated in place.
  *
+ * @property selected The selected tab identity, or null when no ordinary tab is selected.
+ * @property selectedIndex Zero-based position of [selected] in [tabs]. Both [selected] and
+ * [selectedIndex] are null only when no ordinary tab is selected.
  * @throws IllegalArgumentException if identities repeat or a non-null selected
  * identity is not present.
  */
@@ -31,13 +35,21 @@ public data class SessionTabBarState(
     public val tabs: List<SessionTabPresentation>,
     public val selected: SessionTabIdentity?,
 ) {
+    public val selectedIndex: Int?
+
     init {
-        require(tabs.map(SessionTabPresentation::identity).distinct().size == tabs.size) {
-            "Session tab identities must be unique."
+        val identities = mutableSetOf<SessionTabIdentity>()
+        var position: Int? = null
+        tabs.forEachIndexed { index, tab ->
+            require(identities.add(tab.identity)) {
+                "Session tab identities must be unique."
+            }
+            if (tab.identity == selected) position = index
         }
-        require(selected == null || tabs.any { it.identity == selected }) {
+        require(selected == null || position != null) {
             "The selected Session tab must be present in the snapshot."
         }
+        selectedIndex = position
     }
 }
 

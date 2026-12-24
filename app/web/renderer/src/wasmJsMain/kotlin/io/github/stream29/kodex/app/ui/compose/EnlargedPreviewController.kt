@@ -12,7 +12,6 @@ import io.github.stream29.kodex.app.application.contract.EnvironmentFileLoadStat
 import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
 import io.github.stream29.kodex.app.application.contract.EnvironmentHtmlBundleState
 import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
-import io.github.stream29.kodex.app.application.contract.EnvironmentSaveState
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 
 internal class GraphicalRootOwnerKey(private val owner: Any?) {
@@ -67,7 +66,7 @@ internal val LocalEnlargeImage =
 
 internal fun EnvironmentPreviewState.isSavingOrReconciling(): Boolean {
     val edit = (this as? EnvironmentPreviewState.File)?.editSession ?: return false
-    return edit.saveState is EnvironmentSaveState.Saving || edit.isReconciling
+    return edit.isBusy
 }
 
 internal data class EnlargedPreviewHostSnapshot(

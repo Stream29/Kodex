@@ -23,12 +23,13 @@ public actual fun createTasksCatalogViewModel(
     initialFolds: TasksCatalogManualFolds?,
 ): TasksCatalogViewModel = TasksCatalog(scope, reads, actions, initialFolds)
 
-private abstract class CatalogActions(
+internal abstract class CatalogActions(
     scope: CoroutineScope,
     protected val reads: SessionGroupReads,
     protected val actions: SessionGroupActions,
 ) : SessionRowActions, AutoCloseable {
     private val owner = Job(scope.coroutineContext[Job])
+    internal val ownerActive: Boolean get() = owner.isActive
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
     private var slot: ObservedQuerySlot<*, *>? = null
@@ -49,7 +50,8 @@ private abstract class CatalogActions(
     }
 
     protected suspend fun <Q : Any, R> observe(
-        queries: Flow<Q>, onFailure: (Throwable) -> Unit, load: suspend (Q, Long, R?, () -> Unit) -> R,
+        queries: Flow<Q>, onFailure: (Throwable) -> Unit,
+        load: suspend (Q, Long, R?, invalidate: () -> Unit, requestImmediateRefresh: () -> Unit) -> R,
     ): Unit = owned {
         mounted.withLock {
             coroutineScope {
@@ -175,7 +177,7 @@ private class GroupedCatalog(
         observe<CatalogReadQuery.View, LoadedGroups?>(combine(state, focusKeys) { snapshot, focusKey -> snapshot.query(focusKey) }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch, cache: LoadedGroups?, invalidate ->
+        }) { query, epoch, cache: LoadedGroups?, invalidate, _ ->
             val previous = cache?.takeIf {
                 it.epoch == epoch && it.query.showArchived == query.showArchived && it.query.showScheduled == query.showScheduled
             }
@@ -241,7 +243,16 @@ private data class LoadedGroups(
     val pages: Map<SessionGroupKey, LoadedGroupPage>,
 )
 
-private class TasksCatalog(
+internal enum class TasksPublication { Published, QueryChanged, Inactive }
+
+internal inline fun List<TaskSessionGroup>.withoutDeletedRoots(
+    deleted: (AgentId) -> Boolean,
+): List<TaskSessionGroup> = map { group ->
+    val rows = group.rows.filterNot { deleted(it.agentId) }
+    if (rows.size == group.rows.size) group else group.copy(rows = rows)
+}
+
+internal class TasksCatalog(
     scope: CoroutineScope,
     reads: SessionGroupReads,
     actions: SessionGroupActions,
@@ -265,7 +276,7 @@ private class TasksCatalog(
         it.copy(showScheduled = enabled)
     }
     override fun showMoreIdle() = model.update { it.copy(idleLimit = nextPageLimit(it.idleLimit)) }
-    override fun showLessIdle() = model.update { it.copy(idleLimit = 20) }
+    override fun showLessIdle() = model.update { it.copy(idleLimit = InitialTasksIdleLimit) }
     override fun toggleEnvironment(key: TaskEnvironmentKey) {
         manualFolds.recordManualEdit {
             val updated = model.updateAndGet {
@@ -286,25 +297,63 @@ private class TasksCatalog(
             group.rows.any { it.agentId == id && current.isEnvironmentExpanded(TaskEnvironmentKey(group.status, it.environmentId)) }
         }
     }
-    override suspend fun observeTasks(onFailure: (Throwable) -> Unit) =
-        observe(state.map { it.query() }, {
+    internal fun removeRoot(id: AgentId) = model.update { current ->
+        val groups = current.groups ?: return@update current
+        current.copy(groups = groups.withoutDeletedRoots { it == id })
+    }
+
+    internal fun matches(query: UnifiedTasksQuery): Boolean = model.value.query() == query
+
+    internal fun publishGroups(groups: List<TaskSessionGroup>, hiddenIdleCount: Int) = model.update {
+        it.copy(groups = groups, hiddenIdleCount = hiddenIdleCount, failure = null)
+    }
+
+    override suspend fun observeTasks(onFailure: (Throwable) -> Unit) {
+        // The slot may be cancelled after publication but before it saves its fetch result.
+        var published: Pair<UnifiedTasksQuery, Long>? = null
+        observe<UnifiedTasksQuery, Unit>(state.map { it.query() }, {
             model.update { state -> state.copy(failure = it) }
             onFailure(it)
-        }) { query, epoch, previous: Pair<UnifiedTasksQuery, Long>?, _ ->
-            if (previous != (query to epoch) || state.value.failure != null) store.beginRead().use { read ->
+        }) { query, epoch, _, _, requestImmediateRefresh ->
+            val key = query to epoch
+            if (published == key && state.value.failure == null) return@observe
+            val job = currentCoroutineContext().job
+            val result = store.beginRead().use { read ->
                 val snapshot = reads.listTaskSessions(query)
-                currentCoroutineContext().ensureActive()
-                if (model.value.query() == query) {
-                    val entries = snapshot.entries.groupBy { it.taskStatus }
-                    val groups = TaskSessionStatus.entries.map { status ->
-                        TaskSessionGroup(status, entries[status].orEmpty().map { it.index() })
+                job.ensureActive()
+                if (!ownerActive) return@use TasksPublication.Inactive
+                if (!matches(query)) return@use TasksPublication.QueryChanged
+                val entries = snapshot.entries.groupBy { it.taskStatus }
+                val groups = TaskSessionStatus.entries.map { status ->
+                    TaskSessionGroup(status, entries[status].orEmpty().map { it.index() })
+                }
+                val rows = snapshot.entries.map { it.summary() }
+                try {
+                    if (read is MemorySummaries.ReadTicket) {
+                        read.commitTasks(this, job, query, rows, groups, snapshot.hiddenIdleCount)
+                    } else {
+                        read.commit(rows, this)
+                        publishGroups(groups, snapshot.hiddenIdleCount)
+                        TasksPublication.Published
                     }
-                    read.commit(snapshot.entries.map { it.summary() }, this)
-                    model.update { it.copy(groups = groups, hiddenIdleCount = snapshot.hiddenIdleCount, failure = null) }
+                } catch (failure: Throwable) {
+                    // An observer can throw after the previous catalog's summaries were evicted.
+                    published = null
+                    throw failure
                 }
             }
-            query to epoch
+            when (result) {
+                TasksPublication.Published -> published = key
+                TasksPublication.Inactive -> Unit
+                TasksPublication.QueryChanged -> {
+                    // A conflated change back to this query need not start a new collector.
+                    if (!job.isActive || !ownerActive) return@observe
+                    state.first { it.query() == query }
+                    if (job.isActive && ownerActive) requestImmediateRefresh()
+                }
+            }
         }
+    }
 }
 
 private fun TasksCatalogState.query() = UnifiedTasksQuery(
