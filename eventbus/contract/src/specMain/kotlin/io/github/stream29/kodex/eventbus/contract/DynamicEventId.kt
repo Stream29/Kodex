@@ -11,13 +11,9 @@ public sealed interface DynamicEventId {
 
     public data class Resolved(
         public val agent: AgentId,
-        public val epoch: RevertClock,
+        public val revertClock: RevertClock,
         public val ask: AskId,
-    ) : DynamicEventId {
-        init {
-            require(epoch.value >= 0L) { "Resolved event epoch must be non-negative: ${epoch.value}" }
-        }
-    }
+    ) : DynamicEventId
 
     public data class Completed(public val agent: AgentId) : DynamicEventId
 

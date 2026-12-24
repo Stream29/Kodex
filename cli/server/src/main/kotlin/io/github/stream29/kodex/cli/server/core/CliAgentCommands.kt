@@ -13,8 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.resolveModel
-import io.github.stream29.kodex.app.settings.contract.ProviderCapability
-import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -182,7 +181,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         args.operands(0)
         val target = agentOrDefaultTarget(args)
         val settings = backend.readAgentSnapshot(target).settings
-        val cwd = displayAgentCwd(backend.getEnvironments(), settings.cwd)
+        val cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd)
         cliJson(JsonObject.serializer(), buildJsonObject {
             put("agent_id", target.value)
             put("cwd", cwd)
@@ -446,8 +445,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         val modelInfo = when {
             entry == null -> null
             gemini == null -> entry.resolveModel(model)
-            entry.provider.protocol != ProviderProtocol.GeminiInteractions ||
-                ProviderCapability.Llm !in entry.provider.capabilities -> null
+            entry.chooseGemini(model, gemini.reasoningEffort) == null -> null
             else -> exactModelOrNull(entry.baseModels, model, entry.provider.modelOverrides)
         }
         val effective = modelInfo?.effectiveContextWindow()
@@ -469,7 +467,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         agentId = agentId,
         sessionType = snapshot.sessionType,
         name = settings.name,
-        cwd = displayAgentCwd(backend.getEnvironments(), settings.cwd),
+        cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd),
         runnerKind = settings.runner.wireKind,
         providerId = providerId,
         clientConfigId = acp?.clientConfigId,

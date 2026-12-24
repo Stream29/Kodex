@@ -86,7 +86,7 @@ internal fun Connection.isPendingSubagentAsk(parent: AgentId, event: StableSubag
     ).use { stmt ->
         stmt.setInt(1, event.childAgentId.value)
         stmt.setInt(2, parent.value)
-        stmt.setLong(3, event.expectedEpoch.value)
+        stmt.setLong(3, event.childRevertClock.value)
         stmt.setLong(4, event.askId.value)
         stmt.executeQuery().use { it.next() }
     }

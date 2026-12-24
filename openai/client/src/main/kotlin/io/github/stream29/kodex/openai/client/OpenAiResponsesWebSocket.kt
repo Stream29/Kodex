@@ -1657,10 +1657,20 @@ internal fun computeIncrementalWsFullRawBytes(
         }
     }
 
-    val bFull: Long
-    val nextItems: List<ResponseItem?>
-    val nextCachedEntryBytes: Long
+    val nextItems = ArrayList<ResponseItem?>(inputSnapshot.size)
+    var fullEntryBytes = 0L
+    var nextCachedEntryBytes = 0L
+
+    fun append(entryBytes: Long, frozen: ResponseItem?) {
+        nextItems.add(frozen)
+        fullEntryBytes += entryBytes
+        if (frozen != null) nextCachedEntryBytes += entryBytes
+    }
+
     if (prefixMatched && cached != null) {
+        nextItems.addAll(cached.items)
+        nextCachedEntryBytes = cached.cachedEntryBytes
+        fullEntryBytes = nextCachedEntryBytes + recomputedUncached
         val suffix = inputSnapshot.subList(prefixSize, inputSnapshot.size)
         val deltaStartInSuffix = suffix.size - deltaInput.size
         var deltaMatchesSuffixTail = deltaStartInSuffix >= 0 && deltaInput.isNotEmpty()
@@ -1677,68 +1687,36 @@ internal fun computeIncrementalWsFullRawBytes(
                 frozenTail[j] = frozenS
             }
         }
-
-        val mergedItems = ArrayList<ResponseItem?>(inputSnapshot.size)
-        mergedItems.addAll(cached.items)
-        var addedCachedEntryBytes = 0L
-        var suffixEntryBytes = 0L
         if (deltaMatchesSuffixTail && frozenTail != null) {
             for (i in 0 until deltaStartInSuffix) {
                 val item = suffix[i]
                 val entryBytes = responseItemEntryBytes(item)
-                suffixEntryBytes += entryBytes
                 val frozen = freezeForBytesCache(item)
-                mergedItems.add(frozen)
-                if (frozen != null) {
-                    addedCachedEntryBytes += entryBytes
-                }
+                append(entryBytes, frozen)
             }
             for (j in deltaInput.indices) {
-                val entryBytes = deltaEntryBytes[j]
-                val frozen = frozenTail[j]
-                mergedItems.add(frozen)
-                if (frozen != null) {
-                    addedCachedEntryBytes += entryBytes
-                }
+                append(deltaEntryBytes[j], frozenTail[j])
             }
-            suffixEntryBytes += bDelta
         } else {
             for (item in suffix) {
                 val entryBytes = responseItemEntryBytes(item)
-                suffixEntryBytes += entryBytes
                 val frozen = freezeForBytesCache(item)
-                mergedItems.add(frozen)
-                if (frozen != null) {
-                    addedCachedEntryBytes += entryBytes
-                }
+                append(entryBytes, frozen)
             }
         }
-        bFull = cached.cachedEntryBytes + recomputedUncached + suffixEntryBytes
-        nextItems = mergedItems
-        nextCachedEntryBytes = cached.cachedEntryBytes + addedCachedEntryBytes
     } else {
-        val freshItems = ArrayList<ResponseItem?>(inputSnapshot.size)
-        var totalEntryBytes = 0L
-        var cachedBytes = 0L
         for (item in inputSnapshot) {
             val entryBytes = responseItemEntryBytes(item)
-            totalEntryBytes += entryBytes
             val frozen = freezeForBytesCache(item)
-            freshItems.add(frozen)
-            if (frozen != null) {
-                cachedBytes += entryBytes
-            }
+            append(entryBytes, frozen)
         }
-        bFull = totalEntryBytes
-        nextItems = freshItems
-        nextCachedEntryBytes = cachedBytes
     }
 
     val prevIdFieldBytes = previousResponseIdFieldBytes(previousResponseId)
     val fullRawBytes = wireRawBytes -
         prevIdFieldBytes -
         innerBytesFromEntryBytes(bDelta) +
-        innerBytesFromEntryBytes(bFull)
+        innerBytesFromEntryBytes(fullEntryBytes)
     return WsIncrementalBytesResult(
         fullRawBytes = fullRawBytes,
         candidateCache = WsInputBytesCache(nextItems, nextCachedEntryBytes),

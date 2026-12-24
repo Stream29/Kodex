@@ -60,7 +60,7 @@ public expect suspend fun KodexAgentStorage.hasPendingAcpNativeAskOrDelivery(
  * Returns whether the latest `Snapshot.AskUser` at [expectedRevertClock] contains an unanswered
  * `SteerTurn` `AcpNative` ask or a current-epoch answer not yet delivered to the owner's main track.
  * Either the recipient delivery key or the legacy bare event ID proves consumption for that ask.
- * Answers with no `resolvedEpoch`, a different epoch, or no [KodexAgentStorage.agentId] do not wait.
+ * Answers with no `resolvedRevertClock`, a different epoch, or no [KodexAgentStorage.agentId] do not wait.
  *
  * [externalSessionId] restricts matching to one ACP session when non-null. [askIds] restricts
  * matching to agent-local [AskId]s; `null` includes all matching asks, and an empty set returns

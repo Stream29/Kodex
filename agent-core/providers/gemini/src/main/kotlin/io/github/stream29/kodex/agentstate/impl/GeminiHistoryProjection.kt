@@ -11,6 +11,20 @@ internal data class GeminiResponseProjection(
     val calls: List<ResponseItem.ToolCall>,
 )
 
+private fun JsonObject.readableOutput(invalid: (String) -> Nothing): List<ContentItem> {
+    val content = this["content"] as? JsonArray ?: invalid("Missing model content.")
+    if (content.isEmpty()) invalid("Empty model content.")
+    return content.map { part ->
+        val item = part as? JsonObject ?: invalid("Malformed model content.")
+        when (val type = item.string("type")) {
+            "text" -> ContentItem.OutputText(item.string("text") ?: invalid("Missing model text."))
+            "image", "audio", "video", "document" ->
+                ContentItem.OutputText("[Gemini $type output unavailable in readable history]")
+            else -> invalid("Unsupported model content type.")
+        }
+    }.filterNot { it.text.isBlank() }
+}
+
 /** The client supplies only completed, ordered output steps. Nothing opaque goes into a public commit. */
 internal fun projectGeminiResponse(
     steps: List<JsonObject>,
@@ -25,17 +39,7 @@ internal fun projectGeminiResponse(
         when (step.string("type")) {
             "thought" -> Unit
             "model_output" -> {
-                val content = step["content"] as? JsonArray ?: invalid("Missing model content.")
-                if (content.isEmpty()) invalid("Empty model content.")
-                val readable = content.map { part ->
-                    val item = part as? JsonObject ?: invalid("Malformed model content.")
-                    when (item.string("type")) {
-                        "text" -> ContentItem.OutputText(item.string("text") ?: invalid("Missing model text."))
-                        "image", "audio", "video", "document" ->
-                            ContentItem.OutputText("[Gemini ${item.string("type")} output unavailable in readable history]")
-                        else -> invalid("Unsupported model content type.")
-                    }
-                }.filterNot { it.text.isBlank() }
+                val readable = step.readableOutput(::invalid)
                 if (readable.isNotEmpty()) messages += readable
             }
             "function_call" -> {
@@ -53,10 +57,6 @@ internal fun projectGeminiResponse(
         }
     }
     check(requiresAction == calls.isNotEmpty()) { "Gemini terminal status does not match its function calls." }
-    if (requiresAction && messages.isEmpty()) {
-        // Keep a visible round boundary for providers that cannot replay Gemini's private steps.
-        messages.add(listOf(ContentItem.OutputText("[Gemini requested local tool calls]")))
-    }
     return GeminiResponseProjection(
         commits = buildList {
             add(StableGeminiModelSteps(scope, steps, calls.keys.toList(), messages.size))
@@ -120,18 +120,25 @@ private class GeminiHistoryProjection(
                     } else {
                         // A partial round cannot replay its signatures: the signed call sequence
                         // would no longer describe the visible steps.
-                        var messagePosition = position + 1
+                        var consumed = 0
                         for (step in commit.steps) when (step.string("type")) {
                             "model_output" -> {
+                                if (step.readableOutput { reject(position, it) }.isEmpty()) continue
+                                if (consumed >= commit.readableMessageCount) {
+                                    reject(position, "Gemini output exceeds its readable message count.")
+                                }
+                                val messagePosition = position + 1 + consumed
                                 val messageRow = commits.getOrNull(messagePosition)?.takeIf { it.commitIndex == row.commitIndex }
                                 val assistant = messageRow?.commit as? AssistantMessage
                                     ?: reject(position, "Gemini model steps lack their readable messages.")
-                                append(messagePosition++, assistant)
+                                append(messagePosition, assistant)
+                                consumed++
                             }
                             "function_call" -> round.results[step.string("id")]?.let { emit(position, it.call) }
                         }
                     }
                     modelIndex = row.commitIndex
+                    // Older tool rounds can count a placeholder even without readable output.
                     readableMessages = commit.readableMessageCount
                     resultThrough = round.results.values.maxOfOrNull { it.row } ?: -1
                 }

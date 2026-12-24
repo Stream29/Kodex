@@ -42,7 +42,7 @@ public data class AskUserAnswer(
     @OptIn(ExperimentalSerializationApi::class)
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("resolved_epoch")
-    public val resolvedEpoch: RevertClock? = null,
+    public val resolvedRevertClock: RevertClock? = null,
 )
 
 /** Provider identity for one logical ask, scoped to its owning Agent's timeline. */

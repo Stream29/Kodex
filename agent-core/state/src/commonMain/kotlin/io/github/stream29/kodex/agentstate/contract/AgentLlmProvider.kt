@@ -40,7 +40,7 @@ private suspend fun KodexAgentStorage.findMatchingPendingAcpNativeAskIds(
             }
             continue
         }
-        if (owner == null || answer.resolvedEpoch != expectedRevertClock) continue
+        if (owner == null || answer.resolvedRevertClock != expectedRevertClock) continue
         if (answeredAskIds != null && ask.askId !in answeredAskIds) continue
         val bareKey = DynamicEventId.Resolved(owner, expectedRevertClock, ask.askId).encode()
         val map = expectedKeys ?: LinkedHashMap<AskId, Pair<String, String>>().also { expectedKeys = it }

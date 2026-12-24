@@ -55,6 +55,7 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import java.sql.PreparedStatement
+import java.sql.ResultSet
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import kotlin.time.Clock
@@ -78,6 +79,15 @@ private data class RawIndexedCommitRow(
     val payloadJson: String,
     val createdAt: Instant,
 )
+
+private fun ResultSet.rawIndexedCommitRow(index: Long = getLong("commit_index")): RawIndexedCommitRow =
+    RawIndexedCommitRow(
+        index = index,
+        partIndex = getInt("part_index"),
+        wireType = getString("commit_type"),
+        payloadJson = getString("payload"),
+        createdAt = getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
+    )
 
 private fun PendingAwaitRecord.targets(): List<String> = when (this) {
     is PendingAwait -> arguments.eventIds.orEmpty()
@@ -1323,7 +1333,7 @@ public class PostgresAgentStorage private constructor(
         val ownerOutcomes = resolvedOutcomes.values.mapNotNull { outcome ->
             if (outcome !is EventOutcome.Occurred || outcome.ownerAgentId != agentId) return@mapNotNull null
             val body = runCatching { outcome.decodeBody() }.getOrNull()
-            if (body is DynamicEventBody.AskAnswered && body.epoch != locked.revertClock) return@mapNotNull null
+            if (body is DynamicEventBody.AskAnswered && body.resolvedRevertClock != locked.revertClock) return@mapNotNull null
             val sourceId = body?.deliveryCommandId(outcome.eventId, agentId) ?: "event:${outcome.eventId}:$agentId"
             body to sourceId
         }
@@ -1606,6 +1616,24 @@ public class PostgresAgentStorage private constructor(
         }
     }
 
+    public override suspend fun readTerminalExits(
+        refs: Set<EnvironmentTerminalRef>,
+    ): Map<EnvironmentTerminalRef, EventOutcome.Occurred> {
+        if (refs.isEmpty()) return emptyMap()
+        val ids = refs.associateBy { DynamicEventId.Exited(it).encode() }
+        return reads.read {
+            val rows = PostgresEventLedger(this, schema).readOccurred(ids.keys)
+            buildMap {
+                for ((id, row) in rows) {
+                    val ref = ids.getValue(id)
+                    val occurred = row.toOccurredOrNull() ?: continue
+                    val exit = occurred.decodeBody() as? DynamicEventBody.TerminalExited
+                    if (occurred.eventId == id && exit?.terminalId == ref) put(ref, occurred)
+                }
+            }
+        }
+    }
+
     public override suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean = reads.read {
         (connection.connection as Connection).isPendingSubagentAsk(agentId, event)
     }
@@ -1759,7 +1787,7 @@ public class PostgresAgentStorage private constructor(
         requireValidRequestUserInputResponse(entry.questions, response)
         val pgNow = pgClockTimestamp()
         val answered = entry.copy(
-            answer = AskUserAnswer(response, pgNow, resolvedEpoch = locked.revertClock),
+            answer = AskUserAnswer(response, pgNow, resolvedRevertClock = locked.revertClock),
         )
         entries[position] = answered
         val outcome = appendBatch(
@@ -1779,7 +1807,7 @@ public class PostgresAgentStorage private constructor(
                 ownerAgentId = agentId.takeIf { entry.deliveryMode == AskUserDeliveryMode.SteerTurn },
                 body = DynamicEventBody.AskAnswered(
                     agentId = agentId,
-                    epoch = locked.revertClock,
+                    resolvedRevertClock = locked.revertClock,
                     askId = askId,
                     questions = entry.questions,
                     response = response,
@@ -2301,15 +2329,7 @@ private abstract class AgentReads(
                             hasMoreFlag = rs.getBoolean("has_more")
                             val commitIndex = rs.getLong("commit_index")
                             if (!rs.wasNull()) {
-                                add(
-                                    RawIndexedCommitRow(
-                                        index = commitIndex,
-                                        partIndex = rs.getInt("part_index"),
-                                        wireType = rs.getString("commit_type"),
-                                        payloadJson = rs.getString("payload"),
-                                        createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
-                                    ),
-                                )
+                                add(rs.rawIndexedCommitRow(commitIndex))
                             }
                         }
                     }
@@ -2424,13 +2444,7 @@ private abstract class AgentReads(
                 stmt.setInt(3, key.partIndex)
                 stmt.executeQuery().use { rs ->
                     check(rs.next()) { "Matched child event row missing at (${key.commitIndex}, ${key.partIndex})." }
-                    RawIndexedCommitRow(
-                        index = rs.getLong("commit_index"),
-                        partIndex = rs.getInt("part_index"),
-                        wireType = rs.getString("commit_type"),
-                        payloadJson = rs.getString("payload"),
-                        createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
-                    )
+                    rs.rawIndexedCommitRow()
                 }
             }
             row to resume
@@ -2584,15 +2598,7 @@ private abstract class AgentReads(
                 stmt.executeQuery().use { rs ->
                     buildList {
                         while (rs.next()) {
-                            add(
-                                RawIndexedCommitRow(
-                                    index = rs.getLong("commit_index"),
-                                    partIndex = rs.getInt("part_index"),
-                                    wireType = rs.getString("commit_type"),
-                                    payloadJson = rs.getString("payload"),
-                                    createdAt = rs.getObject("created_at", OffsetDateTime::class.java).toInstant().toKotlinInstant(),
-                                ),
-                            )
+                            add(rs.rawIndexedCommitRow())
                         }
                     }
                 }

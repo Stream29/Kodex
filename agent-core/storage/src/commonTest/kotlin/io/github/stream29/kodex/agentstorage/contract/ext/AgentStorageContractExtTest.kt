@@ -49,11 +49,11 @@ private fun note(message: String): IndexEvent.NoSteer.ProgressNote =
 private fun askQuestion(id: String): RequestUserInputArgs =
     RequestUserInputArgs(listOf(RequestUserInputQuestion(id, "Header $id", "Question $id?")))
 
-private fun askAnswer(id: String, value: String, answeredAt: Instant, resolvedEpoch: RevertClock?): AskUserAnswer =
+private fun askAnswer(id: String, value: String, answeredAt: Instant, resolvedRevertClock: RevertClock?): AskUserAnswer =
     AskUserAnswer(
         response = RequestUserInputResponse(mapOf(id to RequestUserInputAnswer(listOf(value)))),
         answeredAt = answeredAt,
-        resolvedEpoch = resolvedEpoch,
+        resolvedRevertClock = resolvedRevertClock,
     )
 
 private data class RecordedLastCommitCall(

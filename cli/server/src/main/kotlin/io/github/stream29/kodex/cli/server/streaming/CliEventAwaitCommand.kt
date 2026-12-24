@@ -53,7 +53,7 @@ internal fun CliContext.waitStream(
 private fun EventOutcome.cliOutput(): CliResult.Text {
     val encoded = CliJson.encodeToJsonElement(EventOutcome.serializer(), this).jsonObject
     if (this !is EventOutcome.Occurred) return cliJson(encoded)
-    return cliJson(JsonObject(encoded - "payload_json" - "owner_agent_id" + ("payload" to publicPayloadElement())))
+    return cliJson(JsonObject(encoded - "payload_json" - "owner_agent_id" + ("payload" to awaitPayloadElement())))
 }
 
 public fun CliHandlers.registerCliEventAwaitCommand(

@@ -228,49 +228,43 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
         }
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
-        val (created, epoch) = backend.createAskUserWithEpoch(target, parsed, AskUserDeliveryMode.SteerTurn)
-        cliJson(projectAskUserEntryJson(target, created, epoch))
+        val (created, revertClock) = backend.createAskUserWithRevertClock(target, parsed, AskUserDeliveryMode.SteerTurn)
+        cliJson(projectAskUserEntryJson(target, created, revertClock))
     }
 
     command(CliCommandId.AskList) { args ->
         args.operands(0)
         val entries = backend.listAskUsers(args.option("--agent")?.let { args.requiredAgentId() })
-        cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.epoch) }))
+        cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.revertClock) }))
     }
 
     command(CliCommandId.AskGet) { args ->
         args.operands(1)
         val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
-        val (entry, epoch) = backend.readAskUserAtCurrentEpoch(target, askId)
+        val (entry, revertClock) = backend.readAskUserAtCurrentRevertClock(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE)
-        cliJson(projectAskUserEntryJson(target, entry, epoch))
+        cliJson(projectAskUserEntryJson(target, entry, revertClock))
     }
 
     command(CliCommandId.AskAnswer) { args ->
         args.operands(1)
         val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
-        val rawEpoch = args.option("--expected-epoch") ?: cliUsage("Missing required --expected-epoch.")
-        val expectedEpochValue = rawEpoch.toLongOrNull()?.takeIf { it >= 0L }
-            ?: cliUsage("--expected-epoch must be a non-negative integer.")
-        val expectedEpoch = RevertClock(expectedEpochValue)
-        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
-        if (args.option("--json") == null && !args.hasFile) cliUsage("Specify --json or --file.")
+        val expectedRevertClock = args.option("--expected-revert-clock")?.let { RevertClock(it.toLong()) }
         if (host != null && target == host.agentId) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent cannot answer its own question.")
         }
         val payload = requireJsonObject(args)
         val response = decodeStrictJson(RequestUserInputResponse.serializer(), payload, "Invalid AskUser answer JSON.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "answer") {
-            val answered = backend.submitAskUserAnswer(target, askId, expectedEpoch, response)
-            val resolvedEventId = answered.answer?.resolvedEpoch?.let {
-                DynamicEventId.Resolved(target, it, answered.askId).encode()
-            }
+            val answered = backend.submitAskUserAnswer(target, askId, expectedRevertClock, response)
+            val resolvedRevertClock = checkNotNull(answered.answer?.resolvedRevertClock)
+            val entry = projectAskUserEntryJson(target, answered, resolvedRevertClock)
             buildJsonObject {
                 put("agent_id", target.value)
-                put("ask_id", CliAskAddress(target.value, answered.askId.value).toString())
-                put("expected_epoch", expectedEpoch.value)
-                if (resolvedEventId == null) put("resolved_event_id", JsonNull) else put("resolved_event_id", resolvedEventId)
-                put("entry", projectAskUserEntryJson(target, answered, expectedEpoch))
+                put("ask_id", entry.getValue("ask_id"))
+                put("resolved_revert_clock", entry.getValue("revert_clock"))
+                put("resolved_event_id", entry.getValue("resolved_event_id"))
+                put("entry", entry)
             }
         }
     }
@@ -282,14 +276,18 @@ private fun projectAskUserEntryJson(
     currentRevertClock: RevertClock,
 ): JsonObject {
     val base = CliJson.encodeToJsonElement(AskUserEntry.serializer(), entry).jsonObject
-    val eventEpoch = if (entry.isPending) currentRevertClock else entry.answer?.resolvedEpoch
-    val resolvedEventId = eventEpoch?.let {
+    val eventClock = if (entry.isPending) currentRevertClock else entry.answer?.resolvedRevertClock
+    val resolvedEventId = eventClock?.let {
         DynamicEventId.Resolved(agentId, it, entry.askId).encode()
     }
     return buildJsonObject {
         for ((key, value) in base) put(key, value)
+        val answer = base["answer"] as? JsonObject
+        answer?.get("resolved_epoch")?.let { clock ->
+            put("answer", JsonObject(answer - "resolved_epoch" + ("resolved_revert_clock" to clock)))
+        }
         put("ask_id", CliAskAddress(agentId.value, entry.askId.value).toString())
-        put("expected_epoch", currentRevertClock.value)
+        put("revert_clock", currentRevertClock.value)
         if (resolvedEventId != null) put("resolved_event_id", resolvedEventId) else put("resolved_event_id", JsonNull)
     }
 }
@@ -348,22 +346,11 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
 
 private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
     command(CliCommandId.Search) { args ->
-        args.operands(0)
         val queries = args.values("--query")
         val domains = args.values("--domain")
+        val recencyError = "Recency days must be non-negative."
         val recency = args.option("--recency")?.let {
-            it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("Recency days must be non-negative.")
-        }
-        if ((domains.isNotEmpty() || recency != null) && queries.isEmpty()) {
-            cliUsage("--domain and --recency require at least one -q/--query.")
-        }
-        val hasInlineJson = args.option("--json") != null
-        if (hasInlineJson && args.hasFile) {
-            cliUsage("--json and --file are mutually exclusive.")
-        }
-        val hasJsonSource = hasInlineJson || args.hasFile
-        if (queries.isNotEmpty() == hasJsonSource) {
-            cliUsage("Provide either -q/--query or (--json / --file).")
+            it.toLongOrNull() ?: cliUsage(recencyError)
         }
         val target = optionalAgentTarget(args)
         val rawPayload = args.textInput("--json", required = false)
@@ -371,6 +358,10 @@ private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
             decodeStrictJson(SearchCommands.serializer(), rawPayload, "Invalid SearchCommands JSON.")
         } else {
             SearchCommands(searchQuery = queries.map { SearchQuery(q = it, recency = recency, domains = domains.ifEmpty { null }) })
+        }
+        commands.searchQuery?.forEach { query ->
+            val days = query.recency
+            if (days != null && days < 0L) cliUsage(recencyError)
         }
         val response = backend.runWebSearch(target, commands)
         CliResult.Text(if (response.output.endsWith('\n')) response.output else response.output + "\n")
@@ -398,9 +389,7 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     val cwd = args.option("--cwd")?.also { raw ->
         if (raw.isBlank()) cliUsage("Working directory must not be blank.")
         if ('\u0000' in raw) cliUsage("Working directory must not contain NUL bytes.")
-        if (!canBeUnqualifiedCwd(raw) && parseQualifiedCwd(raw) == null) {
-            cliUsage("Expected <env_name>:<path> or a nonblank path.")
-        }
+        if (parseCliCwd(raw) == null) cliUsage(CLI_CWD_USAGE)
     }
     val providerId = args.option("--provider")?.trim()?.also {
         if (it.isEmpty()) cliUsage("Provider ID must not be blank.")
@@ -430,14 +419,7 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     val tier = args.option("--service-tier")?.let { raw ->
         ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")
     }
-    val parsed = ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier)
-    if (parsed.hasProviderOptions && parsed.hasAcpOptions) {
-        cliUsage(
-            "Provider and model options (--provider, --model, --reasoning-effort, --service-tier) " +
-                "cannot be used with ACP options (--acp-client, --acp-config).",
-        )
-    }
-    return parsed
+    return ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier)
 }
 
 internal suspend fun foldSpawnOptions(
@@ -456,23 +438,25 @@ internal suspend fun foldSpawnOptions(
     suspend fun loadCaller(src: SessionSpawnSource): KodexAgentSettings =
         callerSettings ?: backend.readAgentSnapshot(src.agentId).settings.also { callerSettings = it }
 
-    val cwd = spawn.cwd?.let { path ->
+    val cwd = spawn.cwd?.let { raw ->
         setPhase("resolve_environment")
-        val namedCwd = parseQualifiedCwd(path)?.let {
-            resolveNamedSpawnCwd(it, loadEnvironments(), allowUnqualified = canBeUnqualifiedCwd(path))
-        }
-        namedCwd ?: run {
-            val environmentId = if (source != null) {
-                loadCaller(source).cwd.environmentId
-            } else {
-                loadDefaults().defaultEnvironmentId
-                    ?: loadEnvironments().singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
-                    ?: throw CliOperationRejected(
-                        "environment_required",
-                        "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd <env_name>:<path>`.",
-                    )
+        when (val resolved = resolveCliCwd(raw, ::loadEnvironments)) {
+            null -> cliUsage(CLI_CWD_USAGE)
+            is CliCwd.Collision -> throw CliOperationRejected("ambiguous_cwd", resolved.message)
+            is CliCwd.Named -> resolveNamedSpawnCwd(resolved.cwd, resolved.match)
+            is CliCwd.Path -> {
+                val environmentId = if (source != null) {
+                    loadCaller(source).cwd.environmentId
+                } else {
+                    loadDefaults().defaultEnvironmentId
+                        ?: loadEnvironments().singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
+                        ?: throw CliOperationRejected(
+                            "environment_required",
+                            "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd :env:<env_name>:<path>`.",
+                        )
+                }
+                AgentCwd(environmentId, resolved.path)
             }
-            AgentCwd(environmentId, path)
         }
     }
     if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) return cwd to null
@@ -808,6 +792,52 @@ internal fun mapSubagentSpawnRejection(reason: SubagentSpawnRejection): CliOpera
     SubagentSpawnRejection.EnvironmentRevoked -> CliOperationRejected("environment_revoked", "The selected daemon has been revoked.")
 }
 
+public const val CLI_CWD_USAGE: String =
+    "Expected <env_name>:<path> or a path. To disambiguate, use :env:C:/repo or :path:C:/repo."
+
+private data class CwdCandidates(val path: String?, val named: QualifiedCwd?)
+
+private fun parseCliCwd(raw: String): CwdCandidates? {
+    if (raw.isBlank() || '\u0000' in raw) return null
+    if (raw.startsWith(":env:")) {
+        return parseQualifiedCwd(raw.removePrefix(":env:"))?.let { CwdCandidates(null, it) }
+    }
+    if (raw.startsWith(":path:")) {
+        val path = raw.removePrefix(":path:")
+        return if (path.isNotBlank() && canBeUnqualifiedCwd(path)) CwdCandidates(path, null) else null
+    }
+    val path = raw.takeIf(::canBeUnqualifiedCwd)
+    val named = parseQualifiedCwd(raw)
+    return if (path == null && named == null) null else CwdCandidates(path, named)
+}
+
+public sealed interface CliCwd {
+    public data class Path(public val path: String) : CliCwd
+    public data class Named(public val cwd: QualifiedCwd, public val match: EnvironmentNameMatch) : CliCwd
+    public class Collision(raw: String) : CliCwd {
+        public val message: String =
+            "Ambiguous --cwd '$raw'. Use ':env:$raw' to select the environment or ':path:$raw' to keep the whole path."
+    }
+}
+
+/** Null denotes invalid syntax. Availability is checked by the command, not used to infer intent. */
+public suspend fun resolveCliCwd(
+    raw: String,
+    loadEnvironments: suspend () -> List<EnvironmentDescriptor>,
+): CliCwd? {
+    val (path, named) = parseCliCwd(raw) ?: return null
+    if (named == null) return CliCwd.Path(requireNotNull(path))
+    val match = loadEnvironments().matchEnvironmentName(named.environmentName)
+    if (path != null) {
+        when (match) {
+            EnvironmentNameMatch.Unknown -> return CliCwd.Path(path)
+            is EnvironmentNameMatch.Unique -> return CliCwd.Collision(raw)
+            EnvironmentNameMatch.Ambiguous, EnvironmentNameMatch.Revoked -> Unit
+        }
+    }
+    return CliCwd.Named(named, match)
+}
+
 public fun canBeUnqualifiedCwd(raw: String): Boolean {
     val colon = raw.indexOf(':')
     if (colon < 0 || raw.take(colon).any { it == '/' || it == '\\' }) return true
@@ -863,10 +893,9 @@ internal fun resolveEnvironmentByName(
 
 private fun resolveNamedSpawnCwd(
     cwd: QualifiedCwd,
-    inventory: List<EnvironmentDescriptor>,
-    allowUnqualified: Boolean,
-): AgentCwd? = when (val match = inventory.matchEnvironmentName(cwd.environmentName)) {
-    EnvironmentNameMatch.Unknown -> if (allowUnqualified) null else throw CliOperationRejected(
+    match: EnvironmentNameMatch,
+): AgentCwd = when (match) {
+    EnvironmentNameMatch.Unknown -> throw CliOperationRejected(
         "unknown_environment",
         "Unknown execution environment '${cwd.environmentName}'. Run `kodex environment list` to view available environments.",
     )

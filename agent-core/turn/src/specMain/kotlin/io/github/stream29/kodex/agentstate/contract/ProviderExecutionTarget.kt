@@ -35,9 +35,7 @@ public class GeminiExecutionTarget(
     public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
     /** Process-local identity, compared by reference only. */
     public val catalogIdentity: Any? = null,
-    /** Compatibility rows for a missing binding during the first refresh, never a fallback catalog. */
-    public val initialModels: Collection<ModelInfo> = emptyList(),
-    /** Joins only the unsettled initial attempt. Null result means this connection was retired. */
+    /** Only ordinary sampling with a missing bound model may join the initial attempt. Never starts a refresh. */
     public val awaitInitial: (suspend () -> GeminiExecutionTarget?)? = null,
 )
 

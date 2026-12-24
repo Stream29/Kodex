@@ -12,7 +12,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.app.settings.contract.geminiInteractionModels
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
@@ -71,7 +70,6 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             baseModels = entry.baseModels,
             modelOverrides = record.modelOverrides,
             catalogIdentity = catalog,
-            initialModels = if (initialPending) geminiInteractionModels.values else emptyList(),
             awaitInitial = if (initialPending) {
                 suspend {
                     manager.catalogManager.awaitInitial(providerId, catalog)
@@ -87,7 +85,7 @@ public class ProviderExecutionResolver internal constructor(private val manager:
 
     private fun creationCatalog(providerId: String?, responsesOnly: Boolean = false): ProviderCatalogEntry? {
         fun StoredProvider.isUsable(): Boolean = if (protocol == ProviderProtocol.GeminiInteractions) {
-            !responsesOnly && ProviderCapability.Llm in capabilities && !apiKey.isNullOrBlank()
+            !responsesOnly && ProviderCapability.Llm in capabilities && !apiKey.isNullOrBlank() && geminiStore != null
         } else toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) != null
         val record = (if (providerId != null) manager.loadedRecords[providerId]?.takeIf { it.isUsable() }
             else manager.loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null

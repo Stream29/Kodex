@@ -39,7 +39,8 @@ public fun PendingEvent.directWakeups(recipients: Set<AgentId>, createdAt: Insta
         val owner = if (agent == stored.ownerAgentId) stored.toOwnerSteerableOrNull() else null
         val steer = TurnControl.Steer(
             commandId = id,
-            targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.epoch?.takeIf { agent == stored.ownerAgentId },
+            targetEpoch = (stored.body as? DynamicEventBody.AskAnswered)?.resolvedRevertClock
+                ?.takeIf { agent == stored.ownerAgentId },
             events = listOf(owner ?: observed),
             sourceEventId = id,
             ownerAgentId = stored.ownerAgentId,

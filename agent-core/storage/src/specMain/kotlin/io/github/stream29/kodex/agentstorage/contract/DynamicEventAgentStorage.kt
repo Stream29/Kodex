@@ -29,6 +29,11 @@ public data class BuiltinAwaitBatchSettlementResult(
 )
 
 public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
+    /** Retained terminal exit facts only; does not consume events or change listeners. */
+    public suspend fun readTerminalExits(
+        refs: Set<EnvironmentTerminalRef>,
+    ): Map<EnvironmentTerminalRef, EventOutcome.Occurred>
+
     public suspend fun isPendingSubagentAsk(event: StableSubagentAskEvent): Boolean
 
     public suspend fun bindPendingSpawnTerminalIfAt(

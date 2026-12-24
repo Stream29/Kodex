@@ -71,7 +71,7 @@ public class GoogleModelCatalogClient : AutoCloseable {
                 readPage(request, listing)?.let { return it }
             } while (listing.next != null)
             context.ensureActive()
-            return OpenAiModelCatalogFetchResult.Success(ModelsResponse(listing.matches.values.toList()))
+            return OpenAiModelCatalogFetchResult.Success(ModelsResponse(listing.candidates()))
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -123,12 +123,20 @@ public class GoogleModelCatalogClient : AutoCloseable {
 private class InvalidPage(val reason: String) : IOException()
 
 private class Listing(
-    private val compatible: Map<OpenAiModelId, ModelInfo>,
+    private val supplements: Map<OpenAiModelId, ModelInfo>,
     private val context: CoroutineContext,
 ) {
     private val tokens = hashSetOf<String>()
     private val explicitIds = hashMapOf<String, String>()
-    val matches = linkedMapOf<OpenAiModelId, ModelInfo>()
+    private class Row(
+        val segment: String,
+        val base: String?,
+        val generates: Boolean?,
+        val displayName: String?,
+        val thinkingDisabled: Boolean,
+    )
+
+    private val rows = mutableListOf<Row>()
     var next: String? = null
         private set
     private var remaining = 16 * 1024 * 1024 // Local cumulative limit before UTF-8 decoding.
@@ -185,31 +193,106 @@ private class Listing(
         var name: String? = null
         var version: String? = null
         var base: String? = null
+        var methodsSeen = false
+        var generates: Boolean? = null
+        var thinkingSeen = false
+        var thinkingDisabled = false
+        var displayName: String? = null
         json.beginObject()
         while (json.hasNext()) {
             when (json.nextName()) {
                 "name" -> name = json.identity(name)
                 "version" -> version = json.identity(version)
                 "baseModelId" -> base = json.identity(base)
+                "supportedGenerationMethods" -> {
+                    if (methodsSeen) throw InvalidPage("duplicate_methods")
+                    methodsSeen = true
+                    if (json.peek() == JsonToken.NULL) json.nextNull() else generates = json.generatesContent()
+                }
+                "thinking" -> {
+                    if (thinkingSeen) throw InvalidPage("duplicate_thinking")
+                    thinkingSeen = true
+                    when (json.peek()) {
+                        JsonToken.NULL -> json.nextNull()
+                        JsonToken.BOOLEAN -> thinkingDisabled = !json.nextBoolean()
+                        else -> throw InvalidPage("invalid_thinking")
+                    }
+                }
+                "displayName" -> {
+                    if (displayName == null && json.peek() == JsonToken.STRING) {
+                        displayName = json.nextString().takeUnless { it.isBlank() }
+                    } else json.skipValue()
+                }
                 else -> json.skipValue()
             }
         }
         json.endObject()
         if (version == null || name == null || !name.startsWith("models/")) throw InvalidPage("missing_identity")
         val segment = name.substringAfter('/')
-        if (segment.isBlank() || '/' in segment) throw InvalidPage("invalid_resource")
+        if (segment.isEmpty() || '/' in segment || base?.contains('/') == true) throw InvalidPage("invalid_resource")
         if (base != null) {
-            val previous = explicitIds.putIfAbsent(name, base)
-            if ((previous != null && previous != base) || (OpenAiModelId(segment) in compatible && segment != base)) {
+            val previous = explicitIds.putIfAbsent(segment, base)
+            if ((previous != null && previous != base) || (segment != base && OpenAiModelId(segment) in supplements)) {
                 throw InvalidPage("identity_conflict")
             }
         }
-        val id = OpenAiModelId(base ?: segment)
-        compatible[id]?.let { matches.putIfAbsent(id, it) }
+        rows.add(Row(segment, base, generates, displayName, thinkingDisabled))
+    }
+
+    fun candidates(): List<ModelInfo> {
+        val matches = linkedMapOf<OpenAiModelId, String?>()
+        val excluded = hashSetOf<OpenAiModelId>()
+        val noThinking = hashSetOf<OpenAiModelId>()
+        for (row in rows) {
+            context.ensureActive()
+            // A later explicit alias invalidates omitted rows, including their capability evidence.
+            if (row.base == null && (explicitIds[row.segment] ?: row.segment) != row.segment) continue
+            val id = OpenAiModelId(row.base ?: row.segment)
+            if (row.thinkingDisabled) noThinking.add(id)
+            when (row.generates) {
+                true -> if (id !in matches) matches[id] = row.displayName
+                false -> excluded.add(id)
+                null -> Unit
+            }
+        }
+        return matches.map { (id, label) ->
+            context.ensureActive()
+            if (id in excluded) throw InvalidPage("method_conflict")
+            val known = supplements[id]
+            val display = label ?: known?.displayName ?: id.value
+            when {
+                known == null -> ModelInfo(id, display)
+                id in noThinking -> known.copy(
+                    displayName = display,
+                    defaultReasoningLevel = null,
+                    supportedReasoningLevels = emptyList(),
+                )
+                else -> known.copy(displayName = display)
+            }
+        }
+    }
+
+    private fun JsonReader.generatesContent(): Boolean {
+        if (peek() != JsonToken.BEGIN_ARRAY) throw InvalidPage("invalid_methods")
+        beginArray()
+        var generates = false
+        while (hasNext()) {
+            context.ensureActive()
+            if (peek() != JsonToken.STRING) throw InvalidPage("invalid_method")
+            val method = nextString()
+            if (method.isBlank()) throw InvalidPage("invalid_method")
+            if (method == "generateContent") generates = true
+        }
+        endArray()
+        return generates
     }
 
     private fun JsonReader.identity(previous: String?): String {
         if (previous != null || peek() != JsonToken.STRING) throw InvalidPage("invalid_identity")
-        return nextString().takeUnless { it.isBlank() } ?: throw InvalidPage("blank_identity")
+        val value = nextString()
+        if (value.isEmpty() || value.any { it.isWhitespace() || it.isISOControl() } ||
+            !Charsets.UTF_8.newEncoder().canEncode(value)
+        ) throw InvalidPage("invalid_identity")
+        return value
     }
 }

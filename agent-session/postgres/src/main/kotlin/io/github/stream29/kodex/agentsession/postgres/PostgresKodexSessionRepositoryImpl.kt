@@ -751,9 +751,9 @@ private fun JdbcTransaction.readPendingChildAsks(parentAgentId: AgentId): List<B
             do {
                 val childId = rows.getInt(1)
                 if (rows.wasNull()) continue
-                val epoch = RevertClock(rows.getLong(2))
+                val revertClock = RevertClock(rows.getLong(2))
                 val entry = OpenAiJsonCodec.decodeFromString(AskUserEntry.serializer(), rows.getString(3))
-                receipts += BackendAskReceipt(AgentId(childId), entry, epoch)
+                receipts += BackendAskReceipt(AgentId(childId), entry, revertClock)
             } while (rows.next())
             receipts
         }

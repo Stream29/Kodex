@@ -110,17 +110,17 @@ public interface CliCoreBackend {
     public suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef): Unit
 
     // --- AskUser ---
-    public suspend fun createAskUserWithEpoch(
+    public suspend fun createAskUserWithRevertClock(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SynchronousCli,
     ): Pair<AskUserEntry, RevertClock>
-    public suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>?
+    public suspend fun readAskUserAtCurrentRevertClock(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>?
     public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt>
     public suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        expectedEpoch: RevertClock,
+        expectedRevertClock: RevertClock?,
         response: RequestUserInputResponse,
     ): AskUserEntry
 

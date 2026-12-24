@@ -372,8 +372,8 @@ public class ProviderManager(
             val count = result.status.modelCount
             val message = when (result.outcome) {
                 ModelCatalogRefreshOutcome.Succeeded -> if (count == 0) {
-                    "Connected. No compatible models verified for this version were listed."
-                } else "Connected ($count compatible models)."
+                    "Connected. No model candidates were listed."
+                } else "Connected. Model candidates: $count."
                 ModelCatalogRefreshOutcome.Failed -> "Model list refresh failed: ${result.status.lastAttempt?.failureReason ?: "unknown cause"}."
                 ModelCatalogRefreshOutcome.Cooldown -> "Check skipped: model list refresh is on cooldown."
                 ModelCatalogRefreshOutcome.Superseded -> "Check superseded: the provider connection changed."
@@ -383,7 +383,7 @@ public class ProviderManager(
                 ok = ok,
                 modelCount = if (ok) count else 0,
                 latencyMs = started.elapsedNow().inWholeMilliseconds,
-                message = "$message This check only verifies model listing, not inference access.",
+                message = "$message This check only verifies model listing, not inference access, tool calls or continuation.",
                 catalogOutcome = result.outcome,
             )
         }
@@ -473,7 +473,7 @@ public class ProviderManager(
             for (record in rows) {
                 if (record.protocol == ProviderProtocol.GeminiInteractions) {
                     val key = record.apiKey
-                    if (ProviderCapability.Llm in record.capabilities && !key.isNullOrBlank()) {
+                    if (ProviderCapability.Llm in record.capabilities && !key.isNullOrBlank() && record.geminiStore != null) {
                         catalogConfigs += ProviderCatalogConfig.gemini(
                             record.id, key, geminiInteractionModels, ProviderProtocol.GeminiInteractions.builtInModels(),
                         )

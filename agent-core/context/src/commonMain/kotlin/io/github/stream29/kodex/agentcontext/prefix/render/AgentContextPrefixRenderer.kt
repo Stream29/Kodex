@@ -56,7 +56,7 @@ private fun renderMissingWorkingDirectory(): String = promptXml {
             "Project context was not loaded because the configured working directory does not exist or is not a directory. " +
                 "Restoring the original directory restores project context on the next scan. " +
                 "Change the Agent's persistent working directory only with explicit user authorization. " +
-                "If authorized, run `kodex agent config set --cwd <env_name>:<path> --resume true` with an existing directory to switch and continue replying (use `--resume false` only if the turn should stop immediately).",
+                "If authorized, run `kodex agent config set --cwd :env:<env_name>:<path> --resume true` with an existing directory to switch and continue replying (use `--resume false` only if the turn should stop immediately).",
         )
     }
 }

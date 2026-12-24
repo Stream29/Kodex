@@ -240,7 +240,7 @@ internal class RuntimeProviderHost(
     private val leaseId: TurnLeaseId,
     initial: MainTrackFrontier,
     private val job: Job,
-    private val controls: ControlsMirror,
+    val controls: ControlsMirror,
     private val clock: Clock,
     private val streamPublisher: TurnStreamPublisher?,
     private val streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
@@ -326,6 +326,13 @@ internal class RuntimeProviderHost(
     }
 
     override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier() }
+
+    suspend fun publishRecoveredTerminalHead() {
+        ownedLease()
+        val head = mutableStorage.currentHead()
+        if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
+        store.publishHead(agentId, head)
+    }
 
     private suspend fun ownedFrontier(cleanup: Boolean = false): MainTrackFrontier {
         if (cleanup) ownedLease() else ownState()
@@ -813,6 +820,7 @@ internal class RuntimeProviderHost(
         startedAt: Instant,
         timeoutSeconds: Long,
         cleanup: Boolean = false,
+        recovering: Boolean = false,
     ): TerminalAwaitTransition = writes.withLock {
         val current = ownedFrontier(cleanup)
         val now = clock.now()
@@ -835,7 +843,7 @@ internal class RuntimeProviderHost(
                 arguments = oldPending.arguments,
                 terminalId = ref,
                 startedAt = startedAt,
-                timeoutAt = startedAt + timeoutSeconds.seconds,
+                timeoutAt = (if (recovering) now else startedAt) + timeoutSeconds.seconds,
             )
             val idx = mutableStorage.replacePendingIfAt(
                 revertClock = current.revertClock,

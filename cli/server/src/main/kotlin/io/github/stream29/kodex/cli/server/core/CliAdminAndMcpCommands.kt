@@ -11,9 +11,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
+import io.github.stream29.kodex.cli.contract.GeminiCandidateNotice
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
@@ -23,6 +25,7 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.ktor.http.HttpStatusCode
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.*
 
@@ -556,7 +559,9 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
             ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
-        cliJson(ProviderCatalogEntry.serializer(), entry)
+        val result = cliJson(ProviderCatalogEntry.serializer(), entry)
+        if (entry.provider.protocol != ProviderProtocol.GeminiInteractions) return@command result
+        CliResult.Stream(flowOf(CliStreamFrame.TerminalResult(result.body, "$GeminiCandidateNotice\n", result.exitCode)))
     }
 
     command(CliCommandId.ProviderModelsRefresh) { args ->

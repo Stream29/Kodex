@@ -22,14 +22,14 @@ public sealed interface SubagentHistoryCommit {
 public data class StableSubagentAskEvent(
     @SerialName("child_agent_id") override val childAgentId: AgentId,
     @SerialName("ask_id") public val askId: AskId,
-    @SerialName("expected_epoch") public val expectedEpoch: RevertClock,
+    @SerialName("expected_epoch") public val childRevertClock: RevertClock,
 ) : IndexEvent.Steer, SubagentHistoryCommit {
     public val askAddress: String get() = "$childAgentId:$askId"
 
     public val notice: String get() =
-        "Subagent #$childAgentId asked you a question (Ask $askAddress, epoch ${expectedEpoch.value}). " +
+        "Subagent #$childAgentId asked you a question. " +
             "Read it with `kodex ask get $askAddress` and answer with " +
-            "`kodex ask answer $askAddress --expected-epoch ${expectedEpoch.value} --json ...`."
+            "`kodex ask answer $askAddress --json ...`."
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(notice))))

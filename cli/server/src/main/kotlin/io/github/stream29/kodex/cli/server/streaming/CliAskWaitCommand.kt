@@ -29,18 +29,18 @@ public fun CliHandlers.registerCliAskWaitCommands(asks: AskOperations): Unit {
         waitStream(cancelOnDrain = true) {
             currentCoroutineContext().ensureActive()
             // Once admission starts, obtain the address even if the socket closes during commit.
-            val (created, epoch) = withContext(NonCancellable) {
+            val (created, revertClock) = withContext(NonCancellable) {
                 asks.createAskUserWithRevertClock(target, parsed, AskUserDeliveryMode.SynchronousCli)
             }
             val entry = try {
                 currentCoroutineContext().ensureActive()
-                asks.awaitAskUserAnswer(target, created.askId, epoch)
+                asks.awaitAskUserAnswer(target, created.askId, revertClock)
             } catch (failure: Throwable) {
                 try {
-                    asks.disconnectSynchronousAsk(target, created.askId, epoch)
+                    asks.disconnectSynchronousAsk(target, created.askId, revertClock)
                 } catch (cleanup: Throwable) {
                     logger.warn(forLog(cleanup)) {
-                        "Failed to withdraw synchronous ask ${target.value}:${created.askId.value} at epoch ${epoch.value}."
+                        "Failed to withdraw synchronous ask ${target.value}:${created.askId.value} at revert clock ${revertClock.value}."
                     }
                     failure.addSuppressed(cleanup)
                 }

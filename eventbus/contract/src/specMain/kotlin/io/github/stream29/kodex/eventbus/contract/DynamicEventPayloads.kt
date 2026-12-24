@@ -14,6 +14,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Instant
 
 public val DynamicEventJson: Json = Json {
@@ -123,7 +124,7 @@ public sealed interface DynamicEventBody {
     @SerialName("ask_answered")
     public data class AskAnswered(
         @SerialName("agent_id") public val agentId: AgentId,
-        public val epoch: RevertClock,
+        @SerialName("epoch") public val resolvedRevertClock: RevertClock,
         @SerialName("ask_id") public val askId: AskId,
         public val questions: RequestUserInputArgs,
         public val response: RequestUserInputResponse,
@@ -165,6 +166,14 @@ public fun PendingEvent.toOccurredOrNull(): EventOutcome.Occurred? =
 public fun EventOutcome.Occurred.publicPayloadElement(): JsonElement {
     val value = DynamicEventJson.parseToJsonElement(payloadJson)
     return (value as? JsonObject)?.get("body") ?: value
+}
+
+/** Only wait results use the new key. Recovery and observation history retain the frozen wire name. */
+public fun EventOutcome.Occurred.awaitPayloadElement(): JsonElement {
+    val body = publicPayloadElement()
+    if (body !is JsonObject || body["type"] != JsonPrimitive("ask_answered")) return body
+    val clock = body["epoch"] ?: return body
+    return JsonObject(body - "epoch" + ("resolved_revert_clock" to clock))
 }
 
 public fun EventOutcome.Occurred.decodeBody(): DynamicEventBody =

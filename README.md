@@ -32,8 +32,8 @@ kodex environment list
 kodex session list --include-archived
 kodex agent list --limit 20
 kodex agent list --parent 12
-kodex agent spawn --root --name 'Build review' --cwd 'workstation:~/project'
-kodex session spawn --cwd 'workstation:~/project'
+kodex agent spawn --root --name 'Build review' --cwd ':env:workstation:~/project'
+kodex session spawn --cwd ':env:workstation:~/project'
 kodex agent submit --agent 12 --file 'workstation:~/prompt.txt'
 kodex agent status --agent 12
 kodex agent read --agent 12 --last 20
@@ -54,10 +54,30 @@ the calling Agent's environment; outside an Agent, pass an absolute path, `~/pat
 `submit` and `resume` return when the backend accepts the work, not when it
 finishes. Inside an Agent shell, `spawn` inherits the calling Session's model
 configuration and, if the execution environment is unchanged, its working directory.
-Outside an Agent shell, `spawn` automatically selects a sole online daemon, or
-requires `--cwd <env_name>:<path>` (using a name from `kodex environment list`) when
-more than one is online. Without `--cwd`, a new standalone session starts in the
-selected daemon's home, not the CLI or backend directory.
+Outside an Agent shell, `spawn` uses the new-session default environment or, if
+unset, the sole online daemon. Otherwise select one with `--cwd :env:<env_name>:<path>`.
+Without `--cwd`, a standalone session with no caller starts in the selected
+daemon's home, not the CLI or backend directory.
+
+For `session spawn`, `agent spawn` and `agent config set`, `--cwd` accepts a path
+or `<env_name>:<path>`. If `C` names a unique non-revoked environment (even
+offline), `C:/repo` is both. All three commands now reject it before creation or
+queueing. The same applies to `C:\repo` and names containing slashes like `team/dev`.
+Check that the server's `--help` lists these markers before upgrading scripts:
+
+- `--cwd :env:C:/repo` selects `/repo` on `C` now. Check `kodex environment list`
+  for a unique, non-revoked, case-sensitive name without a colon. Only the first
+  colon after `:env:` separates the name and path (`:env:win:C:/repo`).
+- `--cwd :path:C:/repo` keeps the drive path without looking up `C`. Spawn uses
+  the inherited or default environment; config set uses the target Agent's
+  environment when the change runs. Use this form even if a matching name
+  disappears or changes later. The payload must itself be a valid bare path,
+  not a selector like `win:/repo`.
+
+Without a marker, an unknown prefix falls back only if the whole value is a
+valid path. Duplicate or revoked-only names now fail even for config set;
+use `:path:` if you meant a path. Don't paste `config get` or `status` labels
+back blindly: verify the name or use `:path:` to stay on the same environment.
 
 `agent list` pages Agents in descending `updated_at` order (defaulting to unarchived
 root Sessions; filter by `--parent ID`, repeatable/comma-separated `--types` from
@@ -97,19 +117,119 @@ and matching examples. A root Agent asks the user; a subagent asks only
 its direct parent. A parent can ask its own parent or the user in a
 separate question. An answer is never forwarded automatically.
 
-By default, `ask create` returns a receipt and delivers the answer to the
-asking Agent's mailbox. Use `ask create --wait` to receive the answer in
-the same call; `ask wait` only observes an existing question.
-`ask list` in an Agent invocation lists pending questions from direct
-children. Users use `ask list --agent ROOT_ID` to see a root Agent's
-pending questions. Users can inspect child history but cannot answer
-child questions.
+Users can fill in the Web or TUI form, or list pending root questions with
+`kodex ask list --agent ROOT_ID`. An Agent's `kodex ask list` shows pending
+questions from direct children. Users can inspect a child's question but
+only its direct parent can answer it. Agents cannot answer themselves.
 
-For `ask get`, `ask answer`, and `ask wait`, pass the full `ask_id`
-(`AGENT:LOCAL`) without `--agent`. For `ask answer`, also pass
-`--expected-epoch` from the `expected_epoch` in the same receipt or query
-result. If creation's outcome is unknown, inspect `ask list --agent
-YOUR_AGENT_ID` or `ask get` before creating another question.
+Use the full `ask_id` (`AGENT:LOCAL`) for `get`, `answer` and `wait`.
+Run `kodex ask get 42:7` only if you need to inspect the question. For
+example, if the only field is `q` and Atlas is an option, choose **one**
+of these alternatives (user answering a root or parent answering a child):
+
+```sh
+kodex ask answer 42:7 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
+kodex ask answer 42:7 --json '{"answers":{"q":{"answers":[],"user_note":"Either is fine"}}}'
+kodex ask answer 42:7 --json '{"answers":{"q":{"answers":[],"skipped":true}}}'
+```
+
+Instead of `--json`, users can pass `--file workstation:/tmp/answer.json`
+on an online environment. Without an environment name, users need exactly
+one online environment and an absolute or `~/` path. A parent Agent can
+use `--file answer.json` relative to the calling process's working directory
+on its host. The Daemon reads a regular UTF-8 file; the CLI does not upload it.
+
+#### Which version receives the answer?
+
+The standalone command accepts the first valid answer while the question
+is pending under the write lock. It does not remember an earlier `get` or
+pre-read a clock. A revert before submission or during file reading can
+leave the same question pending, so the answer can apply after that revert.
+
+Web and TUI bind the draft to the displayed form automatically. Their A58
+request still requires `expectedEpoch`. A mismatch (`REVERT_CLOCK_MISMATCH`,
+409) writes nothing. Review the current form; never transfer an old draft
+automatically.
+
+Programs that require the version they read must verify the same backend,
+asking Agent, full ID, pending entry and draft. Automatically pass that
+entry's original `revert_clock` from asynchronous `create`, `list` or `get`
+as `--expected-revert-clock` (a nonnegative signed 64-bit integer, including
+zero; avoid floating point). Never put clocks in the form. Freeze the JSON
+or keep the checked file unchanged through the read. Stop on missing or
+mixed data, changed binding or `revert_clock_mismatch` (exit 1, no write).
+Never substitute a notification, settlement or freshly queried clock, or
+retry without the condition.
+
+#### Delivery and recovery
+
+By default `ask create` returns a receipt. PostgreSQL saves the first answer
+and records its event together; asynchronous mailbox delivery is separate.
+`ask create --wait` creates first, then waits without mailbox delivery or
+automatic continuation. It returns only the answer, not an initial ID or
+resume cursor. On failure or disconnect, cleanup can withdraw only a still
+pending synchronous question in the same revert generation. Disconnecting
+`kodex ask wait AGENT:LOCAL` never withdraws the question. This passive wait
+also returns only the answer and can recover a retained answer.
+
+- Cancellation, disconnect or unreadable output does not rule out a write.
+  Check the original receipt and `kodex ask get AGENT:LOCAL`. If creation
+  returned no usable ID, the asking Agent can search its own history with
+  `kodex ask list --agent YOUR_AGENT_ID`. Other lists show only pending
+  questions. Stop if missing, withdrawn or uncertain. Recreating can duplicate
+  a question. Never rewrite a recorded answer.
+- A revert drops pending synchronous and still ACP-bound questions and
+  can restore ordinary pending questions. Old waits do not follow the new
+  generation. Reconsider intent before answering again: a pending question
+  may already have been answered before a revert. There is no cross-generation
+  deduplication.
+- For uncertain event waits, check received output first. If still available
+  and needed, observe the original `resolved_event_id` again. Neither timeout
+  nor failure warrants another answer. Even an occurrence does not prove
+  consumption. Check the asking Agent's `AskUserAnswered` history and delivery
+  source key (including legacy bare event IDs). Recover through the original
+  delivery queue, not by answering again. A revert retaining the answer does
+  not reissue its notification in the new generation.
+
+#### Upgrading Ask integrations
+
+The backend parses remote commands. Updating the local CLI alone does not
+switch formats. Only the following structural fields change, never user keys:
+
+| Location | Previous | Current |
+| --- | --- | --- |
+| `ask answer` condition | required `--expected-epoch` | optional `--expected-revert-clock` |
+| Async `create`, `get`, each `list` entry, `answer` result's `entry` | `expected_epoch` | `revert_clock` |
+| Entry's `answer` object | `resolved_epoch` | `resolved_revert_clock` |
+| Successful `answer` result, outside `entry` | `expected_epoch` | `resolved_revert_clock` |
+| `event await` (external or managed ACP) and `await_event`, only `ask_answered` payloads | `epoch` | `resolved_revert_clock` |
+
+The receipt reports the actual write clock. Later reads can show a newer
+`revert_clock` while the answer and event retain their settlement clock.
+`resolved_event_id` targets the current generation while pending. For an
+answered legacy or forked entry without a settlement clock, the clock is
+omitted and the event ID is null. Wait payloads retain the local question ID.
+
+Raw snapshots, child notices and observed events retain `resolved_epoch`,
+`expected_epoch` and `epoch` respectively, including in `agent read` and SQL.
+`agent read` and `agent revert` keep `--expected-epoch`. Newly completed
+built-in waits save the new output even for old events. Replay preserves
+saved results. History readers must support both formats per record, even
+after fork or rollback. Never decode wait output as a raw event.
+
+1. Inventory scripts, strict readers, saved prompts and long waits. Prepare
+   readers for either shape at each location, rejecting mixed keys within
+   one payload. Stop incompatible consumers and drain or isolate in-flight
+   calls. Recompile Kotlin consumers against the renamed APIs.
+2. Switch backend, runtime, help and instructions together. Verify every
+   instance before enabling new calls. Previously delivered text stays stale.
+   Old, repeated or mixed answer options fail before writing (exit 2).
+   Check the question first; for a guarded call change only the option name,
+   keeping the original verified value.
+3. To roll back, stop new calls and restore consumers and services together.
+   Old servers require the old option for both roles; do not fetch a clock
+   to replay an unguarded call. Retire dual reading only for live responses
+   after old servers and the rollback window are gone.
 
 ### Switching ACP clients and Responses providers
 

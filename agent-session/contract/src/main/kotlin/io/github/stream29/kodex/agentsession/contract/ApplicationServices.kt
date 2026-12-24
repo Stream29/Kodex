@@ -101,7 +101,7 @@ public data class InteractiveControlAdmissionResult(
 public data class BackendAskReceipt(
     public val agentId: AgentId,
     public val entry: AskUserEntry,
-    public val epoch: RevertClock,
+    public val revertClock: RevertClock,
 )
 
 /** Single-reader view of one Agent. Neither the scope nor its storage may escape the callback. */

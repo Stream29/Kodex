@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 internal data class SelectedControlEntry(
     val entry: QueuedControlEntry,
     val index: Int,
+    val hasDeferredProgressNote: Boolean = false,
 )
 
 /**
@@ -72,7 +73,11 @@ internal fun selectRunnable(
 
     if (phase is AgentState.AwaitPending && pending.any { it is PendingSpawnTerminalAwait }) {
         return if (firstNonNoteIndex >= 0) {
-            SelectedControlEntry(entries[firstNonNoteIndex], firstNonNoteIndex)
+            SelectedControlEntry(
+                entries[firstNonNoteIndex],
+                firstNonNoteIndex,
+                hasDeferredProgressNote = firstReadyNoteIndex >= 0,
+            )
         } else {
             null
         }

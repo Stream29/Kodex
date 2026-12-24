@@ -7,11 +7,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.contract.CliCommandId.*
+import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.MaxImageReferenceImages
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
+import kotlinx.serialization.descriptors.elementNames
 import kotlin.time.Duration.Companion.seconds
 
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
@@ -58,30 +60,39 @@ private val askCreateHelp = """
 
     kodex ask create --json '{"questions":[{"id":"q","header":"Name","question":"Project name?"}]}'
 
-    If the outcome is unknown, check kodex ask list --agent YOUR_AGENT_ID or kodex ask get before creating another question. Use kodex ask wait to observe an existing one.
+    With --wait, creation precedes waiting. Only the answer is returned, not a receipt. On disconnect, cleanup attempts to withdraw the pending question; an answer may already have won.
+
+    If the outcome is unknown, use kodex ask get AGENT:LOCAL if you have the address. Otherwise use kodex ask list --agent ID (the asking Agent sees its own history; users see only pending root questions). If you cannot identify the question, stop rather than creating a duplicate. Use kodex ask wait AGENT:LOCAL to observe an existing question.
 """.trimIndent()
 
 private val askAnswerHelp = """
     Only the user can answer a root Agent's question. Only a subagent's direct parent can answer its question.
 
-    Use the full ASK-ID (AGENT:LOCAL) from ask_id and the non-negative --expected-epoch from expected_epoch in the same question receipt or kodex ask list/get result.
+    Use the full ASK-ID (AGENT:LOCAL) and the answer. To inspect the question, run kodex ask get AGENT:LOCAL. By default the first valid answer wins if the question is pending at write time, even after a revert since you read it. A separate get does not bind the answer to that version.
 
     Provide one JSON object with either --json JSON or --file [ENV:]PATH, not both. Its required answers object must contain exactly the question IDs (questions[].id) as keys, not ASK-ID. Each value is an object with a required answers array, optional user_note string (nullable; omitted when absent), and optional skipped boolean (default false).
 
     For an explicit skip, set skipped to true, keep answers as [], and omit user_note (or set it to null; even "" is rejected). Otherwise, answers must be non-empty and/or user_note must be non-null; every string in answers and any provided user_note must be non-blank and contain no NUL (\u0000). Multi-select answers may include both selected option labels in answers and an Other note in user_note. CLI free-text answers may still be sent directly as bare strings in answers with no prefix, even for questions with options.
 
-    Examples for question id q (replace 3483:7 and 0 with values from the same question):
+    Examples for question id q (replace 3483:7 with the full ask_id):
 
     Option or bare CLI text:
-    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
+    kodex ask answer 3483:7 --json '{"answers":{"q":{"answers":["Atlas"]}}}'
 
     Note only (Other or option-less free text):
-    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":[],"user_note":"Atlas"}}}'
+    kodex ask answer 3483:7 --json '{"answers":{"q":{"answers":[],"user_note":"Atlas"}}}'
 
     Explicit skip:
-    kodex ask answer 3483:7 --expected-epoch 0 --json '{"answers":{"q":{"answers":[],"skipped":true}}}'
+    kodex ask answer 3483:7 --json '{"answers":{"q":{"answers":[],"skipped":true}}}'
 
-    On an epoch conflict or if the question has already been answered or withdrawn, inspect the original question with kodex ask get. Do not retry blindly with a different epoch.
+    The Daemon reads a regular UTF-8 file. A user answering a root question can name an online environment and absolute path (without ENV, exactly one environment must be online; use an absolute path or ~/path):
+    kodex ask answer 3483:7 --file dev:/work/answer.json
+    A direct parent answering a child can use its working directory on the host environment:
+    kodex ask answer 3484:2 --file answer.json
+
+    Programs requiring the version shown must verify the backend, asking Agent, full ask_id, pending state and matching draft, then automatically pass that original receipt or list/get entry's revert_clock as --expected-revert-clock. Never fetch a replacement clock. Stop if the binding is missing or inconsistent. Freeze the JSON or keep the file unchanged until read.
+
+    Success returns the actual resolved_revert_clock. On revert_clock_mismatch the answer was not written. On conflict or an unknown outcome, inspect kodex ask get AGENT:LOCAL. Never retry automatically or drop the condition. Stop if missing, answered or uncertain; if pending, confirm intent again because a revert can restore a previously answered question.
 """.trimIndent()
 
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
@@ -130,15 +141,21 @@ private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
 private val shellName = operand("NAME")
 private val legacySession = opt("session", "ID", "Removed; use --agent <root-agent-id> instead.").copy(hidden = true)
-private val spawn = listOf(
-    opt("cwd", "ENV:DIR", "Initial workspace <env_name>:<path> or path on the inherited/default environment."),
-    opt("provider", "ID", "Select a Responses or Gemini Interactions provider."),
-    opt("acp-client", "ID", "Select an ACP client profile ID."),
-    opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true),
-    opt("model", "MODEL", "Select a model by exact slug. Gemini uses Hydrogen only when no model is inherited or specified and Hydrogen is listed."),
-    opt("reasoning-effort", "EFFORT", "Set reasoning effort. Gemini: see provider models list ID for supported levels. Use default for the server default; omission inherits only for the same provider and model."),
-    opt("service-tier", "TIER", "Set the service tier (Responses only)."),
-)
+private const val cwdSyntax =
+    "Use <env_name>:<path> or a path. If both apply, the command rejects it. " +
+        "Use :env:C:/repo for /repo on C or :path:C:/repo for the drive path."
+private val cwd = opt("cwd", "WORKSPACE", "$cwdSyntax Paths use the inherited/default environment.")
+private val provider = opt("provider", "ID", "Select a Responses or Gemini Interactions provider.")
+private val acpClient = opt("acp-client", "ID", "Select an ACP client profile ID.")
+private val acpConfig = opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true)
+private val unsetAcpConfig = opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)
+internal const val GeminiCandidateNotice =
+    "The Gemini catalog does not verify tool round trips or conversation continuation. Requests may fail, incur charges or return unexpected content."
+private val model = opt("model", "MODEL", "Select an exact slug from provider models list ID. Without an explicit or inherited model, Gemini requires Hydrogen to be available. $GeminiCandidateNotice")
+private val effort = opt("reasoning-effort", "EFFORT", "Set reasoning effort. Gemini: see provider models list ID for supported levels. Use default for the server default; omission inherits only for the same provider and model.")
+private val tier = opt("service-tier", "TIER", "Set the service tier (Responses only).")
+private val providerOptions = listOf(provider, model, effort, tier)
+private val spawn = listOf(cwd, provider, acpClient, acpConfig, model, effort, tier)
 private val scheduleTrigger = listOf(
     opt("delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
     opt("at", "INSTANT", "One-shot ISO-8601 trigger instant."),
@@ -261,17 +278,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         AgentConfigSet,
         "Validate and queue an execution configuration change.",
         listOf(agentOrCaller) +
-            spawn.filterNot { it.name == "--cwd" || it.name == "--reasoning-effort" } + resumeChoice +
-            opt("reasoning-effort", "EFFORT", "Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
-            opt("cwd", "ENV:DIR", "Set <env_name>:<path>, or resolve a path against the Agent's workspace when the change runs.") +
-            opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true),
+            spawn.filterNot { it.name == cwd.name || it.name == effort.name } + resumeChoice +
+            effort.copy(description = "Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
+            cwd.copy(description = "$cwdSyntax A name fixes the environment now; a path uses the target Agent's workspace when the change runs.") +
+            unsetAcpConfig,
         epilog = "Accepted means queued, not applied. Check agent config get. Gemini --provider selects a complete target; without it, only supplied fields change on the latest Gemini configuration. An incompatible retained level is rejected; set a supported level or default. Changes preempt active work at a safepoint and start a new ACP session if the workspace or runner changes. Use --resume true to continue work or reply. An unchanged Gemini configuration with --resume false does not interrupt ongoing work.",
     ) {
-        val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
-        val acp = listOf("--acp-client", "--acp-config", "--unset-acp-config").any(::flag)
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(!responses || !acp) { "Provider and model options cannot be used with ACP options." }
-        requireSyntax(flag("--cwd") || responses || acp) { "Provide at least one execution configuration change." }
+        val hasRunner = validateRunnerOptions()
+        requireSyntax(flag(cwd.name) || hasRunner) { "Provide at least one execution configuration change." }
     },
     CliLeaf(AgentCommit, "Record a progress note. Example: -m 'Done'", listOf(
         agent.copy(description = "Operators must specify a target. Agents may target only themselves (default)."),
@@ -313,24 +328,26 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("schema", "Print public relations, functions, and query examples without running a query."),
     )) { either("--query", "--file", "--schema") },
     CliLeaf(AskCreate, "Ask the user (root) or the direct parent (subagent). Return a receipt with resolved_event_id " +
-        "and expected_epoch unless --wait is set.", listOf(
+        "and revert_clock unless --wait is set.", listOf(
         agent.copy(description = "Asking Agent ID. Defaults to the calling Agent; users may only select a root Agent."),
         json, file, flag("wait", "Wait synchronously and return the answer to this call instead " +
-            "of notifying the Agent. Disconnecting removes the unanswered question. " +
+            "of notifying the Agent. Disconnecting triggers an attempt to withdraw the unanswered question. " +
             "For durable waits, create without --wait and use event await."),
     ), epilog = askCreateHelp) { either("--json", "--file") },
-    CliLeaf(AskList, "List pending questions from direct children, or inspect a particular asking Agent.", listOf(
+    CliLeaf(AskList, "List questions with each entry's full ask_id, revert_clock and resolved_event_id (when available).", listOf(
         agent.copy(description = "List pending questions for this root (user) or direct child (parent). " +
-            "An Agent can list its own question history by naming itself. Required for users."),
+            "An Agent can list its own question history by naming itself. Defaults to pending questions from direct children. Required for users."),
     )),
-    CliLeaf(AskGet, "Inspect a question by its full ASK-ID, including expected_epoch and resolved_event_id when available.", operands = askId) {
+    CliLeaf(AskGet, "Inspect AGENT:LOCAL with current revert_clock and resolved_event_id when available.", operands = askId,
+        epilog = "Pending questions target the current revert_clock. Answered questions use answer.resolved_revert_clock, " +
+            "which can differ after a revert. If absent on an answered question, resolved_event_id is null.") {
         validateAskId(positionals.single())
     },
     CliLeaf(
         AskAnswer,
-        "Submit a structured answer to an Agent question.",
+        "Answer a pending root question as a user or a child's question as its direct parent.",
         listOf(
-            opt("expected-epoch", "EPOCH", "Use expected_epoch from the question receipt, ask list or ask get."),
+            opt("expected-revert-clock", "CLOCK", "Optional program check: require the original question entry's revert_clock."),
             json,
             file,
         ),
@@ -338,14 +355,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         epilog = askAnswerHelp,
     ) {
         validateAskId(positionals.single())
-        required("--expected-epoch")
-        val rawEpoch = option("--expected-epoch")
-        requireSyntax(rawEpoch != null && rawEpoch.toLongOrNull()?.let { it >= 0L } == true) {
-            "--expected-epoch must be a non-negative integer."
+        option("--expected-revert-clock")?.let { raw ->
+            requireSyntax(raw.toLongOrNull()?.let { it >= 0L } == true) {
+                "--expected-revert-clock must be a non-negative 64-bit signed integer."
+            }
         }
         either("--json", "--file")
     },
-    CliLeaf(AskWait, "Return the answer or report ASK_UNAVAILABLE for a missing or withdrawn question.", operands = askId,
+    CliLeaf(AskWait, "Observe AGENT:LOCAL and return only the answer, or report ASK_UNAVAILABLE if missing or withdrawn.", operands = askId,
         epilog = "This observer does not take ownership or redirect notifications. " +
         "Disconnecting it never cancels the question. For a new synchronous question use kodex ask create --wait.") {
         validateAskId(positionals.single())
@@ -474,13 +491,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--model-override", "--model-override-json", "--clear-model-overrides")
     },
     CliLeaf(ProviderDelete, "Delete a stored Provider and reconcile settings references.", operands = providerId),
-    CliLeaf(ProviderTest, "Test model list connectivity. Gemini triggers or joins a full catalog refresh, sharing its cache and cooldown. Only a successful refresh exits 0, even with zero compatible models. Check catalogOutcome; this does not verify inference access.", operands = providerId),
+    CliLeaf(ProviderTest, "Test model list connectivity. Gemini triggers or joins a full refresh subject to cooldown. Success exits 0 and counts distinct candidates, possibly zero. Failure exits 1; zero then does not mean an empty catalog. Check catalogOutcome. This does not verify inference access.", operands = providerId),
     CliLeaf(ProviderRouting, "Inspect or update global Tool Routing bindings (Web Search and Image Generation providers).", listOf(
         opt("web-search", "ID|none", "Set Web Search provider ID, or 'none' to disable."),
         opt("image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
     )),
-    CliLeaf(ProviderModelsList, "Read the cached catalog without refreshing. Includes the masked provider, override rules, base models before overrides and catalog status. Gemini lists verified compatible models with supported and default reasoning levels. Zero means no verified matches in this version.", operands = providerId),
-    CliLeaf(ProviderModelsRefresh, "Refresh the cached model catalog. Inspect the outcome even on exit 0. Gemini counts verified compatible models only; a successful empty list replaces the cache.", operands = providerId),
+    CliLeaf(ProviderModelsList, "Read one cached snapshot without refreshing: masked provider, overrides, base models and status. Gemini lists candidates, not recommendations. Choose by exact slug. If no reasoning levels are listed, only the server default is available. $GeminiCandidateNotice", operands = providerId),
+    CliLeaf(ProviderModelsRefresh, "Refresh the cached model catalog. Check outcome even on exit 0. Gemini counts distinct candidates, not verified models. A successful empty list replaces the cache. On failure or cooldown the count reflects the cache, not new discoveries.", operands = providerId),
     CliLeaf(ProviderLogin, "Add a new ChatGPT OAuth Provider or re-login an existing one via Device Code Flow.", listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
@@ -510,8 +527,16 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
     },
     CliLeaf(ScheduleDelete, "Delete an enabled or paused schedule by ID.", operands = operand("SCHEDULE-ID")),
-    CliLeaf(Search, "Search the web or inspect pages; no Agent required. " +
-        "SearchCommands (--json or --file) accepts only search_query, open, find, and response_length.", listOf(
+    CliLeaf(Search, buildString {
+        append("Search the web or inspect pages; no Agent required. ")
+        append("SearchCommands (--json or --file) accepts only ")
+        val descriptor = SearchCommands.serializer().descriptor
+        descriptor.elementNames.forEachIndexed { index, name ->
+            if (index > 0) append(if (index == descriptor.elementsCount - 1) ", and " else ", ")
+            append(name)
+        }
+        append('.')
+    }, listOf(
         agent,
         opt("query", "QUERY", "Web search query (repeatable).", "q", repeat = true),
         opt("domain", "DOMAIN", "Domain filter for -q/--query (repeatable).", repeat = true),
@@ -659,13 +684,20 @@ private fun CliArguments.validateAgentName() {
     }
 }
 
+private fun CliArguments.validateRunnerOptions(): Boolean {
+    val hasProvider = providerOptions.any { flag(it.name) }
+    val hasAcp = flag(acpClient.name) || flag(acpConfig.name) || flag(unsetAcpConfig.name)
+    requireSyntax(!(hasProvider && hasAcp)) { "Provider and model options cannot be used with ACP options." }
+    return hasProvider || hasAcp
+}
+
 private fun CliArguments.validateSpawnOptions() {
     validateAgentName()
-    val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
-    val acp = flag("--acp-client") || flag("--acp-config")
-    requireSyntax(!(responses && acp)) { "Provider and model options cannot be used with ACP options." }
-    listOf("--cwd", "--provider", "--model", "--reasoning-effort", "--service-tier", "--acp-client").forEach { nonBlank(it) }
-    values("--acp-config").forEach { value ->
+    validateRunnerOptions()
+    nonBlank(cwd.name)
+    providerOptions.forEach { nonBlank(it.name) }
+    nonBlank(acpClient.name)
+    values(acpConfig.name).forEach { value ->
         requireSyntax(value.contains('=') && value.substringBefore('=').isNotBlank()) { "--acp-config requires KEY=VALUE." }
     }
 }

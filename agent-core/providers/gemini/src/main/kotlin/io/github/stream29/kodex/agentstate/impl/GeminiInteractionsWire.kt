@@ -340,22 +340,17 @@ internal fun geminiRejected(
 ): GeminiInteractionsException {
     val codes = listOfNotNull(error?.geminiString("code"), error?.geminiString("status"))
         .map { it.substringAfterLast('/').lowercase() }
-    val message = error?.geminiString("message").orEmpty().trim().lowercase()
     val invalidPrevious = codes.any {
         it in setOf("previous_interaction_not_found", "invalid_previous_interaction_id", "previous_interaction_expired")
-    } || ("not_found" in codes &&
-        (message.contains("previous_interaction_id") || message.contains("previous interaction")))
+    }
     val contextOverflow = codes.any {
         it in setOf("context_length_exceeded", "context_window_exceeded", "input_token_limit_exceeded")
-    } || ("invalid_argument" in codes && (
-        "exceeds the maximum number of tokens allowed" in message ||
-            "exceeds the maximum input token limit" in message ||
-            "exceeds the model's context window" in message
-        ))
+    }
     val kind = when {
         responseStarted || (httpStatus != null && (httpStatus >= 500 || httpStatus == 408)) ||
             codes.any { it in setOf("deadline_exceeded", "gateway_timeout", "internal", "unavailable", "unknown") } ->
             GeminiInteractionsErrorKind.OUTCOME_UNKNOWN
+        invalidPrevious && contextOverflow -> GeminiInteractionsErrorKind.REQUEST_REJECTED
         hasPrevious && invalidPrevious -> GeminiInteractionsErrorKind.PREVIOUS_INTERACTION_REJECTED
         contextOverflow -> GeminiInteractionsErrorKind.CONTEXT_WINDOW_EXCEEDED
         else -> GeminiInteractionsErrorKind.REQUEST_REJECTED

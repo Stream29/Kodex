@@ -373,7 +373,7 @@ public class GeminiLlmProvider(
                     null
                 }
                 val elapsedNanoseconds = completedResponse.elapsedNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
-                val contextWindowTokens = binding.model.effectiveContextWindow()?.takeIf { it > 0L }
+                val contextWindowTokens = binding.effectiveWindow?.takeIf { it > 0L }
                 val successDiagnostics = receipt(logicalId, startedAt, mark, "Success")
                 val meta: LlmRequestMeta? = when {
                     elapsedNanoseconds != null && outputTokens != null -> LlmRequestMeta.Response(
@@ -434,10 +434,11 @@ public class GeminiLlmProvider(
             }
             if (actual != frozen) throw MainTrackFrontierMismatchException(frozen.turnClock, frozen.mainTrackIndex, actual)
             val pending = evidence?.unconfirmed.orEmpty()
-            if (attempted || pending.isEmpty()) throw failure
+            if (pending.isEmpty()) throw failure
+            val action = if (attempted) "Recovery attempted; no further request sent." else "No retry sent this time."
             throw ProviderUnavailableException(
                 failure.providerId,
-                "Gemini request(s) ${pending.joinToString()}: remote outcome unknown. Not resent. " +
+                "Gemini request(s) ${pending.joinToString()}: remote outcome unknown. $action " +
                     "${failure.message} Verify the remote outcome before explicitly resuming or choosing another model.",
             )
         } catch (_: PreemptedCancellation) {
@@ -467,9 +468,7 @@ public class GeminiLlmProvider(
             it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
         } ?: unavailable("provider or catalog unavailable")
         val await = current.awaitInitial
-        val target = if (await != null && current.baseModels.orEmpty().none { it.slug == config.model } &&
-            current.initialModels.any { it.slug == config.model }
-        ) {
+        val target = if (await != null && current.baseModels.orEmpty().none { it.slug == config.model }) {
             await()?.takeIf {
                 it.catalogIdentity === current.catalogIdentity && it.providerId == current.providerId &&
                     it.apiKey == current.apiKey && it.store == current.store

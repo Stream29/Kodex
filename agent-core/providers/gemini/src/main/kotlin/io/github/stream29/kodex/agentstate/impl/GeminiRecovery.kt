@@ -21,14 +21,16 @@ internal class GeminiRecovery(
 
     fun binding(settings: KodexAgentSettings, resolved: GeminiExecutionTarget?): Binding {
         val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig
-        val target = resolved?.takeIf { it.providerId == config.providerId && it.apiKey.isNotBlank() }
+        val target = resolved?.takeIf {
+            it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
+        }
             ?: throw ProviderUnavailableException(config.providerId)
         val model = exactModelOrNull(target.baseModels.orEmpty(), config.model, target.modelOverrides)
             ?: throw ProviderUnavailableException(config.providerId, "Gemini model unavailable. Refresh the catalog or select another model.")
         if (config.reasoningEffort != null && model.availableReasoningEfforts().none { it == config.reasoningEffort }) {
             throw ProviderUnavailableException(config.providerId, "Unsupported Gemini thinking level for this model.")
         }
-        return Binding(config, target, model)
+        return Binding(config, target, model.effectiveContextWindow(), model.compactionThreshold(settings.autoCompactionTokenLimit))
     }
 
     suspend fun revalidate(settings: KodexAgentSettings, expected: Binding) {
@@ -107,16 +109,21 @@ internal class GeminiRecovery(
         val generation = buildJsonObject {
             binding.config.reasoningEffort?.let { put("thinking_level", it.wireName) }
         }
-        val limit = binding.model.compactionThreshold(settings.autoCompactionTokenLimit) ?: settings.autoCompactionTokenLimit
-        return RequestContext(system, generation, tools, limit)
+        return RequestContext(system, generation, tools, binding.threshold)
     }
 
 }
 
-internal data class Binding(val config: AgentProviderConfig.Gemini, val target: GeminiExecutionTarget, val model: ModelInfo) {
+internal class Binding(
+    val config: AgentProviderConfig.Gemini,
+    val target: GeminiExecutionTarget,
+    val effectiveWindow: Long?,
+    val threshold: Long?,
+) {
     fun requireSame(actual: Binding) {
         if (actual.config != config || actual.target.catalogIdentity !== target.catalogIdentity ||
-            actual.target.apiKey != target.apiKey || actual.target.store != target.store || actual.model != model
+            actual.target.apiKey != target.apiKey || actual.target.store != target.store ||
+            actual.effectiveWindow != effectiveWindow || actual.threshold != threshold
         ) throw ProviderUnavailableException(config.providerId, "Gemini binding changed. Refresh the catalog or select another model.")
     }
 }
@@ -413,7 +420,6 @@ internal class GeminiRecoveryWindow(
 
     fun prepare(frontier: MainTrackFrontier, settings: KodexAgentSettings, binding: Binding, context: RequestContext, historyThrough: Long) {
         if (::prepared.isInitialized) {
-            prepared.requireSame(binding)
             if (this.settings.autoCompactionTokenLimit != settings.autoCompactionTokenLimit || this.context != context) {
                 throw ProviderUnavailableException(binding.config.providerId, "Gemini request context changed before recovery.")
             }

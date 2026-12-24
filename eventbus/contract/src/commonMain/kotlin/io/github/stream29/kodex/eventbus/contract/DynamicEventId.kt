@@ -8,7 +8,7 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 
 public actual fun DynamicEventId.encode(): String = when (this) {
     is DynamicEventId.Exited -> "terminal:${ref.value}:exited"
-    is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${epoch.value}:${ask.value}:resolved"
+    is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${revertClock.value}:${ask.value}:resolved"
     is DynamicEventId.Completed -> "agent:${agent.value}:completed"
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"
 }
@@ -36,9 +36,9 @@ public actual fun parseDynamicEventIdOrNull(text: String): DynamicEventId? {
             6 -> {
                 if (parts[2] != "ask" || parts[5] != "resolved") return null
                 val agent = parseNatInt(parts[1]) ?: return null
-                val epoch = parseNatLong(parts[3]) ?: return null
+                val revertClock = parseNatLong(parts[3]) ?: return null
                 val ask = parseNatLong(parts[4]) ?: return null
-                DynamicEventId.Resolved(AgentId(agent), RevertClock(epoch), AskId(ask))
+                DynamicEventId.Resolved(AgentId(agent), RevertClock(revertClock), AskId(ask))
             }
             4 -> when (parts[2]) {
                 "stopped" -> {

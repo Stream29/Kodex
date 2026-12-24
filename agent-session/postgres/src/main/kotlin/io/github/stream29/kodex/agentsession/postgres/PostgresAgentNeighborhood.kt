@@ -61,10 +61,12 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 WHERE args.include_completed OR a.agent_id = ANY(args.running)
                    OR a.phase NOT IN ('completed_success', 'error')
             ), ordered_tail AS (
-                SELECT c.agent_id, activity.created_at AS updated_at
+                SELECT c.agent_id,
+                       activity.commit_index,
+                       activity.created_at AS updated_at
                 FROM children c
                 LEFT JOIN LATERAL (
-                    SELECT created_at FROM agent_commits
+                    SELECT commit_index, created_at FROM agent_commits
                     WHERE agent_id = c.agent_id
                     ORDER BY commit_index DESC, part_index DESC LIMIT 1
                 ) activity ON TRUE
@@ -72,10 +74,32 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 ORDER BY updated_at DESC NULLS LAST, c.agent_id DESC
                 LIMIT (SELECT idle_limit FROM args)
             ), chosen AS (
-                SELECT agent_id FROM children WHERE NOT tail
-                UNION ALL SELECT agent_id FROM ordered_tail
-                UNION ALL SELECT parent_agent_id FROM selected WHERE parent_agent_id IS NOT NULL
-                UNION ALL SELECT selected.agent_id FROM selected CROSS JOIN args WHERE NOT args.include_children
+                SELECT agent_id,
+                       false AS from_page,
+                       NULL::bigint AS page_index,
+                       NULL::timestamptz AS page_at
+                FROM children
+                WHERE NOT tail
+                UNION ALL
+                SELECT agent_id,
+                       true AS from_page,
+                       commit_index AS page_index,
+                       updated_at AS page_at
+                FROM ordered_tail
+                UNION ALL
+                SELECT parent_agent_id,
+                       false AS from_page,
+                       NULL::bigint AS page_index,
+                       NULL::timestamptz AS page_at
+                FROM selected
+                WHERE parent_agent_id IS NOT NULL
+                UNION ALL
+                SELECT selected.agent_id,
+                       false AS from_page,
+                       NULL::bigint AS page_index,
+                       NULL::timestamptz AS page_at
+                FROM selected CROSS JOIN args
+                WHERE NOT args.include_children
             )
             SELECT a.agent_id,
                    ${rootAgentIdSql("a.agent_id")},
@@ -84,7 +108,19 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                    a.cwd_path,
                    a.provider_config,
                    a.name,
-                   activity.created_at,
+                   CASE
+                       WHEN chosen.from_page
+                           AND (chosen.page_index IS NULL OR chosen.page_index <= boundary.head_index)
+                           THEN chosen.page_at
+                       ELSE (
+                           SELECT created_at
+                           FROM agent_commits
+                           WHERE agent_id = a.agent_id
+                             AND commit_index <= boundary.head_index
+                           ORDER BY commit_index DESC, part_index DESC
+                           LIMIT 1
+                       )
+                   END AS row_updated_at,
                    origin.created_at,
                    ${pendingAskSql("a.agent_id", "boundary.head_index")},
                    (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
@@ -103,15 +139,9 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 SELECT created_at FROM agent_commits
                 WHERE agent_id = a.agent_id
                   AND commit_index <= boundary.head_index
-                ORDER BY commit_index DESC, part_index DESC LIMIT 1
-            ) activity ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT created_at FROM agent_commits
-                WHERE agent_id = a.agent_id
-                  AND commit_index <= boundary.head_index
                 ORDER BY commit_index ASC, part_index ASC LIMIT 1
             ) origin ON TRUE
-            ORDER BY activity.created_at DESC NULLS LAST, a.agent_id DESC
+            ORDER BY row_updated_at DESC NULLS LAST, a.agent_id DESC
             """.trimIndent(),
         ).use { statement ->
             statement.setLong(1, selectedHead)

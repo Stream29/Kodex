@@ -73,15 +73,15 @@ public class AskOperations(
         }
         headBus.notifyLocalWrite(agentId, storage)
         val entry = creation.entry
-        val epoch = creation.revertClock
+        val revertClock = creation.revertClock
         if (record.parentAgentId == null && entry.isPending) {
             try {
-                onRootAskCreated(BackendAskReceipt(agentId, entry, epoch))
+                onRootAskCreated(BackendAskReceipt(agentId, entry, revertClock))
             } catch (failure: Exception) {
                 AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
             }
         }
-        return entry to epoch
+        return entry to revertClock
     }
 
     public override suspend fun create(
@@ -90,31 +90,31 @@ public class AskOperations(
         deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = createAskUserWithRevertClock(agentId, questions, deliveryMode).first
 
-    public suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
+    public suspend fun readAskUserAtCurrentRevertClock(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
         mapRevertMismatch {
             val caller = verifiedCaller()
             val record = access.record(agentId)
             if (caller != null && caller != record.agentId && !record.isAnsweredBy(caller)) {
                 forbidden("An Agent can only read its own questions and questions from its direct children.")
             }
-            val (entry, epoch) = readAskEntry(agentId, askId)
-            entry?.let { it to epoch }
+            val (entry, revertClock) = readAskEntry(agentId, askId)
+            entry?.let { it to revertClock }
         }
 
-    /** A settled question can survive a revert; observe the epoch in which it actually resolved. */
+    /** Return retained answers immediately; a pending wait must not cross a revert. */
     public suspend fun awaitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        expectedEpoch: RevertClock? = null,
+        expectedRevertClock: RevertClock? = null,
     ): AskUserEntry {
-        val (initialEntry, epoch) = readAskUserAtCurrentEpoch(agentId, askId) ?: unavailable()
-        if (expectedEpoch != null && epoch != expectedEpoch) unavailable()
+        val (initialEntry, revertClock) = readAskUserAtCurrentRevertClock(agentId, askId) ?: unavailable()
+        if (expectedRevertClock != null && revertClock != expectedRevertClock) unavailable()
         if (!initialEntry.isPending) return initialEntry
         return headBus.headInvalidations(agentId)
             .withPeriodicReconcile()
             .mapNotNull {
-                val (entry, clock) = readAskEntry(agentId, askId)
-                if (clock != epoch) unavailable()
+                val (entry, currentRevertClock) = readAskEntry(agentId, askId)
+                if (currentRevertClock != revertClock) unavailable()
                 (entry ?: unavailable()).takeUnless { it.isPending }
             }
             .first()
@@ -167,11 +167,11 @@ public class AskOperations(
     public suspend fun submitAskUserAnswer(
         agentId: AgentId,
         askId: AskId,
-        expectedEpoch: RevertClock,
+        expectedRevertClock: RevertClock,
         response: RequestUserInputResponse,
-    ): AskUserEntry = answer(agentId, askId, response, expectedEpoch)
+    ): AskUserEntry = answer(agentId, askId, response, expectedRevertClock)
 
-    public suspend fun disconnectSynchronousAsk(agentId: AgentId, askId: AskId, epoch: RevertClock) {
+    public suspend fun disconnectSynchronousAsk(agentId: AgentId, askId: AskId, revertClock: RevertClock) {
         withContext(NonCancellable) {
             val storage = sessions.getAgentStorage(agentId) ?: return@withContext
             val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {
@@ -179,7 +179,7 @@ public class AskOperations(
             }
             val now = clock.now()
             val removed = try {
-                mutable.removePendingAskUser(askId, epoch, now)
+                mutable.removePendingAskUser(askId, revertClock, now)
             } catch (_: RevertClockMismatchException) {
                 false
             } catch (_: NoSuchElementException) {
@@ -203,20 +203,20 @@ public class AskOperations(
             storage.readEntriesThrough(head.headIndex, head.revertClock) to head.revertClock
         } ?: throw AgentNotFound()
 
-    private suspend fun KodexAgentStorage.readEntriesThrough(headIndex: Long, epoch: RevertClock): List<AskUserEntry> {
+    private suspend fun KodexAgentStorage.readEntriesThrough(headIndex: Long, revertClock: RevertClock): List<AskUserEntry> {
         val snapshot = getLastCommitsIn(
             1L..headIndex,
             setOf(CommitType.SnapshotAskUser),
             limit = 1,
-            expectedRevertClock = epoch,
+            expectedRevertClock = revertClock,
         ).lastOrNull()?.commit as? AskUserSnapshot
         return snapshot?.entries.orEmpty()
     }
 
     private suspend fun listEntries(agentId: AgentId, pendingOnly: Boolean): List<BackendAskReceipt> {
-        val (entries, epoch) = readEntries(agentId)
+        val (entries, revertClock) = readEntries(agentId)
         return entries.mapNotNull { entry ->
-            if (!pendingOnly || entry.isPending) BackendAskReceipt(agentId, entry, epoch) else null
+            if (!pendingOnly || entry.isPending) BackendAskReceipt(agentId, entry, revertClock) else null
         }
     }
 

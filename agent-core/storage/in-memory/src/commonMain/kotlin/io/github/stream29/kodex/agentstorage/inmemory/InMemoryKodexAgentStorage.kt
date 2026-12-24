@@ -1024,7 +1024,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         val entry = entries[position]
         if (entry.answer != null) throw AskUserAlreadyAnswered(askId)
         requireValidRequestUserInputResponse(entry.questions, response)
-        val answered = entry.copy(answer = AskUserAnswer(response, timestamp, resolvedEpoch = currentEpoch))
+        val answered = entry.copy(answer = AskUserAnswer(response, timestamp, resolvedRevertClock = currentEpoch))
         append(listOf(AskUserSnapshot(entries.toMutableList().apply { set(position, answered) })), timestamp)
         answered
     }
