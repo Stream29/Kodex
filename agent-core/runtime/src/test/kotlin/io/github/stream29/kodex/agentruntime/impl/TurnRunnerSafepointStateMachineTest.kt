@@ -217,7 +217,7 @@ private sealed interface QueuedCmd {
  *   1. Before binding a turn, parked states discard the stale timeout prefix; cancellation preempts the remaining FIFO
  *   2. ToolPending defers non-Revert controls until ordinary tools are settled
  *   3. Strict FIFO otherwise; ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
- * AwaitPending parks without a lease or watchdog entry and wakes via the mailbox.
+ * AwaitPending parks without a lease or watchdog entry and wakes via an event.
  */
 private class SafepointOracleModel {
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }

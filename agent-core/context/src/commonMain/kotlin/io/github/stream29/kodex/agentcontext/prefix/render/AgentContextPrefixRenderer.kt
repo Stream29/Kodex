@@ -26,7 +26,7 @@ private val BuiltInInstructions = buildString {
     appendLine("- Use `spawn_terminal(cmd, name, timeout, notify_on_exit?, workdir?, shell?, max_output_tokens?)` with the correct `shell` and combine related operations in one call.")
     appendLine("- When work is pending, use `await_event(message, timeout, event_ids?)`. Always provide a short, single-line `message` and a positive integer `timeout` in seconds.")
     appendWaitTargets("event_ids")
-    appendLine("  Any listed event, a mailbox notification, or the timeout can wake you. Never run `kodex event await` in `spawn_terminal` to suspend your own turn.")
+    appendLine("  Any listed event, another event, or the timeout can wake you. Never run `kodex event await` in `spawn_terminal` to suspend your own turn.")
     appendQuestionInstructions("await_event")
     appendSessionInstructions()
     append("</built_in_session_runtime_instructions>")

@@ -21,7 +21,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
-/** Wait for a mailbox event, a selected event or a timeout. [events] is retained for historical records only. */
+/** Wait for an event, a selected event, or a timeout. [events] is retained for historical records only. */
 @Serializable
 @OptIn(ExperimentalSerializationApi::class)
 public data class AwaitEventArguments(
@@ -183,7 +183,7 @@ internal object AwaitEventTimeoutSecondsSerializer : KSerializer<Long> {
 }
 
 /**
- * Records when the mailbox wait ended and whether the timeout elapsed.
+ * Records when the wait ended and whether the timeout elapsed.
  * [triggered] is retained for historical results only.
  */
 @Serializable
@@ -206,7 +206,7 @@ public data class AwaitEventOutput(
     @SerialName("delivery_failed_reason") public val deliveryFailedReason: String? = null,
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("interrupted") public val interrupted: Boolean = false,
-    /** Original explicit targets, still usable after a mailbox interruption. */
+    /** Original explicit targets, still usable after an event interruption. */
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("event_ids") public val eventIds: List<String>? = null,
 )

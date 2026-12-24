@@ -164,8 +164,8 @@ retry without the condition.
 #### Delivery and recovery
 
 By default `ask create` returns a receipt. PostgreSQL saves the first answer
-and records its event together; asynchronous mailbox delivery is separate.
-`ask create --wait` creates first, then waits without mailbox delivery or
+and records its event together; asynchronous event delivery is separate.
+`ask create --wait` creates first, then waits without event delivery or
 automatic continuation. It returns only the answer, not an initial ID or
 resume cursor. On failure or disconnect, cleanup can withdraw only a still
 pending synchronous question in the same revert generation. Disconnecting
@@ -312,7 +312,7 @@ Inspect the JSON result even on exit code `0`: for external CLI waits, a
 only to external CLI waits; managed waits bound liveness via the required
 timeout). Reconnecting does not reset the deadline. Managed ACP always requires
 `--timeout` and should pass `--event` for known targets (omitting `--event` only
-for a pure timed delay/recheck or waiting for unknown mailbox notifications).
+for a pure timed delay/recheck or waiting for events without known IDs).
 Built-in Agents should use the `await_event` model tool (where `message` and
 `timeout` are always required) to release their running turn while waiting.
 

@@ -86,7 +86,7 @@ internal sealed interface OutboundWsItem {
 }
 
 /**
- * Single-writer outbound mailbox for one [LiveAgentSession]:
+ * Single-writer outbound queue for one [LiveAgentSession]:
  * - Independent coalescing heartbeat slot (never blocks, never consumes queue slots).
  * - Bounded byte-budget `controlOutgoing` queue (FIFO ordering for config sync, dispatches, cancels, urgent closes).
  * - Bounded backpressure `acpDataOutgoing` queue (binary ACP stream frames + serialized normal close tail barriers).
@@ -193,7 +193,7 @@ internal class AgentSessionOutgoing(
     }
 
     internal inner class AcpBridgeOutgoing internal constructor(val bridgeId: String) {
-        // Guarded by the mailbox lock. Late senders retain the seal, not the session.
+        // Guarded by the queue lock. Late senders retain the seal, not the session.
         private var sealed: Boolean = false
 
         fun enqueueAck(ackedChunks: Long): Boolean {

@@ -65,7 +65,7 @@ internal fun steer(id: String) = TurnControl.Steer(id, events = listOf(
 internal val testNow = Instant.parse("2026-12-11T00:00:00Z")
 
 internal fun pendingAwait(id: String, timeout: Long = 1, now: Instant = testNow) = PendingAwait(
-    id, arguments = AwaitEventArguments(message = "Wait for mailbox input", timeoutSeconds = timeout),
+    id, arguments = AwaitEventArguments(message = "Wait for event input", timeoutSeconds = timeout),
     timeoutAt = now + timeout.seconds,
 )
 

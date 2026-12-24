@@ -48,7 +48,7 @@ public enum class CliCommandId(
     EnvironmentConnect("environment connect", "[--name NAME] [--foreground]"),
     EnvironmentRename("environment rename", "NAME NEW-NAME"),
     EnvironmentRemove("environment remove", "NAME"),
-    EventAwait("event await", "[--event ID]... [--timeout SEC] [--message TEXT]"),
+    EventAwait("event await", "(--event ID... [--timeout SEC] | --timeout SEC) [--message TEXT]"),
     HookList("hook list", "[--scope all|backend|frontend]"),
     HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--type TYPE]... [--scope backend|frontend]"),
     HookRemove("hook remove", "--name NAME [--scope backend|frontend]"),
