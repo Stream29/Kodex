@@ -53,9 +53,11 @@ html, body, #kodex-app {
     bottom: 1rem;
     z-index: 950;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: .75rem;
-    max-width: 28rem;
+    box-sizing: border-box;
+    max-width: min(30rem, 100% - 2rem);
     padding: .75rem 1rem;
     border-radius: 8px;
     border: 1px solid light-dark(#C4C6D0, #44474F);
@@ -63,6 +65,11 @@ html, body, #kodex-app {
     color: light-dark(#191C20, #E1E2E9);
     font: .875rem/1.4 system-ui, -apple-system, "Noto Sans SC", sans-serif;
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.14);
+}
+
+#update-banner-message {
+    flex: 1 1 15rem;
+    overflow-wrap: anywhere;
 }
 
 .update-banner button {
@@ -81,7 +88,7 @@ html, body, #kodex-app {
 #kodex-boot-fallback[hidden], #kodex-boot-fallback [hidden],
 #kodex-renderer-recovery[hidden], #kodex-renderer-recovery [hidden],
 #kodex-bfcache-veil[hidden], #kodex-bfcache-veil [hidden],
-#kodex-update-banner[hidden] {
+#kodex-update-banner[hidden], #kodex-update-banner [hidden] {
     display: none;
 }
 

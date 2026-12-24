@@ -295,7 +295,7 @@ internal interface CloudBrowserHost {
     fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)? = null,
-        onFlushPersistence: ((JsAny) -> Promise<JsString>)? = null,
+        onFlushPersistence: ((String, JsAny) -> Promise<JsString>)? = null,
     ) {}
     fun isRendererUnrecoverable(): Boolean = false
     fun setKotlinResumeHook(onResume: (() -> Unit)?) {}
@@ -394,7 +394,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     override fun onWorkspaceActive(
         active: Boolean,
         onBfCacheExpire: ((String) -> Unit)?,
-        onFlushPersistence: ((JsAny) -> Promise<JsString>)?,
+        onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
     ) {
         if (active && onBfCacheExpire != null) {
             activateBrowserWorkspaceLifecycle(onBfCacheExpire, onFlushPersistence)
@@ -636,34 +636,6 @@ internal fun CloudBrowserApplication(
                                 barrier.start()
                                 barrierStarted = true
                                 retryDelay = 1_000L
-                                val flushBridge: (JsAny) -> Promise<JsString> = { current ->
-                                    createFlushReceiptPromise { resolveJson ->
-                                        val deferred = barrier.launchFlushForRecovery { isCurrentWorkspaceSave(current) }
-                                        if (deferred == null) {
-                                            resolveJson(
-                                                encodeFlushReceiptJson(
-                                                    BrowserPersistenceFlushResult(
-                                                        confirmed = false,
-                                                        reason = "persistence-unregistered",
-                                                    ),
-                                                ).toJsString(),
-                                            )
-                                        } else {
-                                            deferred.invokeOnCompletion { error ->
-                                                val result = if (error != null || deferred.isCancelled) {
-                                                    BrowserPersistenceFlushResult(confirmed = false, reason = "flush-cancelled")
-                                                } else {
-                                                    try {
-                                                        deferred.getCompleted()
-                                                    } catch (_: Throwable) {
-                                                        BrowserPersistenceFlushResult(confirmed = false, reason = "flush-failed")
-                                                    }
-                                                }
-                                                resolveJson(encodeFlushReceiptJson(result).toJsString())
-                                            }
-                                        }
-                                    }
-                                }
                                 exitReason = coroutineScope {
                                     val session = ActiveWorkspaceSession(app, barrier, exitSignal, this) { candidate ->
                                         phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
@@ -674,7 +646,7 @@ internal fun CloudBrowserApplication(
                                                 exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
                                             }
                                         }
-                                        host.onWorkspaceActive(true, ::expire, flushBridge)
+                                        host.onWorkspaceActive(true, ::expire, barrier::flushForBrowser)
                                         ensureActive()
                                         currentSession = session
                                         activeWorkspace = session
@@ -1155,19 +1127,25 @@ private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
     globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
         onBfCacheExpire: (diagnostic) => onBfCacheExpire(String(diagnostic ?? "Session expired.")),
         flushPersistence: typeof onFlushPersistence === "function"
-            ? (_forceVerify, current) => Promise.resolve(onFlushPersistence(current)).then((raw) => {
-                try {
-                    return JSON.parse(String(raw ?? "{}"));
-                } catch {
-                    return { confirmed: false, reason: "invalid-flush-receipt" };
-                }
-            })
+            ? (intent, current) => {
+                const mappedIntent = intent === false ? "normal"
+                    : intent === true ? "verify"
+                    : intent === "retry-save" ? "retry-save"
+                    : "invalid";
+                return Promise.resolve(onFlushPersistence(mappedIntent, current)).then((raw) => {
+                    try {
+                        return JSON.parse(String(raw ?? "{}"));
+                    } catch {
+                        return { confirmed: false, reason: "invalid-flush-receipt" };
+                    }
+                });
+            }
             : null,
     });
 }""")
 private external fun activateBrowserWorkspaceLifecycle(
     onBfCacheExpire: (String) -> Unit,
-    onFlushPersistence: ((JsAny) -> Promise<JsString>)?,
+    onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
 )
 
 @JsFun("() => { globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(false, null); }")
@@ -1181,6 +1159,31 @@ private external fun ensureBrowserRendererFailureListener()
 
 @JsFun("(executor) => new Promise((resolve) => { executor(resolve); })")
 private external fun createFlushReceiptPromise(executor: ((JsString) -> Unit) -> Unit): Promise<JsString>
+
+private fun BrowserLocalPersistenceBarrier.flushForBrowser(rawIntent: String, current: JsAny): Promise<JsString> =
+    createFlushReceiptPromise { resolveJson ->
+        fun finish(result: BrowserPersistenceFlushResult) = resolveJson(encodeFlushReceiptJson(result).toJsString())
+        val intent = when (rawIntent) {
+            "normal" -> BrowserSaveIntent.Normal
+            "verify" -> BrowserSaveIntent.Verify
+            "retry-save" -> BrowserSaveIntent.RetrySave
+            else -> return@createFlushReceiptPromise finish(BrowserPersistenceFlushResult(false, "invalid-save-intent"))
+        }
+        val deferred = launchFlushForRecovery(intent) { isCurrentWorkspaceSave(current) }
+            ?: return@createFlushReceiptPromise finish(BrowserPersistenceFlushResult(false, "persistence-unregistered"))
+        deferred.invokeOnCompletion { error ->
+            if (error != null || deferred.isCancelled) {
+                finish(BrowserPersistenceFlushResult(false, "flush-cancelled"))
+            } else {
+                val result = try {
+                    deferred.getCompleted()
+                } catch (_: Throwable) {
+                    BrowserPersistenceFlushResult(false, "flush-failed")
+                }
+                finish(result)
+            }
+        }
+    }
 
 private fun encodeFlushReceiptJson(result: BrowserPersistenceFlushResult): String = buildJsonObject {
     put("confirmed", result.confirmed)

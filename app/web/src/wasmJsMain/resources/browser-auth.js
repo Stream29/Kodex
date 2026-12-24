@@ -15,6 +15,7 @@ const veilMessage = document.getElementById?.("bfcache-veil-message") ?? null;
 const veilRetry = document.getElementById?.("bfcache-veil-retry") ?? null;
 const updateBanner = document.getElementById?.("kodex-update-banner") ?? null;
 const updateBannerMessage = document.getElementById?.("update-banner-message") ?? null;
+const updateBannerRetrySave = document.getElementById?.("update-banner-retry-save") ?? null;
 const updateBannerReload = document.getElementById?.("update-banner-reload") ?? null;
 const bootGuard = globalThis.__kodexBootGuard ?? null;
 
@@ -214,7 +215,8 @@ let recoverySaveState = "idle"; // "idle" | "saving" | "saved" | "unconfirmed" |
 let updateCheck = null;
 let developmentProtocol = null;
 let workspaceUpgradeRequired = false;
-let deferredSaveFailureTargetKey = null;
+let deferredSaveFailure = null;
+let bannerSaveNotice = null;
 let navFallbackTimer = null;
 let navFrozeAppInert = false;
 let navDispatched = false;
@@ -1077,6 +1079,7 @@ function revokePasskeyAndSlot() {
 }
 
 function revokeSessionUi() {
+    if (bannerSaveNotice) hideUpdateBanner();
     revokeWorkspaceFrame();
     revokePasskeyAndSlot();
     activeBackendInstanceId = null;
@@ -1352,20 +1355,42 @@ function maybePreloadStartupWasms() {
     }
 }
 
-function showUpdateBanner(message, { preserveExisting = false } = {}) {
+function showUpdateBanner(message, { preserveExisting = false, saveNotice = null } = {}) {
     if (!updateBanner) return;
     if (rendererFailure || signingOut || (veil && !veil.hidden)) return;
-    if (updateBannerMessage && message) {
-        const keepCurrent = preserveExisting && !updateBanner.hidden && Boolean(updateBannerMessage.textContent?.trim());
-        if (!keepCurrent) {
-            updateBannerMessage.textContent = message;
-        }
-    }
+    if (preserveExisting && !updateBanner.hidden && updateBannerMessage?.textContent?.trim()) return;
+    bannerSaveNotice = saveNotice;
+    if (updateBannerMessage && message) updateBannerMessage.textContent = message;
     updateBanner.hidden = false;
+    updateBannerControls();
+}
+
+function showSaveNotice(saveNotice) {
+    if (saveNotice.owner !== workspaceOwnerGeneration || !workspaceActive) {
+        return showUpdateBanner(defaultUpdateBannerMessage, { preserveExisting: true });
+    }
+    showUpdateBanner(saveNotice.confirmed
+        ? "Save check complete. Reload when ready."
+        : draftRiskUpdateBannerMessage, { saveNotice });
+}
+
+function canRetryBannerSave() {
+    return bannerSaveNotice?.owner === workspaceOwnerGeneration && !bannerSaveNotice.confirmed &&
+        workspaceActive && typeof workspaceHooks?.flushPersistence === "function";
+}
+
+function updateBannerControls() {
+    if (updateBannerRetrySave) {
+        updateBannerRetrySave.hidden = !canRetryBannerSave();
+        updateBannerRetrySave.disabled = activeReloadLock !== null;
+    }
+    if (updateBannerReload) updateBannerReload.disabled = activeReloadLock !== null;
 }
 
 function hideUpdateBanner() {
+    bannerSaveNotice = null;
     if (updateBanner) updateBanner.hidden = true;
+    updateBannerControls();
 }
 
 function revalidatedPointerSafe(reply) {
@@ -1537,8 +1562,8 @@ function updateTargetKey(target) {
 
 function projectMandatoryUpdateBanner() {
     if (!workspaceUpgradeRequired) return;
-    if (deferredSaveFailureTargetKey !== null) {
-        showUpdateBanner(draftRiskUpdateBannerMessage);
+    if (deferredSaveFailure !== null) {
+        showSaveNotice(deferredSaveFailure);
         return;
     }
     showUpdateBanner(defaultUpdateBannerMessage, { preserveExisting: true });
@@ -1610,8 +1635,8 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
         return;
     }
 
-    if (workspaceUpgradeRequired && deferredSaveFailureTargetKey !== null) {
-        showUpdateBanner(draftRiskUpdateBannerMessage);
+    if (workspaceUpgradeRequired && deferredSaveFailure !== null) {
+        showSaveNotice(deferredSaveFailure);
     }
 
     if (!previous || previous.paused || previous.expired) {
@@ -1779,8 +1804,8 @@ async function reloadForUpdate(task, target) {
     const manual = defaultUpdateBannerMessage;
     try {
         const targetKey = updateTargetKey(target);
-        if (deferredSaveFailureTargetKey !== null && targetKey !== null && deferredSaveFailureTargetKey === targetKey) {
-            return showUpdateBanner(draftRiskUpdateBannerMessage);
+        if (targetKey !== null && deferredSaveFailure?.targetKey === targetKey) {
+            return showSaveNotice(deferredSaveFailure);
         }
         if (!untriedUpdates(target)) return showUpdateBanner(manual);
 
@@ -1851,15 +1876,16 @@ async function reloadForUpdate(task, target) {
             task.frozeInput = !app.inert;
             if (task.frozeInput) app.inert = true;
             const saved = await waitForWorkspaceSaveWithCap({
-                forceVerify: true, timeoutMs: 3_000, signal: task.controller.signal,
+                intent: true, timeoutMs: 3_000, signal: task.controller.signal,
             });
             if (!currentUpdate(task)) {
                 handleInterruptedUpdate(task, manual);
                 return;
             }
             if (saved.confirmed !== true || !saved.current?.()) {
-                if (targetKey !== null) deferredSaveFailureTargetKey = targetKey;
-                return showUpdateBanner(draftRiskUpdateBannerMessage);
+                const notice = { targetKey, owner: task.owner, confirmed: false };
+                if (targetKey !== null) deferredSaveFailure = notice;
+                return showSaveNotice(notice);
             }
         }
 
@@ -1941,6 +1967,7 @@ function setAppInertForRecovery(shouldBeInert) {
 }
 
 function updateRecoveryCardControls() {
+    updateBannerControls();
     if (!recoveryCard) return;
     const locked = activeReloadLock !== null;
     const unconfirmed = recoverySaveState === "unconfirmed";
@@ -1950,7 +1977,7 @@ function updateRecoveryCardControls() {
             recoveryStatus.textContent = "Saving drafts…";
         } else if (recoverySaveState === "saved") {
             recoveryStatus.setAttribute?.("role", "status");
-            recoveryStatus.textContent = "Drafts saved. Reload to restore the display.";
+            recoveryStatus.textContent = "Save check complete. Reload to restore the display.";
         } else if (recoverySaveState === "no-workspace") {
             recoveryStatus.setAttribute?.("role", "status");
             recoveryStatus.textContent = "No unsaved workspace drafts need to be saved.";
@@ -2016,14 +2043,30 @@ function advanceAuthGeneration({ retainWorkspace = false } = {}) {
     return authGeneration;
 }
 
-function startWorkspaceSave({ forceVerify = false } = {}) {
+function startWorkspaceSave(intent) {
+    if (intent === false && currentSave?.promise && currentSave.current()) return currentSave;
     const doc = documentId;
     const auth = authGeneration;
     const activation = pageActivationGeneration;
     const ownerGen = workspaceOwnerGeneration;
-    const current = () => currentSave === current && doc === documentId && auth === authGeneration &&
+    const current = () => currentSave === entry && doc === documentId && auth === authGeneration &&
         activation === pageActivationGeneration && ownerGen === workspaceOwnerGeneration && !pageHidden && workspaceActive;
-    currentSave = current;
+    const entry = { current, promise: null };
+    currentSave = entry;
+    entry.promise = flushWorkspaceSave(intent, current).then((outcome) => {
+        if (!current()) return { confirmed: false, reason: "save-superseded" };
+        entry.promise = null;
+        // Late success after a timeout updates status only; NEVER auto-navigates.
+        if (rendererFailure) {
+            recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
+            projectRendererRecovery();
+        }
+        return outcome;
+    });
+    return entry;
+}
+
+function flushWorkspaceSave(intent, current) {
     if (!workspaceActive) {
         recoverySaveState = "no-workspace";
         projectRendererRecovery();
@@ -2038,7 +2081,7 @@ function startWorkspaceSave({ forceVerify = false } = {}) {
     projectRendererRecovery();
     let rawPromise;
     try {
-        rawPromise = Promise.resolve(workspaceHooks.flushPersistence(Boolean(forceVerify), current));
+        rawPromise = Promise.resolve(workspaceHooks.flushPersistence(intent, current));
     } catch {
         rawPromise = Promise.resolve({ confirmed: false, reason: "flush-threw" });
     }
@@ -2049,20 +2092,11 @@ function startWorkspaceSave({ forceVerify = false } = {}) {
             return { confirmed, reason };
         },
         () => ({ confirmed: false, reason: "flush-rejected" }),
-    ).then((outcome) => {
-        if (!current()) return { confirmed: false, reason: "save-superseded" };
-        // Late success after a timeout updates status only; NEVER auto-navigates.
-        if (rendererFailure) {
-            recoverySaveState = outcome.confirmed ? "saved" : "unconfirmed";
-            projectRendererRecovery();
-        }
-        return outcome;
-    });
+    );
 }
 
-function waitForWorkspaceSaveWithCap({ forceVerify = false, timeoutMs = RECOVERY_SAVE_WAIT_MS, signal } = {}) {
-    const savePromise = startWorkspaceSave({ forceVerify });
-    const current = currentSave;
+function waitForWorkspaceSaveWithCap({ intent = false, timeoutMs = RECOVERY_SAVE_WAIT_MS, signal } = {}) {
+    const { promise: savePromise, current } = startWorkspaceSave(intent);
     return new Promise((resolve) => {
         let settled = false;
         const abort = () => finish({ confirmed: false, reason: "cancelled" });
@@ -2081,6 +2115,37 @@ function waitForWorkspaceSaveWithCap({ forceVerify = false, timeoutMs = RECOVERY
         signal?.addEventListener("abort", abort, { once: true });
         savePromise.then(finish, () => finish({ confirmed: false, reason: "save-failed" }));
     });
+}
+
+function bannerRetryAllowed(notice) {
+    return notice === bannerSaveNotice && canRetryBannerSave() && updateBanner?.hidden === false &&
+        updateBannerRetrySave?.hidden === false && !rendererFailure && !view && (!shell || shell.hidden) &&
+        (!veil || veil.hidden) && !signingOut && !pageHidden && document.visibilityState === "visible";
+}
+
+async function retryWorkspaceSave(notice) {
+    if (activeReloadLock !== null || signingOut || pageHidden || !workspaceActive) return;
+    if (notice) {
+        if (!bannerRetryAllowed(notice)) return;
+        cancelUpdateCheck(true);
+        if (activeReloadLock !== null || !bannerRetryAllowed(notice)) return;
+    } else if (!isRecoveryCardAllowed() || recoveryCard.hidden || recoverySaveState !== "unconfirmed") {
+        return;
+    }
+    const lockId = activeReloadLock = ++navLockEpoch;
+    updateRecoveryCardControls();
+    try {
+        const outcome = await waitForWorkspaceSaveWithCap({ intent: "retry-save" });
+        if (notice && activeReloadLock === lockId && outcome.current() && bannerRetryAllowed(notice)) {
+            notice.confirmed = outcome.confirmed;
+            showSaveNotice(notice);
+        }
+    } finally {
+        if (activeReloadLock === lockId) {
+            activeReloadLock = null;
+            updateRecoveryCardControls();
+        }
+    }
 }
 
 function handleRecoveryAction(mode) {
@@ -2112,15 +2177,6 @@ function handleRecoveryAction(mode) {
         return;
     }
 
-    if (mode === "retry-save") {
-        void waitForWorkspaceSaveWithCap({ forceVerify: true }).then((outcome) => {
-            if (!isStillValid() || !outcome.current()) return;
-            activeReloadLock = null;
-            projectRendererRecovery();
-        });
-        return;
-    }
-
     // mode === "reload"
     if (!workspaceActive) {
         if (isStillValid()) {
@@ -2129,7 +2185,7 @@ function handleRecoveryAction(mode) {
         return;
     }
 
-    void waitForWorkspaceSaveWithCap({ forceVerify: true }).then((outcome) => {
+    void waitForWorkspaceSaveWithCap({ intent: true }).then((outcome) => {
         if (!isStillValid() || !outcome.current()) return;
         if (outcome.confirmed) {
             dispatchCommittedNavigation(lockId, () => location.reload());
@@ -2156,7 +2212,7 @@ function recordRendererFailure(generation, rawReason) {
     invalidateHandoff();
     cancelSpeculativeFonts();
     if (workspaceActive) {
-        void waitForWorkspaceSaveWithCap({ forceVerify: false });
+        void waitForWorkspaceSaveWithCap({ intent: false });
     } else {
         recoverySaveState = "no-workspace";
     }
@@ -2428,7 +2484,10 @@ try {
 }
 
 recoveryReloadBtn?.addEventListener?.("click", () => handleRecoveryAction("reload"));
-recoveryRetrySaveBtn?.addEventListener?.("click", () => handleRecoveryAction("retry-save"));
+recoveryRetrySaveBtn?.addEventListener?.("click", () => retryWorkspaceSave(null));
+updateBannerRetrySave?.addEventListener?.("click", () => {
+    if (bannerSaveNotice) void retryWorkspaceSave(bannerSaveNotice);
+});
 recoveryReloadAnywayBtn?.addEventListener?.("click", () => handleRecoveryAction("reload-anyway"));
 
 function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry = null } = {}) {
@@ -2592,7 +2651,7 @@ function tryCompleteAdmission() {
         workspaceActive = false;
         workspaceHooks = null;
         workspaceUpgradeRequired = false;
-        deferredSaveFailureTargetKey = null;
+        deferredSaveFailure = null;
         authAdmitted = false;
         removeGate();
         app.hidden = true;
@@ -2675,7 +2734,7 @@ function issueHandoffAndAdmit(gen, status) {
         workspaceActive = false;
         workspaceHooks = null;
         workspaceUpgradeRequired = false;
-        deferredSaveFailureTargetKey = null;
+        deferredSaveFailure = null;
         browserAuthenticated = true;
         authAdmitted = false;
         app.hidden = true;
@@ -2993,7 +3052,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 if (backendChanged) {
                     hideBfCacheVeil();
                     workspaceUpgradeRequired = false;
-                    deferredSaveFailureTargetKey = null;
+                    deferredSaveFailure = null;
                     cancelUpdateCheck();
                     revokeSessionUi();
                     workspaceHooks?.onBfCacheExpire?.("Cloud backend instance changed.");
@@ -3023,7 +3082,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             }
             hideBfCacheVeil();
             workspaceUpgradeRequired = false;
-            deferredSaveFailureTargetKey = null;
+            deferredSaveFailure = null;
             cancelUpdateCheck();
             revokeSessionUi();
             workspaceHooks?.onBfCacheExpire?.(status.diagnostic || "Session expired.");
@@ -3082,6 +3141,12 @@ function handlePageHide() {
     pageHidden = true;
     cancelUpdateCheck();
     pageActivationGeneration++;
+    // Keep automatic reload suppressed for this target, but never reuse a pre-hide save check.
+    if (deferredSaveFailure) deferredSaveFailure.confirmed = false;
+    if (bannerSaveNotice?.confirmed) {
+        bannerSaveNotice.confirmed = false;
+    }
+    if (bannerSaveNotice) showSaveNotice(bannerSaveNotice);
     invalidateNavigationLock();
     pendingHandoff = null;
     advanceAuthGeneration({ retainWorkspace: true });
@@ -3201,6 +3266,7 @@ globalThis.kodexBrowserAuth = {
         const nextActive = Boolean(active);
         const wasActive = workspaceActive;
         if (nextActive !== wasActive || hooks !== workspaceHooks) {
+            if (bannerSaveNotice) hideUpdateBanner();
             const mountedTransition = !wasActive && nextActive;
             workspaceOwnerGeneration++;
             revokeWorkspaceFrame();
@@ -3219,7 +3285,7 @@ globalThis.kodexBrowserAuth = {
         requestFrame();
         if (!workspaceActive) {
             workspaceUpgradeRequired = false;
-            deferredSaveFailureTargetKey = null;
+            deferredSaveFailure = null;
             signingOut = false;
             hideBfCacheVeil();
             if (rendererFailure) {
@@ -3271,7 +3337,7 @@ globalThis.kodexBrowserAuth = {
             workspaceActive = false;
             workspaceHooks = null;
             workspaceUpgradeRequired = false;
-            deferredSaveFailureTargetKey = null;
+            deferredSaveFailure = null;
             signingOut = false;
             hideBfCacheVeil();
             renderGate(null, "Checking Kodex session…", { retry: null });
