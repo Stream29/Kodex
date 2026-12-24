@@ -327,11 +327,12 @@ val historyProjectionTest by testSuite {
                     assertEquals(listOf(4, 0), notes.map { it.itemCount })
                     assertEquals(listOf(5.seconds, Duration.ZERO), notes.map { it.elapsed })
                 }
-                val visibleWork = expanded.flatMap { it.items } + group?.group?.items.orEmpty() +
+                val expandedWork = expanded.flatMap { it.items } + group?.group?.items.orEmpty()
+                val visibleWork = expandedWork.map { it.row.key to it.elapsed } +
                     view.items.filterIsInstance<UnitRow.Stable>().asReversed().filter { it.row.commitIndex in first..batch && !sealed }
-                        .map { WorkItem(it.row, it.elapsed) }
-                assertEquals(actions, visibleWork.map { Row(it.row.commitIndex, it.row.partIndex) })
-                assertEquals(listOf(2.seconds, 3.seconds, Duration.ZERO, Duration.ZERO), visibleWork.map { it.elapsed })
+                        .map { it.row.key to it.elapsed }
+                assertEquals(actions, visibleWork.map { it.first })
+                assertEquals(listOf(2.seconds, 3.seconds, Duration.ZERO, Duration.ZERO), visibleWork.map { it.second })
             }
         }
     }
