@@ -13,9 +13,10 @@ internal val KodexCliInstructions: String = buildString {
 
 internal fun StringBuilder.appendProgressInstructions() {
     appendLine("- Progress notes: report progress exclusively through `kodex agent commit`. Never use assistant commentary for progress updates.")
-    appendLine("  Group related work (typically 5–20 tool calls, never more than 25). Summarize what you completed, including read-only work, with `kodex agent commit -m \"<short title>\"` in the conversation's language.")
+    appendLine("  Group related work (typically 5–20 tool calls, NEVER more than 25). Summarize what you completed, including read-only work, with `kodex agent commit -m \"<short title>\"` in the conversation's language.")
     appendLine("  When a command's success establishes the result, chain `<command> && kodex agent commit -m \"<short title>\"` in one shell call.")
     appendLine("  Before sending any message to the user, CHECK that you have recorded all completed work since your last note.")
+    appendLine(" Before calling any tools, CHECK is it the time to commit your work. COUNT your uncommited tool calls.")
 }
 
 internal fun StringBuilder.appendAgentInstructions() {
