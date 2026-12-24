@@ -90,17 +90,20 @@ public class RunningSubagentsPreventDeletion : IllegalStateException("The Sessio
 /** Explicit archiving was rejected because the Session still has active schedules. */
 public class SchedulesPreventArchiving : IllegalStateException("The Session has active schedules.")
 
-/** Resolves the stored Agent's immutable lineage in root-to-self order. */
-public suspend fun AgentReadService.getAgentAncestry(agent: StoredAgent): List<AgentId> {
-    val childToRoot = mutableListOf(agent.agentId)
-    val visited = mutableSetOf(agent.agentId)
+/**
+ * Returns the strict ancestors of [agentId] from root to direct parent, empty for a root.
+ * @throws IllegalStateException if a record is missing or the parent chain is inconsistent.
+ */
+public suspend fun AgentReadService.getAgentAncestry(agentId: AgentId): List<AgentId> {
+    val agent = checkNotNull(getAgentRecord(agentId)) { "Missing agent $agentId." }
+    val ancestors = linkedSetOf<AgentId>()
     var parentId = agent.parentAgentId
     while (parentId != null) {
-        check(visited.add(parentId)) { "Cyclic Agent ancestry." }
-        val parent = checkNotNull(getAgentRecord(parentId))
+        check(parentId != agentId && ancestors.add(parentId)) { "Cyclic Agent ancestry." }
+        val parent = checkNotNull(getAgentRecord(parentId)) { "Missing parent $parentId of agent $agentId." }
         check(parent.rootAgentId == agent.rootAgentId) { "Agent ancestry crossed a Session boundary." }
-        childToRoot += parentId
         parentId = parent.parentAgentId
     }
-    return childToRoot.asReversed()
+    check((ancestors.lastOrNull() ?: agentId) == agent.rootAgentId) { "Agent ancestry did not reach its root." }
+    return ancestors.toList().asReversed()
 }

@@ -40,6 +40,7 @@ kotlin {
             implementation(project(":app-rpc"))
             implementation(project(":app-rpc-protocol"))
             implementation(project(":app-tui-host"))
+            implementation(project(":cli-usage"))
             implementation(project(":environment-protocol"))
             implementation(project(":mcp-contract"))
             implementation(project(":rpc-client"))

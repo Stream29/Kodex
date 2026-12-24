@@ -85,6 +85,8 @@ internal fun runtimeForTest(
         client = client,
         modelCatalog = catalog,
         contextSettings = TestAgentContextSettings,
+        cwdEnvironmentName = { "test" },
+        loadAgentPath = { emptyList() },
         toolSetFactory = { _, _, _ -> tools to spawnTerminalClient },
     ),
     turnStore = store,

@@ -10,6 +10,11 @@ public actual fun parseQualifiedCwd(text: String): QualifiedCwd? {
 
 public actual fun isCwdEnvironmentName(name: String): Boolean = name.isNotBlank() && ':' !in name
 
+public actual fun resolveAgentCwdPrefix(environments: List<EnvironmentDescriptor>, environmentId: String): String =
+    environments.singleOrNull { it.environmentId.value == environmentId && !isTombstoneEnvironment(it) }
+        ?.displayName?.takeIf(::isCwdEnvironmentName)
+        ?: "<unavailable environment>"
+
 public actual fun <T> Iterable<T>.matchCwdEnvironment(
     name: String,
     displayName: (T) -> String,

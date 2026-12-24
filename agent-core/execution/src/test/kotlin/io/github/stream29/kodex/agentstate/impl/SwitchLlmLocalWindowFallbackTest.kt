@@ -2,8 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.FrozenSwitchWindow
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
@@ -160,8 +159,8 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertFalse(deepSeekCodec.canReplay(listOf(nestedNative), deepSeekSettings))
 
         // Gemini charges the rendered workspace prefix against the same budget as the replay.
-        val prefix = AgentContextPrefix(".")
-        val prefixTokens = (prefix.render().length.toLong() + 2L) / 3L
+        val prefix = testRootPrefix
+        val prefixTokens = (prefix.renderBuiltIn().length.toLong() + 2L) / 3L
         val geminiSettings = testGeminiSettings(autoCompactionTokenLimit = prefixTokens + 1024L)
         val geminiCodec = testGeminiProvider().switchCodec
         suspend fun canReplayGemini(point: CompactionPoint): Boolean {

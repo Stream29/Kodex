@@ -7,35 +7,14 @@ import com.github.ajalt.clikt.core.PrintHelpMessage
 import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.subcommands
+import com.github.ajalt.clikt.output.HelpFormatter.ParameterHelp
 import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.ConfigLogin
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.ConfigLogout
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.ConfigStatus
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonEnroll
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRegister
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonRun
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.DaemonStatus
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.Launcher
-import io.github.stream29.kodex.cli.app.LocalCliCommandId.Tui
+import io.github.stream29.kodex.cli.contract.LocalCliCommandId
+import io.github.stream29.kodex.cli.contract.LocalCliCommandId.*
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
-
-internal enum class LocalCliCommandId(vararg words: String) {
-    Launcher("launcher"),
-    Tui("tui"),
-    ConfigLogin("config", "login"),
-    ConfigStatus("config", "status"),
-    ConfigLogout("config", "logout"),
-    DaemonRegister("daemon", "register"),
-    DaemonRun("daemon", "run"),
-    DaemonStatus("daemon", "status"),
-    DaemonEnroll("daemon", "enroll"),
-    ;
-
-    val path: List<String> = words.toList()
-}
 
 internal class LocalCliArguments(
     private val options: Map<String, List<String>>,
@@ -86,6 +65,9 @@ internal object LocalCliContract {
             LocalCliParseResult.UsageError(root.getFormattedHelp(error).orEmpty())
         }
     }
+
+    fun renderLocalCommands(): String =
+        LocalCliCommandId.entries.joinToString("\n", prefix = "Local commands:\n") { "  ${it.commandLine}" }
 
     fun renderOfflineRootHelp(): String {
         val root = localCliTree(epilog = OfflineRootHelpEpilog)
@@ -144,10 +126,19 @@ private class LocalCliSyntax(
 
     override fun help(context: Context): String = summary
     override fun helpEpilog(context: Context): String = epilog
+
+    override fun allHelpParams(): List<ParameterHelp> {
+        val params = super.allHelpParams()
+        if (!group) return params
+        val path = currentContext.commandNameWithParents().drop(1)
+        return params.filterNot { it is ParameterHelp.Subcommand } + LocalCliCommandId.entries
+            .filter { it.path.take(path.size) == path }
+            .map { ParameterHelp.Subcommand(it.commandLine, "", emptyMap()) }
+    }
 }
 
 private const val LocalRootSummary: String =
-    "Kodex CLI. Manage Agents and environments, run tools, and launch the local interfaces."
+    "Common forms only. Run 'kodex <command> --help' for all options and requirements."
 
 private const val OfflineRootHelpEpilog: String =
     "Remote Commands & MCP Servers:\n" +

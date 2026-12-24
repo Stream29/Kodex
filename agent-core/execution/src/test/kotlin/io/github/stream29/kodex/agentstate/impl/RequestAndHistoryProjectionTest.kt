@@ -4,8 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.commitRetainedView
@@ -26,7 +25,7 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
     test("Responses sends full turn instructions separately from full history projection") {
         val model = OpenAiModelId("deepseek-pro")
         val settings = testResponsesSettings(model).copy(instructions = "configured")
-        val prefix = AgentContextPrefix(".", availableShells = listOf("bash")).render()
+        val prefix = testRootPrefix.copy(availableShells = listOf("bash")).renderBuiltIn()
         val instructions = "configured\n\n$prefix"
         val history = listOf(testUserMessage("question"))
         for (protocol in listOf(OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi,

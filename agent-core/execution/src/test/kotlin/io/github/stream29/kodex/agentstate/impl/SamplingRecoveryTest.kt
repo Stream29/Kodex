@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstate.impl
 
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
@@ -72,7 +71,7 @@ val samplingRecoveryTest by testSuite {
         test("Gemini store=$store resolves a rolled back response after restart") {
             val memory = InMemoryKodexAgentStorage(testGeminiSettings())
             memory.appendTestCommits(testUserMessage("sample"))
-            val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
+            val prefix = testPrefix()
             val provider = testGeminiProvider(store = store)
             var dispatches = 0
             suspend fun sample(storage: InMemoryKodexAgentStorage, restart: Boolean): RequestFinish {
@@ -125,7 +124,7 @@ val samplingRecoveryTest by testSuite {
     test("Gemini without valid timing persists StableResponsesObservation(Gemini:Success) and confirms lost commit receipts") {
         val memory = InMemoryKodexAgentStorage(testGeminiSettings())
         memory.appendTestCommits(testUserMessage("sample"))
-        val prefix = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
+        val prefix = testPrefix()
         val provider = testGeminiProvider(store = true)
         val delegate = TestProviderHost(memory).also { it.acquire() }
         val host = object : ProviderHost by delegate {

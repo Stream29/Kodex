@@ -4,7 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.*
 
-import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentLlmTurnSession
@@ -91,11 +91,6 @@ public class ResponsesLlmProvider(
         protocol = defaultProtocol,
         providerResolver = providerResolver,
     )
-
-    private suspend fun projectPrefix(
-        source: AgentContextPrefixSource,
-        settings: KodexAgentSettings,
-    ): String = source.resolve(settings, includeWorkspaceDocs = true).render()
 
     private enum class PreemptionWinner {
         Preempted,
@@ -272,7 +267,7 @@ public class ResponsesLlmProvider(
                         storage.hasBindingAt(frontier, commitIndex, runner.providerConfig)
                 val limit = target.executionBudget(runner.providerConfig, settings.autoCompactionTokenLimit, contextBudgetTokens)
                 val canAutoCompact = target.compactionMode != ResponsesCompactionMode.Disabled
-                val renderedPrefix = projectPrefix(prefix, settings)
+                val renderedPrefix = prefix.resolve(settings).renderBuiltIn()
                 var full: ResponsesRequestInput? = null
                 suspend fun fullRequest(): ResponsesRequestInput = full ?: projectResponsesRequestInput(
                     settings, { storage.modelWindowAt(headIndex, frontier.revertClock).map { it.commit } },
@@ -950,7 +945,7 @@ public class ResponsesLlmProvider(
                 trigger = trigger,
                 reason = reason,
                 phase = phase,
-                renderedPrefix = projectPrefix(prefix, settings),
+                renderedPrefix = prefix.resolve(settings).renderBuiltIn(),
                 cause = if (trigger == CompactionTrigger.Manual) HandoffCause.Manual else HandoffCause.Soft,
                 fallback = LocalCompactionFallback(),
                 allowEncryptedCompactionSelfHeal = !(turnSession?.hasHealedEncryptedCompaction() ?: false),

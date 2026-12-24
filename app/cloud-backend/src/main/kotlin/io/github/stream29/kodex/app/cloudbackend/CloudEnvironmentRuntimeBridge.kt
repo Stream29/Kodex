@@ -8,7 +8,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentMount
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -143,14 +142,17 @@ public class CloudEnvironmentRuntimeBridge(
         return tools to runtimeClient
     }
 
+    internal fun cwdEnvironmentName(environmentId: String): String =
+        resolveAgentCwdPrefix(currentMount()?.environments.orEmpty(), environmentId)
+
     internal suspend fun provideRemoteContext(
         agentId: AgentId,
         workspace: AgentCwd,
         sources: AgentContextSourceSettings,
-    ): RemoteContextScan {
+    ): List<RemoteContextDocument>? {
         val targetEnvId = EnvironmentId(workspace.environmentId)
         val cwd = workspace.path
-        val hub = currentHub() ?: return RemoteContextScan.Offline(null, emptyList())
+        val hub = currentHub() ?: return null
         val gateway = EnvironmentFileSystem(
             hub = hub.channel,
             environmentId = targetEnvId,
@@ -166,8 +168,12 @@ public class CloudEnvironmentRuntimeBridge(
         ) {
             is RemoteExecutionResult.Success -> {
                 val scan = result.value
-                val qualifiedCwd = hub.channel.inventory.environmentsFlow.value.namedWorkspace(targetEnvId, cwd)
-                val documents = scan.files.map { file ->
+                if (scan.workingDirectoryStatus == ContextWorkingDirectoryStatus.MissingOrNotDirectory) {
+                    check(scan.files.all { it.scope == "user" }) {
+                        "Invalid context scan: project documents returned for an unavailable working directory."
+                    }
+                }
+                scan.files.map { file ->
                     RemoteContextDocument(
                         path = file.path,
                         scope = file.scope,
@@ -175,19 +181,9 @@ public class CloudEnvironmentRuntimeBridge(
                         content = file.content,
                     )
                 }
-                when (scan.workingDirectoryStatus) {
-                    ContextWorkingDirectoryStatus.Available ->
-                        RemoteContextScan.Available(documents, qualifiedCwd, scan.truncated)
-                    ContextWorkingDirectoryStatus.MissingOrNotDirectory -> {
-                        check(documents.all { it.scope == "user" }) {
-                            "Invalid context scan: project documents returned for an unavailable working directory."
-                        }
-                        RemoteContextScan.WorkingDirectoryMissing(documents, qualifiedCwd, scan.truncated)
-                    }
-                }
             }
             is RemoteExecutionResult.Failure -> if (result.state.canDegradeContextScan()) {
-                offlineContext(targetEnvId, cwd)
+                null
             } else {
                 throw IllegalStateException(
                     "Failed to scan remote context on environment '${targetEnvId.value}': ${result.agentFacingMessage}",
@@ -195,23 +191,6 @@ public class CloudEnvironmentRuntimeBridge(
             }
         }
     }
-
-    private suspend fun offlineContext(boundId: EnvironmentId, cwd: String): RemoteContextScan.Offline {
-        val environments = currentHub()?.channel?.inventory?.list().orEmpty()
-        val online = environments.groupBy(EnvironmentDescriptor::displayName).values
-            .mapNotNull { it.singleOrNull() }
-            .filter {
-                isCwdEnvironmentName(it.displayName) && it.status == EnvironmentStatus.Online &&
-                    it.connectionGeneration != null
-            }
-            .map(EnvironmentDescriptor::displayName)
-            .sorted()
-        return RemoteContextScan.Offline(environments.namedWorkspace(boundId, cwd), online)
-    }
-
-    private fun List<EnvironmentDescriptor>.namedWorkspace(id: EnvironmentId, cwd: String): QualifiedCwd? =
-        firstOrNull { it.environmentId == id }?.displayName
-            ?.takeIf(::isCwdEnvironmentName)?.let { QualifiedCwd(it, cwd) }
 
 }
 

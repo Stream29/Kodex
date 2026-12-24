@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
+import io.github.stream29.kodex.agentcontext.prefix.render.renderAcp
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
@@ -350,7 +351,7 @@ public class AcpLlmProvider internal constructor(
         settings: KodexAgentSettings,
         expectedExternalSessionId: String?,
         historyPrompt: String?,
-        staticSystemPrompt: String?,
+        systemPromptAppend: String,
         checkPreemption: Boolean,
         requireCurrent: () -> Unit,
         activity: AttachRecoveryActivity,
@@ -382,7 +383,7 @@ public class AcpLlmProvider internal constructor(
                         configOverrides = settings.acpRunner.providerConfig.configOverrides,
                         frozenDefaultModel = settings.acpRunner.frozenDefaultModel,
                         newSessionHistoryPrompt = historyPrompt,
-                        staticSystemPrompt = staticSystemPrompt,
+                        systemPromptAppend = systemPromptAppend,
                         coldAttachTimeout = attemptTimeout,
                         activityDeadline = activity.deadline,
                     ).also { attachedResult ->
@@ -551,9 +552,7 @@ public class AcpLlmProvider internal constructor(
                 handle.requireExpectedGeneration(client)
                 if (host.hasValidPreemptingControl()) return@withBridgeChecked RequestFinish.Deferred
 
-                val resolvedPrefix = prefix.resolve(settings, includeWorkspaceDocs = false)
-                val staticSystemPrompt = renderAcpSystemPromptAppend(resolvedPrefix)
-                val runtimeStateDelta = renderAcpRuntimeStateDelta(resolvedPrefix)
+                val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
 
                 val isAgy = isAgyCommand(client.command)
                 val activity = AttachRecoveryActivity(client = client, timeSource = timeSource, isAgy = isAgy)
@@ -566,7 +565,7 @@ public class AcpLlmProvider internal constructor(
                         settings = settings,
                         expectedExternalSessionId = hotActive.cursor.externalSessionId,
                         historyPrompt = null,
-                        staticSystemPrompt = staticSystemPrompt,
+                        systemPromptAppend = systemPromptAppend,
                         checkPreemption = true,
                         requireCurrent = requireCurrent,
                         activity = activity,
@@ -613,7 +612,7 @@ public class AcpLlmProvider internal constructor(
                             settings = settings,
                             expectedExternalSessionId = null,
                             historyPrompt = checkNotNull(coldPlan).historyInstruction,
-                            staticSystemPrompt = staticSystemPrompt,
+                            systemPromptAppend = systemPromptAppend,
                             checkPreemption = true,
                             requireCurrent = requireCurrent,
                             activity = activity,
@@ -636,7 +635,7 @@ public class AcpLlmProvider internal constructor(
                             settings = settings,
                             expectedExternalSessionId = null,
                             historyPrompt = refreshedCold.historyInstruction,
-                            staticSystemPrompt = staticSystemPrompt,
+                            systemPromptAppend = systemPromptAppend,
                             checkPreemption = true,
                             requireCurrent = requireCurrent,
                             activity = activity,
@@ -684,9 +683,9 @@ public class AcpLlmProvider internal constructor(
                         waitingForAskIds = emptySet(),
                     )
                     val continuation = cursor
-                    val prefixPlan = handle.planPromptPrefix(attachedIdentity, runtimeStateDelta)
-                    val parts = buildList {
-                        addAll(prefixPlan.allTextParts)
+                    val fallbackParts = handle.pendingPromptPrefix(attachedIdentity)
+                    val parts = buildList<AcpPromptPart> {
+                        addAll(fallbackParts)
                         addAll(businessParts)
                         // ACP has no zero-input continuation API. A cold history handoff already
                         // tells the model to continue; a hot cursor without business input does not.
@@ -719,9 +718,11 @@ public class AcpLlmProvider internal constructor(
                                 continuation = continuation,
                                 isAgy = isAgy,
                                 created = priorAlert == null && created,
-                                onWireSendEntered = { anyPromptSendEntered = true },
+                                onWireSendEntered = {
+                                    anyPromptSendEntered = true
+                                    if (priorAlert == null) handle.markPromptPrefixSent(attachedIdentity, fallbackParts)
+                                },
                                 attachedIdentity = attachedIdentity,
-                                prefixPlan = prefixPlan.takeIf { priorAlert == null },
                                 expectedModelTarget = expectedModelTarget,
                                 expectedModelSource = expectedModelSource,
                                 frozenFrontier = frozenFrontier,
@@ -799,7 +800,6 @@ public class AcpLlmProvider internal constructor(
         private val created: Boolean,
         private val onWireSendEntered: () -> Unit,
         private val attachedIdentity: Any?,
-        private val prefixPlan: AcpPromptPrefixPlan?,
         private val expectedModelTarget: String?,
         private val expectedModelSource: AcpConfigOptionSource?,
         private val frozenFrontier: MainTrackFrontier,
@@ -969,7 +969,6 @@ public class AcpLlmProvider internal constructor(
                                 onSendEntered = {
                                     sendEntered = true
                                     onWireSendEntered()
-                                    prefixPlan?.let { handle.markPromptPrefixSent(attachedIdentity, it) }
                                 },
                                 onUpdate = { updates.trySend(it) },
                                 onQuarantineRequired = { durablyQuarantine() },
@@ -2126,8 +2125,6 @@ public class AcpLlmProvider internal constructor(
                 )
             }
             val settings = host.storage.acpSettingsAt(frontier)
-            val resolvedPrefix = prefix.resolve(settings, includeWorkspaceDocs = false)
-            val staticSystemPrompt = renderAcpSystemPromptAppend(resolvedPrefix)
             val active = host.storage.activeAcpContinuation(settings, frontier)
                 ?.takeIf { it.lastDispatchedCommitIndex != null }
             val headIndex = host.storage.headIndexAt(frontier)
@@ -2153,6 +2150,7 @@ public class AcpLlmProvider internal constructor(
                 ), headIndex, frontier.revertClock) { batch, through -> host.commit(frontier, batch, replayThrough = through) }
 
             if (active == null) return commitCheckpoint(null)
+            val systemPromptAppend = prefix.resolve(settings, includeWorkspaceDocs = false).renderAcp()
             val key = settings.bridgeKey()
             return registry.withBridgeChecked(key) { handle, client, requireCurrent ->
                 var hotMissingOutcome: NativeCompactOutcome.HotExternalMissing? = null
@@ -2171,7 +2169,7 @@ public class AcpLlmProvider internal constructor(
                         settings = settings,
                         expectedExternalSessionId = active.externalSessionId,
                         historyPrompt = null,
-                        staticSystemPrompt = staticSystemPrompt,
+                        systemPromptAppend = systemPromptAppend,
                         checkPreemption = false,
                         requireCurrent = requireCurrent,
                         activity = activity,
@@ -2199,7 +2197,6 @@ public class AcpLlmProvider internal constructor(
                                     externalSessionId = attached.externalSessionId,
                                     expectedModelTarget = expectedModelTarget,
                                     expectedModelSource = expectedModelSource,
-                                    rearmStaticSystemPrompt = staticSystemPrompt,
                                 ),
                             )
                         } catch (rpcFailure: AcpRpcException) {

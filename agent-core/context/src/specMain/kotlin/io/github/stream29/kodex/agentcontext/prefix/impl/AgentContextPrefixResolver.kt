@@ -4,7 +4,7 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -14,21 +14,22 @@ import kotlinx.coroutines.flow.StateFlow
 /**
  * Resolves application-wide and Agent-specific data into one request prefix.
  *
- * Each [resolve] call captures one [contextSettings] snapshot. Instructions and
- * skills come only from [remoteContextProvider] when `includeWorkspaceDocs` is `true`;
- * without a provider or when `includeWorkspaceDocs` is `false`, the prefix contains
- * no external documents. A configured provider's failure propagates.
+ * The configured cwd is independent of scanning. A null result from [remoteContextProvider]
+ * means the environment is unavailable; an empty list is a successful scan.
+ * [agentPathProvider] supplies the ancestors from root to parent, even when offline or
+ * when managed ACP skips document and shell lookups. Thrown failures propagate.
  */
 public expect class AgentContextPrefixResolver(
     contextSettings: StateFlow<AgentContextSettings>,
-    remoteContextProvider: (suspend (agentId: AgentId?, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
-    agentPathProvider: (suspend (AgentId) -> List<Int>)? = null,
+    cwdEnvironmentName: (environmentId: String) -> String,
+    agentPathProvider: suspend (AgentId) -> List<AgentId>,
+    remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
     availableShellsProvider: (suspend (environmentId: String) -> List<String>)? = null,
 ) {
-    /** Resolves context from cwd, name, question policy, and optional workspace/shell providers. */
+    /** Resolves cwd, session identity, agent hierarchy and optional workspace context. */
     public suspend fun resolve(
         settings: KodexAgentSettings,
-        agentId: AgentId?,
+        agentId: AgentId,
         includeWorkspaceDocs: Boolean = true,
     ): AgentContextPrefix
 }

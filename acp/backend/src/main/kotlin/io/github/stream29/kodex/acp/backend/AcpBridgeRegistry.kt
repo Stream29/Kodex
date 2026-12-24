@@ -73,7 +73,6 @@ public class DefaultAcpBridgeRegistry(
     private val envProvider: AcpEnvironmentBridgeProvider,
     private val storageForAgent: suspend (AgentId) -> KodexAgentStorage,
     private val injectKodexSystemPrompt: Boolean = true,
-    private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
     internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
     private val nextAttachmentGeneration: () -> Long = DefaultAttachmentGenerationSequence,
@@ -681,7 +680,7 @@ public class DefaultAcpBridgeRegistry(
                     generation,
                     AcpBridgeHandle(
                         scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
-                        loadAgentPath = { loadAgentPath(key.agentId) }, expectedGeneration = generation,
+                        expectedGeneration = generation,
                         timeSource = timeSource,
                         nextAttachmentGeneration = nextAttachmentGeneration,
                     ),

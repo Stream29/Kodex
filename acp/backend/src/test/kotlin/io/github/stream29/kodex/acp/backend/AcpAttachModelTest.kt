@@ -254,7 +254,7 @@ class AcpAttachModelTest {
             }
             newHandle(client, env).use { handle ->
                 val attached = assertIs<AcpAttachResult.Resumed>(
-                    handle.ensureAttached(client, defaultCwd.path, "ext-1", emptyMap(), staticSystemPrompt = "STATIC"),
+                    handle.ensureAttached(client, defaultCwd.path, "ext-1", emptyMap(), systemPromptAppend = "STATIC"),
                 )
                 assertEquals(AcpSystemPromptDelivery.Applied, attached.systemPromptDelivery)
                 assertEquals(listOf("initialize", "session/resume", "session/load"), transport.sentMethods)
@@ -586,7 +586,7 @@ class AcpAttachModelTest {
             }.also { transport = it }
         }
         newHandle(client, env).use { handle ->
-            handle.ensureAttached(client, defaultCwd.path, "s-p", emptyMap())
+            handle.ensureAttached(client, defaultCwd.path, "s-p", emptyMap(), systemPromptAppend = "STATIC")
             val id = assertNotNull(handle.currentAttachmentIdentity("s-p"))
 
             // Pre-send config_option_update updates bridge cache while withholding business onUpdate until onSendEntered.
@@ -609,13 +609,13 @@ class AcpAttachModelTest {
             assertIs<AcpPromptOutcome.Completed>(completed)
             assertEquals(listOf("agent_message_chunk"), received)
 
-            // Pre-send abort before wire send leaves the healthy bridge attached and prefix plan unmarked.
-            val pendingPlan = handle.planPromptPrefix(id, "<shells><shell>bash</shell></shells>")
-            assertTrue(pendingPlan.allTextParts.isNotEmpty())
+            // Pre-send abort leaves the healthy bridge attached and the fallback unconsumed.
+            val pending = handle.pendingPromptPrefix(id)
+            assertEquals(listOf(AcpPromptPart.Text("STATIC")), pending)
             val abort = assertFailsWith<IllegalStateException> {
                 handle.prompt(
                     externalSessionId = "s-p",
-                    parts = pendingPlan.allTextParts,
+                    parts = pending,
                     preemptingControlChanges = MutableSharedFlow(),
                     beforeWireSend = { throw IllegalStateException("frontier drifted") },
                 )
@@ -623,7 +623,7 @@ class AcpAttachModelTest {
             assertEquals("frontier drifted", abort.message)
             assertTrue(handle.isAttached && transport.isOpen)
             assertEquals(1, transport.sentMethods.count { it == "session/prompt" })
-            assertTrue(handle.planPromptPrefix(id, "<shells><shell>bash</shell></shells>").allTextParts.isNotEmpty())
+            assertEquals(pending, handle.pendingPromptPrefix(id))
 
             // Post-onSendEntered write timeout at 30s closes bridge and throws non-CancellationException.
             hangPromptSend = true

@@ -234,6 +234,7 @@ moduleTree("agent-session") {
 
 moduleTree("cli") {
     module("server")
+    module("usage")
 }
 
 moduleTree("app") {

@@ -220,15 +220,10 @@ internal class CloudBackendAssembly(
         val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
             sessionStore.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")
         }
-        val loadAgentPath: suspend (AgentId) -> List<Int> = { agentId ->
-            val agent = checkNotNull(sessionStore.getAgentRecord(agentId)) { "Missing agent $agentId." }
-            sessionStore.getAgentAncestry(agent).map { it.value }
-        }
         val shellCatalog = ShellCatalogService(shellStore, shellProbe(environmentBridge::currentHub))
         val acpBridges = DefaultAcpBridgeRegistry(
             persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
             injectKodexSystemPrompt = config.injectKodexSystemPrompt,
-            loadAgentPath = loadAgentPath,
         )
         // Agent runtime borrows the same session, ACP, shell and environment adapters as HTTP and CLI.
         val dependencies = KodexAgentDependencies(
@@ -241,11 +236,12 @@ internal class CloudBackendAssembly(
             geminiProviderResolver = providers.execution::resolveGeminiExecutionTarget,
             resolveResponses = providers.execution::resolveResponses,
             modelResolver = { id, model -> providers.execution.resolveModel(id, model) },
-            loadAgentPath = loadAgentPath,
+            loadAgentPath = sessionStore::getAgentAncestry,
             readAgentState = { sessionStore.readAgentState(it) },
             availableShellsProvider = { readAvailableShellNames(shellCatalog, it) },
             toolSetFactory = { storage, deps, invocation -> environmentBridge.createRemoteToolSet(storage, invocation, deps.clock) },
             acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(agentId = id, registry = acpBridges) },
+            cwdEnvironmentName = environmentBridge::cwdEnvironmentName,
             remoteContextProvider = environmentBridge::provideRemoteContext,
         )
         val persistence = openCloudStorage(

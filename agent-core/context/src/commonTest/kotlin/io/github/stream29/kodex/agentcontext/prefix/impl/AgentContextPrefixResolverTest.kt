@@ -5,7 +5,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionBudget
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionMaxBytes
@@ -35,7 +34,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
             }
             put("exact budget with trailing blank doc stays untruncated", BudgetCase(1, 0, 10L, addTrailingBlankDocument = true))
             put("exact budget with trailing non-blank doc truncates", BudgetCase(1, 0, 11L, addTrailingDocument = true))
-            put("exact budget with upstream scan truncated propagates", BudgetCase(1, 0, 12L, scanTruncated = true))
+            put("exact budget without trailing documents", BudgetCase(1, 0, 12L))
             put("four-byte glyph does not fit in one remaining byte", BudgetCase(4, 3, 18L, addTrailingDocument = true))
             put("four-byte glyph does not fit in two remaining bytes", BudgetCase(4, 2, 19L))
             put("blank prefix before cutoff still truncates without emitting empty doc", BudgetCase(1, 1, 20L, blankPrefixBoundary = true))
@@ -49,12 +48,10 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
                 layoutSeed = random.nextLong(),
                 addTrailingDocument = random.nextBoolean(),
                 addTrailingBlankDocument = random.nextBoolean(),
-                scanTruncated = random.nextBoolean(),
             )
         },
         shrink = { case ->
             sequence {
-                if (case.scanTruncated) yield(case.copy(scanTruncated = false))
                 if (case.addTrailingBlankDocument) yield(case.copy(addTrailingBlankDocument = false))
                 if (case.addTrailingDocument) yield(case.copy(addTrailingDocument = false))
                 if (case.blankPrefixBoundary) yield(case.copy(blankPrefixBoundary = false))
@@ -65,18 +62,14 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         },
     ) { case ->
         val documents = budgetDocuments(case)
-        val result = resolveDocuments(documents.map { it.document }, scanTruncated = case.scanTruncated)
-        val project = result.agentMd.projectInstructions
+        val result = resolveDocuments(documents.map { it.document })
+        val global = documents.filter { it.document.scope == "user" && it.document.content.isNotBlank() }.map {
+            AgentsMdInstruction(source = Path(it.document.path), text = it.document.content)
+        }
         val oracle = projectBudgetOracle(documents)
+        assertInstructions(global + oracle.instructions, result.agentMd)
+        val project = result.agentMd.drop(global.size)
         assertTrue(project.sumOf { it.text.encodeToByteArray(throwOnInvalidSequence = true).size } <= ProjectBudget)
-        assertInstructions(oracle.instructions, project)
-        assertEquals(case.scanTruncated || oracle.truncated, result.contextScanTruncated)
-        assertInstructions(
-            documents.filter { it.document.scope == "user" && it.document.content.isNotBlank() }.map {
-                AgentsMdInstruction(source = Path(it.document.path), text = it.document.content)
-            },
-            result.agentMd.globalInstructions,
-        )
 
         // Algebraic check on the shared ProjectInstructionBudget state transition and idempotency.
         var budget = ProjectInstructionBudget()
@@ -178,7 +171,6 @@ private data class BudgetCase(
     val layoutSeed: Long,
     val addTrailingDocument: Boolean = false,
     val addTrailingBlankDocument: Boolean = false,
-    val scanTruncated: Boolean = false,
     val blankPrefixBoundary: Boolean = false,
     val preserveOuterWhitespace: Boolean = false,
 )
@@ -273,13 +265,12 @@ private fun assertInstructions(expected: List<AgentsMdInstruction>, actual: List
     }
 }
 
-private suspend fun resolveDocuments(
-    documents: List<RemoteContextDocument>,
-    scanTruncated: Boolean = false,
-) =
+private suspend fun resolveDocuments(documents: List<RemoteContextDocument>) =
     AgentContextPrefixResolver(
         MutableStateFlow(TestContext()),
-        { _, _, _ -> RemoteContextScan.Available(documents, truncated = scanTruncated) },
+        cwdEnvironmentName = { "test" },
+        agentPathProvider = { emptyList() },
+        remoteContextProvider = { _, _, _ -> documents },
     ).resolve(settings("/root/project"), AgentId(8))
 
 private data class TestContext(

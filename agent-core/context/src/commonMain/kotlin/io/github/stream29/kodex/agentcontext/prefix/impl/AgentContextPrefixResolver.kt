@@ -4,9 +4,8 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
-import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstructions
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionBudget
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.consumeProjectInstruction
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
@@ -19,53 +18,55 @@ import io.github.stream29.kodex.agentcontext.skill.rank
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
 
 public actual class AgentContextPrefixResolver actual constructor(
     private val contextSettings: StateFlow<AgentContextSettings>,
-    private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
-    private val agentPathProvider: (suspend (AgentId) -> List<Int>)?,
+    private val cwdEnvironmentName: (environmentId: String) -> String,
+    private val agentPathProvider: suspend (AgentId) -> List<AgentId>,
+    private val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
     private val availableShellsProvider: (suspend (environmentId: String) -> List<String>)?,
 ) {
     public actual suspend fun resolve(
         settings: KodexAgentSettings,
-        agentId: AgentId?,
+        agentId: AgentId,
         includeWorkspaceDocs: Boolean,
     ): AgentContextPrefix {
-        val context = contextSettings.value
         val cwd = settings.cwd
-        val scan = if (!includeWorkspaceDocs || remoteContextProvider == null) {
-            null
-        } else {
-            try {
-                remoteContextProvider.invoke(agentId, cwd, context.sources)
+        val qualifiedCwd = QualifiedCwd(cwdEnvironmentName(cwd.environmentId), cwd.path)
+        val documents = when {
+            !includeWorkspaceDocs -> null
+            remoteContextProvider == null -> emptyList()
+            else -> try {
+                remoteContextProvider.invoke(agentId, cwd, contextSettings.value.sources)
             } catch (failure: kotlinx.coroutines.CancellationException) {
                 throw failure
             } catch (failure: IllegalStateException) {
                 throw ContextScanRejected(failure.message ?: "Workspace scan failed.", failure)
-            } ?: throw ContextScanRejected("No daemon context available for agent $agentId.")
+            }
         }
-        val agentPath = agentId?.let { agentPathProvider?.invoke(it) }.orEmpty()
-        val availableShells = if (includeWorkspaceDocs && scan is RemoteContextScan.Offline) {
-            emptyList()
-        } else {
-            availableShellsProvider?.invoke(cwd.environmentId).orEmpty()
+        val sessionMeta = AgentSessionMeta(
+            agentId = agentId,
+            name = settings.name,
+            agentPath = agentPathProvider(agentId),
+        )
+        if (documents == null) {
+            return AgentContextPrefix(qualifiedCwd = qualifiedCwd, sessionMeta = sessionMeta)
         }
         return resolveRemotePrefix(
-            cwd = cwd.path,
-            sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
-            scan = scan,
-            agentPath = agentPath,
-            availableShells = availableShells,
+            qualifiedCwd = qualifiedCwd,
+            documents = documents,
+            sessionMeta = sessionMeta,
+            availableShells = availableShellsProvider?.invoke(cwd.environmentId).orEmpty(),
         )
     }
 
     private fun resolveRemotePrefix(
-        cwd: String,
+        qualifiedCwd: QualifiedCwd,
+        documents: List<RemoteContextDocument>,
         sessionMeta: AgentSessionMeta,
-        scan: RemoteContextScan?,
-        agentPath: List<Int>,
         availableShells: List<String>,
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
@@ -74,11 +75,6 @@ public actual class AgentContextPrefixResolver actual constructor(
 
         val uniqueSkills = linkedMapOf<String, AvailableSkill>()
 
-        val documents = when (scan) {
-            is RemoteContextScan.Available -> scan.documents
-            is RemoteContextScan.WorkingDirectoryMissing -> scan.userDocuments.filter { it.scope == "user" }
-            is RemoteContextScan.Offline, null -> emptyList()
-        }
         for (doc in documents) {
             when (doc.kind) {
                 "agents_md", "agents_override_md" -> {
@@ -122,18 +118,10 @@ public actual class AgentContextPrefixResolver actual constructor(
                 .thenBy { it.path.toString() },
         )
         return AgentContextPrefix(
-            cwd = scan?.qualifiedCwd?.path ?: cwd,
-            agentMd = AgentsMdInstructions(
-                globalInstructions = globalInstructions,
-                projectInstructions = projectInstructions,
-            ),
-            availableSkills = sortedSkills,
+            qualifiedCwd = qualifiedCwd,
             sessionMeta = sessionMeta,
-            offlineContext = scan as? RemoteContextScan.Offline,
-            qualifiedCwd = scan?.qualifiedCwd,
-            workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,
-            contextScanTruncated = scan?.truncated == true || projectBudget.truncated,
-            agentPath = agentPath,
+            agentMd = globalInstructions + projectInstructions,
+            availableSkills = sortedSkills,
             availableShells = availableShells,
         )
     }

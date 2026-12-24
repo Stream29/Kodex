@@ -9,6 +9,9 @@ public expect fun parseQualifiedCwd(text: String): QualifiedCwd?
 /** A registered name can be represented as the first field of a qualified cwd. */
 public expect fun isCwdEnvironmentName(name: String): Boolean
 
+/** Display the bound environment independently of connectivity. Never use this label for routing. */
+public expect fun resolveAgentCwdPrefix(environments: List<EnvironmentDescriptor>, environmentId: String): String
+
 public sealed interface CwdEnvironmentMatch<out T> {
     public data class Unique<T>(public val environment: T) : CwdEnvironmentMatch<T>
     public data object Unknown : CwdEnvironmentMatch<Nothing>

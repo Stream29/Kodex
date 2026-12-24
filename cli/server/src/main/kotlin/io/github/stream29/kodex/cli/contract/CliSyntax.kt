@@ -4,6 +4,7 @@ import com.github.ajalt.clikt.core.BaseCliktCommand
 import com.github.ajalt.clikt.core.Context
 import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.subcommands
+import com.github.ajalt.clikt.output.HelpFormatter.ParameterHelp
 import com.github.ajalt.clikt.parameters.arguments.argument
 import com.github.ajalt.clikt.parameters.arguments.optional
 import com.github.ajalt.clikt.parameters.options.flag
@@ -73,6 +74,16 @@ internal class CliSyntax(
 
     override fun help(context: Context): String = summary
     override fun helpEpilog(context: Context): String = epilog
+
+    override fun allHelpParams(): List<ParameterHelp> {
+        val params = super.allHelpParams()
+        if (!group || namespace == CliNamespace.DynamicMcp) return params
+        val path = currentContext.commandNameWithParents().drop(1)
+        // The installed client supplies its own local commands. MCP servers stay in the epilog.
+        return params.filterNot { it is ParameterHelp.Subcommand } + remoteCliCommands
+            .filter { it.path.take(path.size) == path }
+            .map { ParameterHelp.Subcommand(it.commandLine, "", emptyMap()) }
+    }
 }
 
 internal val DynamicOptions: List<CliOption> = listOf(
@@ -82,7 +93,7 @@ internal val DynamicOptions: List<CliOption> = listOf(
 )
 
 internal const val RootSummary: String =
-    "Kodex CLI. Manage Agents and environments, run tools, and launch the local interfaces."
+    "Common forms only. Run 'kodex <command> --help' for all options and requirements."
 
 private val localCliPlaceholders: List<CliLeaf> = listOf(
     CliLeaf(CliCommandId.Launcher, "Inspect or manage the native launcher and its cached Kodex executable."),

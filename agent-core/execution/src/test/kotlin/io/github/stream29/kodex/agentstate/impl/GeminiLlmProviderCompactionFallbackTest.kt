@@ -2,8 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
-import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -21,7 +20,7 @@ import kotlin.time.Instant
 
 val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("Gemini CONTEXT_WINDOW_EXCEEDED degrades Pruned+Handoff -> pure Handoff and unprojectable Native recovers locally") {
-        val prefixTokens = (AgentContextPrefix(".").render().length.toLong() + 2L) / 3L
+        val prefixTokens = (testRootPrefix.renderBuiltIn().length.toLong() + 2L) / 3L
         // Exclude the primary summary. Each rejected projection must have a strictly smaller successor:
         // discard the answered turn's tool payload first, then its prose, never the unanswered input.
         val storage = geminiStorage(AgentId(602), autoCompactionTokenLimit = prefixTokens + 1L)
@@ -46,7 +45,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCom
                 geminiCompleted("recovered")
             },
             ProviderTurn(),
-            geminiPrefix(),
+            testPrefix(),
         )
         assertEquals(RequestFinish.Finish, finish)
         assertEquals(3, dispatches)
@@ -66,7 +65,7 @@ val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCom
         )
         assertEquals(
             RequestFinish.Finish,
-            testGeminiProvider().requestLlm(geminiStubHost(opaqueStorage) { geminiCompleted("ok") }, ProviderTurn(), geminiPrefix()),
+            testGeminiProvider().requestLlm(geminiStubHost(opaqueStorage) { geminiCompleted("ok") }, ProviderTurn(), testPrefix()),
         )
         val pruned = assertIs<CompactionPoint.Pruned>(opaqueStorage.modelWindowAt(opaqueStorage.currentHead().headIndex, opaqueStorage.currentHead().revertClock).first().commit)
         assertTrue(pruned.items.any { it == testUserMessage("kept text") })
@@ -100,8 +99,6 @@ val geminiLlmProviderCompactionFallbackTest by testSuite(compartment = { TestCom
 
 private fun geminiStorage(agentId: AgentId, autoCompactionTokenLimit: Long?): InMemoryKodexAgentStorage =
     InMemoryKodexAgentStorage(testGeminiSettings(autoCompactionTokenLimit), agentId = agentId)
-
-private fun geminiPrefix(): AgentContextPrefixSource = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
 
 private fun geminiCompleted(text: String): GeminiInteractionsResponse = GeminiInteractionsResponse(
     "interaction-ok",

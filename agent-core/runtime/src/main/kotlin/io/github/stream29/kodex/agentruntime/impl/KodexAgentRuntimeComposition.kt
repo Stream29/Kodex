@@ -224,10 +224,9 @@ private class ComposedRuntime(
 
     private val prefixResolver = AgentContextPrefixResolver(
         contextSettings = dependencies.contextSettings,
-        remoteContextProvider = dependencies.remoteContextProvider?.let { remote ->
-            { id, cwd, sources -> if (id == null) null else remote(id, cwd, sources) }
-        },
+        cwdEnvironmentName = dependencies.cwdEnvironmentName,
         agentPathProvider = dependencies.loadAgentPath,
+        remoteContextProvider = dependencies.remoteContextProvider,
         availableShellsProvider = dependencies.availableShellsProvider,
     )
 

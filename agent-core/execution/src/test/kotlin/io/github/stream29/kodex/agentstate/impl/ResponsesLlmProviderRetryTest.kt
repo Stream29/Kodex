@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -348,7 +347,7 @@ val responsesLlmProviderRetryTest by testSuite {
         val compactFailure = assertFailsWith<IllegalStateException> {
             nativeProvider.compact(
                 nativeHost,
-                AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") },
+                testPrefix(),
                 CompactionTrigger.Manual,
                 CompactionReason.UserRequested,
                 CompactionPhase.StandaloneTurn,
@@ -552,7 +551,7 @@ private class RetryHost(
     )
 
     suspend fun request(turn: ProviderTurn = ProviderTurn()) =
-        provider.requestLlm(this, turn, AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") })
+        provider.requestLlm(this, turn, testPrefix())
 
     suspend fun commits() = memory.getCommitsIn(1L..memory.currentHead().headIndex).map { it.commit }
 

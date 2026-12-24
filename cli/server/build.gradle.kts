@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     implementation(libs.clikt.core)
+    api(project(":cli-usage"))
     api(project(":app-rpc-protocol"))
     api(project(":rpc-models"))
     api(project(":eventbus-contract"))

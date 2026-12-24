@@ -18,8 +18,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.isCwdEnvironmentName
-import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
+import io.github.stream29.kodex.env.protocol.resolveAgentCwdPrefix
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.*
@@ -489,11 +488,6 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
 }
 
 private fun CliArguments.intOption(name: String): Int? = option(name)?.trim()?.toInt()
-
-internal fun resolveAgentCwdPrefix(environments: List<EnvironmentDescriptor>, environmentId: String): String =
-    environments.singleOrNull { it.environmentId.value == environmentId && !isTombstoneEnvironment(it) }
-        ?.displayName?.takeIf(::isCwdEnvironmentName)
-        ?: "<unavailable environment>"
 
 private fun displayAgentCwd(environments: List<EnvironmentDescriptor>, cwd: AgentCwd): String =
     "${resolveAgentCwdPrefix(environments, cwd.environmentId)}:${cwd.path}"

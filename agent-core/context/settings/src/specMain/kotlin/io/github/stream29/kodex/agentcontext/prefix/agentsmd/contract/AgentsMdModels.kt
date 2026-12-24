@@ -12,15 +12,3 @@ public data class AgentsMdInstruction(
     public val source: Path,
     public val text: String,
 )
-
-/**
- * Ordered AGENTS.md instructions grouped by their application scope.
- *
- * @property globalInstructions Global documents ordered across configured global roots.
- * @property projectInstructions Project documents ordered from the nearest Git
- * root to the selected working directory.
- */
-public data class AgentsMdInstructions(
-    public val globalInstructions: List<AgentsMdInstruction> = emptyList(),
-    public val projectInstructions: List<AgentsMdInstruction> = emptyList(),
-)

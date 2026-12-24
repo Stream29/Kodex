@@ -212,7 +212,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("arg", "ARG", "Executable argument (repeatable).", repeat = true),
         opt("default", "KEY=VALUE", "Default config option (repeatable).", repeat = true),
         flag("probe", "Probe the saved profile and return its discovered config options."),
-    )) { required("--name", "--env", "--command") },
+    )) {
+        required("--name", "--env", "--command")
+    },
     CliLeaf(AcpClientProbe, "Discover and cache an ACP client profile's config options.", listOf(
         id, opt("cwd", "DIR", "Working directory on the target environment."),
     )) { required("--id") },
@@ -299,12 +301,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         either("--message", "--file")
     },
     CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentStop, "Stop the currently running turn or a parked event wait (excluding pending questions).", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentStop, "Stop the currently running turn or a parked event wait (excluding pending questions).",
+        listOf(agent)) { required("--agent") },
     CliLeaf(AgentThrow, "Fail the calling Agent's active turn with the supplied message.", listOf(message, file)) {
         either("--message", "--file")
     },
-    CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
-    CliLeaf(AgentCompact, "Enqueue compaction. Check the receipt with agent status --agent ID --compact-command COMMAND_ID.", listOf(agent, resumeChoice)) {
+    CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.",
+        listOf(agent)) { required("--agent") },
+    CliLeaf(AgentCompact, "Enqueue compaction. Check the receipt with agent status --agent ID --compact-command COMMAND_ID.",
+        listOf(agent, resumeChoice)) {
         required("--agent")
         requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
     },
@@ -400,7 +405,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("command", "COMMAND", "Shell command executed on the target client-agent."),
         opt("type", "TYPE", "Notification event type (repeatable).", repeat = true),
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
-    )) { required("--name", "--env", "--command") },
+    )) {
+        required("--name", "--env", "--command")
+    },
     CliLeaf(HookRemove, "Remove a configured notification hook by name.", listOf(
         opt("name", "NAME", "Name of the hook to remove."),
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
@@ -453,7 +460,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("base-url", "URL", "Base URL of the Codex API / relay endpoint."),
         opt("capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeat = true),
-    ) + providerSecretOptions + fullProviderModelOptions) {
+    ) + providerSecretOptions + fullProviderModelOptions,
+    ) {
         required("--label", "--base-url")
         either("--api-key", "--file")
     },
@@ -484,7 +492,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
         opt("store", "true|false", "Gemini Interactions only. Omit to keep the current setting. $GeminiStorageDisclosure"),
         flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
-    ) + providerSecretOptions + fullProviderModelOptions, providerId) {
+    ) + providerSecretOptions + fullProviderModelOptions, providerId,
+    ) {
         exclusive("--api-key", "--file")
         exclusive("--image-model", "--clear-image-model")
         exclusive("--extra-model", "--clear-extra-models")
@@ -557,11 +566,13 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent", "--name")
         validateAgentName()
     },
-    CliLeaf(SessionArchive, "Archive the specified root Session without stopping any running turn.", listOf(agent, legacySession)) {
+    CliLeaf(SessionArchive, "Archive the specified root Session without stopping any running turn.",
+        listOf(agent, legacySession)) {
         rejectLegacySession()
         required("--agent")
     },
-    CliLeaf(SessionUnarchive, "Restore an archived root Session to active visibility.", listOf(agent, legacySession)) {
+    CliLeaf(SessionUnarchive, "Restore an archived root Session to active visibility.",
+        listOf(agent, legacySession)) {
         rejectLegacySession()
         required("--agent")
     },

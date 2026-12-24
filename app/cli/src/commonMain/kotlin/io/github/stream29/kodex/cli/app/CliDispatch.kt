@@ -24,8 +24,8 @@ internal suspend fun dispatchCli(
         } catch (_: Exception) {
             null
         }
-        if (status == 0) {
-            if (help.isNotEmpty()) remoteOutput(help.toString(), false)
+        if (status == 0 && help.isNotBlank()) {
+            remoteOutput("${help.trimEnd()}\n\n${LocalCliContract.renderLocalCommands()}\n", false)
         } else output(LocalCliContract.renderOfflineRootHelp(), false)
         return 0
     }

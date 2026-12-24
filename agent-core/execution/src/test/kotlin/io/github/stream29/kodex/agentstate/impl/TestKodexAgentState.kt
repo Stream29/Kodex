@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 
@@ -187,6 +191,13 @@ internal fun Flow<ObservedResponseEvent>.asObservedWireFlow(): Flow<ResponsesStr
     object : Flow<ResponsesStreamEvent> by map({ it.event }), OpenAiResponseObservationSource {
         override val eventsWithObservations: Flow<ObservedResponseEvent> = this@asObservedWireFlow
     }
+
+internal val testRootPrefix = AgentContextPrefix(
+    qualifiedCwd = QualifiedCwd("test", "."),
+    sessionMeta = AgentSessionMeta(agentId = AgentId(1), name = "", agentPath = emptyList()),
+)
+
+internal fun testPrefix(): AgentContextPrefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix }
 
 internal fun testResponsesSettings(
     model: OpenAiModelId = OpenAiModelId("test-model"),

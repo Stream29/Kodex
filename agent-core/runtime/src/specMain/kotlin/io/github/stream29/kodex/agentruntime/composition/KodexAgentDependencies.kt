@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
-import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
+import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
@@ -39,7 +39,10 @@ public data class KodexAgentDependencies(
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
     public val toolSetFactory: ((storage: KodexAgentStorage, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,
-    public val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
+    public val cwdEnvironmentName: (environmentId: String) -> String,
+    /** Ancestors from root to direct parent, excluding the caller. Only roots return an empty list. */
+    public val loadAgentPath: suspend (AgentId) -> List<AgentId>,
+    public val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
     public val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)? = null,
     /** Resolve only the supplied fields against the current provider catalog at the control safe point. */
     public val resolveResponses: (suspend (
@@ -49,8 +52,6 @@ public data class KodexAgentDependencies(
     public val modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
     /** Creates a resident ACP provider for a target binding, without attaching a remote session. */
     public val acpProviderFactory: AcpProviderFactory? = null,
-    /** Reads the stored root-to-Agent ancestry for prompt projection. */
-    public val loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
     /** Reads the current durable position of a root or child without opening its runtime. */
     public val readAgentState: (suspend (AgentId) -> AgentState?)? = null,
     /** Reads the currently available shell names for a bound environment without triggering daemon RPCs. */

@@ -1,0 +1,108 @@
+package io.github.stream29.kodex.cli.contract
+
+private const val messageInput = "--message TEXT | --file PATH"
+private const val jsonInput = "--json JSON | --file PATH"
+private const val sessionStart = "[--name NAME] [$messageInput]"
+private const val triggerChoice = "--delay-seconds SECONDS | --at INSTANT | --cron EXPR"
+
+public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
+
+/** Static paths known to the server. The client owns the concrete local commands. */
+public enum class CliCommandId(
+    command: String,
+    synopsis: String = "",
+    public val namespace: CliNamespace = CliNamespace.RemoteStatic,
+) {
+    Launcher("launcher", namespace = CliNamespace.Launcher),
+    Tui("tui", namespace = CliNamespace.Local),
+    Config("config", namespace = CliNamespace.Local),
+    Daemon("daemon", namespace = CliNamespace.Local),
+    AcpEnvs("acp envs"),
+    AcpClientList("acp client list"),
+    AcpClientAdd("acp client add", "[--id ID] --name NAME --env ENV_NAME --command CMD [--arg ARG]... [--probe]"),
+    AcpClientProbe("acp client probe", "--id ID [--cwd DIR]"),
+    AcpClientUsage("acp client usage", "ID [--cached | --max-age SECONDS]"),
+    AcpClientDelete("acp client delete", "--id ID"),
+    AgentSpawn("agent spawn", "[--root] $sessionStart"),
+    AgentList("agent list", "[--parent ID] [--types TYPE[,TYPE...]]... [--offset N] [--limit N]"),
+    AgentRead("agent read", "--agent ID [--types TYPE,...] [--from INDEX] [--to INDEX] [--first N | --last N] [--expected-epoch EPOCH]"),
+    AgentRename("agent rename", "--agent ID --name TEXT"),
+    AgentStatus("agent status", "--agent ID [--compact-command ID]"),
+    AgentConfigGet("agent config get", "[--agent ID]"),
+    AgentConfigSet("agent config set", "[--agent ID] --resume true|false [--cwd ENV:DIR] [--model MODEL | --acp-client ID]"),
+    AgentCommit("agent commit", "[--agent ID] --message TEXT"),
+    AgentSubmit("agent submit", "--agent ID ($messageInput)"),
+    AgentResume("agent resume", "--agent ID"),
+    AgentStop("agent stop", "--agent ID"),
+    AgentThrow("agent throw", "($messageInput)"),
+    AgentFork("agent fork", "--agent ID"),
+    AgentCompact("agent compact", "--agent ID --resume true|false"),
+    AgentRevert("agent revert", "--agent ID --until-exclusive INDEX --expected-epoch EPOCH --resume true|false"),
+    AgentSql("agent sql", "(--query SQL | --file PATH | --schema)"),
+    AskCreate("ask create", "[--agent ID] ($jsonInput) [--wait]"),
+    AskList("ask list", "[--agent ID]"),
+    AskGet("ask get", "ASK-ID"),
+    AskAnswer("ask answer", "CHILD:LOCAL ($jsonInput) [--expected-revert-clock CLOCK]"),
+    AskWait("ask wait", "ASK-ID"),
+    EnvironmentList("environment list"),
+    EnvironmentConnect("environment connect", "[--name NAME] [--foreground]"),
+    EnvironmentRename("environment rename", "NAME NEW-NAME"),
+    EnvironmentRemove("environment remove", "NAME"),
+    EventAwait("event await", "[--event ID]... [--timeout SEC] [--message TEXT]"),
+    HookList("hook list", "[--scope all|backend|frontend]"),
+    HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--type TYPE]... [--scope backend|frontend]"),
+    HookRemove("hook remove", "--name NAME [--scope backend|frontend]"),
+    Image("image", "--prompt PROMPT [--image PATH]... [--env ENV_NAME] [--agent ID] [--gif]"),
+    McpList("mcp list"),
+    McpStatus("mcp status", "SERVER"),
+    McpAdd("mcp add", "SERVER (--url URL [--oauth] | --env ENV_NAME --command COMMAND) [--disabled]"),
+    McpRemove("mcp remove", "SERVER"),
+    McpReconnect("mcp reconnect", "SERVER"),
+    McpEnable("mcp enable", "SERVER"),
+    McpDisable("mcp disable", "SERVER"),
+    McpLogout("mcp logout", "SERVER"),
+    McpLogin("mcp login", "SERVER"),
+    ProviderList("provider list"),
+    ProviderAddCodexApi("provider add-codex-api", "--label LABEL --base-url URL (--api-key KEY | --file PATH) [--capability CAP]..."),
+    ProviderAddDeepSeekResponses("provider add-deepseek-responses", "--label LABEL --file PATH [--base-url URL] [--capability CAP]..."),
+    ProviderAddGeminiInteractions("provider add-gemini-interactions", "--label LABEL --file PATH [--store true|false]"),
+    ProviderUpdate("provider update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]..."),
+    ProviderDelete("provider delete", "ID"),
+    ProviderTest("provider test", "ID"),
+    ProviderRouting("provider routing", "[--web-search ID|none] [--image ID|none]"),
+    ProviderModelsList("provider models list", "ID"),
+    ProviderModelsRefresh("provider models refresh", "ID"),
+    ProviderLogin("provider login", "[--label LABEL | --relogin ID]"),
+    ScheduleCreate("schedule create", "[--agent ID] --description TEXT ($messageInput) ($triggerChoice)"),
+    ScheduleList("schedule list", "[--agent ID | --all]"),
+    ScheduleUpdate("schedule update", "SCHEDULE-ID [--description TEXT] [$messageInput] [--enabled true|false] [$triggerChoice]"),
+    ScheduleDelete("schedule delete", "SCHEDULE-ID"),
+    Search("search", "[--agent ID] (--query QUERY [--domain DOMAIN]... [--recency DAYS] | $jsonInput)"),
+    SessionList("session list", "[--include-archived]"),
+    SessionSpawn("session spawn", sessionStart),
+    SessionRename("session rename", "--agent ID --name TEXT"),
+    SessionArchive("session archive", "--agent ID"),
+    SessionUnarchive("session unarchive", "--agent ID"),
+    SessionDelete("session delete", "--agent ID"),
+    SettingsGet("settings get"),
+    SettingsSet("settings set", "($jsonInput)"),
+    ShellList("shell list", "[--env ENV_NAME]"),
+    ShellRefresh("shell refresh", "[--env ENV_NAME]"),
+    ShellAdd("shell add", "NAME [--env ENV_NAME] --base DIRECT_SHELL (--script SCRIPT | --file PATH) [--description TEXT]"),
+    ShellUpdate("shell update", "NAME [--env ENV_NAME] [--base DIRECT_SHELL] [--script SCRIPT | --file PATH] [--description TEXT]"),
+    ShellRemove("shell remove", "NAME [--env ENV_NAME]"),
+    TerminalSpawn("terminal spawn", "[--env ENV_NAME] [--cwd DIR] [--shell SHELL] [--timeout SECONDS] (COMMAND | --file PATH)"),
+    TerminalList("terminal list", "[--env ENV_NAME]"),
+    TerminalDetails("terminal details", "TERMINAL-ID"),
+    TerminalRead("terminal read", "TERMINAL-ID [--offset BYTES] [--limit BYTES | --follow]"),
+    TerminalWrite("terminal write", "TERMINAL-ID [CHARS | --file PATH] [--eof]"),
+    TerminalKill("terminal kill", "TERMINAL-ID"),
+    ToolList("tool list"),
+    ;
+
+    public val path: List<String> = command.split(' ')
+    public val commandLine: String = "kodex $command $synopsis".trimEnd()
+}
+
+/** Common forms in help order, excluding client placeholders and dynamically discovered MCP servers. */
+public val remoteCliCommands: List<CliCommandId> = CliCommandId.entries.filter { it.namespace == CliNamespace.RemoteStatic }

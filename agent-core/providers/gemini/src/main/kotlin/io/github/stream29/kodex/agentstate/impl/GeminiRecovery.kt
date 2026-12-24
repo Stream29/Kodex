@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentstate.impl
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentcontext.prefix.render.render
+import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentcontext.prefix.impl.ContextScanRejected
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -104,7 +104,7 @@ internal class GeminiRecovery(
         prefix: AgentContextPrefixSource,
         binding: Binding,
     ): RequestContext {
-        val system = listOfNotNull(settings.instructions, prefix.resolve(settings).render())
+        val system = listOfNotNull(settings.instructions, prefix.resolve(settings).renderBuiltIn())
             .filter { it.isNotBlank() }.joinToString("\n\n")
         val generation = buildJsonObject {
             binding.config.reasoningEffort?.let { put("thinking_level", it.wireName) }

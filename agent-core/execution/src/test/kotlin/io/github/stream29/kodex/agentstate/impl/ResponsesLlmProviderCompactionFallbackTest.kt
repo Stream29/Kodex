@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -153,8 +152,6 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
         assertEquals("native", assertIs<CompactionPoint.Native>(checkpoints.single()).encryptedContent)
     }
 }
-
-private fun testPrefix(): AgentContextPrefixSource = AgentContextPrefixSource { _, _ -> AgentContextPrefix(".") }
 
 private fun fallbackProvider(client: OpenAiClient, mode: ResponsesCompactionMode): ResponsesLlmProvider = testResponsesProvider(
     client = client,
