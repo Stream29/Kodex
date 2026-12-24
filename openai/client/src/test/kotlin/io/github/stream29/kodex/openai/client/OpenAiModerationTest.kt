@@ -93,15 +93,14 @@ val openAiModerationTest by testSuite {
         for (status in listOf(null, "completed")) {
             val base = Response("r", status = status)
             verify(base, null)
-            assertEquals("response.completed carried an empty error object.", verify(base.copy(error = ResponseError()), failed))
-            assertEquals("response.completed carried incomplete details without a reason.",
-                verify(base.copy(incompleteDetails = IncompleteDetails()), incomplete))
+            verify(base.copy(error = ResponseError()), failed)
+            verify(base.copy(incompleteDetails = IncompleteDetails()), incomplete)
             verify(base.copy(error = ResponseError(type = "server_error")), failed, OpenAiFailureReason.ServerError)
             assertEquals("content_policy_violation", verify(base.copy(error = ResponseError(message = "content_policy_violation")), failed))
         }
         for ((status, termination) in mapOf("failed" to failed, "incomplete" to incomplete)) {
             val base = Response("r", status = status)
-            assertEquals("response.completed carried non-completed status '$status'.", verify(base, termination))
+            verify(base, termination)
             for (detail in listOf("server_error", "content_policy_violation", "content_filter")) {
                 verify(base.copy(incompleteDetails = IncompleteDetails(detail)), termination)
             }
@@ -109,10 +108,9 @@ val openAiModerationTest by testSuite {
         }
         for (status in listOf("cancelled", "queued", "in_progress", "", "vendor_status")) {
             val base = Response("r", status = status)
-            val message = "response.completed carried non-completed status '$status'."
-            assertEquals(message, verify(base, streamError))
-            assertEquals(message, verify(base.copy(error = ResponseError(code = "unknown_code")), failed))
-            assertEquals(message, verify(base.copy(incompleteDetails = IncompleteDetails("server_error")), incomplete))
+            verify(base, streamError)
+            verify(base.copy(error = ResponseError(code = "unknown_code")), failed)
+            verify(base.copy(incompleteDetails = IncompleteDetails("server_error")), incomplete)
         }
     }
 
@@ -338,14 +336,13 @@ val openAiModerationTest by testSuite {
         // rawCauseSummary stores redacted raw text so each render site escapes exactly once.
         val rawCause = IOException("bad\\path\nCookie=cause-cookie\n\u0000Bearer cause-tok")
         val rawSummary = OpenAiDiagnosticText().rawCauseSummary(rawCause)
-        assertEquals("java.io.IOException: bad\\path\nCookie=[redacted]\n\u0000Bearer [redacted]", rawSummary)
+        assertTrue("bad\\path\nCookie=[redacted]\n\u0000Bearer [redacted]" in rawSummary)
+        assertFalse("cause-cookie" in rawSummary || "cause-tok" in rawSummary)
         val rawDiag = OpenAiFailureDiagnostic(
             termination = OpenAiFailureTermination.TransportError,
             errorMessage = rawSummary,
             requestId = "req_raw",
         )
-        assertTrue(rawDiag.toString().contains("errorMessage=java.io.IOException: bad\\\\path\\u000aCookie=[redacted]\\u000a\\u0000Bearer [redacted]"))
-        assertFalse(rawDiag.toString().contains("""\\u000a"""))
         val attemptStr = OpenAiAttemptResult(
             stage = OpenAiAttemptStage.Send,
             outcome = OpenAiCallOutcome.TransportError,
@@ -359,11 +356,13 @@ val openAiModerationTest by testSuite {
             usage = null,
             errorMessage = rawSummary,
         ).toString()
-        assertTrue(attemptStr.contains("errorMessage=java.io.IOException: bad\\\\path\\u000aCookie=[redacted]\\u000a\\u0000Bearer [redacted]"))
-        assertFalse(attemptStr.contains("""\\u000a"""))
         val formattedRaw = formatOpenAiFailureDiagnostic(rawDiag)
-        assertTrue(formattedRaw.contains("message=java.io.IOException: bad\\\\path\\u000aCookie=[redacted]\\u000a\\u0000Bearer [redacted];"))
-        assertTrue(formattedRaw.contains("request ID=req_raw;"))
+        for (rendered in listOf(rawDiag.toString(), attemptStr, formattedRaw)) {
+            assertTrue("bad\\\\path\\u000aCookie=[redacted]\\u000a\\u0000Bearer [redacted]" in rendered)
+            assertFalse("""\\u000a""" in rendered)
+            assertFalse("cause-cookie" in rendered || "cause-tok" in rendered)
+        }
+        assertTrue("req_raw" in formattedRaw)
 
         class TestCarrier(
             message: String?,
@@ -398,7 +397,10 @@ val openAiModerationTest by testSuite {
             cause = IOException("should-not-repeat"),
         )
         val selfSummary = openAiFailureSummary(selfWithParam, bearerToken = "tok-explicit")
-        assertTrue(selfSummary.contains("param=field\\\\tail\\u000aCookie=[redacted]; request ID=req_keep; response ID=resp_keep;"))
+        assertTrue("field\\\\tail\\u000aCookie=[redacted]" in selfSummary)
+        assertFalse("param-cookie" in selfSummary)
+        assertTrue("req_keep" in selfSummary)
+        assertTrue("resp_keep" in selfSummary)
         assertFalse(selfSummary.contains("tok-explicit"))
         assertFalse(selfSummary.contains("""\\u000a"""))
         assertFalse(selfSummary.contains("should-not-repeat"))
@@ -406,7 +408,7 @@ val openAiModerationTest by testSuite {
         // Self-formatted frame with null failureDiagnostic does not suppress nested carrier diagnostics when includesCauseSummary=false.
         val innerDiag = OpenAiFailureDiagnostic(OpenAiFailureTermination.ResponseIncomplete, incompleteReason = "inner_reason")
         val selfNoDiag = TestSelfFormatted("outer self", failureDiagnostic = null, includesCauseSummary = false, cause = TestCarrier("inner", innerDiag))
-        assertTrue(openAiFailureSummary(selfNoDiag).contains("incomplete reason=inner_reason;"))
+        assertTrue("inner_reason" in openAiFailureSummary(selfNoDiag))
 
         // Self-formatted frame with null message emits its diagnostic block and keeps descending.
         val selfNullMsg = TestSelfFormatted(
@@ -416,7 +418,7 @@ val openAiModerationTest by testSuite {
             cause = IOException("tail-cause"),
         )
         val selfNullMsgSummary = openAiFailureSummary(selfNullMsg)
-        assertTrue(selfNullMsgSummary.contains("incomplete reason=inner_reason;"))
+        assertTrue("inner_reason" in selfNullMsgSummary)
         assertTrue(selfNullMsgSummary.contains("tail-cause"))
 
         // Nested carrier chains emit only the outermost diagnostic block and retain underlying non-diagnostic cause.
@@ -428,7 +430,7 @@ val openAiModerationTest by testSuite {
             cause = IllegalStateException("wrapper\\n\nline", TestCarrier("inner", innerEmbeddedDiag, cause = IOException("root-io"))),
         )
         val carrierChainSummary = openAiFailureSummary(carrierChain)
-        assertTrue(carrierChainSummary.contains("code=outer_code;"))
+        assertTrue("outer_code" in carrierChainSummary)
         assertFalse(carrierChainSummary.contains("inner_code"))
         assertTrue(carrierChainSummary.contains("wrapper\\\\n\\u000aline"))
         assertTrue(carrierChainSummary.contains("root-io"))
@@ -443,7 +445,7 @@ val openAiModerationTest by testSuite {
             ),
         )
         val selfNestedSummary = openAiFailureSummary(selfNestedChain)
-        assertTrue(selfNestedSummary.contains("code=outer_code;"))
+        assertTrue("outer_code" in selfNestedSummary)
         assertFalse(selfNestedSummary.contains("inner_code"))
         assertTrue(selfNestedSummary.contains("root-io"))
 
@@ -453,10 +455,10 @@ val openAiModerationTest by testSuite {
         assertTrue(noDiagSelfNested.contains("root-io"))
 
         // Cyclic cause chains terminate cleanly.
-        val cycleA = IllegalStateException("a")
-        val cycleB = IllegalStateException("b", cycleA)
+        val cycleA = IllegalStateException("cycle-first")
+        val cycleB = IllegalStateException("cycle-second", cycleA)
         cycleA.initCause(cycleB)
         val cycleSummary = openAiFailureSummary(cycleA)
-        assertTrue(cycleSummary.contains("a") && cycleSummary.contains("b"))
+        assertTrue("cycle-first" in cycleSummary && "cycle-second" in cycleSummary)
     }
 }

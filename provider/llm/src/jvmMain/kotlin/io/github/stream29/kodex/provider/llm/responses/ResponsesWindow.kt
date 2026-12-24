@@ -2,10 +2,38 @@ package io.github.stream29.kodex.provider.llm.responses
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.client.contract.RemoteCompactionPurpose
 import io.github.stream29.kodex.provider.llm.*
 import io.github.stream29.kodex.provider.llm.deepseek.*
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonPrimitive
+
+internal suspend fun ModelRequest.commitRemoteResponsesWindow(
+    frontier: MainTrackFrontier,
+    settings: KodexAgentSettings,
+    headIndex: Long,
+    purpose: RemoteCompactionPurpose,
+    window: List<AgentCommit>,
+    allowCipherRecovery: Boolean,
+    compact: suspend () -> CompactionPoint.Native,
+    recoverCipher: suspend () -> Long?,
+): Long? {
+    requireActiveTurn()
+    val checkpoint = try {
+        compact()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        failure.requireCipherRecovery(allowCipherRecovery, window)
+        return recoverCipher()
+    }
+    return storage.commitRetainedView(listOfNotNull(
+        checkpoint, settings.nextContextWindow(),
+        Resume().takeIf { purpose != RemoteCompactionPurpose.Manual },
+    ), headIndex, frontier.revertClock) { batch, head -> commit(frontier, batch, replayThrough = head) }
+}
 
 private class Segments(val slots: List<ReplaySlot>) {
     val boundaries = mutableSetOf<Int>()

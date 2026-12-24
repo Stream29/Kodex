@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 val parkedAwaitStopTest by testSuite {
     test("effective completion types and raw checkpoint variants") {
@@ -67,19 +69,27 @@ val parkedAwaitStopTest by testSuite {
             ),
             setOf("control:b"),
         )
-        val failure = StableAwaitEventResult.Failure("Turn cancelled.")
+        val commits = batch.commits
+        assertEquals(7, commits.size)
+        for ((index, pending) in listOf(wait, second).withIndex()) {
+            val failed = assertIs<StableAwait>(commits[index])
+            assertEquals(pending.callId, failed.callId)
+            assertEquals(pending.itemId, failed.itemId)
+            assertEquals(pending.arguments, failed.arguments)
+            assertIs<StableAwaitEventResult.Failure>(failed.result)
+        }
         assertEquals(
             listOf(
-                StableAwait("first", arguments = wait.arguments, result = failure),
-                StableAwait("second", arguments = second.arguments, result = failure),
                 Snapshot.PendingTools(emptyList()),
                 IndexEvent.NoSteer.ProgressNote("one"),
                 IndexEvent.NoSteer.ProgressNote("two"),
-                IndexEvent.Steer.TurnAborted(TurnAbortReason.Cancelled, "Turn cancelled."),
-                Completed.Failure("Turn cancelled.", TurnAbortReason.Cancelled),
             ),
-            batch.commits,
+            commits.subList(2, 5),
         )
+        assertEquals(TurnAbortReason.Cancelled, assertIs<IndexEvent.Steer.TurnAborted>(commits[5]).abortReason)
+        val completion = assertIs<Completed.Failure>(commits.last())
+        assertEquals(TurnAbortReason.Cancelled, completion.abortReason)
+        assertTrue(completion.wasCancelled)
         assertEquals(mapOf(3 to "control:a", 4 to "control:c"), batch.explicitSourceEventIds)
     }
 }

@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentturn.test
 
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -25,18 +24,16 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -60,7 +57,8 @@ private suspend fun TurnStore.ackHead(agent: AgentId, lease: TurnLeaseId): TurnC
 
 private suspend fun <T, R> Flow<T>.observe(block: suspend (Channel<T>) -> R): R = coroutineScope {
     val updates = Channel<T>(Channel.UNLIMITED)
-    val collector = launch(start = CoroutineStart.UNDISPATCHED) { collect { updates.send(it) } }
+    // Forward synchronous store publications inline before the mutating operation returns.
+    val collector = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) { collect { updates.send(it) } }
     try {
         withTimeout(5_000L) { block(updates) }
     } finally {
@@ -92,7 +90,8 @@ public object TurnStoreContractTests {
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("pending")))
             assertFalse(store.finishTurnIfIdle(agent, next, beforeEnqueueVersion))
             assertEquals(StopResult.Requested, store.signalCancel(agent, next))
-            assertNull(withTimeoutOrNull(150L) { updates.receive() }, "the same lease is still active")
+            assertEquals(setOf(agent), store.listActiveAgents())
+            assertTrue(updates.tryReceive().isFailure, "the same lease is still active")
             assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, next, stopSettled = true))
             updates.receive()
             assertTrue(store.listActiveAgents().isEmpty())
@@ -103,38 +102,48 @@ public object TurnStoreContractTests {
         val agents = setOf(AgentId(122), AgentId(123))
         store.activeAgentInvalidations().observe { updates ->
             updates.receive()
-            for (agent in agents) {
-                store.startTurn(agent, TurnLeaseId("lost-${agent.value}"))
+            val leases = agents.map { agent ->
+                val lease = store.startTurn(agent, TurnLeaseId("lost-${agent.value}"))
                 updates.receive()
+                lease
             }
-            advanceMs(5_000L)
+            advanceMs(leases.maxOf { it.ttlMs })
             assertTrue(store.listActiveAgents().isEmpty())
-            assertEquals(agents, store.claimExpiredWatchdog().map { it.agentId }.toSet())
+            val claims = store.claimExpiredWatchdog()
+            assertEquals(agents, claims.map { it.agentId }.toSet())
             updates.receive()
-            assertNull(withTimeoutOrNull(150L) { updates.receive() }, "one invalidation per batch")
-            advanceMs(10_000L)
-            assertEquals(agents, store.claimExpiredWatchdog().map { it.agentId }.toSet())
-            assertNull(withTimeoutOrNull(150L) { updates.receive() }, "reclaim is not a second eviction")
+            while (updates.tryReceive().isSuccess) {
+                // Drain eviction notifications before observing the watchdog reclaim.
+            }
+            advanceMs(claims.maxOf { it.expectedDeadlineMs } - leases.maxOf { it.deadlineEpochMs })
+            val reclaimed = store.claimExpiredWatchdog()
+            assertEquals(agents, reclaimed.map { it.agentId }.toSet())
+            assertTrue(store.listActiveAgents().isEmpty())
+            assertTrue(updates.tryReceive().isFailure, "reclaim is not a second eviction")
         }
     }
 
     public suspend fun testSlowActiveAgentCollector(store: TurnStore): Unit = withTimeout(5_000L) {
         val agent = AgentId(124)
-        var received = 0
-        store.activeAgentInvalidations().take(3).collect {
-            when (++received) {
-                1 -> store.startTurn(agent, TurnLeaseId("first"))
-                2 -> {
-                    assertEquals(setOf(agent), store.listActiveAgents())
-                    // Keep the collector busy while a burst ends in the opposite state.
-                    assertTrue(store.finishTurnIfIdle(agent, TurnLeaseId("first"), store.listRawControlsWithVersion(agent).version))
-                    store.startTurn(agent, TurnLeaseId("second"))
-                    store.releaseAndWake(agent, TurnLeaseId("second"))
-                }
-                3 -> assertTrue(store.listActiveAgents().isEmpty())
+        val first = TurnLeaseId("first")
+        var started = false
+        var released = false
+        store.activeAgentInvalidations().first {
+            if (!started) {
+                store.startTurn(agent, first)
+                started = true
+            } else if (!released) {
+                assertEquals(setOf(agent), store.listActiveAgents())
+                // Keep the collector busy while a burst ends in the opposite state.
+                assertTrue(store.finishTurnIfIdle(agent, first, store.listRawControlsWithVersion(agent).version))
+                store.startTurn(agent, TurnLeaseId("second"))
+                store.releaseAndWake(agent, TurnLeaseId("second"))
+                released = true
+            } else {
+                return@first store.listActiveAgents().isEmpty()
             }
+            false
         }
-        assertEquals(3, received)
     }
 
     public suspend fun testAdmissionFingerprint(store: TurnStore) {
@@ -416,7 +425,6 @@ public object TurnStoreContractTests {
         }
 
         val parkedLeaseId = TurnLeaseId("${ParkedStopLeasePrefix}idle-1")
-        assertTrue(parkedLeaseId.isParkedStopLease())
         val expectedState = TurnState.Active(leaseId = parkedLeaseId, turnClock = null, phase = TurnPhase.Running)
 
         store.activeAgentInvalidations().observe { activeUpdates ->
@@ -540,7 +548,7 @@ public object TurnStoreContractTests {
             assertEquals(StopResult.LeaseChanged, store.signalCancel(agent, null, TurnStopReason.Failed("boom")))
 
             assertEquals(expectedState, store.getTurnState(agent))
-            assertNull(withTimeoutOrNull(150L) { updates.receive() }, "rejected signalCancel must not change turn state")
+            assertTrue(updates.tryReceive().isFailure, "rejected signalCancel must not change turn state")
 
             // Controls enqueued while holding the parked-stop lease wait for releaseAndWake to wake a worker.
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, queued))
@@ -776,13 +784,14 @@ public object TurnStoreContractTests {
         val lease = store.startTurn(agent, TurnLeaseId("lost"))
         val running = TurnState.Active(lease.leaseId)
         store.enqueueControl(agent, first)
-        advanceMs(1_000L)
+        val elapsed = lease.ttlMs / 2
+        advanceMs(elapsed)
         val changed = running.copy(turnClock = TurnClock(40), phase = TurnPhase.Compacting)
         assertTrue(store.transitionTurnState(agent, running, changed))
         val before = store.listControlsWithVersion(agent)
         val claimed = store.subscribeTurnState(agent).observe { updates ->
             assertEquals(changed, updates.receive())
-            advanceMs(4_000L)
+            advanceMs(lease.ttlMs - elapsed)
             val entry = store.claimExpiredWatchdog().single()
             assertEquals(changed, entry.expiredTurn, "state CAS does not renew the lease")
             assertEquals(TurnState.NotActive, updates.receive())

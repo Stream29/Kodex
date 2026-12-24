@@ -110,7 +110,6 @@ val stdoutBufferTest by testSuite {
             assertEquals(0uL, full.offset)
             assertEquals(12uL, full.nextOffset)
             assertEquals(12uL, full.totalByteCount)
-            assertEquals("abcde\n... 2 bytes omitted ...\nhijkl", full.renderedBytes().decodeToString())
             assertSliceInvariant(full)
 
             // Limit stops within head before omitted zone

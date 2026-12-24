@@ -19,6 +19,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 
 private val json = Json
 
@@ -75,24 +76,16 @@ val stablePatchToolEventSerializationTest by testSuite {
                 ?.keys,
         )
         assertEquals(event, json.decodeFromString<StablePatch>(encoded))
+        val history = event.toResponseHistoryItems()
+        assertEquals(2, history.size)
         assertEquals(
-            listOf(
-                ResponseItem.CustomToolCall(
-                    id = event.itemId,
-                    callId = event.callId,
-                    name = "apply_patch",
-                    input = event.diff.patch,
-                ),
-                ResponseItem.CustomToolCallOutput(
-                    callId = event.callId,
-                    output = FunctionCallOutputPayload(
-                        body = FunctionCallOutputBody.Text("Success. Patch applied."),
-                        success = true,
-                    ),
-                ),
-            ),
-            event.toResponseHistoryItems(),
+            ResponseItem.CustomToolCall(id = event.itemId, callId = event.callId, name = "apply_patch", input = patchText),
+            history.first(),
         )
+        val output = assertIs<ResponseItem.CustomToolCallOutput>(history.last())
+        assertEquals(event.callId, output.callId)
+        assertIs<FunctionCallOutputBody.Text>(output.output.body)
+        assertEquals(true, output.output.success)
     }
 
     test("ignores legacy full-content delta while decoding") {

@@ -11,6 +11,46 @@ internal object HtmlPreviewBundler {
         "media-src data: blob:; connect-src 'none'; form-action 'none'; base-uri 'none';"
     private const val Meta = """<meta http-equiv="Content-Security-Policy" content="$CSP"><meta name="referrer" content="no-referrer">"""
 
+    internal fun resolveAssetReference(
+        root: EnvironmentPath?,
+        referencingFile: String,
+        reference: String,
+    ): String? = root?.resolve(reference, referencingFile = referencingFile)
+
+    internal data class AssetPayloadAdmission(
+        val sizeBytes: Long,
+        val rejection: AssetPayloadRejection?,
+    ) {
+        val admitted: Boolean get() = rejection == null
+    }
+
+    internal enum class AssetPayloadRejection {
+        CanonicalOutsideRoot,
+        ExceedsBudget,
+        NoPreviewableContent,
+    }
+
+    internal fun admitAssetPayload(
+        root: EnvironmentPath?,
+        payload: EnvironmentFilePayload,
+        requestedBytes: Long,
+    ): AssetPayloadAdmission {
+        val textBytes = payload.textContent?.encodeToByteArray()?.size?.toLong() ?: 0
+        val binaryBytes = payload.binaryContent?.size?.toLong() ?: 0
+        val size = maxOf(payload.sizeBytes, textBytes + binaryBytes)
+        val canonical = EnvironmentPath.parse(payload.canonicalPath)
+        val rejection = when {
+            canonical == null || root == null || canonical !in root ->
+                AssetPayloadRejection.CanonicalOutsideRoot
+            payload.kind == EnvironmentFileKind.TooLarge || size > requestedBytes ->
+                AssetPayloadRejection.ExceedsBudget
+            payload.textContent == null && binaryBytes == 0L ->
+                AssetPayloadRejection.NoPreviewableContent
+            else -> null
+        }
+        return AssetPayloadAdmission(size, rejection)
+    }
+
     suspend fun bundle(
         environmentId: String,
         htmlBundleRoot: String?,
@@ -52,7 +92,7 @@ internal object HtmlPreviewBundler {
         }
 
         private fun resolve(referrer: String, reference: String): String? =
-            root?.resolve(reference, referencingFile = referrer)
+            HtmlPreviewBundler.resolveAssetReference(root, referrer, reference)
                 .also { if (it == null) warn(reference, "external, invalid, or outside the selected root") }
 
         private suspend fun read(path: String): EnvironmentFilePayload? {
@@ -80,26 +120,23 @@ internal object HtmlPreviewBundler {
                 warn(path, failure.message?.let { "could not read asset ($it)" } ?: "could not read asset")
                 null
             }
-            val accepted = payload?.takeIf {
-                val textBytes = it.textContent?.encodeToByteArray()?.size?.toLong() ?: 0
-                val binaryBytes = it.binaryContent?.size?.toLong() ?: 0
-                val size = maxOf(it.sizeBytes, textBytes + binaryBytes)
-                bytesLeft = (bytesLeft - size.coerceIn(0, bytesLeft)).coerceAtLeast(0)
-                val canonical = EnvironmentPath.parse(it.canonicalPath)
-                when {
-                    canonical == null || root == null || canonical !in root -> {
+            val accepted = payload?.let { candidate ->
+                val admission = admitAssetPayload(root, candidate, requestedBytes)
+                bytesLeft = (bytesLeft - admission.sizeBytes.coerceIn(0, bytesLeft)).coerceAtLeast(0)
+                when (admission.rejection) {
+                    AssetPayloadRejection.CanonicalOutsideRoot -> {
                         warn(path, "canonical asset path is outside the selected root")
-                        false
+                        null
                     }
-                    it.kind == EnvironmentFileKind.TooLarge || size > requestedBytes -> {
+                    AssetPayloadRejection.ExceedsBudget -> {
                         warn(path, "asset exceeds the remaining byte budget")
-                        false
+                        null
                     }
-                    it.textContent == null && binaryBytes == 0L -> {
-                        warn(path, it.reason ?: "asset has no previewable content")
-                        false
+                    AssetPayloadRejection.NoPreviewableContent -> {
+                        warn(path, candidate.reason ?: "asset has no previewable content")
+                        null
                     }
-                    else -> true
+                    null -> candidate
                 }
             }
             assets[path] = accepted

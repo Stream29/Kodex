@@ -22,13 +22,17 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -43,7 +47,7 @@ class FrontendHttpModelGoldenTest {
         for (notifyOnExit in listOf(true, false)) {
             val request = default.copy(notifyOnExit = notifyOnExit)
             val wire = "$prefix$notifyOnExit}"
-            assertEquals(wire, BusinessJson.encode(serializer, request))
+            assertJsonEquals(wire, BusinessJson.encode(serializer, request))
             assertEquals(request, BusinessJson.decode(serializer, wire))
         }
     }
@@ -53,7 +57,7 @@ class FrontendHttpModelGoldenTest {
         val serializer = AgentCwd.serializer()
         val cwd = AgentCwd("env-remote", "/repo")
         val wire = """{"environmentId":"env-remote","path":"/repo"}"""
-        assertEquals(wire, BusinessJson.encode(serializer, cwd))
+        assertJsonEquals(wire, BusinessJson.encode(serializer, cwd))
         assertEquals(cwd, BusinessJson.decode(serializer, wire))
     }
 
@@ -71,7 +75,7 @@ class FrontendHttpModelGoldenTest {
         )) {
             val request = TurnControlRequests.SwitchLlm("configure", epoch, intent, resume = false)
             val wire = """{"commandId":"configure","targetEpoch":"7","intent":$intentWire,"resume":false}"""
-            assertEquals(wire, BusinessJson.encode(serializer, request))
+            assertJsonEquals(wire, BusinessJson.encode(serializer, request))
             assertEquals(request, BusinessJson.decode(serializer, wire))
         }
     }
@@ -81,7 +85,7 @@ class FrontendHttpModelGoldenTest {
         val serializer = AwaitTriggeredEvent.serializer()
         val stopped = AwaitTriggeredEvent.AgentStopped(12, AwaitAgentPhase.AssistantMessage, 9_007_199_254_740_993L)
         val wire = """{"type":"agent_stopped","agent_id":12,"state":"assistant_message","cache_nonce":"9007199254740993"}"""
-        assertEquals(wire, BusinessJson.encode(serializer, stopped))
+        assertJsonEquals(wire, BusinessJson.encode(serializer, stopped))
         assertEquals(stopped, BusinessJson.decode(serializer, wire))
     }
 
@@ -97,7 +101,7 @@ class FrontendHttpModelGoldenTest {
             "resuming" to AgentStateValue.Resuming,
         )) {
             val golden = """{"type":"$kind"}"""
-            assertEquals(golden, BusinessJson.encode(ser, state))
+            assertJsonEquals(golden, BusinessJson.encode(ser, state))
             assertEquals(state, BusinessJson.decode(ser, golden))
         }
         for ((canResume, canCompact) in listOf(false to false, false to true, true to true)) {
@@ -109,7 +113,7 @@ class FrontendHttpModelGoldenTest {
         assertFailsWith<SerializationException> {
             BusinessJson.decode(ser, """{"type":"error"}""")
         }
-        assertEquals(
+        assertJsonEquals(
             """{"type":"request_message","nonce":42}""",
             Json.encodeToString(AgentStateValue.serializer(), AgentStateValue.RequestResponse.Message(42)),
         )
@@ -122,19 +126,19 @@ class FrontendHttpModelGoldenTest {
             OAuthChallenge.BrowserRedirect("https://example.invalid/?state=x"),
         )
         val startJson = """{"ref":"AAAAAAAAAAAAAAAAAAAAAA","challenge":{"type":"browser_redirect","url":"https://example.invalid/?state=x"}}"""
-        assertEquals(startJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), start))
+        assertJsonEquals(startJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), start))
         assertEquals(start, BusinessJson.decode(OAuthAttemptStarted.serializer(), startJson))
         val deviceStart = OAuthAttemptStarted(
             AttemptRef("AAAAAAAAAAAAAAAAAAAAAA"),
             OAuthChallenge.DeviceCode("https://auth.openai.com/codex/device", "ABCD-1234"),
         )
         val deviceStartJson = """{"ref":"AAAAAAAAAAAAAAAAAAAAAA","challenge":{"type":"device_code","verificationUrl":"https://auth.openai.com/codex/device","userCode":"ABCD-1234"}}"""
-        assertEquals(deviceStartJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), deviceStart))
+        assertJsonEquals(deviceStartJson, BusinessJson.encode(OAuthAttemptStarted.serializer(), deviceStart))
         assertEquals(deviceStart, BusinessJson.decode(OAuthAttemptStarted.serializer(), deviceStartJson))
         val ser = OAuthAttemptState.serializer()
         val done = OAuthAttemptState.Failed(OAuthAttemptFailureReason.PersistenceFailed)
         val wire = """{"type":"failed","reason":"persistence_failed"}"""
-        assertEquals(wire, BusinessJson.encode(ser, done))
+        assertJsonEquals(wire, BusinessJson.encode(ser, done))
         assertEquals(done, BusinessJson.decode(ser, wire))
         assertIs<OAuthAttemptState.Terminal>(BusinessJson.decode(ser, """{"type":"outcome_unknown"}"""))
         assertEquals(OAuthAttemptState.WaitingForCallback, BusinessJson.decode(ser, """{"type":"waiting_for_callback"}"""))
@@ -144,23 +148,24 @@ class FrontendHttpModelGoldenTest {
     fun sessionReceiptsAndSubagentsSnapshotWireShapes() {
         val created = SessionSpawnResult.Created(AgentId(7), "", RevertClock(9_007_199_254_740_993L))
         val createdWire = """{"rootAgentId":7,"invocationId":"","initialRevertClock":"9007199254740993"}"""
-        assertEquals(createdWire, BusinessJson.encode(SessionSpawnResult.Created.serializer(), created))
+        assertJsonEquals(createdWire, BusinessJson.encode(SessionSpawnResult.Created.serializer(), created))
         assertEquals(created, BusinessJson.decode(SessionSpawnResult.Created.serializer(), createdWire))
 
-        val archivedAt = Instant.parse("2026-12-13T09:30:00Z")
+        val archivedAtText = "2026-12-13T09:30:00Z"
+        val archivedAt = Instant.parse(archivedAtText)
         val archivedReceipt = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Archived(archivedAt), changed = true)
-        val archivedWire = """{"rootAgentId":7,"lifecycle":{"type":"archived","at":"$archivedAt"},"changed":true}"""
-        assertEquals(archivedWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), archivedReceipt))
+        val archivedWire = """{"rootAgentId":7,"lifecycle":{"type":"archived","at":"$archivedAtText"},"changed":true}"""
+        assertJsonEquals(archivedWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), archivedReceipt))
         assertEquals(archivedReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), archivedWire))
 
         val activeReceipt = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Active, changed = true)
         val activeWire = """{"rootAgentId":7,"lifecycle":{"type":"active"},"changed":true}"""
-        assertEquals(activeWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), activeReceipt))
+        assertJsonEquals(activeWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), activeReceipt))
         assertEquals(activeReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), activeWire))
 
         val query = SubagentsQuery(includeCompleted = false, idleLimit = 10)
         val queryWire = """{"includeCompleted":false,"idleLimit":10}"""
-        assertEquals(queryWire, BusinessJson.encode(SubagentsQuery.serializer(), query))
+        assertJsonEquals(queryWire, BusinessJson.encode(SubagentsQuery.serializer(), query))
         assertEquals(query, BusinessJson.decode(SubagentsQuery.serializer(), queryWire))
         assertFailsWith<SerializationException> {
             BusinessJson.decode(SubagentsQuery.serializer(), """{"includeArchived":false}""")
@@ -193,11 +198,14 @@ class FrontendHttpModelGoldenTest {
         val summarySer = SubagentSummary.serializer()
         val summaryWire = BusinessJson.encode(summarySer, summary)
         assertEquals(summary, BusinessJson.decode(summarySer, summaryWire))
+        val summaryNode = Json.parseToJsonElement(summaryWire).jsonObject
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(summarySer, summaryWire.dropLast(1) + ""","status":"Error"}""")
+            BusinessJson.decode(
+                summarySer,
+                JsonObject(summaryNode + ("status" to JsonPrimitive("Error"))).toString(),
+            )
         }
         val rootParent = summary.copy(agentId = AgentId(7), parentAgentId = null, state = AgentStateValue.Completed.Success)
-        assertEquals(AgentStateValue.Completed.Success, rootParent.state)
 
         val rootSnapshot = SubagentsSnapshot(
             children = listOf(summary),
@@ -256,19 +264,18 @@ class FrontendHttpModelGoldenTest {
         assertFalse("ask" in root, "AgentCoreView must not carry legacy ask field: $wire")
         assertTrue("pendingAsk" in root, "AgentCoreView must explicitly emit pendingAsk: $wire")
         assertTrue("pending" in root.getValue("state").jsonObject)
-        assertNull(core.pendingSnapshotIndex)
         assertEquals(core, BusinessJson.decode(serializer, wire))
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, wire.dropLast(1) + ""","pending":[]}""")
+            BusinessJson.decode(serializer, JsonObject(root + ("pending" to JsonArray(emptyList()))).toString())
         }
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, wire.replace(""""pendingAsk":null,""", ""))
+            BusinessJson.decode(serializer, JsonObject(root - "pendingAsk").toString())
         }
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, wire.replace(""""pendingAsk":null""", """"ask":null"""))
+            BusinessJson.decode(serializer, JsonObject((root - "pendingAsk") + ("ask" to JsonNull)).toString())
         }
         assertFailsWith<SerializationException> {
-            BusinessJson.decode(serializer, wire.dropLast(1) + ""","ask":null}""")
+            BusinessJson.decode(serializer, JsonObject(root + ("ask" to JsonNull)).toString())
         }
 
         val largeAskId = AskId(9_007_199_254_740_993L)
@@ -281,7 +288,10 @@ class FrontendHttpModelGoldenTest {
         )
         val pendingCore = core.copy(pendingAsk = pendingEntry)
         val pendingWire = BusinessJson.encode(serializer, pendingCore)
-        assertTrue(""""ask_id":"9007199254740993"""" in pendingWire, pendingWire)
+        val askIdWire = Json.parseToJsonElement(pendingWire).jsonObject
+            .getValue("pendingAsk").jsonObject.getValue("ask_id").jsonPrimitive
+        assertTrue(askIdWire.isString)
+        assertEquals("9007199254740993", askIdWire.content)
         assertEquals(pendingCore, BusinessJson.decode(serializer, pendingWire))
 
         val answeredEntry = pendingEntry.copy(
@@ -294,7 +304,7 @@ class FrontendHttpModelGoldenTest {
             core.copy(pendingAsk = answeredEntry)
         }
         val answeredEntryWire = BusinessJson.encode(AskUserEntry.serializer(), answeredEntry)
-        val answeredCoreWire = wire.replace(""""pendingAsk":null""", """"pendingAsk":$answeredEntryWire""")
+        val answeredCoreWire = JsonObject(root + ("pendingAsk" to Json.parseToJsonElement(answeredEntryWire))).toString()
         assertFailsWith<SerializationException> {
             BusinessJson.decode(serializer, answeredCoreWire)
         }
@@ -307,10 +317,13 @@ class FrontendHttpModelGoldenTest {
             pendingSnapshotIndex = 9_007_199_254_740_993L,
         )
         val parkedWire = BusinessJson.encode(serializer, parkedCore)
-        assertTrue(""""pendingSnapshotIndex":"9007199254740993"""" in parkedWire, parkedWire)
+        val parkedIndexWire = Json.parseToJsonElement(parkedWire).jsonObject
+            .getValue("pendingSnapshotIndex").jsonPrimitive
+        assertTrue(parkedIndexWire.isString)
+        assertEquals("9007199254740993", parkedIndexWire.content)
         assertEquals(parkedCore, BusinessJson.decode(serializer, parkedWire))
 
-        val withoutPendingIndex = wire.replace(""","pendingSnapshotIndex":null""", "")
+        val withoutPendingIndex = JsonObject(root - "pendingSnapshotIndex").toString()
         assertEquals(core, BusinessJson.decode(serializer, withoutPendingIndex))
     }
 
@@ -319,14 +332,14 @@ class FrontendHttpModelGoldenTest {
         val serializer = AgentControlStopRequest.serializer()
         val legacyIdle = AgentControlStopRequest()
         val legacyWire = """{"expectedLeaseId":null,"epoch":null,"pendingSnapshotIndex":null}"""
-        assertEquals(legacyWire, BusinessJson.encode(serializer, legacyIdle))
+        assertJsonEquals(legacyWire, BusinessJson.encode(serializer, legacyIdle))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, legacyWire))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, "{}"))
         assertEquals(legacyIdle, BusinessJson.decode(serializer, """{"expectedLeaseId":null}"""))
 
         val live = AgentControlStopRequest(expectedLeaseId = TurnLeaseId("lease-1"))
         val liveWire = """{"expectedLeaseId":"lease-1","epoch":null,"pendingSnapshotIndex":null}"""
-        assertEquals(liveWire, BusinessJson.encode(serializer, live))
+        assertJsonEquals(liveWire, BusinessJson.encode(serializer, live))
         assertEquals(live, BusinessJson.decode(serializer, liveWire))
         assertEquals(live, BusinessJson.decode(serializer, """{"expectedLeaseId":"lease-1"}"""))
 
@@ -335,7 +348,7 @@ class FrontendHttpModelGoldenTest {
             pendingSnapshotIndex = 9_007_199_254_740_993L,
         )
         val parkedWire = """{"expectedLeaseId":null,"epoch":"7","pendingSnapshotIndex":"9007199254740993"}"""
-        assertEquals(parkedWire, BusinessJson.encode(serializer, parked))
+        assertJsonEquals(parkedWire, BusinessJson.encode(serializer, parked))
         assertEquals(parked, BusinessJson.decode(serializer, parkedWire))
         assertEquals(
             parked,
@@ -375,22 +388,23 @@ class FrontendHttpModelGoldenTest {
         }
 
         val resultSerializer = AgentControlStopResult.serializer()
-        assertEquals(
-            setOf(
-                AgentControlStopResult.Requested,
-                AgentControlStopResult.AlreadyRequested,
-                AgentControlStopResult.NoActiveLease,
-                AgentControlStopResult.LeaseChanged,
-                AgentControlStopResult.SettledParked,
-                AgentControlStopResult.TargetChanged,
-                AgentControlStopResult.NoActiveWork,
-            ),
-            AgentControlStopResult.entries.toSet(),
+        val wireTags = mapOf(
+            AgentControlStopResult.Requested to "Requested",
+            AgentControlStopResult.AlreadyRequested to "AlreadyRequested",
+            AgentControlStopResult.NoActiveLease to "NoActiveLease",
+            AgentControlStopResult.LeaseChanged to "LeaseChanged",
+            AgentControlStopResult.SettledParked to "SettledParked",
+            AgentControlStopResult.TargetChanged to "TargetChanged",
+            AgentControlStopResult.NoActiveWork to "NoActiveWork",
         )
-        for (value in AgentControlStopResult.entries) {
+        for ((value, wire) in wireTags) {
             val encoded = BusinessJson.encode(resultSerializer, value)
-            assertEquals(""""${value.name}"""", encoded)
+            assertJsonEquals("\"$wire\"", encoded)
             assertEquals(value, BusinessJson.decode(resultSerializer, encoded))
         }
+    }
+
+    private fun assertJsonEquals(expected: String, actual: String) {
+        assertEquals(Json.parseToJsonElement(expected), Json.parseToJsonElement(actual))
     }
 }

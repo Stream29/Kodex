@@ -20,6 +20,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 private val pendingEventJson = Json
@@ -60,19 +61,19 @@ val pendingToolEventSerializationTest by testSuite {
         val newPending = PendingSpawnTerminalAwait(
             "spawn", itemId, args, terminal, Instant.fromEpochSeconds(10), Instant.fromEpochSeconds(15),
         )
-        val cases = listOf(
-            oldPending to "interrupted",
-            newPending to "interrupted\nTerminal ${terminal.value} may still be running in the background.",
-        )
-
-        for ((pending, expectedMessage) in cases) {
+        for (pending in listOf<PendingToolCall>(oldPending, newPending)) {
             assertEquals("spawn_terminal", pending.toolName)
             assertNull(pending.toolNamespace)
             val failed = assertIs<StableSpawnTerminal>(pending.toFailedToolEvent("interrupted"))
             assertEquals("spawn", failed.callId)
             assertEquals(itemId, failed.itemId)
             assertEquals(args, failed.arguments)
-            assertEquals(StableSpawnTerminalResult.Failure(expectedMessage), failed.result)
+            val failure = assertIs<StableSpawnTerminalResult.Failure>(failed.result)
+            if (pending is PendingSpawnTerminalAwait) {
+                assertTrue(terminal.value in failure.message)
+            } else {
+                assertEquals("interrupted", failure.message)
+            }
         }
     }
 

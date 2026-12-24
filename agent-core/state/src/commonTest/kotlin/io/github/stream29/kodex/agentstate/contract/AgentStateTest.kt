@@ -14,6 +14,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitIn
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import kotlin.time.Instant
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
@@ -23,6 +27,17 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val agentStateTest by testSuite {
+    test("provider write ownership survives only index drift on a running turn") {
+        val clock = TurnClock(1L)
+        val actual = MainTrackFrontier(RevertClock(0L), clock, 2L)
+        assertFalse(MainTrackFrontierMismatchException(clock, 1L, actual, stopped = false).isProviderWriteOwnershipLost())
+        assertTrue(MainTrackFrontierMismatchException(clock, 2L, actual, stopped = true).isProviderWriteOwnershipLost())
+        val advanced = MainTrackFrontier(RevertClock(0L), TurnClock(2L), 2L)
+        assertTrue(MainTrackFrontierMismatchException(clock, 2L, advanced, stopped = false).isProviderWriteOwnershipLost())
+        assertTrue(RevertClockMismatchException(RevertClock(0L), RevertClock(1L)).isProviderWriteOwnershipLost())
+        assertFalse(IllegalStateException("unknown storage error").isProviderWriteOwnershipLost())
+    }
+
     test("zero head, terminal projections and lazy decoding") {
         assertEquals(0L, TimelineHead(RevertClock(0), 0).headIndex)
         assertEquals(AgentState.Empty, projectAgentState(null, emptyList()) { error("empty") })

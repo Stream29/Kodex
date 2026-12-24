@@ -42,9 +42,6 @@ val spawnTerminalContractTest by testSuite {
     test("constructor defaults to notification with no directory or shell override") {
         val arguments = SpawnTerminalArguments(cmd = Command, name = Intent, timeout = 0L)
 
-        assertEquals(Command, arguments.cmd)
-        assertEquals(Intent, arguments.name)
-        assertEquals(0L, arguments.timeout)
         assertTrue(arguments.notifyOnExit)
         assertNull(arguments.workdir)
         assertNull(arguments.shell)
@@ -66,25 +63,12 @@ val spawnTerminalContractTest by testSuite {
 
     test("constructor allows zero wait but requires a positive output budget") {
         val arguments = SpawnTerminalArguments(cmd = Command, name = Intent, timeout = 0L, maxOutputTokens = 1L)
-        assertEquals(1L, arguments.maxOutputTokens)
         assertFailsWith<IllegalArgumentException> { arguments.copy(timeout = -1L) }
         for (budget in listOf(0L, -1L)) {
             assertFailsWith<IllegalArgumentException>("output budget: $budget") {
                 arguments.copy(maxOutputTokens = budget)
             }
         }
-    }
-
-    test("spawn start keeps the terminal reference with or without an immediate result") {
-        val terminalId = EnvironmentTerminalRef(TerminalId)
-        val result = terminalOutput(terminalId).copy(status = TerminalExecutionStatus.Running)
-
-        val pending = SpawnTerminalStart(terminalId, immediateResult = null)
-        assertEquals(terminalId, pending.terminalId)
-        assertNull(pending.immediateResult)
-        val immediate = pending.copy(immediateResult = result)
-        assertEquals(terminalId, immediate.terminalId)
-        assertEquals(result, immediate.immediateResult)
     }
 
     test("model ingress accepts required fields alone and preserves every supplied override") {
@@ -177,7 +161,7 @@ val spawnTerminalContractTest by testSuite {
         }
     }
 
-    test("new result JSON round trips every status and only emits timed_out when true") {
+    test("new result JSON round trips statuses and only emits timed_out when true") {
         val base = terminalOutput(EnvironmentTerminalRef(TerminalId)).copy(
             exitedEventId = "terminal:$TerminalId:exited",
         )

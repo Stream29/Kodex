@@ -61,7 +61,8 @@ class AcpSwitchCodecTest {
         val summary = AcpSwitchCodec.summaryCheckpoint(listOf(
             CompactionPoint.Native(encryptedContent = "native", retainedItems = listOf(note)), note, user("keep"),
         ), listOf(note))
-        assertEquals("User: keep", summary.summary)
+        assertTrue("keep" in summary.summary)
+        assertFalse(note.message in summary.summary)
         assertEquals(listOf(note), summary.retainedItems)
     }
 
@@ -106,30 +107,22 @@ class AcpSwitchCodecTest {
             RequestUserInputResponse(emptyMap()),
             RequestUserInputResponse(mapOf(qid to RequestUserInputAnswer(listOf("line1\nline2", "cr\r\nend\u0000tail")))),
         )
-        val rendered = responses.map { response ->
-            val part = formatSteerAsPromptParts(listOf(StableAskUserEvent(askId, args, response))).single()
+        val events = responses.map { StableAskUserEvent(askId, args, it) }
+        val rendered = formatSteerAsPromptParts(events).mapIndexed { index, part ->
             val text = assertIs<AcpPromptPart.Text>(part).text
             assertFalse('\u0000' in text)
-            val lines = text.split('\n')
-            assertEquals(3, lines.size)
-            assertEquals("ask_user #42 answered.", lines[0])
-            assertTrue(lines[1].startsWith("questions: "))
-            assertTrue(lines[2].startsWith("answers: "))
-            assertEquals(args, OpenAiJsonCodec.decodeFromString(RequestUserInputArgs.serializer(), lines[1].removePrefix("questions: ")))
-            assertEquals(response, OpenAiJsonCodec.decodeFromString(RequestUserInputResponse.serializer(), lines[2].removePrefix("answers: ")))
+            val payload = AcpSwitchCodec.askPayload(events[index])
+            assertEquals(args, OpenAiJsonCodec.decodeFromString(RequestUserInputArgs.serializer(), payload.questions))
+            assertEquals(responses[index], OpenAiJsonCodec.decodeFromString(RequestUserInputResponse.serializer(), payload.answers))
+            assertTrue(payload.questions in text && payload.answers in text)
             text
         }
         assertEquals(responses.size, rendered.toSet().size)
-
-        val pair = formatSteerAsPromptParts(
-            listOf(
-                StableAskUserEvent(AskId(42L), args, responses[0]),
-                StableAskUserEvent(AskId(43L), args, responses[1]),
-            ),
-        )
-        assertEquals(2, pair.size)
-        assertTrue(assertIs<AcpPromptPart.Text>(pair[0]).text.startsWith("ask_user #42 answered.\n"))
-        assertTrue(assertIs<AcpPromptPart.Text>(pair[1]).text.startsWith("ask_user #43 answered.\n"))
+        val other = events.first().copy(askId = AskId(43L))
+        val pair = formatSteerAsPromptParts(listOf(events.first(), other))
+        assertEquals(AcpPromptPart.Text(rendered.first()), pair.first())
+        assertEquals(formatSteerAsPromptParts(listOf(other)), pair.drop(1))
+        assertTrue(pair.first() != pair.last())
     }
 
     @Test
@@ -147,48 +140,28 @@ class AcpSwitchCodecTest {
         val hugeSummary = AcpSwitchCodec.summaryCheckpoint(listOf(hugeAsk))
         assertTrue(hugeSummary.summary.length <= 8_000)
         assertFalse('\u0000' in hugeSummary.summary)
-        assertTrue(hugeSummary.summary.endsWith("…"))
-        val hugeLines = hugeSummary.summary.split('\n')
-        assertEquals("ask_user #7 answered.", hugeLines[0])
-        assertTrue(hugeLines[1].startsWith("answers: "))
+        val payload = AcpSwitchCodec.askPayload(hugeAsk)
+        assertTrue(payload.answers in hugeSummary.summary)
+        assertFalse(payload.questions in hugeSummary.summary)
+        val old = CompactionPoint.Summary(summary = "old", retainedItems = listOf(hugeAsk, hugeAsk))
+        val newer = user("N".repeat(4_000))
+        val window = listOf(old, newer, hugeAsk)
+        val retained = listOf(hugeAsk, hugeAsk)
+        assertEquals(listOf<AgentCommit>(hugeAsk, old, newer), AcpSwitchCodec.transcriptItems(window, retained))
+        val evicted = AcpSwitchCodec.summaryCheckpoint(window, retained)
+        assertEquals(retained, evicted.retainedItems)
+        assertEquals(8_000, evicted.summary.length)
+        assertFalse('\u0000' in evicted.summary)
+        assertTrue(payload.answers in evicted.summary)
+        assertTrue("N".repeat(4_000) in evicted.summary)
+        val lines = listOf("aaa", "bbbbbb", "cc")
         assertEquals(
-            response,
-            OpenAiJsonCodec.decodeFromString(RequestUserInputResponse.serializer(), hugeLines[1].removePrefix("answers: ")),
+            listOf("bbbbbb" to 3, "cc" to 2),
+            AcpSwitchCodec.boundedTranscript(lines, budget = 8, separatorLength = 3),
         )
-
-        val mediumAsk = StableAskUserEvent(
-            AskId(8L),
-            RequestUserInputArgs(
-                listOf(RequestUserInputQuestion("q1: a", "Mid", "M".repeat(2_000), isMultiSelect = true)),
-            ),
-            response,
-        )
-        val header = "ask_user #8 answered.\n"
-        val answersLine = "answers: ${OpenAiJsonCodec.encodeToString(RequestUserInputResponse.serializer(), response)}\n"
-        val questionsLine = "questions: ${OpenAiJsonCodec.encodeToString(RequestUserInputArgs.serializer(), mediumAsk.arguments)}"
-        val oldSummary = "old summary"
-        val targetAvailable = header.length + answersLine.length + 1
-        assertTrue(targetAvailable < header.length + answersLine.length + questionsLine.length)
-        // AcpSwitchCodec.summaryCheckpoint places commit.summary after evicted retainedItems in forward order.
-        val newerLineLength = 8_000 - 2 - (oldSummary.length + 2) - targetAvailable
-        val newer = user("N".repeat(newerLineLength - "User: ".length))
-        val evictedSummary = AcpSwitchCodec.summaryCheckpoint(
-            listOf(
-                CompactionPoint.Summary(summary = oldSummary, retainedItems = listOf(mediumAsk)),
-                newer,
-            ),
-        )
-        assertEquals(8_000, evictedSummary.summary.length)
-        assertTrue(evictedSummary.retainedItems.isEmpty())
-        assertFalse('\u0000' in evictedSummary.summary)
-        val blocks = evictedSummary.summary.split("\n\n")
-        assertEquals(3, blocks.size)
-        assertEquals(oldSummary, blocks[1])
-        val evictedLines = blocks[0].split('\n')
-        assertEquals(listOf("ask_user #8 answered.", answersLine.trimEnd('\n'), "…"), evictedLines)
         assertEquals(
-            response,
-            OpenAiJsonCodec.decodeFromString(RequestUserInputResponse.serializer(), evictedLines[1].removePrefix("answers: ")),
+            listOf("cc" to 2),
+            AcpSwitchCodec.boundedTranscript(lines, budget = 6, separatorLength = 3),
         )
     }
 }

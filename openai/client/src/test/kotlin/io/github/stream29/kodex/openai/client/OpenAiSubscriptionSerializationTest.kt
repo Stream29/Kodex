@@ -99,7 +99,10 @@ val openAiSubscriptionSerializationTest by testSuite {
         assertEquals(ImageDetail.Original, image.detail)
 
         val textConverted = CallToolResult(listOf(json.parseToJsonElement("""{"type":"text","text":"ok"}"""))).toFunctionCallOutputPayload(json)
-        assertEquals("""[{"type":"text","text":"ok"}]""", (textConverted.body as FunctionCallOutputBody.Text).text)
+        assertEquals(
+            json.parseToJsonElement("""[{"type":"text","text":"ok"}]"""),
+            json.parseToJsonElement((textConverted.body as FunctionCallOutputBody.Text).text),
+        )
         assertEquals(true, textConverted.success)
     }
 

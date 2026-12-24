@@ -23,17 +23,35 @@ public actual fun <Model, Sut, Action, Observation> TestSuiteScope.stateMachineS
     registerCases(name, edgeCases, seeds, seedOverride, actions) { reproduction, original ->
         checkTrace(reproduction, original) { trace ->
             replayTrace(trace, modelFactory, sutFactory, applyModel, applySut, observeModel, observeSut, invariants, closeSut)
-        }
+        }?.fail()
     }
 }
 
+internal enum class DivergenceKind { Action, Observation, State, Invariant }
+
 internal data class Divergence(
     val step: Int,
-    val check: String,
-    val diff: String,
+    val kind: DivergenceKind,
+    val expected: Any?,
+    val actual: Any? = null,
     val cause: Throwable? = null,
+    val invariantIndex: Int? = null,
 ) {
-    fun sameKind(other: Divergence): Boolean = check == other.check && cause?.let { it::class } == other.cause?.let { it::class }
+    val check: String get() = when (kind) {
+        DivergenceKind.Action -> "SUT action"
+        DivergenceKind.Observation -> "SUT observation"
+        DivergenceKind.State -> "observable state"
+        DivergenceKind.Invariant -> "invariant ${requireNotNull(invariantIndex) + 1}"
+    }
+
+    val diff: String = when (kind) {
+        DivergenceKind.Action, DivergenceKind.Observation -> "expected: $expected\nactual: threw $cause"
+        DivergenceKind.State -> "expected: $expected\nactual:   $actual"
+        DivergenceKind.Invariant -> "expected: $expected\nactual:   $actual\n$cause"
+    }
+
+    fun sameKind(other: Divergence): Boolean =
+        kind == other.kind && invariantIndex == other.invariantIndex && cause?.let { it::class } == other.cause?.let { it::class }
 }
 
 internal suspend fun <Model, Sut, Action, Observation> replayTrace(
@@ -56,18 +74,18 @@ internal suspend fun <Model, Sut, Action, Observation> replayTrace(
             applyModel(model, action)
             val expected = observeModel(model)
             captureFailure { applySut(sut, action) }?.let {
-                return Divergence(step, "SUT action", "expected: $expected\nactual: threw $it", it).also { divergence = it }
+                return Divergence(step, DivergenceKind.Action, expected, cause = it).also { divergence = it }
             }
             var actual: Observation? = null
             captureFailure { actual = observeSut(sut) }?.let {
-                return Divergence(step, "SUT observation", "expected: $expected\nactual: threw $it", it).also { divergence = it }
+                return Divergence(step, DivergenceKind.Observation, expected, cause = it).also { divergence = it }
             }
             if (expected != actual) {
-                return Divergence(step, "observable state", "expected: $expected\nactual:   $actual").also { divergence = it }
+                return Divergence(step, DivergenceKind.State, expected, actual).also { divergence = it }
             }
             for ((index, invariant) in invariants.withIndex()) {
                 captureFailure { invariant(model, sut) }?.let {
-                    return Divergence(step, "invariant ${index + 1}", "expected: $expected\nactual:   $actual\n$it", it)
+                    return Divergence(step, DivergenceKind.Invariant, expected, actual, it, index)
                         .also { divergence = it }
                 }
             }
@@ -91,11 +109,11 @@ internal suspend fun <Model, Sut, Action, Observation> replayTrace(
 }
 
 internal suspend fun <Action> checkTrace(
-    reproduction: String,
+    reproduction: Reproduction,
     original: List<Action>,
     replay: suspend (List<Action>) -> Divergence?,
-) {
-    val first = replay(original) ?: return
+): TraceFailure<Action>? {
+    val first = replay(original) ?: return null
     var minimal = original.take(first.step + 1)
     var failure = first
     var partitions = 2
@@ -119,7 +137,17 @@ internal suspend fun <Action> checkTrace(
             partitions += minOf(partitions, minimal.size - partitions)
         }
     }
-    throw AssertionError(
+    return TraceFailure(reproduction, original, minimal, first, failure)
+}
+
+internal class TraceFailure<Action>(
+    val reproduction: Reproduction,
+    val original: List<Action>,
+    val minimal: List<Action>,
+    val first: Divergence,
+    val failure: Divergence,
+) {
+    fun fail(): Nothing = throw AssertionError(
         buildString {
             appendLine("State machine failed ($reproduction)")
             appendLine("Original action trace: $original")

@@ -21,10 +21,15 @@ val explicitReasoningSerializationTest by testSuite {
             for (encoded in defaults) {
                 assertEquals(JsonPrimitive("medium"), encoded.jsonObject["reasoning"]!!.jsonObject["effort"])
             }
-            for (effort in listOf(
-                ReasoningEffort.None, ReasoningEffort.Minimal, ReasoningEffort.Low,
-                ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh,
-                ReasoningEffort.Max, ReasoningEffort.Custom("future-effort"),
+            for ((effort, wireEffort) in listOf(
+                ReasoningEffort.None to "none",
+                ReasoningEffort.Minimal to "minimal",
+                ReasoningEffort.Low to "low",
+                ReasoningEffort.Medium to "medium",
+                ReasoningEffort.High to "high",
+                ReasoningEffort.XHigh to "xhigh",
+                ReasoningEffort.Max to "max",
+                ReasoningEffort.Custom("future-effort") to "future-effort",
             )) {
                 val reasoning = Reasoning(effort = effort)
                 val requests = listOf(
@@ -33,7 +38,7 @@ val explicitReasoningSerializationTest by testSuite {
                 )
                 for (request in requests) {
                     val encoded = request.jsonObject["reasoning"]!!.jsonObject
-                    assertEquals(codec.encodeToJsonElement(ReasoningEffort.serializer(), effort), encoded["effort"])
+                    assertEquals(JsonPrimitive(wireEffort), encoded["effort"])
                     assertFalse("summary" in encoded)
                     assertFalse("context" in encoded)
                 }

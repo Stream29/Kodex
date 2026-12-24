@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
@@ -26,9 +25,11 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class BusinessV015GoldenTest {
@@ -47,7 +48,6 @@ class BusinessV015GoldenTest {
             ControlsSnapshot(4, listOf(TurnControl.Compact("cmd-1", clock, resume = false))),
             """{"version":"4","commands":[{"type":"compact","commandId":"cmd-1","targetEpoch":"9007199254740993","resume":false,"traceparent":null,"enqueuedAtEpochMs":null}]}""",
         )
-        assertEquals(404, BusinessErrorCode.ASK_UNAVAILABLE.status)
         golden(TurnControlAccepted.serializer(), TurnControlAccepted("cmd-2"), """{"commandId":"cmd-2"}""")
         golden(
             TurnControlRequests.RevertTo.serializer(), TurnControlRequests.RevertTo("cmd-3", clock, 2, resume = false),
@@ -99,7 +99,12 @@ class BusinessV015GoldenTest {
             val body = """{"type":"deltas","cursor":$cursorJson,"deltas":[$payload]}"""
             golden(ser, value, body)
             val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, ser, value)
-            assertEquals("event: snapshot\ndata: $body\n\n", frame)
+            assertTrue(frame.endsWith("\n\n"))
+            val lines = frame.removeSuffix("\n\n").split("\n")
+            assertEquals(2, lines.size)
+            assertEquals("event: snapshot", lines[0])
+            assertTrue(lines[1].startsWith("data: "))
+            assertEquals(Json.parseToJsonElement(body), Json.parseToJsonElement(lines[1].removePrefix("data: ")))
             assertEquals(BusinessSseFrame.Value(value), BusinessSse.decodeFrame(frame.encodeToByteArray(), BusinessSseEvent.Snapshot, ser))
         }
         assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Deltas(cursor, emptyList()) }
@@ -118,7 +123,15 @@ class BusinessV015GoldenTest {
             PendingAwait("await", arguments = AwaitEventArguments("Wait for input", 5), timeoutAt = timeoutAt),
             PendingSpawnTerminalAwait(
                 callId = "spawn",
-                arguments = SpawnTerminalArguments(cmd = "echo done", name = "fixture", timeout = 5),
+                arguments = SpawnTerminalArguments(
+                    cmd = "echo done",
+                    name = "fixture",
+                    timeout = 5,
+                    notifyOnExit = true,
+                    workdir = null,
+                    shell = null,
+                    maxOutputTokens = 12_345,
+                ),
                 terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
                 startedAt = startedAt,
                 timeoutAt = timeoutAt,
@@ -128,8 +141,8 @@ class BusinessV015GoldenTest {
             ser,
             AgentStateValue.AwaitPending(awaits),
             """{"type":"await_pending","events":[""" +
-                """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt","toolName":"await_event","toolNamespace":null},""" +
-                """{"type":"spawn_terminal_await","call_id":"spawn","item_id":null,"arguments":{"cmd":"echo done","name":"fixture","timeout":"5","notify_on_exit":true,"workdir":null,"shell":null,"max_output_tokens":"10000"},"terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","started_at":"$startedAt","timeout_at":"$timeoutAt"}]}""",
+                """{"type":"await_event","call_id":"await","item_id":null,"arguments":{"message":"Wait for input","timeout":5},"timeout_at":"2026-12-11T00:00:05Z","toolName":"await_event","toolNamespace":null},""" +
+                """{"type":"spawn_terminal_await","call_id":"spawn","item_id":null,"arguments":{"cmd":"echo done","name":"fixture","timeout":"5","notify_on_exit":true,"workdir":null,"shell":null,"max_output_tokens":"12345"},"terminal_id":"AAAAAAAAAAAAAAAAAAAAAA","started_at":"2026-12-11T00:00:00Z","timeout_at":"2026-12-11T00:00:05Z"}]}""",
         )
         val invalid = PendingInvalidToolCall(
             callId = "invalid",
@@ -158,7 +171,7 @@ class BusinessV015GoldenTest {
     }
 
     private fun <T> golden(serializer: KSerializer<T>, value: T, wire: String) {
-        assertEquals(wire, BusinessJson.encode(serializer, value))
+        assertEquals(Json.parseToJsonElement(wire), Json.parseToJsonElement(BusinessJson.encode(serializer, value)))
         assertEquals(value, BusinessJson.decode(serializer, wire))
     }
 }

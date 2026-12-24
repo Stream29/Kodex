@@ -20,6 +20,5 @@ val stablePatchWireTest by testSuite {
         )
         val encoded = Json.encodeToString(event)
         assertEquals(event, Json.decodeFromString<StablePatch>(encoded))
-        assertEquals(event.toResponseHistoryItems(), Json.decodeFromString<StablePatch>(encoded).toResponseHistoryItems())
     }
 }

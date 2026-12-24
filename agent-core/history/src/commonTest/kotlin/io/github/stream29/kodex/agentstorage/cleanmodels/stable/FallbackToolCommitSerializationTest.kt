@@ -31,14 +31,11 @@ val stableToolEventSerializationTest by testSuite {
         )
 
         assertToolEventRoundTripWithoutRawItems(event)
-        assertEquals(
-            """{"matches":1}""",
-            event.toResponseHistoryItems()
-                .filterIsInstance<ResponseItem.FunctionCallOutput>()
-                .single()
-                .output
-                .text(),
-        )
+        val output = event.toResponseHistoryItems()
+            .filterIsInstance<ResponseItem.FunctionCallOutput>()
+            .single()
+        assertEquals("call_json", output.callId)
+        assertEquals(event.result, toolEventJson.parseToJsonElement(output.output.text()))
     }
 
     test("invalid tool calls preserve each protocol call kind") {

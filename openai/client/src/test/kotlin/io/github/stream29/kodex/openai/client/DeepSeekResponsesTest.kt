@@ -38,6 +38,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
@@ -73,10 +74,11 @@ val deepSeekResponsesTest by testSuite {
         )
         val plain = OpenAiJsonCodec.parseToJsonElement(snapshot.encodeResponsesBody(deepSeek).decodeToString()).jsonObject
         assertEquals(setOf("model", "input", "stream", "reasoning"), plain.keys)
-        assertEquals("""{"effort":"high"}""", plain["reasoning"].toString())
-        assertEquals("true", plain["stream"].toString())
+        assertEquals(JsonObject(mapOf("effort" to JsonPrimitive("high"))), plain["reasoning"])
+        assertEquals(JsonPrimitive(true), plain["stream"])
         assertEquals(setOf("type", "content"), plain.getValue("input").jsonArray[0].jsonObject.keys)
-        assertTrue(plain.getValue("input").toString().contains("\"detail\":\"original\""))
+        val media = plain.getValue("input").jsonArray[1].jsonObject.getValue("content").jsonArray.single().jsonObject
+        assertEquals(JsonPrimitive("original"), media["detail"])
         val tools = listOf(patchTool)
         val body = snapshot.copy(
             instructions = "prompt",
@@ -84,9 +86,10 @@ val deepSeekResponsesTest by testSuite {
             text = TextControls(format = TextFormat("session_title", JsonObject(emptyMap()))),
         ).encodeResponsesBody(deepSeek)
         val wire = OpenAiJsonCodec.parseToJsonElement(body.decodeToString()).jsonObject
-        assertEquals(encodeResponsesTools(deepSeek, tools), wire["tools"].toString())
-        assertEquals(setOf("type", "name"), wire.getValue("tools").jsonArray.single().jsonObject.keys)
-        assertEquals("\"auto\"", wire["tool_choice"].toString())
+        val expectedTools = OpenAiJsonCodec.parseToJsonElement("""[{"type":"custom","name":"apply_patch"}]""")
+        assertEquals(expectedTools, OpenAiJsonCodec.parseToJsonElement(encodeResponsesTools(deepSeek, tools)))
+        assertEquals(expectedTools, wire["tools"])
+        assertEquals(JsonPrimitive("auto"), wire["tool_choice"])
         assertEquals(setOf("format"), wire.getValue("text").jsonObject.keys)
         for (bad in listOf(
             snapshot.copy(store = true),

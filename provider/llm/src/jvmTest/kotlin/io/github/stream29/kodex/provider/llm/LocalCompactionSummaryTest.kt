@@ -11,12 +11,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+
+private fun List<ResponseItem>.wirePayload() = joinToString("\n") {
+    OpenAiJsonCodec.encodeToString(ResponseItem.serializer(), it)
+}
 
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("readPlaintextCommitsForHandoff consumes only the active model window at the captured generation") {
@@ -35,7 +40,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         assertFailsWith<RevertClockMismatchException> { readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock) }
     }
 
-    test("active window starting with Handoff does not backtrack into older Pruned checkpoints and projects with current agent identity") {
+    test("active window starting with Handoff does not backtrack into older Pruned checkpoints") {
         val agentId = AgentId(3744)
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = agentId)
         val host = TestTurnOwner(storage).also { it.acquire() }
@@ -64,8 +69,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         assertEquals(listOf(currentHandoff, followup, trailingProgress), activeCommits)
 
         val projected = projectPlaintextHistoryForCompaction(activeCommits, storage.agentId, frontier.revertClock.value)
-        val serialized = projected.toString()
-        assertTrue("--agent 3744 --to 2000 --expected-epoch ${frontier.revertClock.value}" in serialized)
+        val serialized = projected.wirePayload()
         assertTrue("Retained handoff user context" in serialized)
         assertTrue("current window question" in serialized)
         for (excluded in listOf(
@@ -90,9 +94,8 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         for (checkpoint in listOf<AgentCommit>(pruned, repaired)) {
             val projected = projectPlaintextHistoryForCompaction(listOf(checkpoint), agentId, 3L)
             assertTrue(projected.none { it is ResponseItem.Reasoning })
-            val serialized = projected.toString()
+            val serialized = projected.wirePayload()
             assertTrue("kept active user message" in serialized)
-            assertTrue("--agent 3744 --to 883 --expected-epoch 3" in serialized)
             for (excluded in listOf("nested progress note", "secret-reasoning")) {
                 assertFalse(excluded in serialized, "Unexpected leak of '$excluded' in $serialized")
             }
@@ -101,10 +104,10 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
                 listOf(checkpoint).withoutStructuredProgress().renderHandoffs(agentId, 3L),
                 OpenAiModelId("deepseek-v4-pro"),
             )
-            val deepSeekSerialized = deepSeekInput.toString()
+            val deepSeekSerialized = deepSeekInput.wirePayload()
             assertTrue("kept active user message" in deepSeekSerialized)
-            assertTrue("--agent 3744 --to 883 --expected-epoch 3" in deepSeekSerialized)
             assertFalse("nested progress note" in deepSeekSerialized)
+            assertFalse("secret-reasoning" in deepSeekSerialized)
 
             for (protocol in listOf(OpenAiResponsesProtocol.CodexApi, OpenAiResponsesProtocol.DeepSeekResponses)) {
                 assertTrue(estimateResponsesSuffixTokens(listOf(checkpoint), protocol, agentId, 3L) > 0L)
@@ -146,19 +149,23 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             }
         }
         for (expected in listOf(
-            "Retained requirement", "Retained by native checkpoint", "[Context Summary]\nCompleted S1 migration",
-            "[External Tool] Read build.gradle.kts (completed): Loaded project modules",
+            "Retained requirement", "Retained by native checkpoint",
+            "Read build.gradle.kts", "Loaded project modules",
             "All checks lined up.",
         )) {
             assertTrue(expected in rendered, "Missing expected fragment: $expected")
         }
-        val serialized = projected.toString()
+        val serialized = projected.wirePayload()
         for (secret in listOf(
             "encrypted-compaction-blob", "encrypted-reasoning-blob", "secret-acp-id", "Verify core test suite",
             "never-leak-input", "never-leak-output", "private-cursor-invalidation", "private-observation",
         )) {
             assertFalse(secret in serialized, "Unexpected leak of $secret in $serialized")
         }
-        assertTrue(messages.any { it.role == MessageRole.User && ContentItem.InputText("[Context Summary]\nCompleted S1 migration") in it.content })
+        assertTrue(messages.any { message ->
+            message.role == MessageRole.User && message.content.any {
+                it is ContentItem.InputText && "Completed S1 migration" in it.text
+            }
+        })
     }
 }

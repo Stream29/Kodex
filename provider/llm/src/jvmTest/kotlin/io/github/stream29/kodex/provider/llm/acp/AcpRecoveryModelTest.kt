@@ -79,15 +79,8 @@ class AcpRecoveryModelTest {
                                         awaitingNativeAsk ->
                                             assertEquals(AcpPromptTerminationDecision.AwaitingNativeAsk, actual, "$input")
                                         invalidReason != null ->
-                                            assertEquals(
-                                                AcpPromptTerminationDecision.TerminalFailure("ACP native ask_question rejected: $invalidReason"),
-                                                actual, "$input",
-                                            )
-                                        retiredPending > 0 -> {
-                                            val interruption = assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(actual, "$input")
-                                            assertTrue(interruption.reason.contains("$retiredPending"), "$input -> $interruption")
-                                        }
-                                        !hasFinalText ->
+                                            assertIs<AcpPromptTerminationDecision.TerminalFailure>(actual, "$input")
+                                        retiredPending > 0 || !hasFinalText ->
                                             assertIs<AcpPromptTerminationDecision.RecoverableInterruption>(actual, "$input")
                                         else ->
                                             assertEquals(AcpPromptTerminationDecision.CompleteFinal, actual, "$input")
@@ -220,7 +213,7 @@ class AcpRecoveryModelTest {
         val beforeProgress = reduceAcpScopedRecoveryState(scope2, log2)
         assertTrue(shouldEmitAcpProgressReset(beforeProgress.attempt, progressResetPersisted = false))
         assertFalse(shouldEmitAcpProgressReset(beforeProgress.attempt, progressResetPersisted = true))
-        log2 += StableRetry(0, AcpRecoveryRealProgressMessage, scope2)
+        log2 += StableRetry(0, "progress", scope2)
         // Lease crashes with uncounted EOF; next lease reads attempt=0!
         val afterProgressAndEof = reduceAcpScopedRecoveryState(scope2, log2)
         assertEquals(AcpScopedRecoveryState(0, null), afterProgressAndEof)
@@ -305,9 +298,12 @@ class AcpRecoveryModelTest {
 
     @Test
     fun buildBusinessPartsPrependsVerificationPromptWithoutDuplication() {
-        val inbound = listOf(AcpPromptPart.Text("user message"))
-        val recoveryPrompt = AcpPromptPart.Text(AcpInterruptedWorkContinuationPrompt)
-        val handoffPrompt = AcpPromptPart.Text(AcpLlmProvider.continuationPrompt(ResumeReason.Handoff))
+        val inbound = listOf(AcpPromptPart.Text("first"), AcpPromptPart.Text("second"))
+        val recovery = ProviderTurn(resumeReason = ResumeReason.Recovery)
+        val handoff = ProviderTurn(resumeReason = ResumeReason.Handoff)
+        val recoveryPrompt = assertIs<AcpPromptPart.Text>(buildBusinessParts(emptyList(), recovery)?.single())
+        val handoffPrompt = assertIs<AcpPromptPart.Text>(buildBusinessParts(emptyList(), handoff)?.single())
+        assertFalse(recoveryPrompt == handoffPrompt)
 
         // Normal inbound stays untouched.
         assertEquals(inbound, buildBusinessParts(inbound, ProviderTurn()))
@@ -316,7 +312,7 @@ class AcpRecoveryModelTest {
         // Recovery or InterruptedWork prepends verification prompt ONCE even when inboundParts is non-empty.
         assertEquals(
             listOf(recoveryPrompt) + inbound,
-            buildBusinessParts(inbound, ProviderTurn(resumeReason = ResumeReason.Recovery)),
+            buildBusinessParts(inbound, recovery),
         )
         assertEquals(
             listOf(recoveryPrompt) + inbound,
@@ -336,7 +332,7 @@ class AcpRecoveryModelTest {
         // Handoff preserves its own prompt; combined with InterruptedWork prepends both once in stable order.
         assertEquals(
             listOf(handoffPrompt) + inbound,
-            buildBusinessParts(inbound, ProviderTurn(resumeReason = ResumeReason.Handoff)),
+            buildBusinessParts(inbound, handoff),
         )
         assertEquals(
             listOf(handoffPrompt, recoveryPrompt) + inbound,

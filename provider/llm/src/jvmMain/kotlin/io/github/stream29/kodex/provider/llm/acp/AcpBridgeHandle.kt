@@ -58,7 +58,7 @@ private const val CancelWriteTimeoutMs = 3_000L
 private const val CancelTotalBudgetMs = 8_000L
 private const val NonAgyStageTimeoutMs = 30_000L
 private const val LiveConfigWriteTimeoutMs = 30_000L
-private const val PromptWriteTimeoutMs = 30_000L
+internal const val PromptWriteTimeoutMs = 30_000L
 private const val BestEffortCacheOptionsMaxTimeoutMs = 2_000L
 private val FastCancelBackoffMs = longArrayOf(0L, 100L, 600L, 1_800L)
 private val SteadyCancelBackoffMs = longArrayOf(0L, 1_200L, 3_500L)
@@ -85,7 +85,20 @@ internal class AcpCancelWriteFailedException(
 
 private class AcpCancelBudgetExpiredInternal : CancellationException("ACP cancellation budget expired.")
 
-private class StageTimedOutInternal(val stage: String) : IllegalStateException("ACP cold attach stage '$stage' timed out.")
+internal class StageTimedOutInternal(val stage: String) : IllegalStateException("ACP cold attach stage '$stage' timed out.")
+
+internal suspend fun <T> withAttachStageBudget(stage: String, attemptTimeout: Duration?, block: suspend () -> T): T =
+    if (attemptTimeout == null) {
+        withTimeoutOrNull(NonAgyStageTimeoutMs) { block() } ?: throw StageTimedOutInternal(stage)
+    } else {
+        block()
+    }
+
+internal suspend fun <T : Any> withLiveConfigBudget(write: suspend () -> T, retire: () -> Unit): T? =
+    withTimeoutOrNull(LiveConfigWriteTimeoutMs) { write() } ?: run {
+        retire()
+        null
+    }
 
 internal class AcpAttachPreemptedCancellation : CancellationException("ACP cold attach preempted by valid control.")
 
@@ -391,11 +404,20 @@ internal class AcpBridgeHandle(
         ) : ColdAttachWorkResult
     }
 
-    private data class PlannedConfigOption(
+    internal data class PlannedConfigOption(
         val id: String,
         val value: String,
         val source: AcpConfigOptionSource,
-    )
+    ) {
+        fun required(isAgy: Boolean): Boolean = when (source) {
+            AcpConfigOptionSource.PersistedOverride, AcpConfigOptionSource.FrozenDefault -> true
+            AcpConfigOptionSource.RuntimeDefault -> isAgy && id == "model"
+            AcpConfigOptionSource.AgyFixedMode -> false
+        }
+
+        fun unavailable(isAgy: Boolean, choices: List<String>): Boolean =
+            ((isAgy && id == "model") || choices.isNotEmpty()) && value !in choices
+    }
 
     internal suspend fun ensureAttached(
         clientConfig: AcpClientConfig,
@@ -517,12 +539,7 @@ internal class AcpBridgeHandle(
 
         suspend fun <T> stageCall(stageName: String, block: suspend () -> T): T {
             stage = stageName
-            return if (coldAttachTimeout == null) {
-                withTimeoutOrNull(NonAgyStageTimeoutMs) { block() }
-                    ?: throw StageTimedOutInternal(stageName)
-            } else {
-                block()
-            }
+            return withAttachStageBudget(stageName, coldAttachTimeout, block)
         }
 
         suspend fun translateColdAttachTimeout(timeoutStage: String, cause: TimeoutCancellationException?): Nothing {
@@ -621,7 +638,7 @@ internal class AcpBridgeHandle(
                         val matchesAttachment = active != null && active.identity === identity &&
                             active.externalSessionId == update.externalSessionId
                         val matchesRegistration = registered != null &&
-                            registered.attachmentIdentity === identity && !registered.gate.isSealed()
+                            registered.attachmentIdentity === identity && registered.gate.acceptsUpdates()
                         if (matchesAttachment && matchesRegistration) registered.handler else null
                     }
                     if (handler != null) {
@@ -791,13 +808,7 @@ internal class AcpBridgeHandle(
                         cause = failure,
                     )
                 }
-                if (failure is AcpAttachFailure) {
-                    // Confirmed online fact (RPC rejection, capability unsupported, missing sessionId,
-                    // empty catalog, config rejection, invalid launch argument, or local timeout):
-                    // never rewritten to offline solely because the peer EOF'd afterwards.
-                    openedBridge?.transportFailure?.let { eof -> failure.addSuppressedIfSafe(eof) }
-                    throw failure
-                }
+                confirmedOnlineFailure(failure) { openedBridge?.transportFailure }?.let { throw it }
                 val processStillCurrent = synchronized(attachmentStateLock) { process === attempt }
                 val transportOpen = openedBridge?.isOpen ?: (openedTransport?.isOpen ?: false)
                 if (!processStillCurrent ||
@@ -1376,7 +1387,7 @@ internal class AcpBridgeHandle(
                         throw failure
                     }
                     // Partial/unknown write after wire send entered unless explicitly proved not attempted.
-                    if (failure !is AcpPromptNotAttemptedException && failure !is AcpAttachFailure) {
+                    if (gate.failedWriteIsUnknown(failure)) {
                         active.bridge.closeWithCause(failure, urgent = true)
                         closeAttachmentLocked(
                             expectedIdentity = expectedIdentity,
@@ -1656,52 +1667,6 @@ internal class AcpBridgeHandle(
         }
     }
 
-    private fun buildConfigPlan(
-        clientConfig: AcpClientConfig,
-        configOverrides: Map<String, String>,
-        frozenDefaultModel: String?,
-        includeDefaults: Boolean,
-        includeAgyFixedMode: Boolean,
-        isAgy: Boolean,
-    ): List<PlannedConfigOption> = buildList {
-        val (expectedModel, expectedModelSource) = resolveExpectedAcpModel(
-            configOverrides = configOverrides,
-            frozenDefaultModel = frozenDefaultModel,
-            clientDefaults = clientConfig.defaults,
-            allowRuntimeDefault = includeDefaults,
-        )
-        if (expectedModel != null && expectedModelSource != null) {
-            add(PlannedConfigOption("model", expectedModel, expectedModelSource))
-        }
-        for ((cfgId, value) in configOverrides) {
-            if (cfgId == "model") continue
-            if (isAgy && cfgId == "mode") continue
-            add(PlannedConfigOption(cfgId, value, AcpConfigOptionSource.PersistedOverride))
-        }
-        if (includeDefaults) {
-            for ((cfgId, value) in clientConfig.defaults) {
-                if (cfgId == "model" || cfgId in configOverrides) continue
-                if (isAgy && cfgId == "mode") continue
-                add(PlannedConfigOption(cfgId, value, AcpConfigOptionSource.RuntimeDefault))
-            }
-        }
-        if (isAgy && includeAgyFixedMode) {
-            add(PlannedConfigOption("mode", "accept-edits", AcpConfigOptionSource.AgyFixedMode))
-        }
-    }
-
-    private fun mustFailConfigOption(
-        source: AcpConfigOptionSource,
-        isAgy: Boolean,
-        cfgId: String,
-    ): Boolean = when (source) {
-        AcpConfigOptionSource.PersistedOverride,
-        AcpConfigOptionSource.FrozenDefault,
-        -> true
-        AcpConfigOptionSource.RuntimeDefault -> isAgy && cfgId == "model"
-        AcpConfigOptionSource.AgyFixedMode -> false
-    }
-
     private suspend fun applyConfigPlan(
         client: AcpClientConfig,
         bridge: AcpV1Bridge,
@@ -1737,7 +1702,7 @@ internal class AcpBridgeHandle(
             val cfgId = entry.id
             val targetValue = entry.value
             val source = entry.source
-            val mustFail = mustFailConfigOption(source, isAgy, cfgId)
+            val mustFail = entry.required(isAgy)
 
             if (source != AcpConfigOptionSource.AgyFixedMode) {
                 val currentObservedOptions = bridge.observedConfigOptions(externalSessionId)
@@ -1774,8 +1739,7 @@ internal class AcpBridgeHandle(
                     continue
                 }
 
-                val mustBeInCatalog = (isAgy && cfgId == "model") || availableChoices.isNotEmpty()
-                if (mustBeInCatalog && targetValue !in availableChoices) {
+                if (entry.unavailable(isAgy, availableChoices)) {
                     if (mustFail) {
                         val detail = when (source) {
                             AcpConfigOptionSource.FrozenDefault ->
@@ -1833,9 +1797,9 @@ internal class AcpBridgeHandle(
                 if (liveAttachment != null) {
                     var timedOutStillOnline = false
                     val outcome = withContext(NonCancellable) {
-                        withTimeoutOrNull(LiveConfigWriteTimeoutMs) {
+                        withLiveConfigBudget(write = {
                             bridge.setConfigOptionDetailed(externalSessionId, cfgId, targetValue)
-                        } ?: run {
+                        }) {
                             // Unconditionally retire and urgently close the unknown-outcome
                             // attachment inside NonCancellable before checking parent cancellation,
                             // and never depend on bridge.isOpen / isAttachmentCurrent.
@@ -1847,7 +1811,6 @@ internal class AcpBridgeHandle(
                                 urgent = true,
                             )
                             liveAttachment.bridge.closeWithCause(urgent = true)
-                            null
                         }
                     }
                     if (outcome == null) {
@@ -2132,6 +2095,40 @@ internal class AcpBridgeHandle(
     }
 
     public companion object {
+        internal fun buildConfigPlan(
+            clientConfig: AcpClientConfig,
+            configOverrides: Map<String, String>,
+            frozenDefaultModel: String?,
+            includeDefaults: Boolean,
+            includeAgyFixedMode: Boolean,
+            isAgy: Boolean,
+        ): List<PlannedConfigOption> = buildList {
+            val (model, source) = resolveExpectedAcpModel(
+                configOverrides, frozenDefaultModel, clientConfig.defaults, allowRuntimeDefault = includeDefaults,
+            )
+            if (model != null && source != null) add(PlannedConfigOption("model", model, source))
+            for ((id, value) in configOverrides) {
+                if (id == "model" || (isAgy && id == "mode")) continue
+                add(PlannedConfigOption(id, value, AcpConfigOptionSource.PersistedOverride))
+            }
+            if (includeDefaults) {
+                for ((id, value) in clientConfig.defaults) {
+                    if (id == "model" || id in configOverrides || (isAgy && id == "mode")) continue
+                    add(PlannedConfigOption(id, value, AcpConfigOptionSource.RuntimeDefault))
+                }
+            }
+            if (isAgy && includeAgyFixedMode) {
+                add(PlannedConfigOption("mode", "accept-edits", AcpConfigOptionSource.AgyFixedMode))
+            }
+        }
+
+        // Only after checking environment generation: later EOF is secondary evidence.
+        internal inline fun confirmedOnlineFailure(failure: Throwable, eof: () -> Throwable?): AcpAttachFailure? {
+            if (failure !is AcpAttachFailure) return null
+            eof()?.let { failure.addSuppressedIfSafe(it) }
+            return failure
+        }
+
         private const val ExternalMissingSubjectNoun = "(?:session|conversation)"
         private const val NonSessionChildSubject =
             "(?:model|config(?:uration)?|resource|option|tool|file|path|command|method|workspace|dir(?:ectory)?|client|provider|permission|token|key|endpoint|route|handler)"

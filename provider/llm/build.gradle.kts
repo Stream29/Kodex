@@ -36,7 +36,6 @@ kotlin {
             implementation(libs.kotlin.logging)
         }
         jvmTest.dependencies {
-            implementation(project(":agent-core-turn-in-memory"))
             implementation(project(":provider-llm-test"))
             implementation(project(":utils-test-model-dsl"))
             implementation(libs.kotlinx.coroutines.test)

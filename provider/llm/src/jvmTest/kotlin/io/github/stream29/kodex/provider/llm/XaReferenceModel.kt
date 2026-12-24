@@ -130,7 +130,9 @@ internal class XaOracleModel {
             }
             when (val decision = records.filterIsInstance<AgentLifecycleCommit>().singleOrNull()) {
                 is Completed.Success -> phase = AgentState.Completed.Success
-                is Completed.Failure -> phase = AgentState.Completed.Failure(decision.detail, decision.abortReason == TurnAbortReason.Cancelled)
+                is Completed.Failure -> phase = AgentState.Completed.Failure(
+                    decision.message ?: decision.rawStopReason, decision.abortReason == TurnAbortReason.Cancelled,
+                )
                 is Resume -> phase = AgentState.Resuming
                 else -> Unit
             }

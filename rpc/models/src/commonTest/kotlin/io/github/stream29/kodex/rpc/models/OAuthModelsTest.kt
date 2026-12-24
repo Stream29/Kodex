@@ -88,7 +88,9 @@ val oauthModelsTest by testSuite {
         assertEquals("authorization", record.getValue("type").jsonPrimitive.content)
         assertEquals(prepared, json.decodeFromJsonElement(codec, record))
         assertFalse(prepared.toString().contains("transient"))
-        assertEquals("""{"type":"committed"}""", json.encodeToString(codec, OAuthLoginEvent.Committed))
+        val committed = json.encodeToJsonElement(codec, OAuthLoginEvent.Committed).jsonObject
+        assertEquals(setOf("type"), committed.keys)
+        assertEquals("committed", committed.getValue("type").jsonPrimitive.content)
     }
 
     test("McpOAuthRedirectUri round trips redirect_uri and rejects blank values") {

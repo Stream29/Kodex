@@ -13,7 +13,6 @@ import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.github.stream29.kodex.utils.shellclient.ShellKind
-import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -43,10 +42,9 @@ val environmentShellResolverTest by testSuite {
     val sql = resolver.validateUpsert(host, "sql", CreateOnly, base = "python", script = sqlScript, description = "SQL as Shell")
     val patch = resolver.validateUpsert(host, "git-apply", CreateOnly, base = "bash", script = patchScript)
     val state = host.copy(registered = listOf(sql, patch))
-    fun rejected(code: BusinessErrorCode, block: () -> Unit): String {
+    fun rejected(code: BusinessErrorCode, block: () -> Unit) {
         val failure = assertFailsWith<BusinessRejected> { block() }
         assertEquals(code, failure.code)
-        return failure.message.orEmpty()
     }
 
     test("direct launches keep input and arguments, and the default always selects a direct shell") {
@@ -184,10 +182,9 @@ val environmentShellResolverTest by testSuite {
         val entry = resolver.buildCatalog(missing).shells.single { it.name == "sql" }
         assertEquals(EnvironmentShellSpec.Derived("python", sql.script), entry.spec)
         assertFalse(entry.available)
-        assertContains(entry.unavailableReason.orEmpty(), "python")
-        assertEquals(entry.unavailableReason, rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
+        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
             resolver.resolveLaunch(missing, "sql", "select 1")
-        })
+        }
         rejected(BusinessErrorCode.INVALID_REQUEST) {
             resolver.validateUpsert(missing, "sql", UpdateOnly, base = "python", script = sql.script, description = sql.description)
         }
@@ -218,9 +215,7 @@ val environmentShellResolverTest by testSuite {
             val target = state.copy(osPlatform = os)
             val exact = "界".repeat(max / 3)
             assertEquals(exact, resolver.resolveLaunch(target, "sql", exact).extraEnv["KODEX_CMD"])
-            val message = rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.resolveLaunch(target, "sql", exact + "x") }
-            assertContains(message, "KODEX_CMD")
-            assertContains(message, max.toString())
+            rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.resolveLaunch(target, "sql", exact + "x") }
         }
     }
 }

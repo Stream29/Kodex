@@ -71,7 +71,7 @@ val suspendMutableStateFlowTest by testSuite(testConfig = TestConfig.testScope(i
                 assertEquals(6, update)
                 true
             }
-            assertEquals(Unit, state.update { it + 1 })
+            state.update { it + 1 }
             assertEquals(1, attempts)
             assertEquals(5, state.value)
             assertEquals(0L, currentTime)
@@ -100,7 +100,7 @@ val suspendMutableStateFlowTest by testSuite(testConfig = TestConfig.testScope(i
             assertFalse(result.isCompleted)
             advanceTimeBy(1)
             runCurrent()
-            assertEquals(Unit, result.await())
+            result.await()
             assertEquals(listOf(10 to 11, 20 to 21), arguments)
             assertEquals(listOf(0L, 50L), times)
             assertEquals(20, state.value)

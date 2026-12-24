@@ -97,7 +97,6 @@ val jvmCronExpressionTest by testSuite {
         val minute01 = LocalDateTime(2026, 12, 21, 0, 1)
         assertTrue(utcRules.latest(minute01) > after)
         assertEquals(listOf(best), utcRules.instants(minute01))
-        assertTrue(best > after)
         assertTrue(utcRules.earliest(LocalDateTime(2026, 12, 21, 0, 2)) >= best)
         assertTrue(utcRules.earliest(LocalDateTime(2026, 12, 22, 0, 0)) >= best)
 

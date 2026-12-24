@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.ResponseItem
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val agentCommitProjectionTest by testSuite {
@@ -20,13 +21,9 @@ val agentCommitProjectionTest by testSuite {
             assertEquals(emptyList(), hidden.toResponseHistoryItems())
         }
         val visible = IndexEvent.Steer.TurnAborted(TurnAbortReason.Interrupted, "lost connection")
-        assertEquals(
-            listOf(ResponseItem.Message(
-                role = MessageRole.Assistant,
-                content = listOf(ContentItem.OutputText("[Turn ended: interrupted] lost connection")),
-            )),
-            visible.toResponseHistoryItems(),
-        )
+        val message = assertIs<ResponseItem.Message>(visible.toResponseHistoryItems().single())
+        assertEquals(MessageRole.Assistant, message.role)
+        assertIs<ContentItem.OutputText>(message.content.single())
     }
 
     test("root projection rejects metadata and runtime snapshots") {
@@ -40,8 +37,7 @@ val agentCommitProjectionTest by testSuite {
             AskUserSnapshot(emptyList()),
         )
         for (record in records) {
-            val failure = assertFailsWith<IllegalArgumentException> { record.toResponseHistoryItems() }
-            assertTrue(failure.message.orEmpty().contains(record.commitType.wireName))
+            assertFailsWith<IllegalArgumentException> { record.toResponseHistoryItems() }
         }
     }
 

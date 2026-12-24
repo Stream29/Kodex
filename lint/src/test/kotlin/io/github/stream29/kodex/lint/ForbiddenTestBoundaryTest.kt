@@ -8,7 +8,6 @@ import java.nio.file.Files
 import java.nio.file.Path
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
-import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.DynamicTest.dynamicTest
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestFactory
@@ -29,12 +28,6 @@ class ForbiddenTestBoundaryTest {
         "tool/read-media/",
         "utils/redis/",
     )
-
-    @Test
-    fun `rule set provider registers ForbiddenTestBoundary`() {
-        val ruleSet = SpecApiRuleSetProvider().instance()
-        assertTrue(ruleSet.rules.keys.any { it.value == "ForbiddenTestBoundary" })
-    }
 
     @TestFactory
     fun `rejects test files under forbidden module prefixes across real file paths`() = listOf(
@@ -65,10 +58,6 @@ class ForbiddenTestBoundaryTest {
             )
             val findings = rule.lint(compileForTest(filePath))
             assertEquals(1, findings.size, "Expected 1 finding for $filePath: $findings")
-            assertTrue(
-                findings.single().message.contains("checklist/testing-architecture.md"),
-                "Expected checklist reference in message: ${findings.single().message}",
-            )
         }
     }
 
@@ -251,13 +240,49 @@ class ForbiddenTestBoundaryTest {
         dynamicTest(case.name) {
             val rule = ForbiddenTestBoundary(Config.empty)
             val findings = rule.lint(case.code)
+            val ordering = compareBy<Pair<String, Int>> { it.first }.thenBy { it.second }
             assertEquals(
-                case.expected,
-                findings.map { it.entity.signature to it.entity.location.source.line },
+                case.expected.sortedWith(ordering),
+                findings.map { it.entity.signature to it.entity.location.source.line }.sortedWith(ordering),
                 case.code,
             )
-            assertTrue(findings.all { it.message.contains("checklist/testing-architecture.md") })
         }
+    }
+
+    @Test
+    fun `only direct positive assertions on known generated wording are classified once`() {
+        val findings = ForbiddenTestBoundary(Config.empty).lint(
+            """
+                import kotlin.test.assertTrue
+                import kotlin.test.assertEquals
+                import kotlin.test.assertContains
+                import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
+                import io.github.stream29.kodex.agentstorage.cleanmodels.stable.render
+                import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+                import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
+                import io.github.stream29.kodex.app.sessioncatalog.contract.statusTokens
+                import io.github.stream29.kodex.backend.http.BusinessCallException
+                fun check(h: CompactionPoint.Handoff, e: StableTerminalExitedEvent, s: AgentSummary, b: BusinessCallException, other: Wire) {
+                    assertTrue("--agent 2/3" in h.render(id, 0))
+                    assertTrue(e.notice.contains("was killed"))
+                    assertContains(s.statusTokens(), "Running")
+                    assertEquals("Request not sent", b.message)
+                    assertTrue("was killed" !in e.notice)
+                    assertFalse(e.notice.contains("was killed"))
+                    assertContains(e.notice, "command-sentinel")
+                    assertContains(s.statusTokens("Running"), "Running")
+                    assertEquals("Request not sent", other.message)
+                    assertContains(other.render(id, 0), "--agent 2/3")
+                    assertTrue("Running" in other.statusTokens())
+                    assertEquals("was killed", parse(other.prompt).notice)
+                    assertEquals(other.description, e.notice)
+                }
+            """.trimIndent(),
+        )
+        assertEquals(
+            listOf("h.render(id, 0)" to 11, "e.notice" to 12, "s.statusTokens()" to 13, "b.message" to 14),
+            findings.map { it.entity.signature to it.entity.location.source.line }.sortedBy { it.second },
+        )
     }
 
     @Test

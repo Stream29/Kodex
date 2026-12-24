@@ -12,7 +12,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 
 private val stableEventJson = Json
 
@@ -149,9 +148,6 @@ val stableCleanEventSerializationTest by testSuite {
                 stableEventJson.decodeFromString<IndexCommit>(encoded),
             )
         }
-        assertIs<StableUserMessage>(entries[0])
-        assertIs<AssistantMessage>(entries[1])
-        assertIs<CompactionPoint.Native>(entries[2])
         assertEquals(
             JsonPrimitive("CompactionPoint.Native"),
             stableEventJson

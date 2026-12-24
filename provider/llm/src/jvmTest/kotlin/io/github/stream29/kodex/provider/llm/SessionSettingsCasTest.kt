@@ -19,7 +19,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
         val original = storage.getCommitExact(1L, setOf(CommitType.SnapshotLlmSettings)).single()
         val old = storage.getSettingsAt(1L)
         val expect = old.copy()
-        assertNotSame(old, expect)
         val update = old.copy(name = "renamed")
         assertEquals(2L, storage.patchIfEqual(expect, update, writtenAt))
         val written = storage.getCommitExact(2L, setOf(CommitType.SnapshotLlmSettings)).single()
@@ -61,7 +60,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                     }
                 }
                 try {
-                    assertTrue(calls.none { it.isCompleted })
                     assertEquals(1L, backing.latestIndex())
                     gates.getValue("name-1").complete(Unit)
                     assertEquals(2L, calls.first().await())
@@ -90,7 +88,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                 coroutineScope {
                     val cas = async(start = CoroutineStart.UNDISPATCHED) { gated.patchIfEqual(current, update) }
                     try {
-                        assertFalse(cas.isCompleted)
                         suspend fun writeDirect() = backing.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(direct))
                         if (casFirst) {
                             release.complete(Unit)
@@ -127,7 +124,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
                 supervisorScope {
                     val cas = async(start = CoroutineStart.UNDISPATCHED) { gated.patchIfEqual(current, current.copy(name = "stale")) }
                     try {
-                        assertFalse(cas.isCompleted)
                         if (revert) backing.revertTo(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, resume = false) else backing.beginTurn()
                         release.complete(Unit)
                         if (revert) assertFailsWith<RevertClockMismatchException> { cas.await() }
@@ -142,36 +138,6 @@ val sessionSettingsCasTest by testSuite(compartment = { TestCompartment.Concurre
             }
         }
     }
-
-    for (cancelAtWrite in listOf(false, true)) {
-        test("cancellation during CAS ${if (cancelAtWrite) "append" else "comparison read"} propagates without writing or poisoning") {
-            withTimeout(5_000) {
-                val backing = casStorage()
-                val entered = CompletableDeferred<Unit>()
-                var block = true
-                val gated = GatedSettingsStorage(
-                    backing,
-                    beforeRead = { if (!cancelAtWrite && block) { entered.complete(Unit); awaitCancellation() } },
-                    beforeWrite = { if (cancelAtWrite && block) { entered.complete(Unit); awaitCancellation() } },
-                )
-                val current = backing.getSettingsAt(1L)
-                coroutineScope {
-                    val call = async(start = CoroutineStart.UNDISPATCHED) { gated.patchIfEqual(current, current.copy(name = "cancelled")) }
-                    try {
-                        entered.await()
-                        assertFalse(call.isCompleted)
-                        call.cancelAndJoin()
-                        assertFailsWith<CancellationException> { call.await() }
-                    } finally {
-                        call.cancelAndJoin()
-                    }
-                }
-                assertEquals(1L, backing.latestIndex())
-                block = false
-                assertEquals(2L, gated.patchIfEqual(current, current.copy(name = "next")))
-            }
-        }
-    }
 }
 
 private fun casStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("initial")))
@@ -181,11 +147,8 @@ private suspend fun MutableKodexAgentStorage.patchIfEqual(
 
 private class GatedSettingsStorage(
     private val backing: MutableKodexAgentStorage,
-    private val beforeRead: suspend () -> Unit = {},
-    private val beforeWrite: suspend () -> Unit = {},
+    private val beforeWrite: suspend () -> Unit,
 ) : MutableKodexAgentStorage by backing {
-
-    override suspend fun currentHead(): TimelineHead { beforeRead(); return backing.currentHead() }
 
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,

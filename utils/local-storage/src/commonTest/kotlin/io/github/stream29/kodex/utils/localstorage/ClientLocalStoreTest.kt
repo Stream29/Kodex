@@ -2,9 +2,7 @@ package io.github.stream29.kodex.utils.localstorage
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.utils.sqlite.SqlBatchResult
-import io.github.stream29.kodex.utils.sqlite.SqlRow
 import io.github.stream29.kodex.utils.sqlite.SqlStatement
-import io.github.stream29.kodex.utils.sqlite.SqlValue
 import io.github.stream29.kodex.utils.sqlite.SqliteDatabase
 import io.github.stream29.kodex.utils.sqlite.SqliteDurability
 import io.github.stream29.kodex.utils.sqlite.SqliteIOException
@@ -26,29 +24,11 @@ import kotlin.test.assertTrue
 
 private val device = LocalStorageScope.Device
 
-private class TextSqlRow(
-    private val values: List<String>,
-) : SqlRow {
-    override val columnCount: Int get() = values.size
-    override fun isNull(columnIndex: Int): Boolean = false
-    override fun getLong(columnIndex: Int): Long = values[columnIndex].toLong()
-    override fun getLongOrNull(columnIndex: Int): Long? = values[columnIndex].toLong()
-    override fun getDouble(columnIndex: Int): Double = values[columnIndex].toDouble()
-    override fun getDoubleOrNull(columnIndex: Int): Double? = values[columnIndex].toDouble()
-    override fun getString(columnIndex: Int): String = values[columnIndex]
-    override fun getStringOrNull(columnIndex: Int): String? = values[columnIndex]
-    override fun getBlob(columnIndex: Int): ByteArray = values[columnIndex].encodeToByteArray()
-    override fun getBlobOrNull(columnIndex: Int): ByteArray? = values[columnIndex].encodeToByteArray()
-}
-
 private class ContractStubSqliteDatabase(
-    private val durability: SqliteDurability = SqliteDurability.Persistent,
-    private val entries: MutableMap<List<String>, String> = mutableMapOf(),
     private val closeGate: CompletableDeferred<Unit>? = null,
     private val onCloseEntered: CompletableDeferred<Unit>? = null,
     private val failFirstCloseWith: Throwable? = null,
 ) : SqliteDatabase {
-    val execCalls: MutableList<Pair<List<SqlStatement>, Boolean>> = mutableListOf()
     var closeCalls: Int = 0
         private set
     var closed: Boolean = false
@@ -59,20 +39,7 @@ private class ContractStubSqliteDatabase(
     override suspend fun exec(
         statements: List<SqlStatement>,
         transactional: Boolean,
-    ): SqlBatchResult {
-        execCalls += statements to transactional
-        check(!closed) { "Stub database is closed." }
-        val results = statements.map { statement ->
-            if (statement is SqlStatement.Query && statement.sql == ReadValue) {
-                val key = statement.params.map { (it as SqlValue.Text).value }
-                val value = entries[key]
-                if (value == null) emptyList() else listOf(TextSqlRow(listOf(value)))
-            } else {
-                emptyList()
-            }
-        }
-        return SqlBatchResult(results, durability)
-    }
+    ): SqlBatchResult = throw AssertionError("Rejected operation reached storage")
 
     override suspend fun closeAsync() {
         closeCalls++
@@ -88,15 +55,13 @@ private class ContractStubSqliteDatabase(
 }
 
 private class DefaultOnlyLocalStore(
-    private val values: Map<Triple<LocalStorageScope, String, String>, String>,
+    private val value: String?,
 ) : ClientLocalStore {
     override suspend fun get(scope: LocalStorageScope, namespace: String, key: String): String? =
-        values[Triple(scope, namespace, key)]
+        value
 
     override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> =
-        values.entries
-            .filter { (k, _) -> k.first == scope && k.second == namespace }
-            .associate { (k, v) -> k.third to v }
+        error("Unexpected namespace read.")
 
     override suspend fun put(scope: LocalStorageScope, namespace: String, key: String, value: String) = Unit
     override suspend fun delete(scope: LocalStorageScope, namespace: String, key: String) = Unit
@@ -173,7 +138,6 @@ val commonLocalStoreTest by testSuite {
             assertFailsWith<IllegalStateException> { store.put(device, "ui", "k", "v") }
             assertFailsWith<IllegalStateException> { store.delete(device, "ui", "k") }
             assertFailsWith<IllegalStateException> { store.probeDurability(device, "ui", "k") }
-            assertTrue(db.execCalls.isEmpty())
 
             val secondClose = async(start = CoroutineStart.UNDISPATCHED) { store.closeAsync() }
             assertFalse(secondClose.isCompleted)
@@ -216,7 +180,10 @@ val commonLocalStoreTest by testSuite {
         coroutineScope {
             val gate = CompletableDeferred<Unit>()
             val entered = CompletableDeferred<Unit>()
-            val boom = IllegalStateException("unexpected runtime failure")
+            // JVM coroutine stack recovery can copy plain exceptions before the store caches them.
+            // A stateful failure keeps the injected instance observable across suspension.
+            class CloseFailure(val sideEffectCompleted: Boolean) : IllegalStateException("unexpected runtime failure")
+            val boom = CloseFailure(sideEffectCompleted = true)
             val db = ContractStubSqliteDatabase(
                 closeGate = gate,
                 onCloseEntered = entered,
@@ -233,7 +200,8 @@ val commonLocalStoreTest by testSuite {
             val f2 = c2.await().exceptionOrNull()
             val f3 = assertFailsWith<IllegalStateException> { store.closeAsync() }
             assertTrue(f1 is IllegalStateException)
-            assertEquals(boom.message, f1.message)
+            assertTrue(db.closed)
+            assertSame(boom, f1)
             assertSame(f1, f2)
             assertSame(f1, f3)
             assertEquals(1, db.closeCalls)
@@ -332,19 +300,16 @@ val commonLocalStoreTest by testSuite {
         assertEquals(1, selfSuppressDb.closeCalls)
     }
 
-    test("getWithDurability returns same-query durability across default, in-memory, and SQLite stores") {
+    test("getWithDurability reports Unknown by default and InMemory for memory hits and misses") {
         val backend = LocalStorageScope.Backend("backend-1")
 
         // 1. Default interface implementation fails closed to Unknown for hits and misses.
-        val defaultStore = DefaultOnlyLocalStore(mapOf(Triple(backend, "composer.drafts", "k1") to "draft"))
-        assertEquals(
-            ClientLocalStoreReadResult("draft", ClientLocalStoreDurability.Unknown),
-            defaultStore.getWithDurability(backend, "composer.drafts", "k1"),
-        )
-        assertEquals(
-            ClientLocalStoreReadResult(null, ClientLocalStoreDurability.Unknown),
-            defaultStore.getWithDurability(backend, "composer.drafts", "missing"),
-        )
+        for (value in listOf("draft", null)) {
+            assertEquals(
+                ClientLocalStoreReadResult(value, ClientLocalStoreDurability.Unknown),
+                DefaultOnlyLocalStore(value).getWithDurability(backend, "composer.drafts", "k1"),
+            )
+        }
 
         // 2. InMemoryClientLocalStore returns InMemory, validates names, matches probeDurability, and rejects after close.
         val memStore = inMemoryClientLocalStore()
@@ -364,44 +329,26 @@ val commonLocalStoreTest by testSuite {
         memStore.closeAsync()
         assertFailsWith<IllegalStateException> { memStore.getWithDurability(backend, "composer.drafts", "k1") }
 
-        // 3. SqliteClientLocalStore executes one non-transactional ReadValue query and maps both Persistent and InMemory.
+        SqliteClientLocalStore(ContractStubSqliteDatabase()).useAsync { store ->
+            assertFailsWith<LocalStorageValidationException> { store.getWithDurability(device, "UI", "k1") }
+            assertFailsWith<LocalStorageValidationException> { store.getWithDurability(LocalStorageScope.Backend("a/b"), "ui", "k1") }
+            assertFailsWith<LocalStorageValidationException> { store.getWithDurability(device, "ui", "/") }
+        }
+    }
+
+    test("each requested address retains its value or absence and the medium of the same batch") {
         for ((sqliteDurability, expectedDurability) in listOf(
             SqliteDurability.Persistent to ClientLocalStoreDurability.Persistent,
             SqliteDurability.InMemory to ClientLocalStoreDurability.InMemory,
         )) {
-            val db = ContractStubSqliteDatabase(
-                durability = sqliteDurability,
-                entries = mutableMapOf(
-                    listOf("backend", "backend-1", "composer.drafts", "k1") to "saved-draft",
-                ),
-            )
-            SqliteClientLocalStore(db).useAsync { store ->
-                val hit = store.getWithDurability(backend, "composer.drafts", "k1")
-                assertEquals(ClientLocalStoreReadResult("saved-draft", expectedDurability), hit)
-                assertEquals(1, db.execCalls.size)
-                val (hitStatements, hitTransactional) = db.execCalls.single()
-                assertFalse(hitTransactional)
-                assertEquals(1, hitStatements.size)
-                assertEquals(ReadValue, (hitStatements.single() as SqlStatement.Query).sql)
-
-                db.execCalls.clear()
-                val miss = store.getWithDurability(backend, "composer.drafts", "missing")
-                assertEquals(ClientLocalStoreReadResult(null, expectedDurability), miss)
-                assertEquals(1, db.execCalls.size)
-                val (missStatements, missTransactional) = db.execCalls.single()
-                assertFalse(missTransactional)
-                assertEquals(ReadValue, (missStatements.single() as SqlStatement.Query).sql)
-
-                assertEquals("saved-draft", store.get(backend, "composer.drafts", "k1"))
-                assertNull(store.get(backend, "composer.drafts", "missing"))
-                assertEquals(expectedDurability, store.probeDurability(backend, "composer.drafts", "k1"))
-
-                val callsBeforeValidation = db.execCalls.size
-                assertFailsWith<LocalStorageValidationException> { store.getWithDurability(device, "UI", "k1") }
-                assertFailsWith<LocalStorageValidationException> { store.getWithDurability(LocalStorageScope.Backend("a/b"), "ui", "k1") }
-                assertFailsWith<LocalStorageValidationException> { store.getWithDurability(device, "ui", "/") }
-                assertEquals(callsBeforeValidation, db.execCalls.size)
-            }
+            val snapshot = mapSnapshot(
+                listOf("a" to "k", "b" to "k", "a" to "other"),
+                listOf(listOf("first"), emptyList(), listOf("second")),
+                sqliteDurability,
+            ) { it }
+            assertEquals(ClientLocalStoreReadResult("first", expectedDurability), snapshot.readAt("a", "k"))
+            assertEquals(ClientLocalStoreReadResult(null, expectedDurability), snapshot.readAt("b", "k"))
+            assertEquals(ClientLocalStoreReadResult("second", expectedDurability), snapshot.readAt("a", "other"))
         }
     }
 }

@@ -7,37 +7,26 @@ import io.modelcontextprotocol.kotlin.sdk.types.ListToolsResult
 import io.modelcontextprotocol.kotlin.sdk.types.McpJson
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 val mcpSchemaProjectionTest by testSuite {
-    test("SDK tools list preserves typed object schema keywords") {
+    test("SDK tool schema projection preserves MCP applicators and object constraints") {
         val result = McpJson.decodeFromString<ListToolsResult>(
             """{"tools":[{"name":"complex","inputSchema":$ComplexInputSchema}]}""",
         )
-        val encoded = McpJson.encodeToJsonElement(result.tools.single().inputSchema).jsonObject
+        val encoded = OpenAiJsonCodec.encodeToJsonElement(result.tools.single().inputSchema).jsonObject
 
-        assertEquals(false, encoded["additionalProperties"]?.jsonPrimitive?.content?.toBoolean())
+        assertEquals(JsonPrimitive(false), encoded["additionalProperties"])
         assertEquals(2, assertNotNull(encoded["oneOf"]).jsonArray.size)
         assertNotNull(encoded["${'$'}defs"])
-        assertEquals(false, encoded["unevaluatedProperties"]?.jsonPrimitive?.content?.toBoolean())
-    }
-
-    test("kotlinx schema projection preserves MCP applicators and object constraints") {
-        val raw = Json.parseToJsonElement(ComplexInputSchema).jsonObject
-        val projected = McpJson.decodeFromJsonElement<ObjectPropertyDefinition>(raw)
-        val encoded = OpenAiJsonCodec.encodeToJsonElement(projected).jsonObject
-
-        assertEquals(raw["additionalProperties"], encoded["additionalProperties"])
-        assertEquals(2, assertNotNull(encoded["oneOf"]).jsonArray.size)
-        assertNotNull(encoded["${'$'}defs"])
-        assertEquals(raw["unevaluatedProperties"], encoded["unevaluatedProperties"])
+        assertEquals(JsonPrimitive(false), encoded["unevaluatedProperties"])
     }
 
     test("McpCatalogTool round trips input and optional output schemas") {

@@ -15,6 +15,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
@@ -172,7 +173,7 @@ internal data class EnvironmentCommandRequest(
 )
 
 @Serializable
-private data class CallReply(
+internal data class CallReply(
     val outcome: EnvironmentCallOutcome? = null,
     val disconnect: DisconnectReason? = null,
     val message: String = "",
@@ -184,7 +185,7 @@ private data class CallReply(
     }
 }
 
-private fun RemoteCallState.reply(): CallReply = when (this) {
+internal fun RemoteCallState.reply(): CallReply = when (this) {
     is RemoteCallState.Succeeded -> CallReply(EnvironmentCallOutcome.Succeeded(result))
     is RemoteCallState.FailedToolError -> CallReply(EnvironmentCallOutcome.ToolError(message, code))
     is RemoteCallState.CancelledByBackend -> CallReply(EnvironmentCallOutcome.Cancelled(reason))
@@ -251,30 +252,42 @@ private suspend fun EnvironmentChannel.classifyRelayDisconnect(
     environmentId: EnvironmentId, live: LiveAgentSession? = null,
 ): EnvironmentDisconnect {
     val budget = if (live == null) recheck else minOf(SessionCleanupTimeoutMillis, config.deadTimeoutMillis)
-    return try {
-        withTimeout(budget) {
+    return classifyWithin(budget, live != null, { failure ->
+        relayLogger.warn(diagnostics.forLog(failure)) { "Could not classify relay disconnect for $environmentId." }
+        diagnostics.describe(failure)
+    }) {
             runInterruptible(store.ioDispatcher) {
-                when {
-                    store.isEnvironmentRevoked(environmentId) || (live != null && !auth.isTokenActive(live.tokenId)) ->
-                        EnvironmentDisconnect(DisconnectReason.EnvironmentRevoked, "Environment or device token was revoked.")
-                    live == null -> {
+                relayDisconnect(
+                    store.isEnvironmentRevoked(environmentId), { live?.let { auth.isTokenActive(it.tokenId) } },
+                    current = { store.isCurrentGeneration(environmentId, checkNotNull(live).generation) },
+                ).also {
+                    if (live == null && it.reason == DisconnectReason.SocketClosed) {
                         relayLogger.warn { "Missing remote dispatch receipt for $environmentId; no environment revocation confirmed." }
-                        EnvironmentDisconnect(DisconnectReason.SocketClosed)
                     }
-                    !store.isCurrentGeneration(environmentId, live.generation) -> EnvironmentDisconnect(
-                        DisconnectReason.GenerationSuperseded, "Environment ownership was superseded by a newer generation.",
-                    )
-                    else -> EnvironmentDisconnect(DisconnectReason.SocketClosed, "Environment owner lease expired or lost in Redis.")
                 }
             }
-        }
-    } catch (failure: Exception) {
-        failure.rethrowRelayCancellation()
-        relayLogger.warn(diagnostics.forLog(failure)) { "Could not classify relay disconnect for $environmentId." }
-        val message = if (live == null) "Revocation check failed" else "Environment owner lease lost in Redis; ownership classification failed"
-        EnvironmentDisconnect(DisconnectReason.SocketClosed, "$message: ${diagnostics.describe(failure)}")
     }
 }
+
+internal suspend fun classifyWithin(
+    budget: Long, owner: Boolean, describe: (Exception) -> String, lookup: suspend () -> EnvironmentDisconnect,
+): EnvironmentDisconnect = try {
+    withTimeout(budget) { lookup() }
+} catch (failure: Exception) {
+    failure.rethrowRelayCancellation()
+    val message = if (!owner) "Revocation check failed" else "Environment owner lease lost in Redis; ownership classification failed"
+    EnvironmentDisconnect(DisconnectReason.SocketClosed, "$message: ${describe(failure)}")
+}
+
+internal inline fun relayDisconnect(revoked: Boolean, tokenActive: () -> Boolean?, current: () -> Boolean): EnvironmentDisconnect =
+    when (if (revoked) false else tokenActive()) {
+        false ->
+            EnvironmentDisconnect(DisconnectReason.EnvironmentRevoked, "Environment or device token was revoked.")
+        null -> EnvironmentDisconnect(DisconnectReason.SocketClosed)
+        true -> if (!current()) EnvironmentDisconnect(
+            DisconnectReason.GenerationSuperseded, "Environment ownership was superseded by a newer generation.",
+        ) else EnvironmentDisconnect(DisconnectReason.SocketClosed, "Environment owner lease expired or lost in Redis.")
+    }
 
 private suspend fun EnvironmentChannel.detachLostOwnership(live: LiveAgentSession) {
     if (live.closed) return
@@ -288,17 +301,28 @@ private suspend fun EnvironmentChannel.detachLostOwnership(live: LiveAgentSessio
 // Disconnect cleanup cannot wait for the sending slots held by the very jobs it just cancelled.
 private val disconnectFlushPermits = Semaphore(32)
 
+internal fun disconnectFlushTimeout(recheck: Long): Long = minOf(SessionCleanupTimeoutMillis, recheck)
+
 internal suspend fun EnvironmentChannel.flushRelayedCallFailures(
     live: LiveAgentSession, replies: List<Pair<String, RemoteCallState>>,
 ) = coroutineScope {
     val route = commands.route(live.environmentId, live.owner(replicaId), config.deadTimeoutMillis)
+    flushRelayFailures(replies, route::finish) { key, failure ->
+        relayLogger.warn(diagnostics.forLog(failure)) { "Failed to flush disconnect for $key." }
+    }
+}
+
+internal suspend fun flushRelayFailures(
+    replies: List<Pair<String, RemoteCallState>>, finish: suspend (String, String) -> Unit,
+    report: (String, Exception) -> Unit,
+) = coroutineScope {
     for ((key, state) in replies) launch {
         disconnectFlushPermits.withPermit {
             try {
-                route.finish(key, Json.encodeToString(state.reply()))
+                finish(key, Json.encodeToString(state.reply()))
             } catch (failure: Exception) {
                 failure.rethrowRelayCancellation()
-                relayLogger.warn(diagnostics.forLog(failure)) { "Failed to flush disconnect for $key." }
+                report(key, failure)
             }
         }
     }
@@ -317,10 +341,33 @@ public suspend fun EnvironmentChannel.forwardAcpOpen(liveOwner: EnvironmentOwner
     }
     val route = commands.route(request.environmentId, liveOwner, config.deadTimeoutMillis)
     val result = route.enqueue("${route.stream}:acp:${request.bridgeId}", "open", Json.encodeToString(request))
-    check(result == CommandEnqueueResult.Enqueued) {
+    result.requireAcpEnqueued()
+}
+
+internal fun CommandEnqueueResult.requireAcpEnqueued() {
+    check(this == CommandEnqueueResult.Enqueued) {
         "The environment connection changed or the ACP open request expired."
     }
 }
+
+internal suspend fun CommandEnqueueResult.relayState(
+    generation: ConnectionGeneration, classify: suspend () -> EnvironmentDisconnect, receipt: suspend () -> String?,
+): RemoteCallState {
+    if (this == CommandEnqueueResult.NotDispatched) return unavailable("Environment connection changed before dispatch.")
+    if (this == CommandEnqueueResult.Unknown) return unknownRelayState(generation)
+    return when (val status = receipt()) {
+        "offline" -> unavailable("Environment disconnected before dispatch.")
+        "pending" -> unknownRelayState(generation)
+        null -> unknownRelayState(generation, classify())
+        else -> Json.decodeFromString<CallReply>(status).state(generation)
+    }
+}
+
+private fun unknownRelayState(generation: ConnectionGeneration, disconnect: EnvironmentDisconnect? = null) =
+    RemoteCallState.FailedDisconnectedUnknownOutcome(
+        generation, disconnect?.reason ?: DisconnectReason.SocketClosed,
+        "Lost the remote dispatch receipt; the action may have executed." + disconnect?.details?.let { " $it" }.orEmpty(),
+    )
 
 internal suspend fun EnvironmentChannel.relayEnvironmentCommand(
     environmentId: EnvironmentId,
@@ -333,36 +380,23 @@ internal suspend fun EnvironmentChannel.relayEnvironmentCommand(
 ): RemoteCallState {
     val route = commands.route(environmentId, owner, config.deadTimeoutMillis)
     val payload = Json.encodeToString(EnvironmentCommandRequest(callId, operation, agentId, invocationId, stdioAdmission))
-    fun unknown(disconnect: EnvironmentDisconnect? = null) = RemoteCallState.FailedDisconnectedUnknownOutcome(
-        owner.generation, disconnect?.reason ?: DisconnectReason.SocketClosed,
-        "Lost the remote dispatch receipt; the action may have executed." + disconnect?.details?.let { " $it" }.orEmpty(),
-    )
     return route.withCallReply { key, wakeups ->
         try {
-            when (route.enqueue(key, "call", payload)) {
-                CommandEnqueueResult.Enqueued -> Unit
-                CommandEnqueueResult.NotDispatched ->
-                    return@withCallReply unavailable("Environment connection changed before dispatch.")
-                CommandEnqueueResult.Unknown -> return@withCallReply unknown()
-            }
-            var status = route.reply(key)
-            while (status == "pending") {
-                val wakeup = withTimeoutOrNull(recheck) { wakeups.receiveCatching() }
-                // A reply may already have been stored when the subscription closed.
-                status = route.reply(key)
-                if (wakeup?.isClosed == true) break
-            }
-            when (status) {
-                "offline" -> unavailable("Environment disconnected before dispatch.")
-                "pending" -> unknown()
-                null -> unknown(classifyRelayDisconnect(environmentId))
-                else -> Json.decodeFromString<CallReply>(status).state(owner.generation)
+            route.enqueue(key, "call", payload).relayState(owner.generation, { classifyRelayDisconnect(environmentId) }) {
+                var status = route.reply(key)
+                while (status == "pending") {
+                    val wakeup = withTimeoutOrNull(recheck) { wakeups.receiveCatching() }
+                    // A reply may already have been stored when the subscription closed.
+                    status = route.reply(key)
+                    if (wakeup?.isClosed == true) break
+                }
+                status
             }
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (failure: Exception) {
             relayLogger.warn(diagnostics.forLog(failure)) { "Remote dispatch receipt failed for $environmentId." }
-            unknown()
+            unknownRelayState(owner.generation)
         } finally {
             // An interrupted XADD is ambiguous too. Invalidate the attempt even if its receipt was lost.
             withContext(NonCancellable) {
@@ -387,6 +421,19 @@ private suspend fun EnvironmentChannel.followRelay(
     pollWhileUnsubscribed: Boolean = false,
     poll: suspend () -> Boolean,
 ) {
+    pollRelay(
+        live, idleMillis, pollWhileUnsubscribed,
+        withSubscription = { owners.withSubscription(channel, capacity = 1, block = it) },
+        onFailure = { relayLogger.warn(diagnostics.forLog(it)) { "Relay read failed on $channel; retrying." } },
+        poll = poll,
+    )
+}
+
+internal suspend fun pollRelay(
+    live: LiveAgentSession, idleMillis: Long, pollWhileUnsubscribed: Boolean,
+    withSubscription: suspend (suspend (ReceiveChannel<*>) -> Unit) -> Unit,
+    onFailure: (Exception) -> Unit, poll: suspend () -> Boolean,
+) {
     var backoff = InitialRelayBackoffMillis
     suspend fun pause() {
         // A stale wakeup must not defeat the delay after a failed Redis command.
@@ -395,12 +442,12 @@ private suspend fun EnvironmentChannel.followRelay(
     }
     suspend fun report(failure: Exception) {
         failure.rethrowRelayCancellation()
-        relayLogger.warn(diagnostics.forLog(failure)) { "Relay read failed on $channel; retrying." }
+        onFailure(failure)
     }
     while (!live.closed) {
         currentCoroutineContext().ensureActive()
         try {
-            owners.withSubscription(channel, capacity = 1) { signals ->
+            withSubscription { signals ->
                 while (!live.closed) {
                     currentCoroutineContext().ensureActive()
                     val more = try {
@@ -410,7 +457,7 @@ private suspend fun EnvironmentChannel.followRelay(
                         pause()
                         continue
                     }
-                    if (live.closed) return@withSubscription
+                    if (live.closed) break
                     if (!more && withTimeoutOrNull(idleMillis) { signals.receiveCatching().isClosed } == true) break
                     backoff = InitialRelayBackoffMillis
                 }
@@ -427,6 +474,22 @@ private suspend fun EnvironmentChannel.followRelay(
             }
         }
         pause()
+    }
+}
+
+// The claim owns capacity until dispatch hands the frame to the writer. Authority
+// checks on lease loss must happen after returning that capacity.
+internal suspend fun RelayByteBudget.processClaim(
+    bytes: Long, cancelled: Deferred<Unit>, claim: suspend () -> CommandClaim,
+    dispatch: suspend (String) -> Unit,
+): Boolean? = withBytes(bytes, cancelled) {
+    when (val result = claim()) {
+        CommandClaim.LostOwner -> false
+        CommandClaim.Skipped -> true
+        is CommandClaim.Claimed -> {
+            dispatch(result.payload)
+            true
+        }
     }
 }
 
@@ -475,26 +538,19 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
         pendingHead.set(pending)
         try {
             if (kind == "open") {
-                var lostOwner = false
-                val entered = relayByteBudget.withBytes(bytes, pending.cancelled) {
-                    when (val claim = route.claim(key, entryId)) {
-                        CommandClaim.Skipped -> Unit
-                        CommandClaim.LostOwner -> lostOwner = true
-                        is CommandClaim.Claimed -> {
-                            try {
-                                val request = Json.decodeFromString<AcpOpenRequest>(claim.payload)
-                                if (request.environmentId == live.environmentId && route.admit(key)) {
-                                    openAcp(live, request)
-                                }
-                            } catch (failure: Exception) {
-                                failure.rethrowRelayCancellation()
-                                relayLogger.warn(diagnostics.forLog(failure)) { "Relayed ACP open failed for ${live.environmentId}." }
-                            }
+                val entered = relayByteBudget.processClaim(bytes, pending.cancelled, { route.claim(key, entryId) }) { payload ->
+                    try {
+                        val request = Json.decodeFromString<AcpOpenRequest>(payload)
+                        if (request.environmentId == live.environmentId && route.admit(key)) {
+                            openAcp(live, request)
                         }
+                    } catch (failure: Exception) {
+                        failure.rethrowRelayCancellation()
+                        relayLogger.warn(diagnostics.forLog(failure)) { "Relayed ACP open failed for ${live.environmentId}." }
                     }
                 }
                 if (entered == null) droppedEntryId = entryId
-                if (lostOwner) {
+                if (entered == false) {
                     detachLostOwnership(live)
                     return false
                 }
@@ -506,22 +562,11 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                 return true
             }
 
-            var lostOwner = false
-            var claimed = false
             var immediateReply: CallReply? = null
             var handoff: EnqueuedDispatch? = null
             var cancelledAfterEnqueue = false
 
-            val entered = relayByteBudget.withBytes(bytes, pending.cancelled) {
-                val payload = when (val claim = route.claim(key, entryId)) {
-                    CommandClaim.Skipped -> return@withBytes
-                    CommandClaim.LostOwner -> {
-                        lostOwner = true
-                        return@withBytes
-                    }
-                    is CommandClaim.Claimed -> claim.payload
-                }
-                claimed = true
+            val entered = relayByteBudget.processClaim(bytes, pending.cancelled, { route.claim(key, entryId) }) { payload ->
                 val settled = CompletableDeferred<Unit>()
                 val enqueuedRef = AtomicReference<EnqueuedDispatch?>(null)
                 try {
@@ -560,7 +605,7 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                 } catch (cancel: CancellationException) {
                     val already = enqueuedRef.get()
                     if (already != null && handoff == null && !cancelledAfterEnqueue) {
-                        cancelEnqueuedCall(already, cancel, callerCancelled = cancel is RelayCallerCancelled)
+                        cancelEnqueuedCall(already, cancel, callerCancelled = cancel.fromCaller(relayed = true))
                         withContext(NonCancellable) { settled.await() }
                     }
                     throw cancel
@@ -578,11 +623,10 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                 droppedEntryId = entryId
                 return true
             }
-            if (lostOwner) {
+            if (entered == false) {
                 detachLostOwnership(live)
                 return false
             }
-            if (!claimed) return true
 
             val replyToFinish = immediateReply
             if (replyToFinish != null) {
@@ -604,7 +648,7 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                 try {
                     val state = awaitEnqueuedCall(
                         dispatch = dispatch,
-                        callerCancelledOnCancel = { it is RelayCallerCancelled },
+                        callerCancelledOnCancel = { it.fromCaller(relayed = true) },
                     )
                     finishRelayedReply(live, route, key, Json.encodeToString(state.reply()))
                 } catch (failure: Exception) {
@@ -724,7 +768,24 @@ private val unknownFallbackJson = Json.encodeToString(
 private suspend fun EnvironmentChannel.finishRelayedReply(
     live: LiveAgentSession, route: CommandRoute, key: String, replyJson: String,
 ) {
-    val budget = config.deadTimeoutMillis.milliseconds
+    commitRelayReply(
+        live, replyJson, timeSource, config.deadTimeoutMillis, recheck,
+        finish = { route.finish(key, it) },
+        report = { relayLogger.warn(diagnostics.forLog(it)) { "Could not commit relay reply for $key." } },
+    ) { failure ->
+        relayLogger.warn(diagnostics.forLog(failure)) { "Relay reply fallback failed for $key." }
+        detachSession(
+            live, DisconnectReason.SocketClosed, "Relay reply commit budget exhausted: ${diagnostics.describe(failure)}",
+        )
+    }
+}
+
+internal suspend fun commitRelayReply(
+    live: LiveAgentSession, replyJson: String, timeSource: TimeSource.WithComparableMarks,
+    timeoutMillis: Long, recheck: Long, finish: suspend (String) -> Unit,
+    report: (Exception) -> Unit, retire: suspend (Exception) -> Unit,
+) {
+    val budget = timeoutMillis.milliseconds
     val deadline = timeSource.markNow() + budget
     var backoff = minOf(InitialRelayBackoffMillis.milliseconds, budget / 4)
     while (!live.closed) {
@@ -732,11 +793,11 @@ private suspend fun EnvironmentChannel.finishRelayedReply(
         val remaining = deadline - timeSource.markNow()
         if (remaining <= Duration.ZERO) break
         try {
-            withTimeout(remaining) { route.finish(key, replyJson) }
+            withTimeout(remaining) { finish(replyJson) }
             return
         } catch (failure: Exception) {
             failure.rethrowRelayCancellation()
-            relayLogger.warn(diagnostics.forLog(failure)) { "Could not commit relay reply for $key." }
+            report(failure)
         }
         delay(minOf(backoff, deadline - timeSource.markNow()))
         backoff = minOf(MaxRelayBackoffMillis.milliseconds, backoff * 2)
@@ -746,14 +807,11 @@ private suspend fun EnvironmentChannel.finishRelayedReply(
     // The same fence protects a previously committed reply whose acknowledgement was lost.
     // If even a small reply fails, stop renewing: the caller can otherwise renew 'running' forever.
     try {
-        withTimeout(recheck) { route.finish(key, unknownFallbackJson) }
+        withTimeout(recheck) { finish(unknownFallbackJson) }
     } catch (failure: Exception) {
         failure.rethrowRelayCancellation()
         currentCoroutineContext().ensureActive()
-        relayLogger.warn(diagnostics.forLog(failure)) { "Relay reply fallback failed for $key." }
-        detachSession(
-            live, DisconnectReason.SocketClosed, "Relay reply commit budget exhausted: ${diagnostics.describe(failure)}",
-        )
+        retire(failure)
     }
 }
 

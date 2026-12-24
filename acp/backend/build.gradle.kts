@@ -13,6 +13,4 @@ dependencies {
     api(project(":environment-protocol"))
     implementation(libs.kotlin.logging)
     implementation(project(":mcp-contract"))
-    testImplementation(project(":agent-core-storage-in-memory"))
-    testImplementation(libs.kotlinx.coroutines.test)
 }

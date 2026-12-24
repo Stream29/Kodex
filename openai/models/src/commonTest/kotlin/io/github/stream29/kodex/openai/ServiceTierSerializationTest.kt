@@ -21,7 +21,7 @@ val serviceTierSerializationTest by testSuite {
     val codecs = listOf(OpenAiJsonCodec, Json(OpenAiJsonCodec) { encodeDefaults = false })
 
     test("tier names retain old wire values and append ultrafast") {
-        assertEquals(wireValues.map { it.first }, ServiceTier.entries.toList())
+        assertEquals(wireValues.map { it.first }, ServiceTier.entries.take(wireValues.size))
         for ((tier, wireValue) in wireValues) {
             assertEquals(wireValue, tier.requestValue)
             assertEquals("\"$wireValue\"", OpenAiJsonCodec.encodeToString(tier))

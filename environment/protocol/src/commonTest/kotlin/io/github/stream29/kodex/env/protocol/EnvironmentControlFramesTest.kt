@@ -9,6 +9,8 @@ import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -16,11 +18,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class EnvironmentControlFramesTest {
+    private fun fields(wire: String) = EnvironmentControlJson.parseToJsonElement(wire).jsonObject
+
     @Test
     fun acpBridgeCommandIsRequiredButArgsAndEnvironmentAreOptional() {
         val open = EnvironmentControlFrame.AcpBridgeOpen(ConnectionGeneration(1L), "bridge", "acp-client")
         val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(open)
-        assertTrue("\"command\":\"acp-client\"" in wire)
+        assertEquals(JsonPrimitive("acp-client"), fields(wire)["command"])
         assertEquals(open, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
         assertEquals(
             open,
@@ -35,8 +39,9 @@ class EnvironmentControlFramesTest {
             environment = mapOf("KODEX_BACKEND_TOKEN" to "test-secret", "KODEX_ACP_SESSION_ID" to "42"),
         )
         val customWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(custom)
-        assertTrue("\"command\":\"custom-client\"" in customWire)
-        assertTrue("\"args\":[\"acp\",\"two words\"]" in customWire)
+        val customFields = fields(customWire)
+        assertEquals(JsonPrimitive("custom-client"), customFields["command"])
+        assertEquals(EnvironmentControlJson.parseToJsonElement("""["acp","two words"]"""), customFields["args"])
         assertEquals(custom, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(customWire))
         assertFalse("test-secret" in custom.toString())
     }
@@ -65,19 +70,19 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun identityValueClassesEnforceBoundsAndFormatting() {
+    fun identityValueClassesEnforceBoundsAndGenerationOrder() {
         val backendId = BackendInstanceId("backend-uuid-01")
         val envId = EnvironmentId("env-macbook-01")
         val gen1 = ConnectionGeneration(1L)
         val gen2 = gen1.next()
         val callId = ExecutionCallId("call-0001")
 
-        assertEquals("backend-uuid-01", backendId.toString())
-        assertEquals("env-macbook-01", envId.toString())
-        assertEquals("1", gen1.toString())
+        assertEquals(JsonPrimitive("backend-uuid-01"), EnvironmentControlJson.encodeToJsonElement(BackendInstanceId.serializer(), backendId))
+        assertEquals(JsonPrimitive("env-macbook-01"), EnvironmentControlJson.encodeToJsonElement(EnvironmentId.serializer(), envId))
+        assertEquals(JsonPrimitive(1), EnvironmentControlJson.encodeToJsonElement(ConnectionGeneration.serializer(), gen1))
         assertEquals(2L, gen2.value)
         assertTrue(gen1 < gen2)
-        assertEquals("call-0001", callId.toString())
+        assertEquals(JsonPrimitive("call-0001"), EnvironmentControlJson.encodeToJsonElement(ExecutionCallId.serializer(), callId))
 
         assertFailsWith<IllegalArgumentException> { BackendInstanceId("   ") }
         assertFailsWith<IllegalArgumentException> { BackendInstanceId("a".repeat(129)) }
@@ -187,17 +192,18 @@ class EnvironmentControlFramesTest {
 
         for (frame in frames) {
             val encoded = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frame)
-            assertTrue("\"frame_type\"" in encoded, "Missing frame_type discriminator in: $encoded")
+            assertTrue("frame_type" in fields(encoded))
             val decoded = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(encoded)
             assertEquals(frame, decoded)
         }
 
         val helloJson = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frames.first())
         assertFalse("token" in helloJson.lowercase(), "AgentHello wire JSON must never carry token fields")
-        assertTrue("\"kodexHome\":\"/home/dev/var/kodex\"" in helloJson)
-        assertTrue("\"protocolVersion\":\"0.17.0\"" in helloJson)
+        val hello = fields(helloJson)
+        assertEquals(JsonPrimitive("/home/dev/var/kodex"), hello["kodexHome"])
+        assertEquals(JsonPrimitive("0.17.0"), hello["protocolVersion"])
         val welcomeJson = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frames[1])
-        assertTrue("\"protocolVersion\":\"0.17.0\"" in welcomeJson)
+        assertEquals(JsonPrimitive("0.17.0"), fields(welcomeJson)["protocolVersion"])
     }
 
     @Test
@@ -255,7 +261,8 @@ class EnvironmentControlFramesTest {
         val operation = EnvironmentControlJson.decodeFromString<EnvironmentOperation>(wire) as EnvironmentOperation.SpawnTerminal
         assertEquals(emptyMap(), operation.env)
         val custom = operation.copy(env = mapOf("KODEX_CMD" to "echo original"))
-        assertTrue(""""env":{"KODEX_CMD":"echo original"}""" in EnvironmentControlJson.encodeToString<EnvironmentOperation>(custom))
+        val encoded = EnvironmentControlJson.encodeToString<EnvironmentOperation>(custom)
+        assertEquals(fields("""{"KODEX_CMD":"echo original"}"""), fields(encoded)["env"])
     }
 
     @Test
@@ -338,7 +345,8 @@ class EnvironmentControlFramesTest {
         )
 
         val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(partial)
-        assertTrue("\"workingDirectoryStatus\":\"MissingOrNotDirectory\"" in wire)
+        val result = fields(wire).getValue("outcome").jsonObject.getValue("result").jsonObject
+        assertEquals(JsonPrimitive("MissingOrNotDirectory"), result["workingDirectoryStatus"])
         assertEquals(partial, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
     }
 
@@ -422,7 +430,7 @@ class EnvironmentControlFramesTest {
 
         val probeOp: EnvironmentOperation = EnvironmentOperation.ProbeShells
         val probeWire = EnvironmentControlJson.encodeToString(probeOp)
-        assertTrue("\"frame_type\":\"probe_shells\"" in probeWire)
+        assertEquals(JsonPrimitive("probe_shells"), fields(probeWire)["frame_type"])
         assertEquals(probeOp, EnvironmentControlJson.decodeFromString<EnvironmentOperation>(probeWire))
 
         val probeResult: EnvironmentOperationResult = EnvironmentOperationResult.ShellsProbed(
@@ -430,7 +438,7 @@ class EnvironmentControlFramesTest {
             hostDefaultShell = "bash",
         )
         val resultWire = EnvironmentControlJson.encodeToString(probeResult)
-        assertTrue("\"frame_type\":\"shells_probed\"" in resultWire)
+        assertEquals(JsonPrimitive("shells_probed"), fields(resultWire)["frame_type"])
         assertEquals(probeResult, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(resultWire))
     }
 
@@ -467,10 +475,11 @@ class EnvironmentControlFramesTest {
             ackedChunks = 17L,
         )
         val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(ack)
-        assertTrue("\"frame_type\":\"acp_bridge_ack\"" in wire)
-        assertTrue("\"generation\":2" in wire)
-        assertTrue("\"bridgeId\":\"bridge-credit-1\"" in wire)
-        assertTrue("\"ackedChunks\":17" in wire)
+        val encoded = fields(wire)
+        assertEquals(JsonPrimitive("acp_bridge_ack"), encoded["frame_type"])
+        assertEquals(JsonPrimitive(2), encoded["generation"])
+        assertEquals(JsonPrimitive("bridge-credit-1"), encoded["bridgeId"])
+        assertEquals(JsonPrimitive(17), encoded["ackedChunks"])
         assertEquals(ack, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
 
         for (blankId in listOf("", " ", "\t\n")) {

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
@@ -11,8 +12,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
@@ -179,6 +183,8 @@ private enum class StepOutcome {
 }
 
 private sealed interface TurnRunnerAction {
+    data class EnqueueNote(val id: String, val committedBeforeAck: Boolean = false) : TurnRunnerAction
+    data class InjectTerminalAwait(val callId: String) : TurnRunnerAction
     data class EnqueueSteer(val id: String) : TurnRunnerAction
     data class EnqueueResume(val id: String) : TurnRunnerAction
     data class EnqueueReconfigure(val id: String, val model: String) : TurnRunnerAction
@@ -188,11 +194,13 @@ private sealed interface TurnRunnerAction {
     data class Drain(
         val cancelPoint: CancelPoint = CancelPoint.None,
         val sampleOutcome: SampleOutcome = SampleOutcome.Finish,
+        val noteBeforeStop: String? = null,
     ) : TurnRunnerAction
     data object WatchdogEvict : TurnRunnerAction
 }
 
 private data class TurnRunnerObservation(
+    val commits: List<String>,
     val phase: ObservedPhase,
     val queue: List<String>,
     val consumed: List<String>,
@@ -206,6 +214,7 @@ private data class TurnRunnerObservation(
 
 private sealed interface QueuedCmd {
     val id: String
+    data class Note(override val id: String) : QueuedCmd
     data class Steer(override val id: String) : QueuedCmd
     data class AwaitTimeout(override val id: String, val callId: String) : QueuedCmd
     data class Resume(override val id: String) : QueuedCmd
@@ -216,7 +225,8 @@ private sealed interface QueuedCmd {
  * Independent pure-Kotlin reference state machine for TurnRunner's safepoint priority:
  *   1. Before binding a turn, parked states discard the stale timeout prefix; cancellation preempts the remaining FIFO
  *   2. ToolPending defers non-Revert controls until ordinary tools are settled
- *   3. Strict FIFO otherwise; ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
+ *   3. Notes precede ordinary inputs but follow terminal settlement. Stop flushes notes before abort.
+ *   4. ReconfigureExecution(resume=false) settles AwaitPending atomically and parks
  * AwaitPending parks without a lease or watchdog entry and wakes via an event.
  */
 private class SafepointOracleModel {
@@ -225,6 +235,8 @@ private class SafepointOracleModel {
     private var basePhase: ObservedPhase = ObservedPhase.Empty
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
+    private var terminalAwait: String? = null
+    private val commits = mutableListOf<String>()
     private val queue = mutableListOf<QueuedCmd>()
     private val consumed = mutableListOf<String>()
     private val admittedIds = mutableSetOf<String>()
@@ -240,7 +252,7 @@ private class SafepointOracleModel {
 
     fun effectivePhase(): ObservedPhase = when {
         pendingTools.isNotEmpty() -> ObservedPhase.ToolPending
-        pendingAwait != null -> ObservedPhase.AwaitPending
+        pendingAwait != null || terminalAwait != null -> ObservedPhase.AwaitPending
         else -> basePhase
     }
 
@@ -254,7 +266,24 @@ private class SafepointOracleModel {
         }
     }
 
+    private fun flushNotes() {
+        for (note in queue.filterIsInstance<QueuedCmd.Note>()) {
+            consumed += note.id
+            if ("note:${note.id}" !in commits) commits += "note:${note.id}"
+        }
+        queue.removeAll { it is QueuedCmd.Note }
+    }
+
+    private fun settleTerminal() {
+        terminalAwait?.let { commits += "terminal:$it" }
+        terminalAwait = null
+    }
+
     private fun cancelActiveTurn() {
+        settleTerminal()
+        flushNotes()
+        commits += "abort"
+        commits += "failure"
         if (pendingTools.isNotEmpty() || pendingAwait != null) {
             pendingTools.clear()
             pendingAwait = null
@@ -268,6 +297,15 @@ private class SafepointOracleModel {
 
     fun apply(action: TurnRunnerAction) {
         when (action) {
+            is TurnRunnerAction.EnqueueNote -> {
+                enqueue(QueuedCmd.Note(action.id))
+                if (action.committedBeforeAck) commits += "note:${action.id}"
+            }
+            is TurnRunnerAction.InjectTerminalAwait -> {
+                terminalAwait = action.callId
+                turnClock++
+                lastOutcome = StepOutcome.Ok
+            }
             is TurnRunnerAction.EnqueueSteer -> enqueue(QueuedCmd.Steer(action.id))
             is TurnRunnerAction.EnqueueResume -> enqueue(QueuedCmd.Resume(action.id))
             is TurnRunnerAction.EnqueueReconfigure -> enqueue(QueuedCmd.Reconfigure(action.id, action.model))
@@ -286,7 +324,7 @@ private class SafepointOracleModel {
                 lastOutcome = StepOutcome.Ok
             }
             is TurnRunnerAction.EnqueueAwaitTimeout -> enqueue(QueuedCmd.AwaitTimeout(action.id, action.callId))
-            is TurnRunnerAction.Drain -> applyDrain(action.cancelPoint, action.sampleOutcome)
+            is TurnRunnerAction.Drain -> applyDrain(action.cancelPoint, action.sampleOutcome, action.noteBeforeStop)
             TurnRunnerAction.WatchdogEvict -> {
                 lastOutcome = when {
                     leaseHeld -> {
@@ -312,13 +350,17 @@ private class SafepointOracleModel {
         lastOutcome = StepOutcome.Ok
     }
 
-    private fun applyDrain(cancelPoint: CancelPoint, initialSampleOutcome: SampleOutcome) {
+    private fun applyDrain(cancelPoint: CancelPoint, initialSampleOutcome: SampleOutcome, noteBeforeStop: String?) {
         if (leaseHeld) {
             lastOutcome = StepOutcome.AlreadyActive
             return
         }
         val initialPhase = effectivePhase()
         if (initialPhase != ObservedPhase.ToolPending && !canRequestLlm(initialPhase)) {
+            if (queue.any { it is QueuedCmd.Note }) {
+                if (terminalAwait == null) flushNotes()
+                if (queue.all { it is QueuedCmd.Note }) return park(initialPhase)
+            }
             while (true) {
                 val timeout = queue.firstOrNull() as? QueuedCmd.AwaitTimeout ?: break
                 if (timeout.callId == pendingAwait) break
@@ -342,17 +384,25 @@ private class SafepointOracleModel {
                 cancelActiveTurn()
                 return
             }
+            if (phase != ObservedPhase.ToolPending && terminalAwait == null) flushNotes()
+            if (terminalAwait != null && queue.firstOrNull { it !is QueuedCmd.Note } is QueuedCmd.Steer) {
+                settleTerminal()
+                pendingAwait = null
+                basePhase = ObservedPhase.ToolCompleted
+                continue
+            }
             val candidateIndex: Int = when {
                 phase == ObservedPhase.ToolPending -> -1
-                queue.isEmpty() -> -1
-                else -> 0
+                else -> queue.indexOfFirst { it !is QueuedCmd.Note }
             }
 
             if (candidateIndex >= 0) {
                 val cmd = queue.removeAt(candidateIndex)
                 consumed += cmd.id
                 when (cmd) {
+                    is QueuedCmd.Note -> error("Notes drain separately")
                     is QueuedCmd.Steer -> {
+                        commits += "user:${cmd.id}"
                         if (phase == ObservedPhase.AwaitPending) {
                             pendingAwait = null
                         }
@@ -375,6 +425,7 @@ private class SafepointOracleModel {
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
+                        settleTerminal()
                         if (pendingAwait != null) {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
@@ -398,6 +449,7 @@ private class SafepointOracleModel {
 
             if (canRequestLlm(phaseAfterCmd)) {
                 if (cancelDuringSampleArmed) {
+                    noteBeforeStop?.let { enqueue(QueuedCmd.Note(it)) }
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
                     cancelActiveTurn()
                     return
@@ -427,6 +479,7 @@ private class SafepointOracleModel {
     }
 
     fun observe(): TurnRunnerObservation = TurnRunnerObservation(
+        commits = commits.toList(),
         phase = effectivePhase(),
         queue = queue.map { it.id },
         consumed = consumed.toList(),
@@ -437,6 +490,13 @@ private class SafepointOracleModel {
         errorCodes = errorCodes.toList(),
         lastOutcome = lastOutcome,
     )
+}
+
+private class DrainSignals : TurnNotificationCallbacks {
+    var wakes = 0
+    var notifications = 0
+    override fun onTurnCompleted(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
+    override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) { notifications++ }
 }
 
 private class HookedTurnStore(
@@ -461,11 +521,12 @@ private class HookedTurnStore(
         agentId: AgentId, leaseId: TurnLeaseId, rawToken: String, expectedVersion: Long?, expectedIndex: Int?,
     ): Boolean {
         val snapshot = delegate.listRawControlsWithVersion(agentId)
-        val entry = snapshot.entries[checkNotNull(expectedIndex)] as QueuedControlEntry.Valid
-        assertEquals(rawToken, entry.rawToken)
-        return delegate.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex).also {
-            if (it) consumed += entry.control.commandId
+        val acknowledged = delegate.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
+        if (acknowledged) {
+            val entry = snapshot.entries.firstOrNull { it.rawToken == rawToken }
+            if (entry is QueuedControlEntry.Valid) consumed += entry.control.commandId
         }
+        return acknowledged
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
@@ -483,6 +544,7 @@ private class TurnRunnerSut(
     val nowMs: AtomicLong,
     private val sampleInputs: MutableList<List<String>>,
     private val nextSampleState: SampleController,
+    private val signals: DrainSignals,
 ) {
     var lastOutcome: StepOutcome = StepOutcome.Ok
         private set
@@ -491,6 +553,25 @@ private class TurnRunnerSut(
 
     suspend fun apply(action: TurnRunnerAction) {
         when (action) {
+            is TurnRunnerAction.EnqueueNote -> {
+                val frontier = storage.currentMainTrackFrontier()
+                rawStore.enqueueControl(testAgent, TurnControl.ProgressNote(action.id, frontier.revertClock, action.id))
+                if (action.committedBeforeAck) {
+                    storage.appendProgressNoteIfAt(
+                        frontier.revertClock, frontier.turnClock, action.id, "control:${action.id}",
+                    )
+                }
+                lastOutcome = StepOutcome.Ok
+            }
+            is TurnRunnerAction.InjectTerminalAwait -> {
+                val frontier = storage.beginTurn().second
+                try {
+                    storage.append(Snapshot.PendingTools(listOf(pendingSpawnTerminalAwait(action.callId))))
+                } finally {
+                    storage.stopTurn(frontier.turnClock)
+                }
+                lastOutcome = StepOutcome.Ok
+            }
             is TurnRunnerAction.EnqueueSteer -> {
                 rawStore.enqueueControl(testAgent, steer(action.id))
                 lastOutcome = StepOutcome.Ok
@@ -548,6 +629,16 @@ private class TurnRunnerSut(
                 lastOutcome = StepOutcome.Ok
             }
             is TurnRunnerAction.Drain -> {
+                val queue = rawStore.listControlsWithVersion(testAgent).commands
+                val before = storage.currentMainTrackFrontier()
+                val silent = queue.isNotEmpty() && queue.all { it is TurnControl.ProgressNote } &&
+                    when (storage.getStateAt(before.revertClock, before.mainTrackIndex)) {
+                        AgentState.Empty, is AgentState.AwaitPending, is AgentState.Completed -> true
+                        else -> false
+                    }
+                val wakes = signals.wakes
+                val notifications = signals.notifications
+                nextSampleState.noteBeforeStop = action.noteBeforeStop
                 store.cancelBeforeNextDequeue = action.cancelPoint == CancelPoint.BeforeDequeue
                 nextSampleState.cancelDuringSample = action.cancelPoint == CancelPoint.DuringSample
                 nextSampleState.nextOutcome = action.sampleOutcome
@@ -570,6 +661,11 @@ private class TurnRunnerSut(
                     nextSampleState.nextOutcome = SampleOutcome.Finish
                     val childrenAfter = parentJob?.children?.toSet().orEmpty()
                     leakedChildrenCount = (childrenAfter - childrenBefore).count { it.isActive }
+                }
+                if (silent) {
+                    assertEquals(before, storage.currentMainTrackFrontier())
+                    assertEquals(wakes, signals.wakes)
+                    assertEquals(notifications, signals.notifications)
                 }
             }
             TurnRunnerAction.WatchdogEvict -> {
@@ -595,7 +691,23 @@ private class TurnRunnerSut(
         val model = (settings.runner as AgentRunnerSettings.Responses).providerConfig.model.value
         val commands = rawStore.listControlsWithVersion(testAgent).commands.map { it.commandId }
         val leaseHeld = rawStore.getTurnState(testAgent) is TurnState.Active
+        val sources = mutableSetOf<String>()
+        val commits = storage.getCommitsIn(1L..Long.MAX_VALUE).mapNotNull {
+            when (val commit = it.commit) {
+                is StableSpawnTerminal -> "terminal:${commit.callId}"
+                is IndexEvent.NoSteer.ProgressNote -> {
+                    sources += "control:${commit.message}"
+                    "note:${commit.message}"
+                }
+                is StableUserMessage -> "user:${commit.content.filterIsInstance<ContentItem.InputText>().single().text}"
+                is IndexEvent.Steer.TurnAborted -> "abort"
+                is Completed.Failure -> "failure"
+                else -> null
+            }
+        }
+        if (sources.isNotEmpty()) assertEquals(sources.toSet(), storage.findCommittedSourceEventIds(sources, frontier.revertClock))
         return TurnRunnerObservation(
+            commits = commits,
             phase = projectPhase(state),
             queue = commands,
             consumed = store.consumed.toList(),
@@ -614,6 +726,7 @@ private class TurnRunnerSut(
 }
 
 private class SampleController {
+    var noteBeforeStop: String? = null
     var cancelDuringSample: Boolean = false
     var nextOutcome: SampleOutcome = SampleOutcome.Finish
 }
@@ -622,14 +735,18 @@ private fun createTurnRunnerSut(
     sampleStopReason: TurnStopReason = TurnStopReason.Cancelled,
 ): TurnRunnerSut {
     val now = AtomicLong(1_000L)
-    val rawStore = InMemoryTurnStore(nowMs = now::get)
+    val signals = DrainSignals()
+    val rawStore = InMemoryTurnStore(nowMs = now::get, onWakeup = { signals.wakes++ })
     val hookedStore = HookedTurnStore(rawStore)
     val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
     val sampleInputs = mutableListOf<List<String>>()
     val controller = SampleController()
-    val provider = ScriptedProvider(allowModelChange = true) { turn ->
+    val provider = ScriptedProvider { turn ->
         if (controller.cancelDuringSample) {
             controller.cancelDuringSample = false
+            controller.noteBeforeStop?.let {
+                rawStore.enqueueControl(testAgent, TurnControl.ProgressNote(it, currentFrontier().revertClock, it))
+            }
             val active = rawStore.getTurnState(testAgent) as? TurnState.Active
             if (active != null) {
                 rawStore.signalCancel(testAgent, active.leaseId, sampleStopReason)
@@ -675,8 +792,9 @@ private fun createTurnRunnerSut(
         storage = storage,
         store = hookedStore,
         provider = provider,
+        turnNotificationCallbacks = signals,
     )
-    return TurnRunnerSut(runtime, rawStore, hookedStore, storage, now, sampleInputs, controller)
+    return TurnRunnerSut(runtime, rawStore, hookedStore, storage, now, sampleInputs, controller, signals)
 }
 
 private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
@@ -697,6 +815,31 @@ private fun pendingReadMediaForTest(id: String) = PendingReadMedia(
 )
 
 private fun safepointEdgeCases(): Map<String, List<TurnRunnerAction>> = linkedMapOf(
+    "committed-note-replayed-before-ack-keeps-one-source" to listOf(
+        TurnRunnerAction.EnqueueNote("written", committedBeforeAck = true),
+        TurnRunnerAction.Drain(),
+    ),
+    "idle-notes-drain-fifo-without-binding" to listOf(
+        TurnRunnerAction.EnqueueNote("n1"),
+        TurnRunnerAction.EnqueueNote("n2"),
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
+    ),
+    "terminal-parks-notes-until-settlement-before-steer" to listOf(
+        TurnRunnerAction.InjectTerminalAwait("term"),
+        TurnRunnerAction.EnqueueNote("n1"),
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.Drain(),
+        TurnRunnerAction.WatchdogEvict,
+        TurnRunnerAction.EnqueueSteer("input"),
+        TurnRunnerAction.EnqueueNote("n2"),
+        TurnRunnerAction.Drain(),
+    ),
+    "stop-during-sample-flushes-note-before-abort-and-failure" to listOf(
+        TurnRunnerAction.EnqueueSteer("input"),
+        TurnRunnerAction.Drain(cancelPoint = CancelPoint.DuringSample, noteBeforeStop = "last"),
+        TurnRunnerAction.WatchdogEvict,
+    ),
     "cancelling-preempts-before-dequeue-keeps-fifo-queue" to listOf(
         TurnRunnerAction.EnqueueSteer("s1"),
         TurnRunnerAction.EnqueueResume("r1"),

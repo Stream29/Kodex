@@ -273,7 +273,7 @@ val rpcStateInTest by testSuite(testConfig = TestConfig.testScope(isEnabled = fa
                 awaitCancellation()
             }
             val state = initialized.await()
-            assertEquals(1, state.first { it == 1 })
+            state.first { it == 1 }
             assertFalse(released.isCompleted)
             owner.cancelAndJoin()
             released.await()

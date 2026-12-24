@@ -7,6 +7,7 @@ import io.github.stream29.kodex.openai.*
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -16,9 +17,8 @@ val responsesStreamEventMapperTest by testSuite(compartment = { TestCompartment.
         val control = ResponsesStreamEvent.Other(buildJsonObject { put("type", "codex.rate_limits") })
         assertTrue(mapper.map(control).isEmpty())
         assertTrue(mapper.map(ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Other)).isEmpty())
-        assertEquals(
-            listOf(AgentStreamEvent.UnknownItem("Other")),
-            mapper.map(ResponsesStreamEvent.OutputItemAdded(1, ResponseItem.Other)),
+        assertIs<AgentStreamEvent.UnknownItem>(
+            mapper.map(ResponsesStreamEvent.OutputItemAdded(1, ResponseItem.Other)).single(),
         )
         assertEquals(
             listOf(AgentStreamEvent.ReasoningStarted()),

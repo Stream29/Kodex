@@ -14,7 +14,6 @@ import io.github.stream29.kodex.openai.ProviderTarget
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
-import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -110,10 +109,10 @@ val codexAccountUsageSnapshotTest by testSuite {
             fetchedAt = Instant.parse("2026-08-08T01:00:00Z"),
         )
 
-        assertSame(snapshot, CodexAccountUsageState.Available(snapshot).snapshotOrNull())
-        assertSame(snapshot, CodexAccountUsageState.Loading(snapshot).snapshotOrNull())
-        assertSame(snapshot, CodexAccountUsageState.Failed("failure", snapshot).snapshotOrNull())
-        assertSame(snapshot, CodexAccountUsageState.Redeeming(snapshot).snapshotOrNull())
+        assertEquals(snapshot, CodexAccountUsageState.Available(snapshot).snapshotOrNull())
+        assertEquals(snapshot, CodexAccountUsageState.Loading(snapshot).snapshotOrNull())
+        assertEquals(snapshot, CodexAccountUsageState.Failed("failure", snapshot).snapshotOrNull())
+        assertEquals(snapshot, CodexAccountUsageState.Redeeming(snapshot).snapshotOrNull())
         assertNull(CodexAccountUsageState.Loading().snapshotOrNull())
     }
 
@@ -202,7 +201,7 @@ val codexAccountUsageSnapshotTest by testSuite {
                 CodexAccountUsageState.Loading(),
                 AccountBoundState(accountKey = null, state = state).projectFor(keyA),
             )
-            assertSame(
+            assertEquals(
                 state,
                 AccountBoundState(accountKey = keyA, state = state).projectFor(keyA),
             )

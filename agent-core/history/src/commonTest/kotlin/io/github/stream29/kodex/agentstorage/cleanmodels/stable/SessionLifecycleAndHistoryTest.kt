@@ -86,7 +86,6 @@ val sessionLifecycleAndHistoryTest by testSuite {
 
         val failedAcp = assertIs<StableAcpToolCall>(acp.toFailedCommitOrNull("cancelled"))
         assertEquals("failed", failedAcp.status)
-        assertEquals("opening (cancelled)", failedAcp.summary)
 
         assertNull(search.toFailedCommitOrNull("cancelled"))
     }

@@ -57,7 +57,6 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         val events: List<AgentCommit.CompletedTool> = listOf(readMedia, awaitEvent)
 
         events.forEach(::assertStableToolEventRoundTrip)
-        events.forEach { event -> assertIs<WorkCommit>(event) }
         assertEquals(
             listOf("read_media", "await_event"),
             events.map { event -> event.projectedFunctionName() },

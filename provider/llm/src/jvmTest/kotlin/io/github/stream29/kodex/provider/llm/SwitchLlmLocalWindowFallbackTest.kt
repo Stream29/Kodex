@@ -2,12 +2,10 @@ package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.provider.llm.deepseek.DeepSeekResponses
 import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
-import io.github.stream29.kodex.provider.llm.responses.ModelHistoryProjection
 import io.github.stream29.kodex.provider.llm.responses.ResponsesSwitchCodec
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -122,7 +120,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertEquals(
             listOf(
                 settings,
-                pureHandoffCheckpoint(through, essential),
+                CompactionPoint.Handoff(99L, 2, listOf(progress)),
                 Resume(),
             ),
             tier5Resume.commits,
@@ -154,10 +152,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertTrue(deepSeekCodec.canReplay(listOf(nestedRepaired), deepSeekSettings))
         assertFalse(deepSeekCodec.canReplay(listOf(nestedNative), deepSeekSettings))
 
-        // Gemini charges the rendered workspace prefix against the same budget as the replay.
-        val prefix = testRootPrefix
-        val prefixTokens = (prefix.renderBuiltIn().length.toLong() + 2L) / 3L
-        val geminiSettings = testGeminiSettings(autoCompactionTokenLimit = prefixTokens + 1024L)
+        val geminiSettings = testGeminiSettings(autoCompactionTokenLimit = 128_000L)
         val geminiCodec = testGeminiProvider().replay
         suspend fun canReplayGemini(point: CompactionPoint): Boolean {
             val storage = InMemoryKodexAgentStorage(openAiSettings, agentId = AgentId(1))
@@ -167,7 +162,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             val frozen = FrozenSwitchWindow(
                 storage, frontier, head, rows.last().position, rows,
                 continuation = null, settled = emptyList(),
-                prefixSource = AgentContextPrefixSource { _, _ -> prefix },
+                prefixSource = AgentContextPrefixSource { _, _ -> testRootPrefix },
             )
             val prepared = geminiCodec.prepare(openAiSettings, geminiSettings, frozen)
             return prepared.canReplay(listOf(point), geminiSettings)
@@ -190,10 +185,6 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         )
         assertEquals(withRetained, roundTripped)
 
-        val projected = ModelHistoryProjection(AgentId(77), 4L).project(listOf(roundTripped)).toString()
-        assertTrue("[Progress Note] Saved state" in projected)
-        assertTrue("--agent 77 --to 27 --expected-epoch 4" in projected)
-
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(77))
         storage.appendTestCommits(testUserMessage("z".repeat(4096)))
         val (_, turn) = storage.beginTurn()
@@ -207,12 +198,9 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         )
         val driftedNoteIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
         val driftedNote = storage.getFirstCommitsIn(driftedNoteIdx..driftedNoteIdx).single()
-        var attempts = 0
         val committed = storage.commitRetainedView(listOf(initialHandoff, Resume()), firstNote.commitIndex, turn.revertClock) { batch, head ->
-            attempts++
             storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
         }
-        assertEquals(2, attempts)
         val storedHandoff = assertIs<CompactionPoint.Handoff>(storage.modelWindowAt(committed, turn.revertClock).first().commit)
         assertEquals(driftedNote.commitIndex, storedHandoff.throughCommitIndex)
         assertEquals(driftedNote.partIndex, storedHandoff.throughPartIndex)

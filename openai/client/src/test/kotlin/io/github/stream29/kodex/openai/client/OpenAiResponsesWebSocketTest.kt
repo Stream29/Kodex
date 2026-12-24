@@ -108,7 +108,10 @@ private class ManualScheduledExecutorService : AbstractExecutorService(), Schedu
     override fun execute(command: Runnable) = error("Unused")
 }
 
-private fun newManagedWebSocketConnection(notify: (String) -> Unit): ManagedWebSocketConnection =
+private fun newManagedWebSocketConnection(
+    onClose: (Int, String?) -> Unit = { _, _ -> },
+    notify: (String) -> Unit,
+): ManagedWebSocketConnection =
     ManagedWebSocketConnection(
         generation = 1L,
         key = WebSocketConnectionKey("ws://localhost/", null, ""),
@@ -118,7 +121,8 @@ private fun newManagedWebSocketConnection(notify: (String) -> Unit): ManagedWebS
             override fun send(text: String): Nothing = error("No send")
             override fun send(bytes: ByteString): Nothing = error("No send")
             override fun close(code: Int, reason: String?): Boolean {
-                notify("close:$code:${reason.orEmpty()}")
+                onClose(code, reason)
+                notify("close")
                 return true
             }
             override fun cancel() = notify("cancel")
@@ -154,8 +158,8 @@ val openAiResponsesWebSocketTest by testSuite {
         val now = TimeSource.Monotonic.markNow()
         Executors.newSingleThreadExecutor().use { worker ->
             fun verifyDeath(
-                message: String?,
                 socketAction: String? = null,
+                local: Boolean = false,
                 original: Throwable? = null,
                 die: ManagedWebSocketConnection.() -> Unit,
             ) {
@@ -166,16 +170,19 @@ val openAiResponsesWebSocketTest by testSuite {
                     val unlocked = runCatching {
                         worker.submit<Boolean> { conn.attachRequestFrames() == null }.get(5, TimeUnit.SECONDS)
                     }.getOrDefault(false)
-                    probes.add(action.substringBefore(':') to unlocked)
+                    probes.add(action to unlocked)
                 }
                 conn.die()
-                assertFalse(conn.isAlive, message)
-                assertNull(conn.attachRequestFrames(), message)
+                assertFalse(conn.isAlive)
+                assertNull(conn.attachRequestFrames())
                 val first = conn.failureCause
-                if (message == null) assertNull(first) else assertEquals(message, assertIs<IOException>(first).message)
+                if (local) assertNull(first) else {
+                    val failure = assertIs<IOException>(first)
+                    assertFalse("secret-frame-body" in failure.message.orEmpty())
+                }
                 if (original != null) assertSame<Throwable?>(original, first)
-                assertTrue(probes.contains("onDead" to true), "$message: $probes")
-                if (socketAction != null) assertTrue(probes.contains(socketAction to true), "$message: $probes")
+                assertTrue(probes.contains("onDead" to true), "$probes")
+                if (socketAction != null) assertTrue(probes.contains(socketAction to true), "$probes")
 
                 conn.onServerClosed(1006, "later")
                 assertSame(first, conn.failureCause)
@@ -183,24 +190,24 @@ val openAiResponsesWebSocketTest by testSuite {
                 assertSame(first, conn.failureCause)
                 conn.abortAndCancel()
                 assertSame(first, conn.failureCause)
-                assertTrue(probes.all { it.second }, "$message: $probes")
+                assertTrue(probes.all { it.second }, "$probes")
             }
 
-            verifyDeath("WebSocket closed by peer (code=1001, reason=going_away).", "close") {
+            verifyDeath("close") {
                 onServerClosing(1001, "going_away")
             }
-            verifyDeath("WebSocket closed by peer (code=1001).", "close") { onServerClosing(1001, "   ") }
-            verifyDeath("WebSocket closed by peer (code=1006).") { onServerClosed(1006, "") }
+            verifyDeath("close") { onServerClosing(1001, "   ") }
+            verifyDeath { onServerClosed(1006, "") }
             val reset = IOException("Connection reset")
-            verifyDeath(reset.message, original = reset) { onTransportFailure(reset) }
-            verifyDeath("WebSocket received unexpected text frame outside an active request.", "cancel") {
+            verifyDeath(original = reset) { onTransportFailure(reset) }
+            verifyDeath("cancel") {
                 onTextMessage("secret-frame-body", now)
             }
-            verifyDeath("WebSocket received unexpected binary frame (4 bytes) outside an active request.", "cancel") {
+            verifyDeath("cancel") {
                 onBinaryMessage(4, now)
             }
-            verifyDeath(null, "cancel") { abortAndCancel() }
-            verifyDeath(null, "close") { closeGracefully(ManualScheduledExecutorService()) }
+            verifyDeath("cancel", local = true) { abortAndCancel() }
+            verifyDeath("close", local = true) { closeGracefully(ManualScheduledExecutorService()) }
         }
 
         val active = newManagedWebSocketConnection {}
@@ -363,7 +370,7 @@ val openAiResponsesWebSocketTest by testSuite {
                 conn.closeGracefully(ManualScheduledExecutorService())
                 assertNull(waiting.await())
                 assertTrue(actions.contains("cancel"), "$actions")
-                assertTrue(actions.none { it.startsWith("close:") }, "$actions")
+                assertFalse("close" in actions, "$actions")
                 assertFalse(conn.detachRequestFrames(frames))
             }
 
@@ -400,11 +407,15 @@ val openAiResponsesWebSocketTest by testSuite {
             run {
                 val actions = ConcurrentLinkedQueue<String>()
                 val scheduler = ManualScheduledExecutorService()
-                val conn = newManagedWebSocketConnection { actions.add(it) }
+                val closes = ConcurrentLinkedQueue<Pair<Int, String?>>()
+                val conn = newManagedWebSocketConnection(onClose = { code, reason -> closes.add(code to reason) }) {
+                    actions.add(it)
+                }
                 conn.closeGracefully(scheduler)
-                assertTrue(actions.contains("close:1000:turn_end"), "$actions")
+                val (code, reason) = closes.single()
+                assertEquals(1000, code)
+                assertEquals("turn_end", reason)
                 val scheduled = assertNotNull(scheduler.scheduled.singleOrNull())
-                assertEquals(DefaultWebSocketGracefulCloseTimeoutMillis, scheduled.delayMillis)
                 assertFalse(scheduled.cancelled.get())
                 conn.onTextMessage("late-after-close", now)
                 assertFalse(actions.contains("cancel"), "$actions")

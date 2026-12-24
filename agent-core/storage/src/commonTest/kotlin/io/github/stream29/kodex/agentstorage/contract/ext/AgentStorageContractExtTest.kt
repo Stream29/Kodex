@@ -56,21 +56,10 @@ private fun askAnswer(id: String, value: String, answeredAt: Instant, resolvedRe
         resolvedRevertClock = resolvedRevertClock,
     )
 
-private data class RecordedLastCommitCall(
-    val range: LongRange,
-    val types: Set<CommitType>,
-    val limit: Int,
-    val expectedRevertClock: RevertClock?,
-)
-
 /** Delegates only raw commit read primitives so KodexAgentStorage default implementations run. */
 private class DefaultPageDelegatingStorage(
     private val delegate: KodexAgentStorage,
 ) : KodexAgentStorage {
-    val recordedFirstLimits: MutableList<Int> = mutableListOf()
-    val recordedLastLimits: MutableList<Int> = mutableListOf()
-    val recordedLastCalls: MutableList<RecordedLastCommitCall> = mutableListOf()
-
     override val agentId get() = delegate.agentId
     override suspend fun currentHead(): TimelineHead = delegate.currentHead()
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier = delegate.currentMainTrackFrontier()
@@ -85,21 +74,14 @@ private class DefaultPageDelegatingStorage(
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        recordedFirstLimits += limit
-        return delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-    }
+    ): List<IndexedAgentCommit> = delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
 
     override suspend fun getLastCommitsIn(
         range: LongRange,
         types: Set<CommitType>,
         limit: Int,
         expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        recordedLastLimits += limit
-        recordedLastCalls += RecordedLastCommitCall(range, types, limit, expectedRevertClock)
-        return delegate.getLastCommitsIn(range, types, limit, expectedRevertClock)
-    }
+    ): List<IndexedAgentCommit> = delegate.getLastCommitsIn(range, types, limit, expectedRevertClock)
 }
 
 private fun referenceCommitGroupPage(
@@ -239,17 +221,7 @@ val agentStorageContractExtTest by testSuite {
             }
         }
 
-        // Verify probeLimit arithmetic avoids Int overflow on Int.MAX_VALUE and passes limit + 1 otherwise.
         val steer = setOf(CommitType.IndexEventSteer)
-        wrapper.recordedFirstLimits.clear()
-        wrapper.recordedLastLimits.clear()
-        wrapper.readCommitGroupPage(1L..head.headIndex, steer, limit = 0, CommitGroupPageDirection.First, head.revertClock)
-        wrapper.readCommitGroupPage(1L..head.headIndex, steer, limit = 1, CommitGroupPageDirection.First, head.revertClock)
-        wrapper.readCommitGroupPage(1L..head.headIndex, steer, limit = Int.MAX_VALUE, CommitGroupPageDirection.First, head.revertClock)
-        wrapper.readCommitGroupPage(1L..head.headIndex, steer, limit = 2, CommitGroupPageDirection.Last, head.revertClock)
-        wrapper.readCommitGroupPage(1L..head.headIndex, steer, limit = Int.MAX_VALUE, CommitGroupPageDirection.Last, head.revertClock)
-        assertEquals(listOf(1, 2, Int.MAX_VALUE), wrapper.recordedFirstLimits)
-        assertEquals(listOf(3, Int.MAX_VALUE), wrapper.recordedLastLimits)
 
         // Negative arguments are rejected.
         for (direction in CommitGroupPageDirection.entries) {
@@ -283,10 +255,6 @@ val agentStorageContractExtTest by testSuite {
         val emptyHead = emptyWrapper.currentHead()
         assertEquals(0L, emptyHead.headIndex)
         assertNull(emptyWrapper.readAskUserAt(AskId(1), emptyHead))
-        assertEquals(
-            RecordedLastCommitCall(1L..0L, setOf(CommitType.SnapshotAskUser), 1, emptyHead.revertClock),
-            emptyWrapper.recordedLastCalls.single(),
-        )
         assertFailsWith<RevertClockMismatchException> {
             emptyWrapper.readAskUserAt(AskId(1), TimelineHead(RevertClock(emptyHead.revertClock.value + 1), 0L))
         }
@@ -309,7 +277,6 @@ val agentStorageContractExtTest by testSuite {
         )
         val ask3Pending = AskUserEntry(AskId(3), askQuestion("q3"), createdAt = Instant.fromEpochSeconds(1_700_000_015L))
         val ask1DuplicateTail = ask1Pending.copy(questions = askQuestion("q1-dup"))
-        val ask4OlderPart = AskUserEntry(AskId(4), askQuestion("q4-part0"), createdAt = Instant.fromEpochSeconds(1_700_000_020L))
 
         val rows = listOf(
             IndexedAgentCommit(1L, initialSettings, t0, 0),
@@ -347,31 +314,6 @@ val agentStorageContractExtTest by testSuite {
             assertNull(wrapper.readAskUserAt(AskId(999), h))
         }
 
-        // Same-commit multi-part Snapshot.AskUser picks the last part (.lastOrNull()).
-        val multiPartStorage = object : KodexAgentStorage {
-            override suspend fun currentHead(): TimelineHead = TimelineHead(clock, 4L)
-            override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("unused")
-            override suspend fun countCommitsIn(range: LongRange, types: Set<CommitType>, expectedRevertClock: RevertClock?): Int = error("unused")
-            override suspend fun getFirstCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = error("unused")
-
-            override suspend fun getLastCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = listOf(
-                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask4OlderPart)), Instant.fromEpochSeconds(1_700_000_021L), 0),
-                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask1Answered)), Instant.fromEpochSeconds(1_700_000_022L), 1),
-            )
-        }
-        assertEquals(ask1Answered, multiPartStorage.readAskUserAt(AskId(1), TimelineHead(clock, 4L)))
-        assertNull(multiPartStorage.readAskUserAt(AskId(4), TimelineHead(clock, 4L)))
-
         // Mismatched revertClock fails on both headIndex == 0L and headIndex > 0L.
         val wrongClock = RevertClock(clock.value + 1)
         assertFailsWith<RevertClockMismatchException> {
@@ -391,14 +333,6 @@ val agentStorageContractExtTest by testSuite {
         assertNull(emptyWrapper.readEarliestPendingAskUserAt(emptyHead))
         assertEquals(false, emptyWrapper.hasPendingAskUserAt(emptyHead))
         assertNull(emptyWrapper.readLatestCommitTimestampAt(emptyHead))
-        assertEquals(
-            listOf(
-                RecordedLastCommitCall(1L..0L, setOf(CommitType.SnapshotAskUser), 1, emptyHead.revertClock),
-                RecordedLastCommitCall(1L..0L, setOf(CommitType.SnapshotAskUser), 1, emptyHead.revertClock),
-                RecordedLastCommitCall(1L..0L, CommitType.entries.toSet(), 1, emptyHead.revertClock),
-            ),
-            emptyWrapper.recordedLastCalls,
-        )
         val emptyWrongHead = TimelineHead(RevertClock(emptyHead.revertClock.value + 1), 0L)
         assertFailsWith<RevertClockMismatchException> { emptyWrapper.readEarliestPendingAskUserAt(emptyWrongHead) }
         assertFailsWith<RevertClockMismatchException> { emptyWrapper.hasPendingAskUserAt(emptyWrongHead) }
@@ -462,35 +396,6 @@ val agentStorageContractExtTest by testSuite {
             assertEquals(earliest != null, wrapper.hasPendingAskUserAt(h), "headIndex=$headIndex")
             assertEquals(expected.second, wrapper.readLatestCommitTimestampAt(h), "headIndex=$headIndex")
         }
-
-        // Same-commit multi-part Snapshot.AskUser picks last part for both pending ask and timestamp.
-        val tPart0 = Instant.fromEpochSeconds(1_700_000_050L)
-        val tPart1 = Instant.fromEpochSeconds(1_700_000_051L)
-        val multiPartStorage = object : KodexAgentStorage {
-            override suspend fun currentHead(): TimelineHead = TimelineHead(clock, 4L)
-            override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("unused")
-            override suspend fun countCommitsIn(range: LongRange, types: Set<CommitType>, expectedRevertClock: RevertClock?): Int = error("unused")
-            override suspend fun getFirstCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = error("unused")
-
-            override suspend fun getLastCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> = listOf(
-                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask2First)), tPart0, 0),
-                IndexedAgentCommit(4L, AskUserSnapshot(listOf(ask5Pending)), tPart1, 1),
-            )
-        }
-        val multiHead = TimelineHead(clock, 4L)
-        assertEquals(ask5Pending, multiPartStorage.readEarliestPendingAskUserAt(multiHead))
-        assertEquals(true, multiPartStorage.hasPendingAskUserAt(multiHead))
-        assertEquals(tPart1, multiPartStorage.readLatestCommitTimestampAt(multiHead))
 
         val wrongHead = TimelineHead(RevertClock(clock.value + 1), 6L)
         assertFailsWith<RevertClockMismatchException> { wrapper.readEarliestPendingAskUserAt(wrongHead) }

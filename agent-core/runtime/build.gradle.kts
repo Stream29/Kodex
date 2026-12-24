@@ -21,7 +21,6 @@ dependencies {
     api(project(":provider-llm"))
     api(project(":agent-core-storage"))
     implementation(project(":openai-client"))
-    testImplementation(project(":openai-model-catalog"))
     api(project(":openai-models"))
     implementation(project(":tool-await-event"))
     api(project(":tool-core"))

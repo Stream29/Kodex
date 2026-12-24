@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.settings
 
 import com.charleskorn.kaml.Yaml
+import kotlinx.serialization.builtins.serializer
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -12,7 +13,7 @@ class ToolWindowIdYamlTest {
         val serializer = ToolWindowPreferenceSerializer
         for ((id, name) in listOf(ToolWindowId.Files to "files", ToolWindowId.Preview to "preview")) {
             val encoded = Yaml.default.encodeToString(serializer, id)
-            assertEquals("\"$name\"", encoded.trim())
+            assertEquals(name, Yaml.default.decodeFromString(String.serializer(), encoded))
             assertEquals(id, Yaml.default.decodeFromString(serializer, encoded))
         }
     }
@@ -21,7 +22,7 @@ class ToolWindowIdYamlTest {
     fun subagentsAndUnknownPreferencesDecodeInYaml() {
         val serializer = ToolWindowPreferenceSerializer
         val encoded = Yaml.default.encodeToString(serializer, ToolWindowId.Subagents)
-        assertEquals("\"subagents\"", encoded.trim())
+        assertEquals("subagents", Yaml.default.decodeFromString(String.serializer(), encoded))
         assertEquals(ToolWindowId.Subagents, Yaml.default.decodeFromString(serializer, encoded))
         assertNull(Yaml.default.decodeFromString(serializer, "future_window"))
     }
@@ -40,7 +41,7 @@ class ToolWindowIdYamlTest {
     fun sessionConfigPreferenceRoundTripsInYaml() {
         val serializer = ToolWindowId.serializer()
         val encoded = Yaml.default.encodeToString(serializer, ToolWindowId.SessionConfig)
-        assertEquals("\"session_config\"", encoded.trim())
+        assertEquals("session_config", Yaml.default.decodeFromString(String.serializer(), encoded))
         assertEquals(ToolWindowId.SessionConfig, Yaml.default.decodeFromString(serializer, encoded))
         assertEquals(ToolWindowId.SessionConfig, Yaml.default.decodeFromString(serializer, "session_config"))
     }

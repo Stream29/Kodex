@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -64,17 +65,24 @@ internal fun steer(id: String) = TurnControl.Steer(id, events = listOf(
 
 internal val testNow = Instant.parse("2026-12-11T00:00:00Z")
 
-internal fun pendingAwait(id: String, timeout: Long = 1, now: Instant = testNow) = PendingAwait(
-    id, arguments = AwaitEventArguments(message = "Wait for event input", timeoutSeconds = timeout),
-    timeoutAt = now + timeout.seconds,
+internal fun pendingAwait(id: String) = PendingAwait(
+    id, arguments = AwaitEventArguments(message = "Wait for event input", timeoutSeconds = 1),
+    timeoutAt = testNow + 1.seconds,
+)
+
+internal fun pendingSpawnTerminalAwait(callId: String) = PendingSpawnTerminalAwait(
+    callId = callId,
+    arguments = SpawnTerminalArguments(cmd = "echo ok", name = "build", timeout = 10),
+    terminalId = EnvironmentTerminalRef.forAgent(testAgent.value, 1L),
+    startedAt = testNow,
+    timeoutAt = testNow + 10.seconds,
 )
 
 internal fun runtimeForTest(
     storage: MutableKodexAgentStorage,
     store: TurnStore,
     provider: LlmProvider,
-    spawnTerminalClient: SpawnTerminalClient = NoopSpawnTerminalClient,
-    turnNotificationCallbacks: TurnNotificationCallbacks? = null,
+    turnNotificationCallbacks: TurnNotificationCallbacks,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
@@ -82,19 +90,15 @@ internal fun runtimeForTest(
         contextSettings = TestAgentContextSettings,
         cwdEnvironmentName = { "test" },
         loadAgentPath = { emptyList() },
-        toolSetFactory = { _, _, _ -> emptyList<Tool>() to spawnTerminalClient },
+        toolSetFactory = { _, _, _ -> emptyList<Tool>() to NoopSpawnTerminalClient },
     ),
     turnStore = store,
     executionReconfigureHooks = object : ExecutionReconfigureHooks {
         override suspend fun onReconfigured(
             agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
-        ) {
-            check(previous.cwd == applied.cwd)
-        }
+        ) = Unit
 
-        override suspend fun onEnvironmentReverted(agentId: AgentId) {
-            check(agentId == testAgent)
-        }
+        override suspend fun onEnvironmentReverted(agentId: AgentId) = Unit
     },
     turnNotificationCallbacks = turnNotificationCallbacks,
 )
@@ -109,7 +113,6 @@ internal val scriptedAdmission = ExecutionAdmission(
 )
 
 internal class ScriptedProvider(
-    private val allowModelChange: Boolean = false,
     private val sample: suspend RequestWrites.(ProviderTurn) -> RequestFinish,
 ) : LlmProvider {
     override val admission = scriptedAdmission
@@ -143,7 +146,7 @@ internal class ScriptedProvider(
             // Safepoint traces only change the Responses model and park without resuming.
             val runner = source.runner as? AgentRunnerSettings.Responses
             val next = target.runner as? AgentRunnerSettings.Responses
-            if (!allowModelChange || resume || runner == null || next == null ||
+            if (resume || runner == null || next == null ||
                 target != source.copy(runner = runner.copy(providerConfig = runner.providerConfig.copy(model = next.providerConfig.model)))
             ) return SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
             require(frozenPending.all { it is PendingAwait } && settled.size == frozenPending.size)

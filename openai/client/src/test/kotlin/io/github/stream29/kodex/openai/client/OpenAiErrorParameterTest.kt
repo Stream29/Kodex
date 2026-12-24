@@ -71,12 +71,12 @@ val openAiErrorParameterTest by testSuite {
         for (diag in listOf(httpDiag, createdDiag, otherFlatDiag, otherNestedDiag)) {
             assertEquals(expectedRaw, diag.errorParam)
             assertFalse(diag.errorParam.orEmpty().contains("session-cookie"))
-            assertTrue(diag.toString().contains("errorParam=$expectedEscaped"))
+            assertTrue(expectedEscaped in diag.toString())
             assertFalse(diag.toString().contains("""\\u000a"""))
 
             val formatted = formatOpenAiFailureDiagnostic(diag.copy(requestId = "req_1"))
-            assertTrue(formatted.contains("param=$expectedEscaped;"))
-            assertTrue(formatted.contains("request ID=req_1;"))
+            assertTrue(expectedEscaped in formatted)
+            assertTrue("req_1" in formatted)
             assertFalse(formatted.contains("""\\u000a"""))
 
             val attempt = OpenAiAttemptResult(
@@ -92,7 +92,7 @@ val openAiErrorParameterTest by testSuite {
                 usage = null,
                 errorMessage = diag.errorMessage,
             )
-            assertTrue(attempt.toString().contains("errorParam=$expectedEscaped"))
+            assertTrue(expectedEscaped in attempt.toString())
             assertFalse(attempt.toString().contains("""\\u000a"""))
         }
     }

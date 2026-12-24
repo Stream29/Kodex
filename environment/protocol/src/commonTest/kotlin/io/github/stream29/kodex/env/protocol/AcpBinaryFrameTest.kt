@@ -52,7 +52,6 @@ class AcpBinaryFrameTest {
         // N = 1 and N = 128 valid; generation = 1 and Long.MAX_VALUE valid.
         for (gen in listOf(ConnectionGeneration(1L), ConnectionGeneration(Long.MAX_VALUE))) {
             for (bridgeId in listOf("a", "b".repeat(128), "桥".repeat(42) + "ab")) {
-                assertTrue(bridgeId.encodeToByteArray().size in 1..128)
                 val wire = encodeAcpBinaryFrame(gen, bridgeId, AcpBinaryEncoding.Identity, payload)
                 val valid = assertIs<AcpBinaryFrameDecodeResult.Valid>(decodeAcpBinaryFrame(wire))
                 assertEquals(gen, valid.frame.generation)

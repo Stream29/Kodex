@@ -18,10 +18,8 @@ private data class IdentifierEnvelope(
 val agentIdentifiersTest by testSuite {
     test("AgentId and AskId allow zero, reject negative values, and order naturally") {
         assertEquals(0, AgentId(0).value)
-        assertEquals("0", AgentId(0).toString())
         assertEquals(0L, AskId(0).value)
         assertEquals(Long.MAX_VALUE, AskId(Long.MAX_VALUE).value)
-        assertEquals("0", AskId(0).toString())
         assertFailsWith<IllegalArgumentException> { AgentId(-1) }
         assertFailsWith<IllegalArgumentException> { AskId(-1) }
         assertEquals(listOf(AgentId(0), AgentId(2), AgentId(10)), listOf(AgentId(10), AgentId(0), AgentId(2)).sorted())
@@ -43,7 +41,7 @@ val agentIdentifiersTest by testSuite {
 
         val envelope = IdentifierEnvelope(agentId = AgentId(0), parentAgentId = null, askId = AskId(1), optionalAskId = null)
         val encoded = Json.encodeToString(IdentifierEnvelope.serializer(), envelope)
-        assertEquals("""{"agentId":0,"askId":1}""", encoded)
+        assertEquals(Json.parseToJsonElement("""{"agentId":0,"askId":1}"""), Json.parseToJsonElement(encoded))
         val decoded = Json.decodeFromString(IdentifierEnvelope.serializer(), encoded)
         assertEquals(envelope, decoded)
         assertNull(decoded.parentAgentId)

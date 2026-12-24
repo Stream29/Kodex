@@ -5,6 +5,9 @@ import dev.detekt.api.Entity
 import dev.detekt.api.Finding
 import dev.detekt.api.Rule
 import dev.detekt.api.config
+import org.jetbrains.kotlin.lexer.KtTokens
+import org.jetbrains.kotlin.psi.KtBinaryExpression
+import org.jetbrains.kotlin.psi.KtBlockExpression
 import org.jetbrains.kotlin.psi.KtCallExpression
 import org.jetbrains.kotlin.psi.KtDotQualifiedExpression
 import org.jetbrains.kotlin.psi.KtElement
@@ -14,6 +17,7 @@ import org.jetbrains.kotlin.psi.KtImportDirective
 import org.jetbrains.kotlin.psi.KtLiteralStringTemplateEntry
 import org.jetbrains.kotlin.psi.KtNameReferenceExpression
 import org.jetbrains.kotlin.psi.KtNamedDeclaration
+import org.jetbrains.kotlin.psi.KtNamedFunction
 import org.jetbrains.kotlin.psi.KtOperationReferenceExpression
 import org.jetbrains.kotlin.psi.KtPackageDirective
 import org.jetbrains.kotlin.psi.KtSimpleNameExpression
@@ -29,6 +33,7 @@ import org.jetbrains.kotlin.psi.KtUserType
  * - Rule B: rejects imports, qualified references, type references, identifiers, and string tokens
  *   that introduce E2E or external host entry points (HTTP/Jetty/ServerSocket, real PG/Redis,
  *   ComposeViewport/runComposeUiTest/DOM/Browser, Mosaic testing).
+ * - Rule C: rejects direct positive assertions on known generated product wording.
  */
 class ForbiddenTestBoundary(config: Config) : Rule(
     config,
@@ -73,6 +78,20 @@ class ForbiddenTestBoundary(config: Config) : Rule(
     private inner class BoundaryVisitor(
         private val starImportedPackages: Set<String>,
     ) : KtTreeVisitorVoid() {
+        override fun visitCallExpression(expression: KtCallExpression) {
+            val output = assertedProductText(expression)
+            if (output != null) {
+                val base = Entity.from(output)
+                report(
+                    Finding(
+                        Entity(output.text, base.location, output),
+                        "Assert the underlying model rather than generated wording; see checklist/testing-architecture.md.",
+                    ),
+                )
+            }
+            super.visitCallExpression(expression)
+        }
+
         override fun visitPackageDirective(directive: KtPackageDirective) = Unit
 
         override fun visitImportDirective(importDirective: KtImportDirective) {
@@ -151,6 +170,85 @@ class ForbiddenTestBoundary(config: Config) : Rule(
     }
 
     internal companion object {
+        private const val STABLE = "io.github.stream29.kodex.agentstorage.cleanmodels.stable"
+        private const val CATALOG = "io.github.stream29.kodex.app.sessioncatalog.contract"
+        private const val HTTP = "io.github.stream29.kodex.backend.http"
+
+        private fun assertedProductText(call: KtCallExpression): KtExpression? {
+            val name = call.calleeExpression?.text
+            if (name != "assertEquals" && name != "assertContains" && name != "assertTrue") return null
+            if (call.parent is KtDotQualifiedExpression || !call.containingKtFile.exposes("kotlin.test.$name")) return null
+            val args = call.valueArguments
+            if (args.any { it.isNamed() }) return null
+            val first = args.firstOrNull()?.getArgumentExpression() ?: return null
+            val second = args.getOrNull(1)?.getArgumentExpression()
+            return when (name) {
+                "assertEquals" -> productText(second, first) ?: productText(first, second)
+                "assertContains" -> productText(first, second)
+                else -> when (first) {
+                    is KtBinaryExpression -> when (first.operationToken) {
+                        KtTokens.IN_KEYWORD -> productText(first.right, first.left)
+                        KtTokens.EQEQ -> productText(first.right, first.left) ?: productText(first.left, first.right)
+                        else -> null
+                    }
+                    is KtDotQualifiedExpression -> {
+                        val contains = first.selectorExpression as? KtCallExpression ?: return null
+                        if (contains.calleeExpression?.text != "contains") return null
+                        productText(first.receiverExpression, contains.valueArguments.singleOrNull()?.getArgumentExpression())
+                    }
+                    else -> null
+                }
+            }
+        }
+
+        private fun KtFile.exposes(fqn: String): Boolean {
+            val name = fqn.substringAfterLast('.')
+            if (declarations.any { it is KtNamedDeclaration && it.name == name }) return false
+            val imports = importDirectives.filter { it.importPath?.importedName?.asString() == name }
+            return if (imports.isEmpty()) packageFqName.asString() == fqn.substringBeforeLast('.')
+            else imports.singleOrNull()?.importedFqName?.asString() == fqn
+        }
+
+        private fun productText(actual: KtExpression?, expected: KtExpression?): KtExpression? {
+            val output = actual as? KtDotQualifiedExpression ?: return null
+            val literal = expected as? KtStringTemplateExpression ?: return null
+            val text = (literal.entries.singleOrNull() as? KtLiteralStringTemplateEntry)?.text ?: return null
+            val file = output.containingKtFile
+            // Only direct constructors or explicitly typed parameters in the immediate function body.
+            val receiver = output.receiverExpression
+            val type = when (receiver) {
+                is KtCallExpression -> receiver.calleeExpression?.text
+                is KtDotQualifiedExpression -> {
+                    val constructor = receiver.selectorExpression as? KtCallExpression ?: return null
+                    "${receiver.receiverExpression.text}.${constructor.calleeExpression?.text}"
+                }
+                is KtNameReferenceExpression -> {
+                    val block = generateSequence(output.parent) { it.parent }.filterIsInstance<KtBlockExpression>()
+                        .firstOrNull() ?: return null
+                    val function = block.parent as? KtNamedFunction ?: return null
+                    if (block.statements.filterIsInstance<KtNamedDeclaration>().any { it.name == receiver.text }) return null
+                    function.valueParameters.singleOrNull { it.name == receiver.text }?.typeReference?.text
+                }
+                else -> null
+            }
+            val selector = output.selectorExpression ?: return null
+            val method = selector as? KtCallExpression
+            val matches = when (type) {
+                "CompactionPoint.Handoff" -> method?.calleeExpression?.text == "render" &&
+                    file.exposes("$STABLE.CompactionPoint") && file.exposes("$STABLE.render") &&
+                    listOf("Preceding items", "History through", "--agent ", "Never replay").any { it in text }
+                "StableTerminalExitedEvent" -> selector.text == "notice" && file.exposes("$STABLE.$type") &&
+                    listOf("exited with code", "was killed", "disconnected (exit code unknown)").any { it in text }
+                "AgentSummary" -> method?.calleeExpression?.text == "statusTokens" && method.valueArguments.isEmpty() &&
+                    file.exposes("$CATALOG.AgentSummary") && file.exposes("$CATALOG.statusTokens") &&
+                    text in setOf("Archived", "Scheduled", "Awaiting reply", "Running", "Awaiting event", "Error")
+                "BusinessCallException" -> selector.text == "message" && file.exposes("$HTTP.$type") &&
+                    listOf("Request not sent", "Request outcome unconfirmed", "Transient failure").any { text.startsWith(it) }
+                else -> false
+            }
+            return output.takeIf { matches }
+        }
+
         private val FORBIDDEN_PACKAGE_PREFIXES = listOf(
             "org.eclipse.jetty.",
             "kotlinx.browser.",

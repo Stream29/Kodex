@@ -247,77 +247,70 @@ val htmlPreviewBundlerTest by testSuite {
         }
     }
 
-    test("HtmlPreviewBundler keeps single-environment relative containment and rejects escapes, ~, file:///, and cross-env refs") {
-        val reads = mutableListOf<EnvironmentFileLocation>()
-        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
-        val reader = object : EnvironmentFileReader {
-            override suspend fun read(
-                location: EnvironmentFileLocation,
-                maxBytes: Long?,
-                condition: FileReadCondition,
-            ): EnvironmentFileRead {
-                reads += location
-                return when (location.path) {
-                    "/repo/sub/style.css" -> EnvironmentFileRead.Content(
-                        EnvironmentFilePayload("/repo/sub/style.css", "text/css", EnvironmentFileKind.Text, 12, textContent = "body{color:red}"),
-                    )
-                    "/repo/sub/ok.png" -> EnvironmentFileRead.Content(
-                        EnvironmentFilePayload("/repo/sub/ok.png", "image/png", EnvironmentFileKind.Image, pngBytes.size.toLong(), binaryContent = pngBytes),
-                    )
-                    "/repo/sub/symlink.png" -> EnvironmentFileRead.Content(
-                        EnvironmentFilePayload("/outside/secret.png", "image/png", EnvironmentFileKind.Image, pngBytes.size.toLong(), binaryContent = pngBytes),
-                    )
-                    else -> error("Unexpected asset read: $location")
-                }
-            }
-        }
-        val html = """
-            <!doctype html>
-            <html>
-            <head>
-              <link rel="stylesheet" href="style.css">
-              <link rel="stylesheet" href="../../etc/passwd">
-              <link rel="stylesheet" href="/etc/hosts">
-              <link rel="stylesheet" href="file:///repo/sub/style.css">
-              <link rel="stylesheet" href="~/secret.css">
-              <link rel="stylesheet" href="~\secret.css">
-              <link rel="stylesheet" href="macbook:/repo/sub/style.css">
-            </head>
-            <body>
-              <img src="ok.png">
-              <img src="symlink.png">
-              <img src="~/pic.png">
-              <img src="win11:C:/secret.png">
-            </body>
-            </html>
-        """.trimIndent()
+    test("Html preview asset reads admit only same-environment relative references strictly inside the root") {
+        val root = assertNotNull(EnvironmentPath.parse("/repo"))
 
-        val bundled = HtmlPreviewBundler.bundle("env-linux", "/repo", "/repo/sub/index.html", html, reader)
-        assertTrue(bundled.srcdoc.contains(HtmlPreviewBundler.CSP))
-        assertTrue(bundled.srcdoc.contains("body{color:red}"))
-        assertTrue(bundled.srcdoc.contains("data:image/png;base64,"))
         assertEquals(
-            listOf(
-                EnvironmentFileLocation("env-linux", "/repo/sub/style.css"),
-                EnvironmentFileLocation("env-linux", "/repo/sub/ok.png"),
-                EnvironmentFileLocation("env-linux", "/repo/sub/symlink.png"),
-            ),
-            reads,
+            "/repo/sub/style.css",
+            HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "style.css"),
         )
-        assertTrue(bundled.warnings.any { it.contains("../../etc/passwd") })
-        assertTrue(bundled.warnings.any { it.contains("/etc/hosts") })
-        assertTrue(bundled.warnings.any { it.contains("file:///repo/sub/style.css") })
-        assertTrue(bundled.warnings.any { it.contains("~/secret.css") })
-        assertTrue(bundled.warnings.any { it.contains("~\\secret.css") })
-        assertTrue(bundled.warnings.any { it.contains("macbook:/repo/sub/style.css") })
-        assertTrue(bundled.warnings.any { it.contains("symlink.png") && it.contains("outside") })
-        assertTrue(bundled.warnings.any { it.contains("~/pic.png") })
-        assertTrue(bundled.warnings.any { it.contains("win11:C:/secret.png") })
+        assertEquals(
+            "/repo/shared.css",
+            HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "../shared.css"),
+        )
+        // Lexical containment admits the requested name; canonical containment is checked after reading.
+        assertEquals(
+            "/repo/sub/symlink.png",
+            HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "symlink.png"),
+        )
 
-        // Null htmlBundleRoot rejects even relative assets without invoking reader.read.
-        reads.clear()
-        val unrooted = HtmlPreviewBundler.bundle("env-linux", null, "/repo/sub/index.html", """<img src="ok.png">""", reader)
-        assertTrue(reads.isEmpty())
-        assertTrue(unrooted.warnings.any { it.contains("ok.png") })
+        // No root means no asset read; absolute, Home, file URI, cross-environment, and escapes are rejected.
+        assertNull(HtmlPreviewBundler.resolveAssetReference(null, "/repo/sub/index.html", "style.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", ".."))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "../../etc/passwd"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "/etc/hosts"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "~/secret.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "~\\secret.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "file:///repo/sub/style.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "env-linux:style.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "macbook:/repo/sub/style.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo/sub/index.html", "win11:C:/secret.png"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/outside/index.html", "style.css"))
+        assertNull(HtmlPreviewBundler.resolveAssetReference(root, "/repo", "style.css"))
+    }
+
+    test("Html preview payloads require the canonical path to remain inside the bundle root") {
+        val root = assertNotNull(EnvironmentPath.parse("/repo"))
+        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+        fun payload(canonicalPath: String) = EnvironmentFilePayload(
+            canonicalPath = canonicalPath,
+            mimeType = "image/png",
+            kind = EnvironmentFileKind.Image,
+            sizeBytes = pngBytes.size.toLong(),
+            binaryContent = pngBytes,
+        )
+
+        val admitted = HtmlPreviewBundler.admitAssetPayload(root, payload("/repo/sub/ok.png"), requestedBytes = 4)
+        assertTrue(admitted.admitted)
+        assertNull(admitted.rejection)
+
+        // /repo/sub/symlink.png passes lexical admission, but the read result may resolve outside the root.
+        for (canonicalPath in listOf(
+            "/outside/secret.png",
+            "/repo-other/ok.png",
+            "/repo/../etc/passwd",
+            "relative.png",
+        )) {
+            val rejected = HtmlPreviewBundler.admitAssetPayload(root, payload(canonicalPath), requestedBytes = 4)
+            assertFalse(rejected.admitted, canonicalPath)
+            assertEquals(
+                HtmlPreviewBundler.AssetPayloadRejection.CanonicalOutsideRoot,
+                rejected.rejection,
+                canonicalPath,
+            )
+        }
+
+        val unrooted = HtmlPreviewBundler.admitAssetPayload(null, payload("/repo/sub/ok.png"), requestedBytes = 4)
+        assertEquals(HtmlPreviewBundler.AssetPayloadRejection.CanonicalOutsideRoot, unrooted.rejection)
     }
 }

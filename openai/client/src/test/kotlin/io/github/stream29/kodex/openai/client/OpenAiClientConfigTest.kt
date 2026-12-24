@@ -59,12 +59,15 @@ val openAiClientConfigTest by testSuite {
     }
 
     test("image timeout is independent of ordinary and streaming timeouts") {
-        val config = OpenAiClientConfig(imageRequestTimeoutMillis = 120_000)
+        val base = OpenAiClientConfig(
+            requestTimeoutMillis = 11_000, sseSocketTimeoutMillis = 22_000,
+            sseIdleTimeoutMillis = 33_000, imageRequestTimeoutMillis = 44_000,
+        )
+        val config = base.copy(imageRequestTimeoutMillis = 120_000)
         assertEquals(120_000, config.imageRequestTimeoutMillis)
-        assertEquals(90_000, config.requestTimeoutMillis)
-        assertEquals(600_000, config.sseSocketTimeoutMillis)
-        assertEquals(240_000L, config.sseIdleTimeoutMillis)
-        assertEquals(OpenAiClientRetryConfig(), config.retry)
+        assertEquals(base.requestTimeoutMillis, config.requestTimeoutMillis)
+        assertEquals(base.sseSocketTimeoutMillis, config.sseSocketTimeoutMillis)
+        assertEquals(base.sseIdleTimeoutMillis, config.sseIdleTimeoutMillis)
     }
 
     test("rejects non-positive image timeout configuration") {

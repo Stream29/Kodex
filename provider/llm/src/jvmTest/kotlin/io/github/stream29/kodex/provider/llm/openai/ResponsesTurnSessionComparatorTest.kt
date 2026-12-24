@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.provider.llm.openai
 
-import io.github.stream29.kodex.provider.llm.responses.ModelHistoryProjection
+import io.github.stream29.kodex.openai.client.contract.mergeCompletedOutputs
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -140,11 +140,8 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
                 base.copy(reasoning = Reasoning(effort = ReasoningEffort.Custom("high"))),
             ),
         )
-        // JsonLiteral vs JsonUnquotedLiteral in TextFormat.schema and ObjectPropertyDefinition
-        // compare equal under Kotlin == in kotlinx-serialization-json 1.11.0 yet differ on the wire.
         val parsedDecimal = OpenAiJsonCodec.parseToJsonElement("1.00")
         val unquotedDecimal = JsonUnquotedLiteral("1.00")
-        assertEquals(parsedDecimal, unquotedDecimal)
         assertFalse(
             responsesRequestNonInputFieldsEqual(
                 base.copy(text = TextControls(format = TextFormat(name = "f", schema = JsonObject(mapOf("v" to parsedDecimal))))),
@@ -210,14 +207,7 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         assertNull(extractStrictIncrementalDelta(listOf(ResponseItem.Other), emptyList(), listOf(ResponseItem.Other, d0)))
     }
 
-    test("only wire-aligned outputs that survive storage replay qualify for a WS baseline") {
-        fun baseline(
-            done: Map<Long, ResponseItem>, completed: List<ResponseItem>, conflict: Boolean = false,
-        ): List<ResponseItem.HistoryItem>? {
-            val merged = io.github.stream29.kodex.openai.client.contract.mergeCompletedOutputs(done, completed, conflict)
-            val items = merged.output.filterIsInstance<ResponseItem.HistoryItem>()
-            return items.takeIf { merged.outputAligned && it.size == merged.output.size && it.canReplayWebSocketBaseline() }
-        }
+    test("WS output alignment and storage replay reject different loss modes") {
         val msg = ResponseItem.Message(
             id = ResponseItemId("m1"),
             role = MessageRole.Assistant,
@@ -227,18 +217,17 @@ val responsesTurnSessionComparatorTest by testSuite(compartment = { TestCompartm
         val encryptedReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_1"), encryptedContent = "enc_ok")
         val plainReasoning = ResponseItem.Reasoning(id = ResponseItemId("rs_plain"), encryptedContent = null)
 
-        assertEquals(listOf(encryptedReasoning, msg), baseline(mapOf(0L to encryptedReasoning, 1L to msg), listOf(encryptedReasoning, msg)))
-        assertEquals(listOf(msg), baseline(mapOf(0L to msg), emptyList()))
-
-        // Gap in done indices -> baseline discarded
-        assertNull(baseline(mapOf(1L to msg), emptyList()))
-        // Conflict between done and completed.output -> baseline discarded
-        assertNull(baseline(mapOf(0L to msg), listOf(msg.copy(id = ResponseItemId("m2")))))
-        // Output conflict flag -> baseline discarded
-        assertNull(baseline(mapOf(0L to msg), listOf(msg), true))
-        // Dropped non-HistoryItem -> baseline discarded
-        assertNull(baseline(emptyMap(), listOf(msg, ResponseItem.Other)))
-        // Unencrypted reasoning (dropped by ModelHistoryProjection) -> baseline discarded
-        assertNull(baseline(emptyMap(), listOf(plainReasoning, msg)))
+        val items = listOf(encryptedReasoning, msg)
+        assertTrue(mergeCompletedOutputs(mapOf(0L to encryptedReasoning, 1L to msg), items).outputAligned)
+        val done = mapOf(0L to msg)
+        val merged = mergeCompletedOutputs(done, emptyList())
+        assertTrue(merged.outputAligned)
+        assertEquals(listOf(msg), merged.output)
+        assertFalse(mergeCompletedOutputs(mapOf(1L to msg), emptyList()).outputAligned)
+        assertFalse(mergeCompletedOutputs(done, listOf(msg.copy(id = ResponseItemId("m2")))).outputAligned)
+        assertFalse(mergeCompletedOutputs(done, listOf(msg), true).outputAligned)
+        assertFalse(mergeCompletedOutputs(emptyMap(), listOf(msg, ResponseItem.Other)).outputAligned)
+        assertTrue(items.canReplayWebSocketBaseline())
+        assertFalse(listOf(plainReasoning, msg).canReplayWebSocketBaseline())
     }
 }

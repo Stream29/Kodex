@@ -15,7 +15,9 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
+import io.github.stream29.kodex.openai.client.contract.collectResponseEvents
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.coroutines.flow.asFlow
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.random.Random
@@ -72,117 +74,11 @@ private val MixedSseTextSnippets: List<String> = listOf(
     "\"quoted\"\\slash",
 )
 
-private data class OutputTextKey(
-    val itemId: String,
-    val outputIndex: Long,
-    val contentIndex: Long,
-)
-
-private data class ReasoningSummaryKey(
-    val itemId: String,
-    val outputIndex: Long,
-    val summaryIndex: Long,
-)
-
-private data class ReasoningTextKey(
-    val itemId: String,
-    val outputIndex: Long,
-    val contentIndex: Long,
-)
-
-private data class ToolCallDeltaKey(
-    val itemId: String?,
-    val callId: String?,
-)
-
-private data class ReducedOrdinarySseState(
-    val responseId: String?,
-    val outputTextByKey: Map<OutputTextKey, String>,
-    val outputTextDoneByKey: Map<OutputTextKey, String>,
-    val reasoningSummaryByKey: Map<ReasoningSummaryKey, String>,
-    val reasoningTextByKey: Map<ReasoningTextKey, String>,
-    val toolCallInputByKey: Map<ToolCallDeltaKey, String>,
-    val completedItemsByIndex: Map<Long, ResponseItem>,
-    val completedResponse: Response?,
-    val terminalFailure: Boolean,
-)
-
-/**
- * Independent ordinary-SSE reducer keyed strictly by `(itemId, outputIndex, contentIndex/summaryIndex/callId)`.
- * Once a terminal failure (`Failed` or `Incomplete`) is observed, no completed response can ever be produced.
- */
-private fun reduceOrdinarySseEvents(events: List<ResponsesStreamEvent>): ReducedOrdinarySseState {
-    var responseId: String? = null
-    val outputText = linkedMapOf<OutputTextKey, StringBuilder>()
-    val outputTextDone = linkedMapOf<OutputTextKey, String>()
-    val reasoningSummary = linkedMapOf<ReasoningSummaryKey, StringBuilder>()
-    val reasoningText = linkedMapOf<ReasoningTextKey, StringBuilder>()
-    val toolCallInput = linkedMapOf<ToolCallDeltaKey, StringBuilder>()
-    val completedItems = linkedMapOf<Long, ResponseItem>()
-    var completedResponse: Response? = null
-    var terminalFailure = false
-
-    for (event in events) {
-        when (event) {
-            is ResponsesStreamEvent.Created -> if (responseId == null) responseId = event.response.id
-            is ResponsesStreamEvent.Metadata -> if (responseId == null) responseId = event.responseId
-            is ResponsesStreamEvent.OutputTextDelta -> {
-                val key = OutputTextKey(event.itemId, event.outputIndex, event.contentIndex)
-                outputText.getOrPut(key) { StringBuilder() }.append(event.delta)
-            }
-            is ResponsesStreamEvent.OutputTextDone -> {
-                val key = OutputTextKey(event.itemId, event.outputIndex, event.contentIndex)
-                outputTextDone[key] = event.text
-            }
-            is ResponsesStreamEvent.ReasoningSummaryTextDelta -> {
-                val key = ReasoningSummaryKey(event.itemId, event.outputIndex, event.summaryIndex)
-                reasoningSummary.getOrPut(key) { StringBuilder() }.append(event.delta)
-            }
-            is ResponsesStreamEvent.ReasoningTextDelta -> {
-                val key = ReasoningTextKey(event.itemId, event.outputIndex, event.contentIndex)
-                reasoningText.getOrPut(key) { StringBuilder() }.append(event.delta)
-            }
-            is ResponsesStreamEvent.ToolCallInputDelta -> {
-                val key = ToolCallDeltaKey(event.itemId, event.callId)
-                toolCallInput.getOrPut(key) { StringBuilder() }.append(event.delta)
-            }
-            is ResponsesStreamEvent.OutputItemDone -> {
-                completedItems[event.outputIndex] = event.item
-            }
-            is ResponsesStreamEvent.Failed, is ResponsesStreamEvent.Incomplete -> {
-                terminalFailure = true
-                completedResponse = null
-            }
-            is ResponsesStreamEvent.Completed -> {
-                if (!terminalFailure) {
-                    completedResponse = event.response
-                }
-            }
-            else -> Unit
-        }
-    }
-    return ReducedOrdinarySseState(
-        responseId = responseId,
-        outputTextByKey = outputText.mapValues { it.value.toString() },
-        outputTextDoneByKey = outputTextDone,
-        reasoningSummaryByKey = reasoningSummary.mapValues { it.value.toString() },
-        reasoningTextByKey = reasoningText.mapValues { it.value.toString() },
-        toolCallInputByKey = toolCallInput.mapValues { it.value.toString() },
-        completedItemsByIndex = completedItems,
-        completedResponse = completedResponse,
-        terminalFailure = terminalFailure,
-    )
-}
-
 private data class MultiItemStreamCase(
     val responseId: String,
     val perStreamQueues: List<List<ResponsesStreamEvent>>,
     val interleaveSeed: Long,
-    val expectedOutputText: Map<OutputTextKey, String>,
-    val expectedReasoningSummary: Map<ReasoningSummaryKey, String>,
-    val expectedReasoningText: Map<ReasoningTextKey, String>,
-    val expectedToolCallInput: Map<ToolCallDeltaKey, String>,
-    val expectedCompletedItems: Map<Long, ResponseItem>,
+    val expectedOutput: List<ResponseItem>,
 )
 
 private fun buildMultiItemCase(
@@ -193,11 +89,7 @@ private fun buildMultiItemCase(
     random: Random,
 ): MultiItemStreamCase {
     val queues = mutableListOf<List<ResponsesStreamEvent>>()
-    val expectedText = linkedMapOf<OutputTextKey, String>()
-    val expectedSummary = linkedMapOf<ReasoningSummaryKey, String>()
-    val expectedReasoning = linkedMapOf<ReasoningTextKey, String>()
-    val expectedTool = linkedMapOf<ToolCallDeltaKey, String>()
-    val expectedItems = linkedMapOf<Long, ResponseItem>()
+    val expectedItems = mutableListOf<ResponseItem>()
     var nextOutputIndex = 0L
 
     if (includeReasoning) {
@@ -209,9 +101,6 @@ private fun buildMultiItemCase(
         val summary0 = summary0Parts.joinToString("")
         val summary1 = summary1Parts.joinToString("")
         val text0 = text0Parts.joinToString("")
-        expectedSummary[ReasoningSummaryKey(itemId, outIdx, 0L)] = summary0
-        expectedSummary[ReasoningSummaryKey(itemId, outIdx, 1L)] = summary1
-        expectedReasoning[ReasoningTextKey(itemId, outIdx, 0L)] = text0
         val finalItem = ResponseItem.Reasoning(
             id = ResponseItemId(itemId),
             summary = listOf(
@@ -220,7 +109,7 @@ private fun buildMultiItemCase(
             ),
             content = listOf(ReasoningItemContent.ReasoningText(text0)),
         )
-        expectedItems[outIdx] = finalItem
+        expectedItems += finalItem
 
         queues.add(buildList {
             add(ResponsesStreamEvent.OutputItemAdded(outIdx, ResponseItem.Reasoning(id = ResponseItemId(itemId))))
@@ -249,8 +138,6 @@ private fun buildMultiItemCase(
         for (contentIdx in 0L until partCount.toLong()) {
             val deltas = List(random.nextInt(2, 6)) { MixedSseTextSnippets[random.nextInt(MixedSseTextSnippets.size)] }
             val joined = deltas.joinToString("")
-            val key = OutputTextKey(itemId, outIdx, contentIdx)
-            expectedText[key] = joined
             partTexts += ContentItem.OutputText(joined)
             msgEvents += ResponsesStreamEvent.ContentPartAdded(itemId, outIdx, contentIdx, ContentItem.OutputText(""))
             for (d in deltas) {
@@ -264,7 +151,7 @@ private fun buildMultiItemCase(
             role = MessageRole.Assistant,
             content = partTexts,
         )
-        expectedItems[outIdx] = finalItem
+        expectedItems += finalItem
         msgEvents += ResponsesStreamEvent.OutputItemDone(outIdx, finalItem)
         queues += msgEvents
     }
@@ -275,14 +162,13 @@ private fun buildMultiItemCase(
         val callId = "call_$outIdx"
         val argParts = listOf("{\"cmd\":", "\"echo ", "\u4f60\u597d\uD83D\uDE80", "\"}")
         val joinedArgs = argParts.joinToString("")
-        expectedTool[ToolCallDeltaKey(itemId, callId)] = joinedArgs
         val finalItem = ResponseItem.FunctionCall(
             id = ResponseItemId(itemId),
             name = "exec_command",
             arguments = joinedArgs,
             callId = callId,
         )
-        expectedItems[outIdx] = finalItem
+        expectedItems += finalItem
         queues.add(buildList {
             add(ResponsesStreamEvent.WebSearchCallInProgress(itemId = "ws_$outIdx", outputIndex = outIdx + 100L))
             add(ResponsesStreamEvent.WebSearchCallSearching(itemId = "ws_$outIdx", outputIndex = outIdx + 100L))
@@ -298,11 +184,7 @@ private fun buildMultiItemCase(
         responseId = responseId,
         perStreamQueues = queues,
         interleaveSeed = random.nextLong(),
-        expectedOutputText = expectedText,
-        expectedReasoningSummary = expectedSummary,
-        expectedReasoningText = expectedReasoning,
-        expectedToolCallInput = expectedTool,
-        expectedCompletedItems = expectedItems,
+        expectedOutput = expectedItems,
     )
 }
 
@@ -333,7 +215,7 @@ private suspend fun verifyMultiItemInterleavingCase(case: MultiItemStreamCase) {
     val completed = ResponsesStreamEvent.Completed(
         Response(
             id = case.responseId,
-            output = case.expectedCompletedItems.entries.sortedBy { it.key }.map { it.value },
+            output = emptyList(),
             usage = TokenUsage(inputTokens = 200L, outputTokens = 80L, totalTokens = 280L),
         ),
     )
@@ -354,20 +236,18 @@ private suspend fun verifyMultiItemInterleavingCase(case: MultiItemStreamCase) {
     assertEquals(interleavedExpected, interleavedObserved.map { it.event })
     assertEquals(sequentialExpected, sequentialObserved.map { it.event })
 
-    // Interleaving must not change the state of any item or index.
-    val reducedInterleaved = reduceOrdinarySseEvents(interleavedObserved.map { it.event })
-    val reducedSequential = reduceOrdinarySseEvents(sequentialObserved.map { it.event })
-
-    assertEquals(reducedSequential, reducedInterleaved)
-    assertEquals(case.responseId, reducedInterleaved.responseId)
-    assertEquals(case.expectedOutputText, reducedInterleaved.outputTextByKey)
-    assertEquals(case.expectedOutputText, reducedInterleaved.outputTextDoneByKey)
-    assertEquals(case.expectedReasoningSummary, reducedInterleaved.reasoningSummaryByKey)
-    assertEquals(case.expectedReasoningText, reducedInterleaved.reasoningTextByKey)
-    assertEquals(case.expectedToolCallInput, reducedInterleaved.toolCallInputByKey)
-    assertEquals(case.expectedCompletedItems, reducedInterleaved.completedItemsByIndex)
-    assertEquals(completed.response, reducedInterleaved.completedResponse)
-    assertFalse(reducedInterleaved.terminalFailure)
+    // Only output_item.done supplies the output. A second terminal must not escape the SSE boundary.
+    for (events in listOf(interleavedObserved, sequentialObserved)) {
+        val terminals = mutableListOf<Response>()
+        (events.map { it.event } + completed).asFlow().collectResponseEvents { observed ->
+            val event = observed.event
+            if (event is ResponsesStreamEvent.Completed) {
+                assertTrue(observed.outputAligned)
+                terminals += event.response
+            }
+        }
+        assertEquals(completed.response.copy(output = case.expectedOutput), terminals.single())
+    }
 
     val completion = assertNotNull(interleavedObserved.last().completion)
     assertEquals(80L, completion.reportedOutputTokens)

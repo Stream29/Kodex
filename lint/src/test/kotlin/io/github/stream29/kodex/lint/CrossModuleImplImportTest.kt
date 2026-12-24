@@ -22,11 +22,11 @@ class CrossModuleImplImportTest {
         )
         assertEquals(
             listOf(
-                Triple("CrossModuleImplImport", "library.service.impl.Worker", 3),
-                Triple("CrossModuleImplImport", "sample.feature.impl.Unowned", 4),
-                Triple("CrossModuleImplImport", "library.service.impl.*", 5),
+                "library.service.impl.Worker" to 3,
+                "sample.feature.impl.Unowned" to 4,
+                "library.service.impl.*" to 5,
             ),
-            findings.map { Triple(rule.ruleName.value, it.entity.signature, it.entity.location.source.line) },
+            findings.map { it.entity.signature to it.entity.location.source.line },
         )
     }
 }

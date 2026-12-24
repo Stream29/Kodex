@@ -84,12 +84,30 @@ internal fun TestSuiteScope.registerAgentStorageContract(
     }
 
     test("two-state asks, single withdrawal and rewind preserve independent questions") {
+        val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
+        val invalidForm = RequestUserInputArgs(emptyList())
+        val withInvalid = fixtureFactory().invoke()
+        val withoutInvalid = fixtureFactory().invoke()
+        val initialTimestamp = Clock.System.now()
+        try {
+            withInvalid.primary.commitInitial(RevertClock(0), listOf(contractSettings()), initialTimestamp)
+            withoutInvalid.primary.commitInitial(RevertClock(0), listOf(contractSettings()), initialTimestamp)
+            val beforeInvalid = withInvalid.primary.currentHead()
+            assertFailsWith<InvalidAskUserException> { withInvalid.primary.createAskUser(invalidForm) }
+            assertEquals(beforeInvalid, withInvalid.primary.currentHead())
+            val firstAfterInvalid = withInvalid.primary.createAskUser(questions).askId
+            val firstWithoutInvalid = withoutInvalid.primary.createAskUser(questions).askId
+            assertEquals(firstWithoutInvalid, firstAfterInvalid)
+        } finally {
+            withInvalid.close()
+            withoutInvalid.close()
+        }
+
         val fixture = fixtureFactory().invoke()
         try {
             val db = fixture.primary
             val settings = contractSettings()
             db.commitInitial(RevertClock(0), listOf(settings), Clock.System.now())
-            val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
             val (_, turnFrontier) = db.beginTurn()
             val sourceA = AskUserSource.AcpNative("contract-session", "ask-a")
             val cursorIndex = db.commitIfAt(
@@ -115,10 +133,6 @@ internal fun TestSuiteScope.registerAgentStorageContract(
                 externalSessionId = sourceA.externalSessionId,
                 expectedLeaseId = null,
             )
-            val invalidForm = RequestUserInputArgs(emptyList())
-            val beforeCreate = db.currentHead()
-            assertFailsWith<InvalidAskUserException> { db.createAskUser(invalidForm) }
-            assertEquals(beforeCreate, db.currentHead())
             val createdA = db.createAskUser(
                 questions,
                 Clock.System.now(),
@@ -130,7 +144,6 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertTrue(createdA.created)
             assertEquals(f.revertClock, createdA.revertClock)
             val a = createdA.entry
-            assertEquals(1L, a.askId.value)
             val replay = db.createAskUser(invalidForm, Clock.System.now(), AskUserDeliveryMode.SteerTurn, f.revertClock, sourceA, fenceA)
             assertFalse(replay.created)
             assertEquals(a, replay.entry)

@@ -28,11 +28,9 @@ private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.Acp(acp
 private suspend fun KodexAgentSettings.admit(
     intent: ExecutionConfigurationIntent,
     entry: AgentProviderConfig.Responses? = null,
-    observe: (ResponsesPatch) -> Unit = {},
 ): KodexAgentSettings {
     val admission = ExecutionAdmission(
         resolveResponses = { previous, patch ->
-            observe(patch)
             previous?.let { patch.applyTo(AgentRunnerSettings.Responses(it)).providerConfig } ?: entry
         },
         resolveGemini = { error("Unexpected Gemini selection") },
@@ -51,18 +49,19 @@ val executionIntentTest by testSuite {
     test("combined changes retain explicit fields and entering from ACP requires a real selection") {
         val effort = ResponsesPatch(reasoningEffort = ReasoningEffort.High)
         val patch = Target(testSettings.cwd.copy(path = "child"), effort)
-        val observed = mutableListOf<ResponsesPatch>()
-        val request = testSettings.admit(patch) { observed.add(it) }
+        val original = testSettings.runner.providerConfig as AgentProviderConfig.Responses
+        val request = testSettings.admit(patch)
         assertEquals("/test/child", request.cwd.path)
-        assertEquals(effort, observed.single())
+        assertEquals(original.copy(reasoningEffort = ReasoningEffort.High), request.runner.providerConfig)
         assertEquals(SwitchLlmRejection.TargetUnavailable.name, assertFailsWith<RejectedControl> {
             acpSettings.admit(patch)
         }.code)
         val entry = AgentProviderConfig.Responses("catalog", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
-        assertEquals(entry, acpSettings.admit(patch, entry).runner.providerConfig)
+        val switched = acpSettings.admit(patch, entry)
+        assertEquals("/test/child", switched.cwd.path)
+        assertEquals(entry, switched.runner.providerConfig)
         val gateway = ResponsesPatch(providerId = "gateway")
-        testSettings.admit(gateway) { observed.add(it) }
-        assertEquals(listOf(effort, gateway), observed)
+        assertEquals(original.copy(providerId = "gateway"), testSettings.admit(gateway).runner.providerConfig)
     }
 
     test("working directory patches resolve relative paths and preserve the runner for both protocols") {

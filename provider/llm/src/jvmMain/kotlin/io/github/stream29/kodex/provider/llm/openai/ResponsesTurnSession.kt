@@ -88,9 +88,6 @@ internal class ResponsesTurnSession(
         synchronized(lock) { healedEncryptedCompactionInTurn = true }
     }
 
-    val currentBaselineForTest: ResponsesTurnBaseline?
-        get() = synchronized(lock) { baseline }
-
     val isWebSocketDisabledForTurn: Boolean
         get() = synchronized(lock) { transportSession?.isWebSocketDisabledForTurn == true }
 
@@ -236,14 +233,9 @@ internal class ResponsesTurnSession(
         if (closed || activeRequestToken != requestToken) return@synchronized
         confirmedTurnState = turnState
         val transport = transportSession
-        baseline = if (candidate != null && pendingCandidate === candidate &&
-            candidate.expectedFrontier == expected && candidate.requestToken == requestToken &&
-            lastScopeIdentity == candidate.scopeIdentity && transport?.isConnectionOpen == true &&
-            transport.currentConnectionGeneration == candidate.connectionGeneration
-        ) ResponsesTurnBaseline(
-            candidate.scopeIdentity, candidate.connectionGeneration, candidate.fullRequest,
-            candidate.responseId, candidate.outputItems,
-        ) else null
+        baseline = candidate?.confirmedBaseline(pendingCandidate, expected, requestToken, lastScopeIdentity) {
+            if (transport?.isConnectionOpen == true) transport.currentConnectionGeneration else null
+        }
         pendingCandidate = null
         activeRequestToken = null
     }
@@ -297,6 +289,13 @@ internal class ResponsesTurnSession(
         transport?.close()
     }
 }
+
+internal inline fun ResponsesTurnCandidate.confirmedBaseline(
+    staged: ResponsesTurnCandidate?, expected: MainTrackFrontier, token: Long,
+    scope: ResponsesTurnScopeIdentity?, openGeneration: () -> Long?,
+): ResponsesTurnBaseline? = if (staged === this && expectedFrontier == expected &&
+    requestToken == token && scopeIdentity == scope && openGeneration() == connectionGeneration
+) ResponsesTurnBaseline(scopeIdentity, connectionGeneration, fullRequest, responseId, outputItems) else null
 
 /** Wire alignment alone does not prove that storage will replay every output item. */
 internal fun List<ResponseItem.HistoryItem>.canReplayWebSocketBaseline(): Boolean =

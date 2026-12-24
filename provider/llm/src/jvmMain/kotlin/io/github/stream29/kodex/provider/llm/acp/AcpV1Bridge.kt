@@ -38,17 +38,41 @@ private val AcpBridgeLogger = KotlinLogging.logger {}
 internal const val InvalidParams: String = "-32602"
 internal const val MethodNotFound: String = "-32601"
 
-private enum class AcpSystemPromptCapability {
+internal suspend fun withPromptWriteTimeout(writeTimeoutMs: Long, send: suspend () -> Unit) {
+    try {
+        withTimeout(writeTimeoutMs) { send() }
+    } catch (timeout: TimeoutCancellationException) {
+        if (currentCoroutineContext().isActive) {
+            throw IllegalStateException("ACP prompt write timed out after $writeTimeoutMs ms.", timeout)
+        }
+        throw timeout
+    }
+}
+
+internal enum class AcpSystemPromptCapability {
     StandardAppend,
     AntigravityMetaAppend,
     Unsupported,
 }
 
-private data class InitializedCapabilities(
+internal data class InitializedCapabilities(
     val resume: Boolean?,
     val load: Boolean?,
     val systemPrompt: AcpSystemPromptCapability,
-)
+) {
+    fun restoreMethod(): String = when {
+        resume == true -> "session/resume"
+        load == true -> "session/load"
+        resume == false -> throw AcpAttachFailure(
+            retryable = false,
+            stage = "session_resume",
+            message = "ACP client does not support resuming or loading sessions (resume=false, load=${load ?: "absent"}).",
+        )
+        else -> "session/resume"
+    }
+
+    fun canFallbackToLoad(code: String?): Boolean = resume == true && load == true && code == MethodNotFound
+}
 
 private fun JsonObject.child(name: String): JsonObject? = get(name) as? JsonObject
 
@@ -83,7 +107,7 @@ private fun JsonElement.parseObjectOrBoolean(fieldName: String): Boolean? = when
     }
 }
 
-private fun JsonObject.initializedCapabilities(): InitializedCapabilities {
+internal fun JsonObject.initializedCapabilities(): InitializedCapabilities {
     val agentCapabilities = get("agentCapabilities").let { elem ->
         when (elem) {
             null, is JsonNull -> null
@@ -218,10 +242,12 @@ internal class AcpV1Bridge(
         val elapsedNanoseconds: Long?,
     )
 
-    private data class ConfigOptionObservation(
+    internal data class ConfigOptionObservation(
         val seq: Long,
         val value: String?,
-    )
+    ) {
+        fun after(startSeq: Long): ConfigOptionObservation? = takeIf { seq > startSeq }
+    }
 
     /**
      * Single shared termination gate for one `session/prompt` RPC.
@@ -256,6 +282,11 @@ internal class AcpV1Bridge(
         fun isSealed(): Boolean = synchronized(lock) { sealed || response.isCompleted }
 
         fun isWireSendEntered(): Boolean = synchronized(lock) { wireSendEntered }
+
+        fun acceptsUpdates(): Boolean = synchronized(lock) { wireSendEntered && !sealed && !response.isCompleted }
+
+        fun failedWriteIsUnknown(failure: Throwable): Boolean =
+            isWireSendEntered() && failure !is AcpPromptNotAttemptedException && failure !is AcpAttachFailure
 
         fun markWireSendEntered() {
             synchronized(lock) { wireSendEntered = true }
@@ -479,17 +510,7 @@ internal class AcpV1Bridge(
         systemPromptAppend: String? = null,
     ): AcpV1SessionOpenResult {
         val caps = initialize()
-        val (primaryMethod, fallbackMethod) = when {
-            caps.resume == true && caps.load == true -> "session/resume" to "session/load"
-            caps.resume == true -> "session/resume" to null
-            caps.load == true -> "session/load" to null
-            caps.resume == false -> throw AcpAttachFailure(
-                retryable = false,
-                stage = "session_resume",
-                message = "ACP client does not support resuming or loading sessions (resume=false, load=${caps.load ?: "absent"}).",
-            )
-            else -> "session/resume" to null
-        }
+        val primaryMethod = caps.restoreMethod()
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
             put("cwd", cwd)
@@ -510,8 +531,8 @@ internal class AcpV1Bridge(
         try {
             restore(primaryMethod)
         } catch (failure: AcpRpcException) {
-            if (fallbackMethod != null && failure.code == MethodNotFound) {
-                retryAfter(failure) { restore(fallbackMethod) }
+            if (caps.canFallbackToLoad(failure.code)) {
+                retryAfter(failure) { restore("session/load") }
             } else {
                 throw failure
             }
@@ -582,8 +603,8 @@ internal class AcpV1Bridge(
         rpcCall("session/set_config_option", params, observeResult = { result ->
             recordConfigOptions(externalSessionId, result)
             val publishedAfterInvalidate = synchronized(configStateLock) {
-                val latest = observedOptionValues[externalSessionId to configId]
-                if (latest != null && latest.seq > startSeq) {
+                val latest = observedOptionValues[externalSessionId to configId]?.after(startSeq)
+                if (latest != null) {
                     freshValue = latest.value
                     null
                 } else {
@@ -842,16 +863,7 @@ internal class AcpV1Bridge(
                 call.sentAtNanos = System.nanoTime()
                 gate.markWireSendEntered()
                 onSendEntered()
-                try {
-                    withTimeout(writeTimeoutMs) {
-                        sendTransportLine(line)
-                    }
-                } catch (timeout: TimeoutCancellationException) {
-                    if (currentCoroutineContext().isActive) {
-                        throw IllegalStateException("ACP prompt write timed out after $writeTimeoutMs ms.", timeout)
-                    }
-                    throw timeout
-                }
+                withPromptWriteTimeout(writeTimeoutMs) { sendTransportLine(line) }
                 gate.markPromptSendCompleted()
             }
             if (!transmit(send, gate)) {

@@ -76,10 +76,12 @@ class AgyUsageParserTest {
             assertFalse("fixture-secret" in error.message)
         }
         listOf("unknown command usage", "flag provided but not defined: -json", "Usage of agy:\n  acp    Start ACP").forEach {
-            assertTrue("1.5.22" in assertIs<AgyUsageParseOutcome.UnsupportedCliVersion>(parse(it, 2)).message)
+            assertIs<AgyUsageParseOutcome.UnsupportedCliVersion>(parse(it, 2))
         }
-        val failed = assertIs<AgyUsageParseOutcome.Failed>(parse("Bad gateway (HTTP 502)\napi_key=fixture-secret", 127))
-        assertTrue("127" in failed.message && "HTTP 502" in failed.message)
+        val status = "HTTP 502"
+        val exitCode = 127
+        val failed = assertIs<AgyUsageParseOutcome.Failed>(parse("Bad gateway ($status)\napi_key=fixture-secret", exitCode))
+        assertTrue(exitCode.toString() in failed.message && status in failed.message)
         assertFalse("fixture-secret" in failed.message)
         for (result in listOf(
             AcpShellCommandResult(null, "api_key=fixture-secret", timedOut = true),

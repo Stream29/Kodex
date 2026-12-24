@@ -560,8 +560,7 @@ val inMemoryKodexAgentStorageTest by testSuite {
         val failedAwait = assertIs<StableAwait>(commits.single { it is StableAwait })
         assertIs<StableAwaitEventResult.Failure>(failedAwait.result)
         val failedTerm = assertIs<StableSpawnTerminal>(commits.single { it is StableSpawnTerminal })
-        val termFailure = assertIs<StableSpawnTerminalResult.Failure>(failedTerm.result)
-        assertTrue(termRef.value in termFailure.message)
+        assertIs<StableSpawnTerminalResult.Failure>(failedTerm.result)
         val pendingClearPos = commits.indexOfFirst { it is Snapshot.PendingTools && it.items.isEmpty() }
         val note1Pos = commits.indexOfFirst { it is IndexEvent.NoSteer.ProgressNote && it.message == "deferred-1" }
         val note2Pos = commits.indexOfFirst { it is IndexEvent.NoSteer.ProgressNote && it.message == "deferred-2" }

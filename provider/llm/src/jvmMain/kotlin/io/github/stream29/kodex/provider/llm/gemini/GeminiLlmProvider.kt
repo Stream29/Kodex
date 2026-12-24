@@ -25,6 +25,19 @@ import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.TimeSource
 
+internal fun geminiRequestMeta(
+    elapsedNanoseconds: Long?, outputTokens: Long?, totalTokens: Long?, usage: TokenUsage?,
+    contextWindowTokens: Long?, retries: Int, diagnostics: TokenCountDiagnostics,
+): LlmRequestMeta? = when {
+    elapsedNanoseconds != null && elapsedNanoseconds in 1L until Long.MAX_VALUE && outputTokens != null ->
+        LlmRequestMeta.Response(
+            totalTokens = totalTokens, elapsedNanoseconds = elapsedNanoseconds, outputTokens = outputTokens,
+            usage = usage, diagnostics = diagnostics, retries = retries, contextWindowTokens = contextWindowTokens,
+        )
+    totalTokens != null || contextWindowTokens != null -> LlmRequestMeta.Usage(totalTokens, contextWindowTokens)
+    else -> null
+}
+
 /** Native Gemini driver. */
 internal class GeminiLlmProvider(
     private val resolveTarget: suspend (String) -> GeminiExecutionTarget?,
@@ -390,44 +403,20 @@ internal class GeminiLlmProvider(
                 } else {
                     null
                 }
-                val elapsedNanoseconds = completedResponse.elapsedNanoseconds?.takeIf { it in 1L until Long.MAX_VALUE }
                 val contextWindowTokens = binding.effectiveWindow?.takeIf { it > 0L }
                 val successDiagnostics = receipt(logicalId, startedAt, mark, "Success")
-                val meta: LlmRequestMeta? = when {
-                    elapsedNanoseconds != null && outputTokens != null -> LlmRequestMeta.Response(
-                        totalTokens = reportedTotalTokens,
-                        elapsedNanoseconds = elapsedNanoseconds,
-                        outputTokens = outputTokens,
-                        usage = tokenUsage,
-                        diagnostics = successDiagnostics,
-                        retries = initialRetries,
-                        contextWindowTokens = contextWindowTokens,
-                    )
-                    reportedTotalTokens != null || contextWindowTokens != null -> LlmRequestMeta.Usage(
-                        totalTokens = reportedTotalTokens,
-                        contextWindowTokens = contextWindowTokens,
-                    )
-                    else -> null
-                }
-                val batch = projected.commits + listOfNotNull(
-                    meta,
-                    if (meta !is LlmRequestMeta.Response) StableResponsesObservation(successDiagnostics) else null,
-                    cursor,
+                val meta = geminiRequestMeta(
+                    completedResponse.elapsedNanoseconds, outputTokens, reportedTotalTokens, tokenUsage,
+                    contextWindowTokens, initialRetries, successDiagnostics,
                 )
+                val batch = projected.commits + samplingRecords(meta, successDiagnostics) + cursor
                 try {
                     host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = replayThrough)
                 } catch (failure: Exception) {
                     if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
                     val observed = try {
-                        storage.getCommitsIn(
-                            (replayThrough + 1)..Long.MAX_VALUE,
-                            setOf(CommitType.LogProviderRequest, CommitType.LogOther),
-                            frontier.revertClock,
-                        ).singleOrNull { row ->
-                            val rec = (row.commit as? LlmRequestMeta.Response)?.diagnostics?.responses
-                                ?: (row.commit as? StableResponsesObservation)?.diagnostics?.responses
-                            rec?.logicalRequestId == logicalId && rec.outcome == "Gemini:Success"
-                        } ?: error("No matching durable Gemini response receipt is visible.")
+                        storage.successAfter(frontier, replayThrough, logicalId, "Gemini:Success")
+                            ?: error("No matching durable Gemini response receipt is visible.")
                     } catch (readFailure: Exception) {
                         if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
                         failure.addSuppressed(readFailure)
@@ -437,10 +426,10 @@ internal class GeminiLlmProvider(
                         )
                     }
                     val actual = host.currentFrontier()
-                    if (actual != frontier.copy(mainTrackIndex = observed.commitIndex)) {
-                        throw MainTrackFrontierMismatchException(frontier.turnClock, observed.commitIndex, actual)
+                    if (actual != frontier.copy(mainTrackIndex = observed)) {
+                        throw MainTrackFrontierMismatchException(frontier.turnClock, observed, actual)
                     }
-                    host.confirmModelResponse(frontier, observed.commitIndex, drafts)
+                    host.confirmModelResponse(frontier, observed, drafts)
                 }
                 return if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
             }

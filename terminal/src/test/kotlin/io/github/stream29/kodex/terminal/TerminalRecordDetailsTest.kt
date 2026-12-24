@@ -7,7 +7,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlin.test.assertEquals
-import kotlin.test.assertSame
 import kotlin.time.Instant
 
 private fun assertProjectionMatches(record: TerminalRecord, details: EnvironmentTerminalDetails) {
@@ -29,7 +28,7 @@ private fun assertProjectionMatches(record: TerminalRecord, details: Environment
 }
 
 val terminalRecordDetailsTest by testSuite {
-    test("default exitedEventId projection reuses summary reference and preserves all projected fields") {
+    test("details preserve all projected fields including the default exitedEventId") {
         val records = listOf(
             TerminalRecord(
                 summary = EnvironmentTerminalSummary(
@@ -87,8 +86,6 @@ val terminalRecordDetailsTest by testSuite {
 
         for (record in records) {
             val details = record.toDetails()
-            assertEquals("terminal:${record.summary.ref.value}:exited", details.exitedEventId)
-            assertSame(record.summary.exitedEventId, details.exitedEventId)
             assertProjectionMatches(record, details)
         }
     }
@@ -119,7 +116,6 @@ val terminalRecordDetailsTest by testSuite {
 
         val details = record.toDetails()
         assertEquals(explicitExitedEventId, details.exitedEventId)
-        assertSame(record.summary.exitedEventId, details.exitedEventId)
         assertProjectionMatches(record, details)
     }
 }

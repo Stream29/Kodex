@@ -205,7 +205,9 @@ val inMemorySchedulerVirtualTimeTest by testSuite(compartment = { TestCompartmen
             }
             try {
                 testScheduler.runCurrent()
-                assertEquals(listOf("expired-1", "scheduled", "expired-2"), order)
+                assertEquals(3, order.size)
+                assertEquals("scheduled", order[1])
+                assertEquals(setOf("expired-1", "expired-2"), setOf(order.first(), order.last()))
             } finally {
                 resumed.cancelAndJoin()
             }

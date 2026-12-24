@@ -1,18 +1,13 @@
 package io.github.stream29.kodex.provider.llm
 
-import io.github.stream29.kodex.provider.llm.gemini.GeminiInteractionsResponse
-import io.github.stream29.kodex.provider.llm.gemini.GeminiInteractionsStatus
-import io.github.stream29.kodex.provider.llm.responses.MAX_RETRIES
-
-
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDraft
 import io.github.stream29.kodex.agentstorage.contract.*
-import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.jsonObject
+import io.github.stream29.kodex.provider.llm.gemini.*
+import io.github.stream29.kodex.provider.llm.responses.MAX_RETRIES
+import io.github.stream29.kodex.provider.llm.responses.ResponsesAttemptFailure
+import io.github.stream29.kodex.provider.llm.responses.nextRetry
+import io.github.stream29.kodex.provider.llm.responses.pendingDispatch
 import kotlin.test.*
 
 val samplingRecoveryTest by testSuite {
@@ -71,100 +66,65 @@ val samplingRecoveryTest by testSuite {
         assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
     }
 
-    for (store in listOf(false, true)) {
-        test("Gemini store=$store resolves a rolled back response after restart") {
-            val memory = InMemoryKodexAgentStorage(testGeminiSettings())
-            memory.appendTestCommits(testUserMessage("sample"))
-            val prefix = testPrefix()
-            val provider = testGeminiProvider(store = store)
-            var dispatches = 0
-            suspend fun sample(storage: InMemoryKodexAgentStorage, restart: Boolean): RequestFinish {
-                val delegate = TestTurnOwner(storage)
-                delegate.acquire()
-                if (restart) storage.appendTestCommits(Resume(ResumeReason.Recovery))
-                val host = object : RequestControl by delegate, RequestWrites by delegate {
-                    // Replace only the network stream, after the provider persisted DispatchPending.
-                    @Suppress("UNCHECKED_CAST")
-                    override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T {
-                        dispatches++
-                        val step = Json.parseToJsonElement(
-                            """{"type":"model_output","content":[{"type":"text","text":"done"}]}""",
-                        ).jsonObject
-                        return GeminiInteractionsResponse(
-                            id = "result",
-                            status = GeminiInteractionsStatus.COMPLETED,
-                            steps = listOf(step),
-                            usage = null,
-                            elapsedNanoseconds = 1_000L,
-                        ) as T
-                    }
-
-                    override suspend fun commitModelResponse(
-                        expected: MainTrackFrontier, commits: List<AgentCommit>,
-                        pendingDrafts: List<PendingToolDraft>?, replayThrough: Long?,
-                    ): Long {
-                        if (!restart) error("transaction rolled back")
-                        return delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
-                    }
-                }
-                val turn = if (restart) ProviderTurn(ResumeReason.Recovery) else ProviderTurn()
-                return provider.requestLlm(delegate.modelRequest(host, host), turn, prefix)
-            }
-            assertFailsWith<RecoverableTurnInterruptionException> { sample(memory, false) }
-            val reopened = memory.reopen()
-            if (store) {
-                val failure = assertFailsWith<IllegalStateException> { sample(reopened, true) }
-                assertContains(failure.message.orEmpty(), "was not resent")
-                assertEquals(1, dispatches)
-            } else {
-                assertEquals(RequestFinish.Finish, sample(reopened, true))
-                val meta = reopened.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest))
-                assertEquals(1, assertIs<LlmRequestMeta.Response>(meta.single().commit).retries)
-                assertEquals(2, dispatches)
+    test("Gemini replay requires explicit purity for every outstanding dispatch") {
+        val pure = ResponsesRequestDiagnostics("a", "provider", "2026-12-20T00:00:00Z", 1,
+            "Gemini:DispatchPending", emptyList(), reason = GEMINI_PURE_DISPATCH)
+        assertEquals(1, SamplingEvidence(0, mapOf("a" to pure)).geminiRetries())
+        for (other in listOf(pure.copy(reason = null), pure.copy(reason = GEMINI_STORED_DISPATCH),
+            pure.copy(outcome = "Gemini:OutcomeUnconfirmed"))) {
+            assertFailsWith<IllegalStateException> {
+                SamplingEvidence(0, mapOf("a" to pure, "b" to other.copy(logicalRequestId = "b"))).geminiRetries()
             }
         }
     }
 
-    test("Gemini without valid timing persists StableResponsesObservation(Gemini:Success) and confirms lost commit receipts") {
-        val memory = InMemoryKodexAgentStorage(testGeminiSettings())
-        memory.appendTestCommits(testUserMessage("sample"))
-        val prefix = testPrefix()
-        val provider = testGeminiProvider(store = true)
-        val delegate = TestTurnOwner(memory).also { it.acquire() }
-        val host = object : RequestControl by delegate, RequestWrites by delegate {
-            @Suppress("UNCHECKED_CAST")
-            override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T {
-                val step = Json.parseToJsonElement(
-                    """{"type":"model_output","content":[{"type":"text","text":"done"}]}""",
-                ).jsonObject
-                return GeminiInteractionsResponse(
-                    id = "result",
-                    status = GeminiInteractionsStatus.COMPLETED,
-                    steps = listOf(step),
-                    usage = null,
-                    elapsedNanoseconds = null,
-                ) as T
-            }
-
-            override suspend fun commitModelResponse(
-                expected: MainTrackFrontier, commits: List<AgentCommit>,
-                pendingDrafts: List<PendingToolDraft>?, replayThrough: Long?,
-            ): Long {
-                // Commit durably, then simulate a lost acknowledgement to exercise LogOther receipt lookup.
-                delegate.commitModelResponse(expected, commits, pendingDrafts, replayThrough)
-                error("lost commit acknowledgement")
-            }
+    test("unconfirmed dispatch and subsequent retries share one budget") {
+        val memory = testStateStorage()
+        val pending = pendingDispatch("a", "provider", "2026-12-20T00:00:00Z", 1)
+        val head = memory.appendTestCommits(StableResponsesObservation(TokenCountDiagnostics(responses = pending)))
+        val evidence = memory.samplingEvidenceAt(memory.currentMainTrackFrontier(), head)
+        assertEquals("DispatchPending", evidence.pending.getValue("a").outcome)
+        memory.appendTestCommits(Resume(ResumeReason.Recovery))
+        var retries = memory.assess().requireRetries("Responses")
+        assertEquals(1, retries)
+        val failure = ResponsesAttemptFailure(null, allowUnmappedRetry = true, mayResample = true)
+        for (attempt in 2..MAX_RETRIES) {
+            val retry = assertNotNull(failure.nextRetry(retries))
+            assertEquals(attempt, retry.attempt)
+            memory.appendTestCommits(retry)
+            retries = retry.attempt
         }
+        assertNull(failure.nextRetry(retries))
+        assertEquals(SamplingRecoveryDecision.Proceed(MAX_RETRIES), memory.assess())
+        memory.appendTestCommits(observation("b", "OutcomeUnconfirmed"))
+        assertEquals(SamplingRecoveryDecision.FenceBudgetExhausted(7, 6), memory.assess())
+    }
 
-        assertEquals(RequestFinish.Finish, provider.requestLlm(delegate.modelRequest(host, host), ProviderTurn(), prefix))
-        // No timing means no throughput sample, but the catalog still supplies the effective window.
-        val meta = memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogProviderRequest))
-        assertEquals(LlmRequestMeta.Usage(contextWindowTokens = 996_147L), meta.single().commit)
-        val observations = memory.getCommitsIn(1L..Long.MAX_VALUE, setOf(CommitType.LogOther))
-            .mapNotNull { (it.commit as? StableResponsesObservation)?.diagnostics?.responses }
-        assertEquals(listOf("Gemini:DispatchPending", "Gemini:Success"), observations.map { it.outcome })
-        assertEquals(observations[0].logicalRequestId, observations[1].logicalRequestId)
-        assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
+    test("acknowledgement recovery requires exactly one matching success beyond the sampled head") {
+        for (outcome in listOf("Success", "Gemini:Success")) {
+            val memory = testStateStorage()
+            val success = observation("a", outcome)
+            val head = memory.appendTestCommits(success)
+            val frontier = memory.currentMainTrackFrontier()
+            suspend fun receipt() = memory.successAfter(frontier, head, "a", outcome)
+            memory.appendTestCommits(observation("a", outcome.replace("Success", "DispatchPending")),
+                observation("b", outcome))
+            assertNull(receipt())
+            val meta = if (outcome == "Success") {
+                LlmRequestMeta.Response(1, 1, 1, diagnostics = success.diagnostics)
+            } else {
+                geminiRequestMeta(null, 1, null, null, 128, 0, success.diagnostics)
+            }
+            val records = samplingRecords(meta, success.diagnostics)
+            if (outcome == "Gemini:Success") {
+                assertEquals(listOf<AgentCommit>(LlmRequestMeta.Usage(contextWindowTokens = 128), success), records)
+            }
+            val index = memory.appendTestCommits(*records.toTypedArray())
+            assertEquals(index, receipt())
+            assertEquals(SamplingRecoveryDecision.Proceed(0), memory.assess(stateful = true))
+            memory.appendTestCommits(success)
+            assertNull(receipt())
+        }
     }
 }
 

@@ -48,7 +48,10 @@ val notificationModelsTest by testSuite {
         }
         for (stop in stops) {
             val encoded = Json.encodeToString<Notification>(stop)
-            assertEquals(encoded, Json.encodeToString<Notification.Stop>(stop))
+            assertEquals(
+                Json.encodeToJsonElement<Notification>(stop),
+                Json.encodeToJsonElement<Notification.Stop>(stop),
+            )
             assertEquals(stop, Json.decodeFromString<Notification.Stop>(encoded))
         }
         assertEquals(
@@ -81,12 +84,25 @@ val notificationModelsTest by testSuite {
         }
     }
 
-    test("provider-independent notifications select the existing hooks using Agent identity") {
-        assertEquals(
-            listOf(NotificationHookType.StopAssistantMessage, NotificationHookType.StopUnhandledError, NotificationHookType.AskUserCreated),
-            notifications.map { it.hookType },
+    test("notification wire types match hook types and agent identity survives round trip") {
+        val expectedIdentities = listOf(
+            AgentId(7) to AgentId(90),
+            AgentId(8) to AgentId(91),
+            AgentId(7) to AgentId(7),
         )
-        assertEquals(listOf(AgentId(90), AgentId(91), AgentId(7)), notifications.map { it.agentId })
+        assertEquals(expectedIdentities.size, notifications.size)
+        for ((notification, identity) in notifications.zip(expectedIdentities)) {
+            val (rootAgentId, agentId) = identity
+            val encoded = Json.encodeToString<Notification>(notification)
+            val wire = Json.parseToJsonElement(encoded).jsonObject
+            assertEquals(
+                Json.encodeToJsonElement(NotificationHookType.serializer(), notification.hookType),
+                wire.getValue("type"),
+            )
+            val decoded = Json.decodeFromString<Notification>(encoded)
+            assertEquals(rootAgentId, decoded.rootAgentId)
+            assertEquals(agentId, decoded.agentId)
+        }
     }
 
     test("unknown kinds retired branches and missing or null required fields are rejected") {

@@ -40,19 +40,19 @@ val stableTerminalExitedEventTest by testSuite {
             assertEquals(event, CommitType.WorkEvent.decodePayloadJson(wire))
             assertEquals(event, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), wire))
             assertEquals(event, OpenAiJsonCodec.decodeFromString(WorkCommit.serializer(), wire))
-            val expected = when (event) {
+            val message = assertIs<ResponseItem.Message>(event.toResponseHistoryItems().single())
+            assertEquals(MessageRole.User, message.role)
+            val input = assertIs<ContentItem.InputText>(message.content.single())
+            when (event) {
                 is Work.Event.DynamicEventObserved -> {
                     assertEquals(JsonPrimitive(id), fields["event_id"])
                     assertEquals(event.payload, fields["payload"])
-                    "Agent stopped"
+                    assertEquals("Agent stopped", input.text)
                 }
                 is Work.Event.AwaitTimedOut -> {
                     assertTrue("event_ids" in fields)
-                    if (event.eventIds.isEmpty()) "Event wait timed out" else "Event wait timed out for $id: Wait for agent"
                 }
             }
-            assertEquals(listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(expected)))),
-                event.toResponseHistoryItems())
         }
     }
 
@@ -77,18 +77,14 @@ val stableTerminalExitedEventTest by testSuite {
         assertEquals(emptyList(), assertIs<AwaitTimeoutAnchor.Acp>(decodedAnchor).eventIds)
     }
 
-    test("terminal exit and disconnect preserve status and share their notice with Responses replay") {
+    test("terminal exit and disconnect preserve status and replay as user messages") {
         val exited = StableTerminalExitedEvent(
             terminalId = terminalId, sessionId = 37, name = "Run fixture", command = "fixture", exitCode = 7,
         )
         val disconnected = exited.copy(
             sessionId = null, status = StableTerminalExitedEvent.Status.Disconnected, exitCode = null,
         )
-        val cases = listOf(
-            Triple(exited, "exited", "exited with code 7"),
-            Triple(disconnected, "disconnected", "disconnected (exit code unknown)"),
-        )
-        for ((event, wireStatus, outcome) in cases) {
+        for ((event, wireStatus) in listOf(exited to "exited", disconnected to "disconnected")) {
             val source = event.encodePayloadJson()
             val encoded = OpenAiJsonCodec.parseToJsonElement(source).jsonObject
             assertEquals(JsonPrimitive(terminalId.value), encoded["terminal_id"])
@@ -96,7 +92,6 @@ val stableTerminalExitedEventTest by testSuite {
             assertEquals(event.exitCode?.let(::JsonPrimitive), encoded["exit_code"])
             assertEquals(event, terminalType.decodePayloadJson(source))
             assertEquals(event, OpenAiJsonCodec.decodeFromString(AgentCommit.Steerable.serializer(), source))
-            assertEquals("terminal ${terminalId.value} (Run fixture) $outcome: fixture", event.notice)
             assertResponsesNotice(event)
         }
     }
@@ -108,7 +103,6 @@ val stableTerminalExitedEventTest by testSuite {
         assertEquals(StableTerminalExitedEvent(37, "Run fixture", "fixture", 7), event)
         assertEquals(StableTerminalExitedEvent.Status.Exited, event.status)
         assertNull(event.terminalId)
-        assertEquals("terminal #37 (Run fixture) exited with code 7: fixture", event.notice)
         assertResponsesNotice(event)
     }
 
@@ -127,5 +121,5 @@ val stableTerminalExitedEventTest by testSuite {
 private fun assertResponsesNotice(event: StableTerminalExitedEvent) {
     val message = assertIs<ResponseItem.Message>((event as AgentCommit).toResponseHistoryItems().single())
     assertEquals(MessageRole.User, message.role)
-    assertEquals(ContentItem.InputText(event.notice), message.content.single())
+    assertIs<ContentItem.InputText>(message.content.single())
 }

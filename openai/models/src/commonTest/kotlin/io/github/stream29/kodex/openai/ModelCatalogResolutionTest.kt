@@ -467,11 +467,15 @@ val modelCatalogResolutionTest by testSuite {
             ),
         ).associateBy { it.slug }
 
+        val directHit = enrichModelCatalog(
+            models = listOf(ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "Direct GPT-6.2-Sol")),
+        ).single()
         val enrichedValid = enriched.getValue(OpenAiModelId("acme/gpt-6.2-sol"))
-        assertEquals(500_000L, enrichedValid.contextWindow)
-        assertEquals(872_000L, enrichedValid.maxContextWindow)
-        assertEquals(ReasoningEffort.Low, enrichedValid.defaultReasoningLevel)
-        assertTrue(enrichedValid.supportedReasoningLevels.isNotEmpty())
+        assertEquals(OpenAiModelId("acme/gpt-6.2-sol"), enrichedValid.slug)
+        assertEquals(directHit.contextWindow, enrichedValid.contextWindow)
+        assertEquals(directHit.maxContextWindow, enrichedValid.maxContextWindow)
+        assertEquals(directHit.defaultReasoningLevel, enrichedValid.defaultReasoningLevel)
+        assertEquals(directHit.supportedReasoningLevels, enrichedValid.supportedReasoningLevels)
         assertTrue(enrichedValid.serviceTiers.isEmpty())
 
         for (unmatchedId in listOf(OpenAiModelId("a/b/gpt-6.2-sol"), OpenAiModelId("acme/unknown-model"))) {
@@ -625,6 +629,43 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(ModelFieldSource.Rule(2), projected.contextWindowSource)
         assertEquals(ModelFieldSource.Rule(3), projected.effectiveContextWindowPercentSource)
         assertEquals(ModelFieldSource.Rule(2), projected.autoCompactionTokenLimitSource)
+    }
+
+    test("enrichModelCatalog keeps remote order, deduplicates by first occurrence, preserves explicit metadata, and appends extra IDs") {
+        val builtIn = BuiltInModelCatalog.first()
+        val explicitWindow = (builtIn.contextWindow ?: 0L) + 100_000L
+        val explicitMaxWindow = maxOf(explicitWindow, builtIn.maxContextWindow ?: 0L) + 200_000L
+        val explicitReasoning = if (builtIn.defaultReasoningLevel == ReasoningEffort.High) {
+            ReasoningEffort.Low
+        } else {
+            ReasoningEffort.High
+        }
+        val explicit = ModelInfo(
+            slug = builtIn.slug,
+            displayName = "explicit remote display",
+            defaultReasoningLevel = explicitReasoning,
+            supportedReasoningLevels = listOf(ReasoningEffortPreset(explicitReasoning, "explicit preset")),
+            contextWindow = explicitWindow,
+            maxContextWindow = explicitMaxWindow,
+            autoCompactionTokenLimit = explicitWindow / 2,
+            maxOutputTokens = 4_096L,
+        )
+        val duplicate = explicit.copy(displayName = "discarded duplicate", contextWindow = explicitWindow + 1L)
+        val remoteUnknown = ModelInfo(slug = OpenAiModelId("relay-model"), displayName = "relay-model")
+        val extraFirst = OpenAiModelId("extra-first")
+        val extraSecond = OpenAiModelId("extra-second")
+
+        val enriched = enrichModelCatalog(
+            models = listOf(explicit, remoteUnknown, duplicate),
+            extraModelIds = listOf(explicit.slug, extraFirst, extraSecond),
+        )
+
+        assertEquals(listOf(explicit.slug, remoteUnknown.slug, extraFirst, extraSecond), enriched.map { it.slug })
+        assertEquals(explicit, enriched[0])
+        assertEquals(remoteUnknown.slug.value, enriched[1].displayName)
+        assertEquals(extraFirst.value, enriched[2].displayName)
+        assertEquals(extraSecond.value, enriched[3].displayName)
+        assertTrue(enriched.all { it.serviceTiers.isEmpty() })
     }
 }
 

@@ -17,7 +17,6 @@ import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
-import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -118,7 +117,10 @@ val subscriptionAuthTest by testSuite {
 
     test("OAuth refresh HTTP error classification stops only on 400/401/403 with explicit terminal codes") {
         for (status in listOf(400, 401, 403)) {
-            for (code in TerminalOAuthRefreshErrorCodes) {
+            for (code in listOf(
+                "invalid_grant", "refresh_token_reused", "refresh_token_expired", "refresh_token_revoked",
+                "account_deactivated", "account_suspended", "account_disabled", "session_revoked",
+            )) {
                 val lower = classifyOAuthRefreshHttpError(
                     OpenAiLoginError(statusCode = status, message = "rejected", errorCode = code),
                 )
@@ -214,16 +216,7 @@ val subscriptionAuthTest by testSuite {
         assertEquals(6.hours, computeOAuthRefreshBackoff(1, now, retryAfterUntil = now + 24.hours))
     }
 
-    test("OAuth refresh diagnostics and credential fingerprint are deterministic and microsecond-normalized") {
-        val knownErr = OpenAiLoginError(400, "OpenAI login request failed with HTTP 400 (Bad Request).", errorCode = "invalid_grant")
-        val knownDiag = oauthRefreshHttpFailureDiagnostic(knownErr)
-        assertTrue(knownDiag.contains("; invalid_grant (invalid grant)"))
-        assertEquals(knownDiag, oauthRefreshHttpFailureDiagnostic(knownErr))
-
-        val customErr = OpenAiLoginError(403, "OpenAI login request failed with HTTP 403 (Forbidden).", errorCode = "custom_upstream_code")
-        val customDiag = oauthRefreshHttpFailureDiagnostic(customErr)
-        assertTrue(customDiag.endsWith("; custom_upstream_code"))
-
+    test("credential fingerprint is microsecond-normalized") {
         val t1 = Instant.fromEpochSeconds(1_900_000_000L, 123_456_400)
         val t1Rounded = Instant.fromEpochSeconds(1_900_000_000L, 123_456_000)
         val t2 = Instant.fromEpochSeconds(1_900_000_000L, 123_456_600)

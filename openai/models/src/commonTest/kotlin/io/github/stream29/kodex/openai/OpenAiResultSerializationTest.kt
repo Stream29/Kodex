@@ -5,7 +5,9 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 
 
 
@@ -21,23 +23,30 @@ val openAiResultSerializationTest by testSuite {
         assertEquals("resp_" + "x".repeat(5000), escapeOpenAiDiagnosticText("resp_" + "x".repeat(5000)))
     }
     test("diagnostic fields retain exact values and escape controls in rendering") {
-        val value = "custom\\tail\n\u0000\u0085\u2028"
+        val codeValue = "code\\\n\u0000"
+        val paramValue = "param\\\u0085"
+        val incompleteValue = "reason\\\u2028"
         val diagnostic = OpenAiFailureDiagnostic(
             OpenAiFailureTermination.ResponseIncomplete,
-            errorCode = value,
+            errorCode = codeValue,
             errorType = "",
             errorMessage = "ordinary " + "x".repeat(5000),
-            errorParam = value,
-            incompleteReason = value,
+            errorParam = paramValue,
+            incompleteReason = incompleteValue,
         )
-        assertEquals(value, diagnostic.errorCode)
+        assertEquals(codeValue, diagnostic.errorCode)
         assertEquals("", diagnostic.errorType)
         assertEquals("ordinary " + "x".repeat(5000), diagnostic.errorMessage)
-        assertEquals(value, diagnostic.errorParam)
-        kotlin.test.assertTrue(diagnostic.toString().contains("errorCode=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
-        kotlin.test.assertTrue(diagnostic.toString().contains("errorParam=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
-        kotlin.test.assertTrue(diagnostic.toString().contains("incompleteReason=custom\\\\tail\\u000a\\u0000\\u0085\\u2028"))
-        kotlin.test.assertTrue(diagnostic.toString().contains(diagnostic.errorMessage!!))
+        assertEquals(paramValue, diagnostic.errorParam)
+        assertEquals(incompleteValue, diagnostic.incompleteReason)
+        val rendered = diagnostic.toString()
+        assertFalse('\n' in rendered)
+        assertFalse('\u0000' in rendered)
+        assertFalse('\u0085' in rendered)
+        assertFalse('\u2028' in rendered)
+        assertTrue("code\\\\\\u000a\\u0000" in rendered)
+        assertTrue("param\\\\\\u0085" in rendered)
+        assertTrue("reason\\\\\\u2028" in rendered)
     }
     test("failed and incomplete events retain optional response identifiers") {
         val failed = json.decodeFromString<ResponsesStreamEvent>(
@@ -114,7 +123,10 @@ val openAiResultSerializationTest by testSuite {
             ),
         )
 
-        assertEquals("""{"models":[{"slug":"gpt-test","display_name":"GPT Test"}]}""", encoded)
+        assertEquals(
+            json.parseToJsonElement("""{"models":[{"slug":"gpt-test","display_name":"GPT Test"}]}"""),
+            json.parseToJsonElement(encoded),
+        )
     }
 
     test("get or throw raises the structured error") {

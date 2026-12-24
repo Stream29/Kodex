@@ -40,18 +40,17 @@ val requestUserInputToolsTest by testSuite {
         requireValidRequestUserInputResponse(RequestUserInputArgs(emptyList()), RequestUserInputResponse(emptyMap()))
 
         val secret = "answer-sentinel"
-        fun rejected(answers: Map<String, RequestUserInputAnswer>): String {
+        fun rejected(answers: Map<String, RequestUserInputAnswer>) {
             val failure = assertFailsWith<InvalidAskUserException> {
                 requireValidRequestUserInputResponse(form, RequestUserInputResponse(answers))
             }
-            return failure.message.orEmpty().also { assertFalse(secret in it) }
+            assertFalse(secret in failure.message.orEmpty())
         }
-        assertTrue("q" in rejected(valid - "q"))
-        assertTrue("1 extra" in rejected(valid + ("$secret\u0000" to text)))
+        rejected(valid - "q")
+        rejected(valid + ("$secret\u0000" to text))
         rejected(valid + ("q" to RequestUserInputAnswer(emptyList())))
         for (invalid in listOf(" \t", "$secret\u0000")) {
-            val diagnostic = rejected(valid + ("q" to RequestUserInputAnswer(listOf(secret, invalid, ""))))
-            assertTrue("['q'].answers[1]" in diagnostic)
+            rejected(valid + ("q" to RequestUserInputAnswer(listOf(secret, invalid, ""))))
         }
     }
 
@@ -87,8 +86,8 @@ val requestUserInputToolsTest by testSuite {
 
     test("response preserves the keyed answer shape") {
         assertEquals(
-            """{"answers":{"scope":{"answers":["Narrow"]}}}""",
-            json.encodeToString(
+            json.parseToJsonElement("""{"answers":{"scope":{"answers":["Narrow"]}}}"""),
+            json.encodeToJsonElement(
                 RequestUserInputResponse.serializer(),
                 RequestUserInputResponse(
                     answers = mapOf("scope" to RequestUserInputAnswer(listOf("Narrow"))),

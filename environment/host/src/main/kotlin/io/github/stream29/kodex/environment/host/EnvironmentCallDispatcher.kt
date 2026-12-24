@@ -101,10 +101,14 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
         is EnqueueDispatchResult.NotDispatched -> enqueued.state
         is EnqueueDispatchResult.Enqueued -> awaitEnqueuedCall(
             dispatch = enqueued.dispatch,
-            callerCancelledOnCancel = { admitRelay == null || it is RelayCallerCancelled },
+            callerCancelledOnCancel = { it.fromCaller(admitRelay != null) },
         )
     }
 }
+
+internal fun LiveAgentSession.canDispatch(exactSession: LiveAgentSession?, expectedGeneration: ConnectionGeneration?): Boolean =
+    if (exactSession != null) phase == SessionPhase.Live && this === exactSession
+    else !closed && generation == expectedGeneration
 
 internal suspend fun EnvironmentChannel.enqueueDispatchCall(
     environmentId: EnvironmentId,
@@ -128,11 +132,7 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
     )
 
     fun resolveActiveSessionLocked(): Pair<LiveAgentSession?, RemoteCallState.FailedNotDispatched?> {
-        val live = if (exactSession != null) {
-            if (exactSession.phase == SessionPhase.Live && liveSessions[environmentId] === exactSession) exactSession else null
-        } else {
-            liveSessions[environmentId]?.takeIf { !it.closed && it.generation == expectedGeneration }
-        }
+        val live = liveSessions[environmentId]?.takeIf { it.canDispatch(exactSession, expectedGeneration) }
         return when {
             live == null -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
@@ -245,7 +245,7 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
         )
     } catch (cancel: CancellationException) {
         primaryFailure = cancel
-        val callerCancelled = admitRelay == null || cancel is RelayCallerCancelled
+        val callerCancelled = cancel.fromCaller(admitRelay != null)
         logCallLifecycleDebug(dispatcherLogger) {
             "Consumed environment call cancellation: env='${environmentId.safeDiagnosticId()}' " +
                 "generation=${initialSession.generation.value} callId=${callId.safeDiagnosticId()} " +
@@ -271,6 +271,14 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
     }
 }
 
+internal fun CancellationException.fromCaller(relayed: Boolean): Boolean = !relayed || this is RelayCallerCancelled
+
+internal fun RemoteCallState.retainsTerminalCredential(): Boolean =
+    this is RemoteCallState.Succeeded || this is RemoteCallState.FailedDisconnectedUnknownOutcome
+
+internal fun retainCancelledTerminalCredential(unsent: Boolean, callerCancelled: Boolean): Boolean =
+    !unsent && !callerCancelled
+
 internal suspend fun EnvironmentChannel.awaitEnqueuedCall(
     dispatch: EnqueuedDispatch,
     callerCancelledOnCancel: (CancellationException) -> Boolean,
@@ -290,8 +298,7 @@ internal suspend fun EnvironmentChannel.awaitEnqueuedCall(
         if (dispatch.isSpawnTerminal && dispatch.issuedCliTokenId != null) {
             // Keep terminal-scoped AgentCli credentials alive across short WS disconnects.
             // They are revoked explicitly on terminal exit, kill, spawn rollback, env revoke, or TTL.
-            retainCliTokenForTerminal = terminal is RemoteCallState.Succeeded ||
-                terminal is RemoteCallState.FailedDisconnectedUnknownOutcome
+            retainCliTokenForTerminal = terminal.retainsTerminalCredential()
         }
         return terminal
     } catch (cancel: CancellationException) {
@@ -333,10 +340,10 @@ internal suspend fun EnvironmentChannel.cancelEnqueuedCall(
                 removedFromPending = true
                 unsent = live.outgoing.removeUnsentDispatch(effectiveCallId)
                 // The socket pump may stop before detachSession classifies in-flight calls.
-                retainCliTokenForTerminal = dispatch.isSpawnTerminal && !unsent && !callerCancelled
+                retainCliTokenForTerminal = dispatch.isSpawnTerminal && retainCancelledTerminalCredential(unsent, callerCancelled)
                 !unsent && callerCancelled
             } else {
-                retainCliTokenForTerminal = dispatch.isSpawnTerminal && !callerCancelled && !handle.unsentOnDetach
+                retainCliTokenForTerminal = dispatch.isSpawnTerminal && retainCancelledTerminalCredential(handle.unsentOnDetach, callerCancelled)
                 false
             }
         }
@@ -384,21 +391,27 @@ private suspend fun EnvironmentChannel.revokeEphemeralCliCredential(
     primaryFailure: Throwable?,
 ) {
     if (credentialId == null) return
+    revokeWithDeadline(config.deadTimeoutMillis, primaryFailure, { injector.revokeCredential(credentialId) }) { cleanup ->
+        dispatcherLogger.warn(diagnostics.forLog(cleanup)) {
+            "Failed to revoke CLI credential: env='${environmentId.safeDiagnosticId()}' " +
+                "generation=${generation.value} callId=${callId.safeDiagnosticId()} " +
+                "credentialId=${credentialId.protectEnvironmentDiagnostic().singleLineDiagnostic()}"
+        }
+    }
+}
+
+internal suspend fun revokeWithDeadline(
+    timeoutMillis: Long, primaryFailure: Throwable?, revoke: suspend () -> Unit, report: (Throwable) -> Unit,
+) {
     withContext(NonCancellable) {
         try {
-            withTimeout(config.deadTimeoutMillis) {
-                injector.revokeCredential(credentialId)
-            }
+            withTimeout(timeoutMillis) { revoke() }
         } catch (cleanup: Throwable) {
             if (primaryFailure == null && cleanup !is Exception) throw cleanup
             if (cleanup !== primaryFailure) primaryFailure?.addSuppressed(cleanup)
             // Callers normally consume cancellation without logging its suppressed failures.
             if (primaryFailure == null || primaryFailure is CancellationException) {
-                dispatcherLogger.warn(diagnostics.forLog(cleanup)) {
-                    "Failed to revoke CLI credential: env='${environmentId.safeDiagnosticId()}' " +
-                        "generation=${generation.value} callId=${callId.safeDiagnosticId()} " +
-                        "credentialId=${credentialId.protectEnvironmentDiagnostic().singleLineDiagnostic()}"
-                }
+                report(cleanup)
             }
         }
     }

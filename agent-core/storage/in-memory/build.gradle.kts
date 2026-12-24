@@ -15,8 +15,5 @@ kotlin {
             implementation(project(":eventbus-contract"))
             implementation(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies {
-            implementation(project(":utils-test-model-dsl"))
-        }
     }
 }

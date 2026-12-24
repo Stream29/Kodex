@@ -4,6 +4,7 @@ plugins {
     id("kodex.kmp-frontend")
     id("kodex.kmp-jvm")
     alias(libs.plugins.kotlin.serialization)
+    id("kodex.kmp-tests")
 }
 
 kotlin {
@@ -16,6 +17,9 @@ kotlin {
                 implementation(project(":tool-intent-name"))
                 implementation(libs.kotlinx.serialization.json)
             }
+        }
+        commonTest.dependencies {
+            implementation(project(":utils-test-model-dsl"))
         }
     }
 }

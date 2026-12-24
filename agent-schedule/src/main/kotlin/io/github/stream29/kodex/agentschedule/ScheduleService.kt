@@ -16,9 +16,11 @@ import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.Guard
+import io.github.stream29.kodex.scheduler.contract.JobSnapshot
 import io.github.stream29.kodex.scheduler.contract.JobStatus
 import io.github.stream29.kodex.scheduler.contract.Mutation
 import io.github.stream29.kodex.scheduler.contract.ScheduleSpec
+import io.github.stream29.kodex.scheduler.contract.Version
 import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
 import io.github.stream29.kodex.scheduler.contract.normalizeJobInstant
 import kotlinx.coroutines.CancellationException
@@ -111,15 +113,11 @@ public class ScheduleService(
     ): ScheduleRecord? {
         checkAdmission()
         return mapScheduleValidationFailure {
-            require(trigger != null || description != null || message != null || enabled != null) {
-                "Provide a trigger, description, message or enabled state."
-            }
-            validateScheduleText(description, message)
+            validateScheduleUpdate(trigger, description, message, enabled)
             val updated = store.write {
                 val root = lockScheduleTree(scheduleId) ?: return@write null
                 val row = lockSchedule(scheduleId, root) ?: return@write null
-                val wasEnabled = row.enabled
-                val nextEnabled = enabled ?: wasEnabled
+                val nextEnabled = enabled ?: row.enabled
                 val changedSpec = trigger?.let { resolveTrigger(it, now) }
                 updateScheduleRow(
                     scheduleId = scheduleId,
@@ -128,26 +126,18 @@ public class ScheduleService(
                     enabled = nextEnabled,
                     trigger = changedSpec?.toStoredTrigger(),
                 )
-                if (!nextEnabled) {
-                    cancelJobIfPresent(scheduleId)
-                } else {
-                    val job = if (wasEnabled) inspectJob(scheduleId) else null
-                    if (changedSpec != null || job == null || job.status == JobStatus.DeadLetter) {
-                        val spec = changedSpec ?: resumeSpec(row.trigger, now)
-                        val due = if (!wasEnabled && spec is ScheduleSpec.OneShot) {
-                            spec.copy(at = maxOf(spec.at, normalizeJobInstant(now)))
-                        } else {
-                            spec
-                        }
-                        val result = when {
-                            job == null -> upsertJob(scheduleId, due, Guard.Missing)
-                            job.status == JobStatus.DeadLetter -> replaceDeadLetterJob(scheduleId, job.version, due)
-                            else -> upsertJob(scheduleId, due, Guard.At(job.version))
-                        }
-                        if (result !is Mutation.Written) {
-                            failConcurrentMutation("Concurrent job mutation on schedule $scheduleId: $result")
-                        }
+                val job = if (nextEnabled && row.enabled) inspectJob(scheduleId) else null
+                val result = when (val edit = jobEdit(row, nextEnabled, changedSpec, job, now)) {
+                    JobEdit.Keep -> null
+                    JobEdit.Cancel -> {
+                        cancelJobIfPresent(scheduleId)
+                        null
                     }
+                    is JobEdit.Upsert -> upsertJob(scheduleId, edit.spec, edit.guard)
+                    is JobEdit.ReplaceDeadLetter -> replaceDeadLetterJob(scheduleId, edit.version, edit.spec)
+                }
+                if (result != null && result !is Mutation.Written) {
+                    failConcurrentMutation("Concurrent job mutation on schedule $scheduleId: $result")
                 }
                 markChanged()
                 checkNotNull(queryScheduleRecord(scheduleId)) { "Updated schedule $scheduleId could not be reloaded." }
@@ -233,27 +223,15 @@ public class ScheduleService(
         if (lockedRoot.rootAgentId != root) {
             tx.failConcurrentMutation("Schedule $scheduleId root $root drifted.")
         }
-        val row = tx.lockSchedule(scheduleId, root) ?: return false
-        if (!row.enabled) return false
-
-        // Job versions restart on resume. Only the schedule owns the sequence used for delivery.
-        val seq = tx.incrementFireSeq(scheduleId)
-        val source = "schedule:$scheduleId:fire:$seq"
-        val event = StableScheduleEvent(scheduleId, row.description, row.message)
-        val command = TurnControl.Steer(
-            commandId = source,
-            targetEpoch = lockedRoot.revertClock,
-            events = listOf(event),
-            sourceEventId = source,
-            ownerAgentId = root,
-        )
+        val row = tx.lockSchedule(scheduleId, root)
+        val fire = scheduleFire(row, lockedRoot) { tx.incrementFireSeq(scheduleId) } ?: return false
         wakeup.enqueueScheduleWakeup(
             tx = tx,
             agentId = root,
-            command = command,
+            command = fire.command,
             createdAt = now,
         )
-        if (row.trigger is StoredScheduleTrigger.OneShot) {
+        if (fire.remaining == null) {
             // The L0 scheduler owns deletion of the firing job upon lease-verified commit.
             tx.deleteLockedSchedule(scheduleId)
             targetGuard.refreshSessionType(tx, root)
@@ -276,6 +254,67 @@ public class ScheduleService(
     }
 }
 
+internal class ScheduleFire(val command: TurnControl.Steer, val remaining: StoredScheduleRow?)
+
+internal inline fun scheduleFire(
+    row: StoredScheduleRow?,
+    root: LockedScheduleRoot,
+    nextSequence: () -> Long,
+): ScheduleFire? {
+    if (row == null || !row.enabled) return null
+    // Job versions restart on resume. Only the schedule owns the sequence used for delivery.
+    val source = "schedule:${row.scheduleId}:fire:${nextSequence()}"
+    val command = TurnControl.Steer(
+        commandId = source,
+        targetEpoch = root.revertClock,
+        events = listOf(StableScheduleEvent(row.scheduleId, row.description, row.message)),
+        sourceEventId = source,
+        ownerAgentId = root.rootAgentId,
+    )
+    return ScheduleFire(command, row.takeUnless { it.trigger is StoredScheduleTrigger.OneShot })
+}
+
+internal sealed interface JobEdit {
+    data object Keep : JobEdit
+    data object Cancel : JobEdit
+    data class Upsert(val spec: ScheduleSpec, val guard: Guard) : JobEdit
+    data class ReplaceDeadLetter(val spec: ScheduleSpec, val version: Version) : JobEdit
+}
+
+internal fun jobEdit(
+    row: StoredScheduleRow,
+    nextEnabled: Boolean,
+    changedSpec: ScheduleSpec?,
+    job: JobSnapshot?,
+    now: Instant,
+): JobEdit {
+    if (!nextEnabled) return JobEdit.Cancel
+    if (changedSpec == null && job != null && job.status != JobStatus.DeadLetter) return JobEdit.Keep
+    val spec = changedSpec ?: resumeSpec(row.trigger, now)
+    val due = if (!row.enabled && spec is ScheduleSpec.OneShot) {
+        spec.copy(at = maxOf(spec.at, normalizeJobInstant(now)))
+    } else {
+        spec
+    }
+    return when {
+        job == null -> JobEdit.Upsert(due, Guard.Missing)
+        job.status == JobStatus.DeadLetter -> JobEdit.ReplaceDeadLetter(due, job.version)
+        else -> JobEdit.Upsert(due, Guard.At(job.version))
+    }
+}
+
+internal fun validateScheduleUpdate(
+    trigger: ScheduleTriggerSpec?,
+    description: String?,
+    message: String?,
+    enabled: Boolean?,
+) {
+    require(trigger != null || description != null || message != null || enabled != null) {
+        "Provide a trigger, description, message or enabled state."
+    }
+    validateScheduleText(description, message)
+}
+
 private fun validateScheduleText(description: String?, message: String?) {
     require(description == null || description.isNotBlank()) { "Schedule description must not be blank." }
     require(message == null || message.isNotBlank()) { "Schedule message must not be blank." }
@@ -293,7 +332,7 @@ private inline fun <T> mapScheduleValidationFailure(call: () -> T): T = try {
     )
 }
 
-private fun resolveTrigger(trigger: ScheduleTriggerSpec, now: Instant): ScheduleSpec = when (trigger) {
+internal fun resolveTrigger(trigger: ScheduleTriggerSpec, now: Instant): ScheduleSpec = when (trigger) {
     is ScheduleTriggerSpec.At -> ScheduleSpec.OneShot(normalizeJobInstant(trigger.triggerAt))
     is ScheduleTriggerSpec.DelaySeconds -> ScheduleSpec.OneShot(normalizeJobInstant(now + trigger.seconds.seconds))
     is ScheduleTriggerSpec.Cron -> {
@@ -312,7 +351,7 @@ private fun resumeSpec(trigger: StoredScheduleTrigger, now: Instant): ScheduleSp
     is StoredScheduleTrigger.Cron -> cronSpec(CronExpression(trigger.expression), trigger.zoneId, now)
 }
 
-private fun ScheduleSpec.toStoredTrigger(): StoredScheduleTrigger = when (this) {
+internal fun ScheduleSpec.toStoredTrigger(): StoredScheduleTrigger = when (this) {
     is ScheduleSpec.OneShot -> StoredScheduleTrigger.OneShot(at)
     is ScheduleSpec.Cron -> StoredScheduleTrigger.Cron(expression.value, zone.id)
     is ScheduleSpec.FixedDelay -> error("FixedDelay is not a supported user schedule trigger.")

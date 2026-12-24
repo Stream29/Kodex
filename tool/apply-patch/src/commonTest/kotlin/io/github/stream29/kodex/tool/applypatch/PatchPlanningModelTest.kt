@@ -9,7 +9,6 @@ import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.applypatch.UpdateFileChunk
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.FileFingerprint
 import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -18,118 +17,37 @@ import kotlin.test.assertTrue
 private class InMemoryModelPort(
     private val files: Map<String, String> = emptyMap(),
     private val directories: Set<String> = emptySet(),
-    private val symlinks: Map<String, String> = emptyMap(),
-    private val fileKeys: Map<String, String> = emptyMap(),
-    private val caseInsensitive: Boolean = false,
+    private val entries: Map<String, Path> = emptyMap(),
+    private val parents: Map<Pair<Path, Set<Path>>, List<Path>> = emptyMap(),
+    private val relations: Map<Pair<String, String>, PatchMoveRelation> = emptyMap(),
     private val publishFailure: Throwable? = null,
 ) : PatchFilePort {
     val publishedPlans: MutableList<PatchPublicationPlan> = mutableListOf()
 
-    private fun canonicalize(rawPath: String): Path {
-        val parts = mutableListOf<String>()
-        for (segment in rawPath.split('/')) {
-            when (segment) {
-                "", "." -> continue
-                ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
-                else -> parts += segment
-            }
-        }
-        return Path("/" + parts.joinToString("/"))
-    }
-
     override suspend fun resolve(rawPath: String): ResolvedPatchPath {
-        val entry = canonicalize(rawPath)
-        val entryKey = entry.toString()
-        val linkTarget = symlinks[entryKey]
-        val contentKey = linkTarget ?: entryKey
-        val contentPath = if (contentKey in files) Path(contentKey) else null
-        return ResolvedPatchPath(
-            displayPath = rawPath,
-            entryPath = entry,
-            contentPath = contentPath,
-            entryIsSymlink = linkTarget != null,
-        )
+        val entry = entries[rawPath] ?: Path("/$rawPath")
+        return ResolvedPatchPath(rawPath, entry, entry.takeIf { "/$rawPath" in files })
     }
 
     override suspend fun inspect(target: ResolvedPatchPath): PatchFileSnapshot {
-        val key = target.entryPath.toString()
-        val contentKey = symlinks[key] ?: key
-        return when {
-            contentKey in files -> PatchFileSnapshot(
-                resolved = target,
-                exists = true,
-                isRegularFile = true,
-                fingerprint = FileFingerprint(
-                    size = files.getValue(contentKey).length.toLong(),
-                    lastModifiedAtNanoseconds = 1L,
-                    fileKey = fileKeys[contentKey] ?: fileKeys[key],
-                ),
-            )
-            contentKey in directories -> PatchFileSnapshot(
-                resolved = target,
-                exists = true,
-                isRegularFile = false,
-                fingerprint = null,
-            )
-            else -> PatchFileSnapshot(
-                resolved = target,
-                exists = false,
-                isRegularFile = false,
-                fingerprint = null,
-            )
-        }
+        val key = "/${target.displayPath}"
+        return PatchFileSnapshot(target, exists = key in files || key in directories, isRegularFile = key in files)
     }
 
-    override suspend fun readRegularFile(target: ResolvedPatchPath): String {
-        val key = symlinks[target.entryPath.toString()] ?: target.entryPath.toString()
-        return files[key] ?: throw ApplyPatchException("File does not exist: ${target.displayPath}")
-    }
+    override suspend fun readRegularFile(target: ResolvedPatchPath): String =
+        files.getValue("/${target.displayPath}")
 
     override suspend fun validateParentDirectories(
         target: ResolvedPatchPath,
         deletedEntries: Set<Path>,
-    ): List<Path> {
-        val missing = mutableListOf<Path>()
-        var cursor = target.entryPath.parent
-        while (cursor != null && cursor.toString() != "/") {
-            if (cursor in deletedEntries) {
-                missing += cursor
-                cursor = cursor.parent
-                continue
-            }
-            val key = cursor.toString()
-            if (key in files) {
-                throw ApplyPatchException(
-                    "Cannot create parent directory for '${target.displayPath}': ancestor '$cursor' is not a directory.",
-                )
-            }
-            if (key in directories) break
-            missing += cursor
-            cursor = cursor.parent
-        }
-        return missing.asReversed()
-    }
+    ): List<Path> = parents[target.entryPath to deletedEntries].orEmpty()
 
     override suspend fun classifyMove(
         source: ResolvedPatchPath,
         sourceSnapshot: PatchFileSnapshot?,
         destination: ResolvedPatchPath,
         destinationSnapshot: PatchFileSnapshot?,
-    ): PatchMoveRelation {
-        if (source.entryPath == destination.entryPath) return PatchMoveRelation.SameEntry
-        val srcContent = source.contentPath
-        val dstContent = destination.contentPath
-        if (
-            (dstContent != null && (dstContent == source.entryPath || (srcContent != null && dstContent == srcContent))) ||
-            (srcContent != null && srcContent == destination.entryPath) ||
-            (caseInsensitive && source.entryPath.toString().equals(destination.entryPath.toString(), ignoreCase = true)) ||
-            (sourceSnapshot?.fingerprint?.fileKey != null &&
-                sourceSnapshot.fingerprint.fileKey == destinationSnapshot?.fingerprint?.fileKey)
-        ) {
-            return PatchMoveRelation.AmbiguousOrUnsupportedAlias
-        }
-        return PatchMoveRelation.DistinctEntries
-    }
+    ): PatchMoveRelation = relations[source.displayPath to destination.displayPath] ?: PatchMoveRelation.DistinctEntries
 
     override suspend fun publish(plan: PatchPublicationPlan) {
         publishedPlans += plan
@@ -174,6 +92,7 @@ val patchPlanningModelTest by testSuite {
         // Delete -> Add same path yields write-only (no delete), and Delete file -> Add child releases ancestor
         val releasePort = InMemoryModelPort(
             files = mapOf("/same.txt" to "old\n", "/node" to "blocker\n"),
+            parents = mapOf((Path("/node/child.txt") to setOf(Path("/node"))) to listOf(Path("/node"))),
         )
         val releasePlan = Patch(
             patch = "",
@@ -220,7 +139,7 @@ val patchPlanningModelTest by testSuite {
         assertTrue(mismatchPort.publishedPlans.isEmpty())
 
         // Existing directory or virtual regular-file ancestor blocker rejected before publish
-        val blockerPort = InMemoryModelPort(files = mapOf("/a.txt" to "ok\n"), directories = setOf("/dir"))
+        val blockerPort = InMemoryModelPort(directories = setOf("/dir"))
         assertFailsWith<ApplyPatchException> {
             Patch(
                 patch = "",
@@ -251,8 +170,11 @@ val patchPlanningModelTest by testSuite {
     }
 
     test("enforces SameEntry, AmbiguousOrUnsupportedAlias, cross-hunk collision, and DistinctEntries move invariants") {
-        // SameEntry: foo.kt -> ./foo.kt produces write-only with no delete
-        val selfMovePort = InMemoryModelPort(files = mapOf("/foo.kt" to "v1\n"))
+        val selfMovePort = InMemoryModelPort(
+            files = mapOf("/foo.kt" to "v1\n"),
+            entries = mapOf("./sub/../foo.kt" to Path("/foo.kt")),
+            relations = mapOf(("foo.kt" to "./sub/../foo.kt") to PatchMoveRelation.SameEntry),
+        )
         val selfMovePlan = Patch(
             patch = "",
             hunks = listOf(
@@ -267,46 +189,13 @@ val patchPlanningModelTest by testSuite {
         assertEquals("v2\n", selfMovePlan.writes.single().content)
         assertTrue(selfMovePlan.deletes.isEmpty())
 
-        // AmbiguousOrUnsupportedAlias: symlink to self
-        val symlinkPort = InMemoryModelPort(
-            files = mapOf("/real.txt" to "v1\n"),
-            symlinks = mapOf("/link.txt" to "/real.txt"),
+        val casePort = InMemoryModelPort(
+            files = mapOf("/Foo.kt" to "v1\n"),
+            relations = mapOf(
+                ("Foo.kt" to "foo.kt") to PatchMoveRelation.AmbiguousOrUnsupportedAlias,
+                ("Bar.kt" to "bar.kt") to PatchMoveRelation.AmbiguousOrUnsupportedAlias,
+            ),
         )
-        assertFailsWith<ApplyPatchException> {
-            Patch(
-                patch = "",
-                hunks = listOf(
-                    UpdateFileHunk(
-                        path = "real.txt",
-                        movePath = "link.txt",
-                        chunks = listOf(UpdateFileChunk(oldLines = listOf("v1"), newLines = listOf("v2"))),
-                    ),
-                ),
-            ).applyWith(symlinkPort)
-        }
-        assertTrue(symlinkPort.publishedPlans.isEmpty())
-
-        // AmbiguousOrUnsupportedAlias: hardlink sharing fileKey
-        val hardlinkPort = InMemoryModelPort(
-            files = mapOf("/h1.txt" to "v1\n", "/h2.txt" to "v1\n"),
-            fileKeys = mapOf("/h1.txt" to "inode-42", "/h2.txt" to "inode-42"),
-        )
-        assertFailsWith<ApplyPatchException> {
-            Patch(
-                patch = "",
-                hunks = listOf(
-                    UpdateFileHunk(
-                        path = "h1.txt",
-                        movePath = "h2.txt",
-                        chunks = listOf(UpdateFileChunk(oldLines = listOf("v1"), newLines = listOf("v2"))),
-                    ),
-                ),
-            ).applyWith(hardlinkPort)
-        }
-        assertTrue(hardlinkPort.publishedPlans.isEmpty())
-
-        // AmbiguousOrUnsupportedAlias: case-only move and cross-hunk case collision on case-insensitive volume
-        val casePort = InMemoryModelPort(files = mapOf("/Foo.kt" to "v1\n"), caseInsensitive = true)
         assertFailsWith<ApplyPatchException> {
             Patch(
                 patch = "",

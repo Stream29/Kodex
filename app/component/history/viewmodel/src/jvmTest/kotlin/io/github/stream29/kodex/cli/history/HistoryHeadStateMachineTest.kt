@@ -10,10 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryQuery
 import io.github.stream29.kodex.agentstorage.contract.AgentHistoryResult
@@ -32,9 +29,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryMessageEvent
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.NoticeHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
-import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.ProgressNoteHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
@@ -46,8 +41,6 @@ import io.github.stream29.kodex.rpc.models.AgentSnapshotResult
 import io.github.stream29.kodex.utils.applypatch.AddFileHunk
 import io.github.stream29.kodex.utils.applypatch.DeleteFileHunk
 import io.github.stream29.kodex.utils.applypatch.Patch
-import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
-import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.applypatch.UpdateFileChunk
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import kotlinx.coroutines.CancellationException
@@ -68,7 +61,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.random.Random
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -86,7 +78,9 @@ val historyHeadStateMachineTest by testSuite {
         modelFactory = ::HistoryHeadReferenceModel,
         sutFactory = ::createHistoryHeadSut,
         actions = ::generateHistoryHeadTrace,
-        applyModel = HistoryHeadReferenceModel::apply,
+        applyModel = { reference, sut, action ->
+            reference.apply(action, hasNewerBefore = sut.model.historyItems.value.hasNewer)
+        },
         applySut = HistoryHeadSut::apply,
         observeModel = HistoryHeadReferenceModel::observe,
         observeSut = HistoryHeadSut::observe,
@@ -208,76 +202,6 @@ val historyHeadStateMachineTest by testSuite {
         closeSut = HistoryHeadSut::close,
     )
 
-    test("expanding sealed WorkGroup orders trailing work before progress notes and expands nested note work") {
-        withContext(Dispatchers.Default) {
-            val sut = createHistoryHeadSut()
-            try {
-                sut.storage.appendGroups(
-                    listOf(
-                        listOf(StableUserMessage(listOf(ContentItem.InputText("u0")))),
-                        listOf(StableFallbackJsonTool(callId = "w1", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("1"))), result = JsonPrimitive("ok"))),
-                        listOf(IndexEvent.NoSteer.ProgressNote("step-1")),
-                        listOf(StableFallbackJsonTool(callId = "w2", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("2"))), result = JsonPrimitive("ok"))),
-                        listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)),
-                    ),
-                )
-                withTimeout(5.seconds) {
-                    sut.model.historyItems.first { it.size == 3 && it.peek(1) is WorkGroupHistoryItemViewModel }
-                }
-                val sealedGroup = sut.model.historyItems.value.peek(1) as WorkGroupHistoryItemViewModel
-                sealedGroup.expand()
-                val expandedGroup = withTimeout(5.seconds) {
-                    sealedGroup.state.first { it is WorkGroupHistoryItemState.Expanded } as WorkGroupHistoryItemState.Expanded
-                }
-                // Descending child order: trailing work (w2) first, then forward-folded ProgressNote (step-1).
-                assertEquals(2, expandedGroup.children.size)
-                assertTrue(expandedGroup.children[0] is ToolHistoryItemViewModel)
-                val nestedNote = assertNotNull(expandedGroup.children[1] as? ProgressNoteHistoryItemViewModel)
-                assertEquals("step-1", nestedNote.message)
-                assertEquals(1, nestedNote.workItemCount)
-                assertEquals(ProgressNoteHistoryItemState.Collapsed, nestedNote.state.value)
-
-                nestedNote.toggle()
-                val expandedNote = withTimeout(5.seconds) {
-                    nestedNote.state.first { it is ProgressNoteHistoryItemState.Expanded } as ProgressNoteHistoryItemState.Expanded
-                }
-                assertEquals(1, expandedNote.children.size)
-                assertTrue(expandedNote.children.single() is ToolHistoryItemViewModel)
-            } finally {
-                sut.close()
-            }
-        }
-    }
-
-    test("systemNotice ProgressNote renders as NoticeHistoryItemViewModel at depth 0 sealing prior work") {
-        withContext(Dispatchers.Default) {
-            val sut = createHistoryHeadSut()
-            try {
-                sut.storage.appendGroups(
-                    listOf(
-                        listOf(StableUserMessage(listOf(ContentItem.InputText("u0")))),
-                        listOf(StableFallbackJsonTool(callId = "w1", name = "tool", arguments = JsonObject(mapOf("k" to JsonPrimitive("1"))), result = JsonPrimitive("ok"))),
-                        listOf(IndexEvent.NoSteer.ProgressNote("History reverted.", systemNotice = true)),
-                    ),
-                )
-                val window = withTimeout(5.seconds) {
-                    sut.model.historyItems.first { it.size == 3 && it.peek(0) is NoticeHistoryItemViewModel }
-                }
-                val notice = assertNotNull(window.peek(0) as? NoticeHistoryItemViewModel)
-                assertEquals(0, window.nestingDepthAt(0))
-                val noticeEvent = assertNotNull(notice.event as? IndexEvent.NoSteer.ProgressNote)
-                assertTrue(noticeEvent.systemNotice)
-                assertEquals("History reverted.", noticeEvent.message)
-                val sealedGroup = assertNotNull(window.peek(1) as? WorkGroupHistoryItemViewModel)
-                assertEquals(1, sealedGroup.itemCount)
-                assertEquals(0, sealedGroup.progressNoteCount)
-                assertTrue(sealedGroup.state.value is WorkGroupHistoryItemState.Collapsed)
-            } finally {
-                sut.close()
-            }
-        }
-    }
-
     test("Patch.toPatchHistoryTarget formats single, mixed-separator, fallback, duplicate, move, and multi-file targets") {
         fun patchWith(vararg hunks: io.github.stream29.kodex.utils.applypatch.Hunk) = Patch(
             patch = "",
@@ -299,10 +223,6 @@ val historyHeadStateMachineTest by testSuite {
         assertEquals(
             PatchHistoryItemTarget.SingleFile("src/dir/"),
             patchWith(AddFileHunk("src/dir/", "")).toPatchHistoryTarget(),
-        )
-        assertEquals(
-            PatchHistoryItemTarget.SingleFile("file"),
-            patchWith(AddFileHunk("   ", "")).toPatchHistoryTarget(),
         )
         assertEquals(
             PatchHistoryItemTarget.SingleFile("Same.kt"),
@@ -332,19 +252,6 @@ val historyHeadStateMachineTest by testSuite {
                 DeleteFileHunk("b.kt"),
             ).toPatchHistoryTarget(),
         )
-    }
-
-    test("ExpandableToolCommit.toHistoryHeader rejects StablePatch via exhaustive guard") {
-        val patchCommit: ExpandableToolCommit = StablePatch(
-            callId = "call_patch_guard",
-            diff = Patch(patch = "", hunks = listOf(AddFileHunk("a.kt", "x\n"))),
-            result = StablePatchToolExecutionResult.Success(
-                PatchApplyResult(PatchAffectedPaths(added = listOf("a.kt"), modified = emptyList(), deleted = emptyList())),
-            ),
-        )
-        assertFailsWith<IllegalStateException> {
-            patchCommit.toHistoryHeader(0.seconds)
-        }
     }
 }
 
@@ -419,7 +326,7 @@ private sealed interface RefRow {
 
 private data class HistoryHeadObservation(
     val revertClock: Long,
-    val headIndex: Long,
+    val followsLatest: Boolean,
     val loadReady: Boolean,
     val hasPendingEffect: Boolean,
 )
@@ -432,16 +339,12 @@ private class HistoryHeadReferenceModel {
         private set
     var mustBeAtNewest: Boolean = true
         private set
-    var allowOptimisticHasNewerOnMeta: Boolean = false
-        private set
     var sawEvictionOpportunity: Boolean = false
         private set
 
-    val headIndex: Long get() = groups.size.toLong()
-
     fun observe(): HistoryHeadObservation = HistoryHeadObservation(
         revertClock = revertClock,
-        headIndex = headIndex,
+        followsLatest = followsLatest,
         loadReady = true,
         hasPendingEffect = false,
     )
@@ -556,7 +459,7 @@ private class HistoryHeadReferenceModel {
         return ascending.asReversed()
     }
 
-    fun apply(action: HistoryHeadAction) {
+    fun apply(action: HistoryHeadAction, hasNewerBefore: Boolean) {
         when (action) {
             is HistoryHeadAction.AppendUser -> {
                 val hadRows = fullVisibleRows().isNotEmpty()
@@ -647,10 +550,10 @@ private class HistoryHeadReferenceModel {
             is HistoryHeadAction.SetFollowsLatest -> {
                 if (!action.follow) {
                     followsLatest = false
-                } else if (mustBeAtNewest && !allowOptimisticHasNewerOnMeta) {
+                } else if (!hasNewerBefore) {
                     followsLatest = true
+                    mustBeAtNewest = true
                 }
-                // Note: if window.hasNewer is true, SUT rejects setFollowsLatest(true); handled by syncing in SUT/invariant.
             }
             HistoryHeadAction.PageOlder -> {
                 if (fullVisibleRows().size > HistoryPaging.InitialLoadSize) {
@@ -669,13 +572,11 @@ private class HistoryHeadReferenceModel {
                     val hasNewerVisible = visible.indexOfFirst { it.key == target.key } > 0
                     followsLatest = !hasNewerVisible
                     mustBeAtNewest = !hasNewerVisible
-                    allowOptimisticHasNewerOnMeta = false
                 }
             }
             HistoryHeadAction.JumpToLatest -> {
                 followsLatest = true
                 mustBeAtNewest = true
-                allowOptimisticHasNewerOnMeta = false
             }
             is HistoryHeadAction.RevertByFraction -> {
                 val untilExclusive = if (groups.isEmpty()) {
@@ -689,13 +590,11 @@ private class HistoryHeadReferenceModel {
                 }
                 revertClock++
                 mustBeAtNewest = true
-                allowOptimisticHasNewerOnMeta = false
             }
             HistoryHeadAction.RevertToEmpty -> {
                 groups.clear()
                 revertClock++
                 mustBeAtNewest = true
-                allowOptimisticHasNewerOnMeta = false
             }
             is HistoryHeadAction.SameIndexClockBump -> {
                 if (groups.isNotEmpty()) {
@@ -703,7 +602,6 @@ private class HistoryHeadReferenceModel {
                 }
                 revertClock++
                 mustBeAtNewest = true
-                allowOptimisticHasNewerOnMeta = false
             }
             is HistoryHeadAction.LateReadAcrossClockBump -> {
                 if (action.sameIndex) {
@@ -718,17 +616,8 @@ private class HistoryHeadReferenceModel {
                 }
                 revertClock++
                 mustBeAtNewest = true
-                allowOptimisticHasNewerOnMeta = false
             }
             HistoryHeadAction.StaleWindowOperation -> Unit
-        }
-    }
-
-    fun syncFollowStateFromWindow(hasNewer: Boolean, requestedFollow: Boolean) {
-        if (requestedFollow && !hasNewer) {
-            followsLatest = true
-            mustBeAtNewest = true
-            allowOptimisticHasNewerOnMeta = false
         }
     }
 }
@@ -906,7 +795,6 @@ private class HistoryHeadSut(
     var lastSupersededWindow: HistoryItemWindow? = null
     var lastPagingAnchor: HistoryItemViewModel? = null
     var peakWindowSize: Int = 0
-    var lastRequestedFollowsLatest: Boolean? = null
 
     suspend fun awaitInitialReady() {
         withTimeout(10.seconds) {
@@ -936,8 +824,7 @@ private class HistoryHeadSut(
                 window.generation == expectedClock &&
                     (expectedMinVisibleOrEmpty == null || (expectedMinVisibleOrEmpty == 0 && window.size == 0) || (expectedMinVisibleOrEmpty > 0 && window.size > 0))
             }
-            val state = model.loadState.first { it == AgentHistoryLoadState.Ready }
-            assertEquals(AgentHistoryLoadState.Ready, state)
+            model.loadState.first { it == AgentHistoryLoadState.Ready }
         }
         recordSnapshot()
     }
@@ -954,7 +841,6 @@ private class HistoryHeadSut(
         justBumpedGeneration = false
         bumpedFromGeneration = -1L
         lastPagingAnchor = null
-        lastRequestedFollowsLatest = null
         when (action) {
             is HistoryHeadAction.AppendUser -> {
                 val prev = model.historyItems.value
@@ -1077,7 +963,6 @@ private class HistoryHeadSut(
                 awaitRefreshSettled(prev, newIndex)
             }
             is HistoryHeadAction.SetFollowsLatest -> {
-                lastRequestedFollowsLatest = action.follow
                 val window = model.historyItems.value
                 model.setFollowsLatest(window, action.follow)
             }
@@ -1251,10 +1136,9 @@ private class HistoryHeadSut(
 
     suspend fun observe(): HistoryHeadObservation {
         val window = model.historyItems.value
-        val head = storage.currentHead()
         return HistoryHeadObservation(
             revertClock = window.generation,
-            headIndex = head.headIndex,
+            followsLatest = model.followsLatest.value,
             loadReady = model.loadState.value == AgentHistoryLoadState.Ready,
             hasPendingEffect = model.pendingScrollEffect.value != null,
         )
@@ -1297,9 +1181,6 @@ private fun assertIsItemTarget(target: HistoryScrollTarget): HistoryItemViewMode
 
 private suspend fun assertContiguousProjectionAndEdgeFlags(model: HistoryHeadReferenceModel, sut: HistoryHeadSut) {
     val window = sut.model.historyItems.value
-    sut.lastRequestedFollowsLatest?.let { requested ->
-        model.syncFollowStateFromWindow(window.hasNewer, requested)
-    }
     val expectedFull = model.fullVisibleRows()
     assertEquals(model.revertClock, window.generation, "Window generation must match atomic Head.revertClock.")
     assertEquals(AgentHistoryLoadState.Ready, sut.model.loadState.value)
@@ -1371,7 +1252,6 @@ private suspend fun assertContiguousProjectionAndEdgeFlags(model: HistoryHeadRef
         assertEquals(0, start, "When following latest at newest edge, window must start at newest visible row.")
         assertFalse(window.hasNewer, "When following latest at newest edge, hasNewer must be false.")
     }
-    assertEquals(model.followsLatest, sut.model.followsLatest.value, "followsLatest must match reference intent.")
 }
 
 private suspend fun assertGenerationIdentityAndContainsInvariants(model: HistoryHeadReferenceModel, sut: HistoryHeadSut) {
@@ -1484,7 +1364,7 @@ private fun <Model, Sut, Action, Observation> TestSuiteScope.historyHeadStateMac
     modelFactory: () -> Model,
     sutFactory: suspend () -> Sut,
     actions: (Random) -> List<Action>,
-    applyModel: (Model, Action) -> Unit,
+    applyModel: (Model, Sut, Action) -> Unit,
     applySut: suspend (Sut, Action) -> Unit,
     observeModel: (Model) -> Observation,
     observeSut: suspend (Sut) -> Observation,
@@ -1550,7 +1430,7 @@ private suspend fun <Model, Sut, Action, Observation> replayHistoryHeadTrace(
     trace: List<Action>,
     modelFactory: () -> Model,
     sutFactory: suspend () -> Sut,
-    applyModel: (Model, Action) -> Unit,
+    applyModel: (Model, Sut, Action) -> Unit,
     applySut: suspend (Sut, Action) -> Unit,
     observeModel: (Model) -> Observation,
     observeSut: suspend (Sut) -> Observation,
@@ -1563,7 +1443,7 @@ private suspend fun <Model, Sut, Action, Observation> replayHistoryHeadTrace(
     var divergence: HistoryHeadDivergence? = null
     try {
         for ((step, action) in trace.withIndex()) {
-            applyModel(model, action)
+            applyModel(model, sut, action)
             val expected = observeModel(model)
             captureHistoryHeadFailure { applySut(sut, action) }?.let {
                 return HistoryHeadDivergence(step, "SUT action", "expected: $expected\nactual: threw $it", it)

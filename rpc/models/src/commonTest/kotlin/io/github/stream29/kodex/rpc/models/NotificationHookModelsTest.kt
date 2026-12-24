@@ -74,6 +74,39 @@ val notificationHookModelsTest by testSuite {
         assertEquals(hook, json.decodeFromJsonElement(NotificationHook.serializer(), encoded))
     }
 
+    test("name whitespace is preserved verbatim through construction and JSON round trip") {
+        val spaced = NotificationHook(
+            name = " keep spaces ",
+            types = setOf(NotificationHookType.StopAssistantMessage),
+            command = " literal command ",
+            environmentId = "env-1",
+        )
+        assertEquals(" keep spaces ", spaced.name)
+        assertEquals(
+            " keep spaces ",
+            json.encodeToJsonElement(NotificationHook.serializer(), spaced)
+                .jsonObject.getValue("name").jsonPrimitive.content,
+        )
+        assertEquals(spaced, json.decodeFromString<NotificationHook>(json.encodeToString(spaced)))
+    }
+
+    test("each notification type maps to its own wire value") {
+        val wireByType = mapOf(
+            NotificationHookType.StopAssistantMessage to "stop_assistant_message",
+            NotificationHookType.AskUserCreated to "ask_user_created",
+            NotificationHookType.StopUnhandledError to "stop_unhandled_error",
+        )
+        assertEquals(NotificationHookType.entries.toSet(), wireByType.keys)
+        for ((type, wire) in wireByType) {
+            assertEquals(
+                wire,
+                json.encodeToJsonElement(NotificationHookType.serializer(), type)
+                    .jsonPrimitive.content,
+            )
+            assertEquals(type, json.decodeFromString<NotificationHookType>("\"$wire\""))
+        }
+    }
+
     test("backend and frontendErrorHooks preserve order in equality and stay independent") {
         val second = hook.copy(name = "also-notify")
         val secondFrontend = frontendHook.copy(name = "also-notify")

@@ -32,6 +32,8 @@ import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.ComparableTimeMark
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
@@ -580,13 +582,22 @@ private suspend fun EnvironmentChannel.readAgentHello(
     return hello
 }
 
+internal suspend fun LiveAgentSession.claimOwner(
+    claim: suspend () -> Boolean, release: suspend (LiveAgentSession) -> Unit,
+): Boolean = try {
+    claim()
+} finally {
+    // Detach may have released before the in-flight claim took effect.
+    if (closed) withContext(NonCancellable) { release(this@claimOwner) }
+}
+
 public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     session: EnvironmentFrameSession,
     tokenContext: AuthenticatedTokenContext,
     expectedProtocolVersion: String,
 ) {
     val parent = currentCoroutineContext()[Job]
-    val handshake = beginHandshakeAdmission(parent) ?: return withContext(NonCancellable) {
+    val handshake = sessions.beginHandshakeAdmission(parent) ?: return withContext(NonCancellable) {
         closeSocket(session, EnvironmentClose(1001, DrainingMessage))
     }
     val loopJob = Job(parent)
@@ -669,20 +680,18 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 sessionJob = loopJob,
                 phase = SessionPhase.Staging,
             )
-            if (!stageSession(created)) return@withLock null
+            if (!sessions.stageSession(created)) return@withLock null
             publishedSession = created
             if (!isAcceptingConnections || created.closed) return@withLock null
-            val claimed = try {
-                owners.claim(hello.environmentId, created.owner(replicaId))
-            } finally {
-                // Detach may have released before the in-flight claim took effect.
-                if (created.closed) withContext(NonCancellable) { releaseOwner(created) }
-            }
+            val claimed = created.claimOwner(
+                claim = { owners.claim(hello.environmentId, created.owner(replicaId)) },
+                release = { releaseOwner(it) },
+            )
             if (!claimed || !isCurrent(created)) {
                 if (isAcceptingConnections) detachSession(created, DisconnectReason.GenerationSuperseded)
                 return@withLock null
             }
-            created.takeIf { tryPublishAdmittedSession(handshake, it) }
+            created.takeIf { sessions.tryPublishAdmittedSession(handshake, it) }
         }
 
     try {
@@ -690,7 +699,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
             val hello = readAgentHello(session, expectedProtocolVersion, ::reject) ?: return@withContext null
             admit(hello)
         } ?: return
-        finishHandshakeAdmission(handshake)
+        sessions.finishHandshakeAdmission(handshake)
         val startedAt = admittedSession.lastActivityMark
         withContext(loopJob) {
             inventory.refreshEnvironments()
@@ -766,7 +775,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 }
             }
         } finally {
-            finishHandshakeAdmission(handshake)
+            sessions.finishHandshakeAdmission(handshake)
             loopJob.cancel()
         }
     }
@@ -824,36 +833,49 @@ internal fun describeEnvironmentFrameFailure(failure: Throwable): String =
             if (cause is SerializationException) "$type: ${cause.serializationDiagnostic()}" else type
         }.joinToString("; caused by ")
 
-internal suspend fun CoroutineScope.sessionHeartbeatWatchdog(
+private suspend fun CoroutineScope.sessionHeartbeatWatchdog(
     hub: EnvironmentChannel,
     newSession: LiveAgentSession,
-    startedAt: ComparableTimeMark = newSession.lastActivityMark,
+    startedAt: ComparableTimeMark,
+) = sessionHeartbeatWatchdog(newSession, hub.config, hub.timeSource, hub.clock, startedAt) { elapsedSinceActivity ->
+    wsSessionLogger.warn {
+        "Heartbeat timeout for environment '${newSession.environmentId}' " +
+            "generation=${newSession.generation} (idle=${elapsedSinceActivity}ms)"
+    }
+    hub.detachSession(
+        newSession, DisconnectReason.HeartbeatTimeout,
+        "No activity for ${elapsedSinceActivity}ms (timeout=${hub.config.deadTimeoutMillis}ms).",
+    )
+}
+
+internal suspend fun CoroutineScope.sessionHeartbeatWatchdog(
+    newSession: LiveAgentSession, config: EnvironmentHubConfig, timeSource: TimeSource.WithComparableMarks,
+    clock: Clock, startedAt: ComparableTimeMark = newSession.lastActivityMark, onTimeout: suspend (Long) -> Unit,
 ) {
-    val heartbeatInterval = hub.config.heartbeatIntervalMillis.milliseconds
-    val deadTimeout = hub.config.deadTimeoutMillis.milliseconds
+    val heartbeatInterval = config.heartbeatIntervalMillis.milliseconds
+    val deadTimeout = config.deadTimeoutMillis.milliseconds
     var nextHeartbeatAt = startedAt + heartbeatInterval
     while (isActive && !newSession.closed) {
         val lastActivity = newSession.lastActivityMark
-        val now = hub.timeSource.markNow()
+        val now = timeSource.markNow()
         val deadAt = lastActivity + deadTimeout
         if (now >= deadAt) {
-            val elapsedSinceActivity = (now - lastActivity).inWholeMilliseconds
-            wsSessionLogger.warn {
-                "Heartbeat timeout for environment '${newSession.environmentId}' " +
-                    "generation=${newSession.generation} (idle=${elapsedSinceActivity}ms)"
-            }
-            hub.detachSession(
-                newSession,
-                DisconnectReason.HeartbeatTimeout,
-                "No activity for ${elapsedSinceActivity}ms (timeout=${hub.config.deadTimeoutMillis}ms).",
-            )
+            onTimeout((now - lastActivity).inWholeMilliseconds)
             break
         }
         if (now >= nextHeartbeatAt) {
             nextHeartbeatAt = now + heartbeatInterval
-            newSession.outgoing.requestHeartbeat(hub.clock.now().toEpochMilliseconds())
+            newSession.outgoing.requestHeartbeat(clock.now().toEpochMilliseconds())
         }
         delay(minOf(deadAt, nextHeartbeatAt) - now)
+    }
+}
+
+internal class HeartbeatWindow(private var persistedAt: ComparableTimeMark) {
+    fun sample(receivedAt: ComparableTimeMark, wall: Instant): Instant? {
+        if (receivedAt - persistedAt < DbHeartbeatPersistMinIntervalMillis.milliseconds) return null
+        persistedAt = receivedAt
+        return wall
     }
 }
 
@@ -862,7 +884,7 @@ internal suspend fun CoroutineScope.processIncomingAgentFrames(
     session: EnvironmentFrameSession,
     receivingSession: LiveAgentSession,
 ) {
-    var persistedAt = receivingSession.lastActivityMark
+    val window = HeartbeatWindow(receivingSession.lastActivityMark)
     val acpAssembler = AcpBinaryFragmentAssembler()
     var lastUnroutableLog: ComparableTimeMark? = null
     var suppressedUnroutable = 0L
@@ -996,12 +1018,11 @@ internal suspend fun CoroutineScope.processIncomingAgentFrames(
                     hub.inventory.updateLiveHeartbeatInMemory(
                         receivingSession.environmentId, receivingSession.generation, heartbeatInstant.toEpochMilliseconds(),
                     )
-                    if (receivedAt - persistedAt >= DbHeartbeatPersistMinIntervalMillis.milliseconds) {
-                        persistedAt = receivedAt
+                    window.sample(receivedAt, heartbeatInstant)?.let { sample ->
                         launch(hub.store.ioDispatcher) {
                             try {
                                 if (!hub.store.updateEnvironmentHeartbeat(
-                                        receivingSession.environmentId, heartbeatInstant, receivingSession.generation,
+                                        receivingSession.environmentId, sample, receivingSession.generation,
                                     )
                                 ) {
                                     hub.detachSession(receivingSession, DisconnectReason.GenerationSuperseded)
@@ -1090,7 +1111,7 @@ internal sealed interface CallResultResolution {
 }
 
 internal fun resolveCallResult(
-    hub: EnvironmentChannel,
+    hub: EnvironmentChannel.SessionRegistry,
     receivingSession: LiveAgentSession,
     controlFrame: EnvironmentControlFrame.CallResult,
 ): CallResultResolution = synchronized(hub.stateLock) {
@@ -1131,7 +1152,7 @@ internal fun handleIncomingCallResult(
     receivingSession: LiveAgentSession,
     controlFrame: EnvironmentControlFrame.CallResult,
 ): CallResultResolution {
-    val resolution = resolveCallResult(hub, receivingSession, controlFrame)
+    val resolution = resolveCallResult(hub.sessions, receivingSession, controlFrame)
     when (resolution) {
         is CallResultResolution.Dropped -> {
             hub.logCallResultDropWarn(wsSessionLogger) {

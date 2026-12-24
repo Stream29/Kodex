@@ -139,6 +139,35 @@ public actual fun openClientLocalStore(location: ClientLocalStoreLocation): Clie
     )
 }
 
+internal fun ClientLocalStoreSnapshot.readAt(namespace: String, key: String): ClientLocalStoreReadResult =
+    ClientLocalStoreReadResult(values.getValue(namespace).getValue(key), durability)
+
+internal fun <R> mapSnapshot(
+    addresses: List<Pair<String, String>>,
+    results: List<List<R>>,
+    durability: SqliteDurability,
+    readText: (R) -> String?,
+): ClientLocalStoreSnapshot {
+    fun invalid(): Nothing = throw LocalStorageIOException.InvalidResult("Invalid local SQLite value result.")
+    if (results.size != addresses.size) invalid()
+    val values = mutableMapOf<String, MutableMap<String, String?>>()
+    for ((index, address) in addresses.withIndex()) {
+        val rows = results[index]
+        val value = if (rows.isEmpty()) null else {
+            val row = rows.singleOrNull() ?: invalid()
+            val text = readText(row) ?: invalid()
+            try {
+                validateConditionalValues(null, text)
+            } catch (_: LocalStorageValidationException) {
+                invalid()
+            }
+            text
+        }
+        values.getOrPut(address.first) { mutableMapOf() }[address.second] = value
+    }
+    return ClientLocalStoreSnapshot(values, durability.toLocalStoreDurability())
+}
+
 internal class SqliteClientLocalStore(
     private val database: SqliteDatabase,
 ) : ConditionalClientLocalStore {
@@ -153,7 +182,7 @@ internal class SqliteClientLocalStore(
         key: String,
     ): ClientLocalStoreReadResult {
         val read = getSnapshotWithDurability(scope, mapOf(namespace to setOf(key)))
-        return ClientLocalStoreReadResult(read.values.getValue(namespace).getValue(key), read.durability)
+        return read.readAt(namespace, key)
     }
 
     override suspend fun getSnapshotWithDurability(
@@ -167,25 +196,9 @@ internal class SqliteClientLocalStore(
         val statements = addresses.map { (name, key) -> SqlStatement.Query(ReadValue, bindings(scope, name, key)) }
         currentCoroutineContext().ensureActive()
         val batch = database.exec(statements, transactional = statements.size > 1)
-        fun invalid(): Nothing = throw LocalStorageIOException.InvalidResult("Invalid local SQLite value result.")
-        if (batch.results.size != addresses.size) invalid()
-        val values = mutableMapOf<String, MutableMap<String, String?>>()
-        for ((index, address) in addresses.withIndex()) {
-            val rows = batch.results[index]
-            val value = if (rows.isEmpty()) null else {
-                val row = rows.singleOrNull() ?: invalid()
-                if (row.columnCount != 1) invalid()
-                val text = row.getTextOrNull(0) ?: invalid()
-                try {
-                    validateConditionalValues(null, text)
-                } catch (_: LocalStorageValidationException) {
-                    invalid()
-                }
-                text
-            }
-            values.getOrPut(address.first) { mutableMapOf() }[address.second] = value
+        mapSnapshot(addresses, batch.results, batch.durability) { row ->
+            if (row.columnCount == 1) row.getTextOrNull(0) else null
         }
-        ClientLocalStoreSnapshot(values, batch.durability.toLocalStoreDurability())
     }
 
     override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> {

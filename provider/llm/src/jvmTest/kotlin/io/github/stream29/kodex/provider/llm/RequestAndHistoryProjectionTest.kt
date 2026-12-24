@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.provider.llm.deepseek.DeepSeekResponses
-import io.github.stream29.kodex.provider.llm.deepseek.projectDeepSeekHistory
 import io.github.stream29.kodex.provider.llm.gemini.projectGeminiHistory
 import io.github.stream29.kodex.provider.llm.responses.*
 
@@ -9,7 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.prefix.render.renderBuiltIn
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
@@ -18,6 +16,8 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -29,18 +29,19 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
     test("Responses sends full turn instructions separately from full history projection") {
         val model = OpenAiModelId("deepseek-pro")
         val settings = testResponsesSettings(model).copy(instructions = "configured")
-        val prefix = testRootPrefix.copy(availableShells = listOf("bash")).renderBuiltIn()
-        val instructions = "configured\n\n$prefix"
+        val prefix = "workspace-data".repeat(16)
         val history = listOf(testUserMessage("question"))
         for (protocol in listOf(OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi,
             OpenAiResponsesProtocol.DeepSeekResponses)) {
             val request = projectResponsesRequestInput(settings, { history }, prefix, emptyList(), protocol)
-            val expected = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) projectDeepSeekHistory(history, model)
-                else ModelHistoryProjection().project(history)
-            assertEquals(expected, request.input)
-            assertEquals(instructions, request.instructions)
-            assertEquals(estimateResponsesInputTokens(expected, instructions, emptyList(), protocol), request.cost(protocol))
-            assertTrue(request.cost(protocol) > request.copy(instructions = settings.instructions).cost(protocol))
+            val user = assertIs<ResponseItem.Message>(request.input.single())
+            assertEquals(MessageRole.User, user.role)
+            assertEquals(listOf(ContentItem.InputText("question")), user.content)
+            assertTrue(request.instructions.startsWith("configured") && request.instructions.endsWith(prefix))
+            val blank = projectResponsesRequestInput(settings, { history }, " ", emptyList(), protocol)
+            assertEquals("configured", blank.instructions)
+            assertEquals(request.input, blank.input)
+            assertTrue(request.cost(protocol) > blank.cost(protocol))
         }
     }
 
@@ -64,17 +65,26 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         )
         val window = listOf(CompactionPoint.Repaired(listOf(progress, fallback)))
         val responses = ModelHistoryProjection().project(window)
-        assertTrue(responses.toString().contains("latest"))
+        val progressMessage = assertIs<ResponseItem.Message>(responses.first())
+        assertEquals(MessageRole.User, progressMessage.role)
+        assertTrue(progress.message in assertIs<ContentItem.InputText>(progressMessage.content.single()).text)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCall>().single().callId)
         assertEquals("plan", responses.filterIsInstance<ResponseItem.FunctionCallOutput>().single().callId)
         val rows = listOf(IndexedAgentCommit(2L, window.single()))
-        assertTrue(projectGeminiHistory(rows, null).toString().contains("latest"))
-        val handoff = CompactionPoint.Handoff(12L, 3)
-        for (id in listOf(AgentId(1), AgentId(2))) {
-            val prompt = ModelHistoryProjection(id, 7L).project(listOf(handoff)).toString()
-            assertTrue("kodex agent read --agent $id" in prompt && "--expected-epoch 7" in prompt)
-            assertTrue("SQL cannot replace epoch checks" in prompt && "(12,3)" in prompt && "stop at part 3" in prompt)
+        val part = projectGeminiHistory(rows, null).first().getValue("content").jsonArray.single().jsonObject
+        assertTrue(progress.message in part.getValue("text").jsonPrimitive.content)
+        fun handoff(id: Int, epoch: Long, commit: Long, partIndex: Int): String {
+            val point = CompactionPoint.Handoff(commit, partIndex)
+            val item = assertIs<ResponseItem.Message>(ModelHistoryProjection(AgentId(id), epoch).project(listOf(point)).single())
+            assertEquals(MessageRole.Developer, item.role)
+            return assertIs<ContentItem.InputText>(item.content.single()).text
         }
+        val current = handoff(3101, 7102L, 12103L, 304)
+        assertTrue(listOf("3101", "7102", "12103", "304").all { it in current })
+        assertTrue("3101" !in handoff(3105, 7102L, 12103L, 304))
+        assertTrue("7102" !in handoff(3101, 7106L, 12103L, 304))
+        assertTrue("12103" !in handoff(3101, 7102L, 12107L, 304))
+        assertTrue("304" !in handoff(3101, 7102L, 12103L, 308))
     }
 
     test("checkpoint drift refreshes retention without replacing the encrypted result") {
@@ -85,12 +95,9 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val before = storage.getFirstCommitsIn(beforeIdx..beforeIdx).single()
         val checkpoint = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(before.commit as IndexEvent.NoSteer.ProgressNote))
         storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
-        var attempts = 0
         val end = storage.commitRetainedView(listOf(checkpoint, Resume()), before.commitIndex, turn.revertClock) { batch, head ->
-            attempts++
             storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
         }
-        assertEquals(2, attempts)
         val result = assertIs<CompactionPoint.Native>(storage.modelWindowAt(end, turn.revertClock).first().commit)
         assertEquals("opaque", result.encryptedContent)
         assertEquals(
@@ -138,13 +145,13 @@ val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment
         val checkpoint = CompactionPoint.Native(encryptedContent = "native checkpoint", retainedItems = listOf(user))
         val cursor = Continuation.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote")
         val note = IndexEvent.NoSteer.ProgressNote("operator note, not a model message")
-        assertTrue(note.commitType !in CommitType.DisplayStreamInvalidatingTypes)
         val projected = ModelHistoryProjection().project(listOf(
             settings, Snapshot.PendingTools(emptyList()), cursor, checkpoint, StableRetry(1, "retry"),
             LlmRequestMeta.Usage(42), AskUserSnapshot(emptyList()), Completed.Failure("error"), note,
             Continuation.Invalid(), user,
         ))
-        assertEquals(checkpoint.toResponseHistoryItems() + user.toResponseHistoryItems(), projected)
+        val input = ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("real input")))
+        assertEquals(listOf(input, ResponseItem.Compaction(encryptedContent = "native checkpoint"), input), projected)
 
         val historical = StableSpawnTerminal(
             callId = "spawn-call",

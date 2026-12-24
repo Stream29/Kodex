@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.backend.http
 
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -64,10 +65,9 @@ class CliWireProtocolTest {
     }
 
     @Test
-    fun largeEscapedInlineArgumentFitsAndSseHasIndependentCapacity() {
+    fun largeEscapedInlineArgumentFits() {
         val command = CliInvocation.Command(listOf("search", "--json", "\u0001".repeat(1024 * 1024)))
         assertEquals(command, CliWireProtocol.decodeRequest(CliWireProtocol.encodeRequest(command)))
-        kotlin.test.assertTrue(CliWireProtocol.MaxSseFrameBytes >= 4 * 1024 * 1024)
     }
 
     @Test
@@ -84,26 +84,13 @@ class CliWireProtocolTest {
         }
     }
 
-    @Test
-    fun routeAndPrincipalPolicyAreUnchanged() {
-        assertEquals("POST", CliWireProtocol.Method)
-        assertEquals("/cli", CliWireProtocol.Path)
-        assertEquals("X-Kodex-Cli-Exit-Code", CliWireProtocol.ExitCodeHeader)
-        assertEquals("KODEX_AGENT_ID", CliWireProtocol.AgentIdHeader)
-        assertEquals("KODEX_INVOCATION_ID", CliWireProtocol.InvocationIdHeader)
-        assertEquals(CliAuthPolicy.UseControlledHeaders, CliAuthPrincipal.OperatorBearer.policy)
-        assertEquals(CliAuthPolicy.OverrideWithVerifiedIdentityHost, CliAuthPrincipal.AgentCli.policy)
-        assertEquals(403, CliAuthPrincipal.OperatorCookie.policy.rejectionStatus)
-        assertEquals(403, CliAuthPrincipal.EnvironmentAgent.policy.rejectionStatus)
-    }
-
     private fun assertRequest(wire: String, request: CliInvocation) {
         assertEquals(request, CliWireProtocol.decodeRequest(wire.encodeToByteArray()))
-        assertEquals(wire, CliWireProtocol.encodeRequest(request).decodeToString())
+        assertEquals(Json.parseToJsonElement(wire), Json.parseToJsonElement(CliWireProtocol.encodeRequest(request).decodeToString()))
     }
 
     private fun assertSse(event: String, data: String, frame: CliStreamFrame) {
         assertEquals(frame, CliWireProtocol.decodeSseEvent(event, data))
-        assertEquals("event: $event\ndata: $data\n\n", CliWireProtocol.encodeSseFrame(frame))
+        assertJsonFrame(event, data, CliWireProtocol.encodeSseFrame(frame))
     }
 }

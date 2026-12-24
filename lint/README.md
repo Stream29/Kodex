@@ -66,6 +66,15 @@ without test sources complete cleanly as `NO-SOURCE`. The rule rejects:
   `PostgresDatabase`, `PostgreSQLContainer`, `KODEX_TEST_REDIS`,
   `ComposeViewport`, `runComposeUiTest`, `kotlinx.browser.*`, `org.w3c.dom.*`,
   and `com.jakewharton.mosaic.testing.*`).
+- Direct positive `kotlin.test` assertions (`assertEquals`, `assertContains`,
+  `assertTrue` with `in`, `==` or `contains`) against selected literal wording
+  from `CompactionPoint.Handoff.render`, `StableTerminalExitedEvent.notice`,
+  no-argument `AgentSummary.statusTokens()` or `BusinessCallException.message`.
+  This PSI check looks for explicit imports or same-package names and direct
+  constructors or explicitly typed function parameters. It does not trace
+  variables, infer types, or reject negative leak checks or arbitrary strings.
+  Review other wording dependencies, input passthrough and expected-value
+  independence manually, including test helpers in main source sets.
 
 Composition exemptions in `detekt.yml` name an exact source path and import,
 with the reason next to the entry. `checkSpecApiModule` unconditionally depends

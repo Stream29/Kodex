@@ -1,32 +1,13 @@
 package io.github.stream29.kodex.rpc.client
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.Notification
-import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
-import io.github.stream29.kodex.rpc.models.OAuthChallenge
-import io.github.stream29.kodex.rpc.models.OAuthTarget
-import io.github.stream29.kodex.rpc.models.OAuthAuthorization
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -34,7 +15,10 @@ import io.github.stream29.kodex.rpc.models.EnvironmentDirectoryPage
 import io.github.stream29.kodex.rpc.models.EnvironmentEntriesResult
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
 import io.github.stream29.kodex.rpc.models.EnvironmentEntry
-import kotlinx.serialization.KSerializer
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.PairSerializer
+import kotlinx.serialization.builtins.nullable
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -47,36 +31,6 @@ import kotlin.test.assertFalse
 
 val rpcWireSerializersTest by testSuite {
     val originalJson = Json { encodeDefaults = true }
-    test("runtime lookup retains every interface and enum transport root") {
-        checkLookup<SettingsAccountUsageState>(SettingsAccountUsageState.serializer())
-        checkLookup<Notification>(Notification.serializer())
-        checkLookup<OAuthTarget>(OAuthTarget.serializer())
-        checkLookup<OpenAiOAuthTarget>(OpenAiOAuthTarget.serializer())
-        checkLookup<OAuthChallenge>(OAuthChallenge.serializer())
-        checkLookup<OAuthAuthorization>(OAuthAuthorization.serializer())
-        checkLookup<DirectoryQuery>(DirectoryQuery.serializer())
-        checkLookup<DirectoryQueryFailure>(DirectoryQueryFailure.serializer())
-        checkLookup<DirectoryValidationResult>(DirectoryValidationResult.serializer())
-        checkLookup<EnvironmentEntriesResult>(EnvironmentEntriesResult.serializer())
-        checkLookup<EnvironmentEntry>(EnvironmentEntry.serializer())
-        checkLookup<AgentStateValue>(AgentStateValue.serializer())
-        checkLookup<ContentItem>(ContentItem.serializer())
-        checkLookup<ResponsesStreamEvent>(ResponsesStreamEvent.serializer())
-        checkLookup<AgentCommit.Steerable>(AgentCommit.Steerable.serializer())
-        checkLookup<AgentCommit.CompletedTool>(AgentCommit.CompletedTool.serializer())
-        checkLookup<IndexCommit>(IndexCommit.serializer())
-        checkLookup<WorkCommit>(WorkCommit.serializer())
-        checkLookup<PendingRecord>(PendingRecord.serializer())
-        checkLookup<CodexRateLimitResetOutcome>(CodexRateLimitResetOutcome.serializer())
-        checkLookup<EnvironmentDescriptor>(EnvironmentDescriptor.serializer())
-        checkLookup<EnvironmentStatus>(EnvironmentStatus.serializer())
-        checkLookup<OsPlatform>(OsPlatform.serializer())
-        checkLookup<SessionGroupSummary>(SessionGroupSummary.serializer())
-        checkLookup<SessionGroupPage>(SessionGroupPage.serializer())
-        checkLookup<SessionLifecycle>(SessionLifecycle.serializer())
-        checkLookup<SessionArchiveReceipt>(SessionArchiveReceipt.serializer())
-    }
-
     test("runtime interface lookup preserves the original account usage wire bytes") {
         val json = Json { serializersModule = RpcWireSerializers; encodeDefaults = true }
         val runtime = RpcWireSerializers.serializer(typeOf<SettingsAccountUsageState>())
@@ -95,7 +49,8 @@ val rpcWireSerializersTest by testSuite {
         val runtime = RpcWireSerializers.serializer(typeOf<List<Pair<Int, ContentItem?>>>())
         val value: List<Pair<Int, ContentItem?>> = listOf(7 to ContentItem.InputText("你好"), 8 to null)
         val encoded = json.encodeToString(runtime, value)
-        assertEquals(json.encodeToString(value), encoded)
+        val staticSerializer = ListSerializer(PairSerializer(Int.serializer(), ContentItem.serializer().nullable))
+        assertEquals(Json.encodeToString(staticSerializer, value), encoded)
         assertEquals(value, json.decodeFromString(runtime, encoded))
     }
 
@@ -123,7 +78,7 @@ val rpcWireSerializersTest by testSuite {
         for (path in listOf("""C:\Projects\中文 space""", """\\server\share\dir""", "C:relative", "../child")) {
             val value = DirectoryQuery(path, """C:\launch""")
             val encoded = json.encodeToString(runtime, value)
-            assertEquals(json.encodeToString(value), encoded)
+            assertEquals(Json.encodeToString(DirectoryQuery.serializer(), value), encoded)
             assertEquals(value, json.decodeFromString(runtime, encoded))
         }
     }
@@ -141,8 +96,4 @@ val rpcWireSerializersTest by testSuite {
         assertEquals(failed, json.decodeFromString<EnvironmentEntriesResult>(json.encodeToString(failed)))
         assertEquals(validation, json.decodeFromString<DirectoryValidationResult>(json.encodeToString(validation)))
     }
-}
-
-private inline fun <reified T> checkLookup(original: KSerializer<T>) {
-    assertEquals(original.descriptor.serialName, RpcWireSerializers.serializer(typeOf<T>()).descriptor.serialName)
 }

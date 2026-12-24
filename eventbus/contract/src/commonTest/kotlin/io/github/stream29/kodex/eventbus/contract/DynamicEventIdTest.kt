@@ -13,13 +13,13 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
-import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val dynamicEventIdTest by testSuite {
@@ -78,36 +78,51 @@ val dynamicEventIdTest by testSuite {
         val agent = AgentId(7)
         val ref = EnvironmentTerminalRef.fromSequence(42L)
         val events = listOf(
-            DynamicEventId.Exited(ref) to DynamicEventBody.TerminalExited(
-                ref, "Build", "make", StableTerminalExitedEvent.Status.Exited, 0,
+            Triple(
+                DynamicEventId.Exited(ref),
+                DynamicEventBody.TerminalExited(
+                    ref, "Build", "make", StableTerminalExitedEvent.Status.Exited, 0,
+                ),
+                """{"type":"terminal_exited","terminal_id":"S0RYVAAAgACAAAAAAAAAKg","name":"Build","command":"make","status":"exited","exit_code":0}""",
             ),
-            DynamicEventId.Resolved(agent, RevertClock(0), AskId(2)) to DynamicEventBody.AskAnswered(
-                agent, RevertClock(0), AskId(2), RequestUserInputArgs(emptyList()),
-                RequestUserInputResponse(emptyMap()), Instant.fromEpochMilliseconds(0),
+            Triple(
+                DynamicEventId.Resolved(agent, RevertClock(0), AskId(2)),
+                DynamicEventBody.AskAnswered(
+                    agent, RevertClock(0), AskId(2), RequestUserInputArgs(emptyList()),
+                    RequestUserInputResponse(emptyMap()), Instant.fromEpochMilliseconds(0),
+                ),
+                """{"type":"ask_answered","agent_id":7,"epoch":0,"ask_id":2,"questions":{"questions":[]},"response":{"answers":{}},"answered_at":"1970-01-01T00:00:00Z"}""",
             ),
-            DynamicEventId.Completed(agent) to DynamicEventBody.SubagentCompleted(agent, AgentId(3), AgentCompletionOutcome.Success),
-            DynamicEventId.Stopped(agent, TurnClock(4)) to DynamicEventBody.AgentStopped(agent, TurnClock(4)),
+            Triple(
+                DynamicEventId.Completed(agent),
+                DynamicEventBody.SubagentCompleted(agent, AgentId(3), AgentCompletionOutcome.Success),
+                """{"type":"subagent_completed","child_agent_id":7,"parent_agent_id":3,"outcome":"success"}""",
+            ),
+            Triple(
+                DynamicEventId.Stopped(agent, TurnClock(4)),
+                DynamicEventBody.AgentStopped(agent, TurnClock(4)),
+                """{"type":"agent_stopped","agent_id":7,"turn_clock":4}""",
+            ),
         )
-        for ((id, body) in events) {
+        for ((id, body, bodyWire) in events) {
+            val bodyElement = Json.parseToJsonElement(bodyWire)
             val record = DynamicEventRecordPayload(agent, body)
-            val expected = DynamicEventJson.encodeToJsonElement(DynamicEventBody.serializer(), body)
-            val legacy = """{"owner_agent_id":7,"auth_scope":{"creator_principal":"internal"},"body":$expected}"""
+            val legacy = """{"owner_agent_id":7,"auth_scope":{"creator_principal":"internal"},"body":$bodyWire}"""
             assertEquals(record, DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), legacy))
             assertFalse("auth_scope" in DynamicEventJson.encodeToJsonElement(DynamicEventRecordPayload.serializer(), record).jsonObject)
             val row = PendingEvent(id.encode(), payload = record, deadline = Instant.fromEpochSeconds(100_000))
             val occurred = checkNotNull(row.toOccurredOrNull())
             assertEquals(agent, occurred.ownerAgentId)
-            assertEquals(expected.toString(), occurred.payloadJson)
+            assertEquals(bodyElement, Json.parseToJsonElement(occurred.payloadJson))
             for (value in listOf(occurred, occurred.copy(payloadJson = legacy))) {
-                assertEquals(expected, value.publicPayloadElement())
+                assertEquals(bodyElement, value.publicPayloadElement())
                 assertEquals(body, value.decodeBody())
                 assertEquals(id.encode(), value.ownerSourceEventId())
             }
             val observed = record.toObservedSteerable(id.encode())
             assertEquals(id.encode(), observed.eventId)
-            assertTrue(id.encode() in observed.notice)
             assertEquals(CommitType.WorkEvent, observed.commitType)
-            assertEquals(expected, observed.payload)
+            assertEquals(bodyElement, observed.payload)
             assertEquals(observed, record.copy(ownerAgentId = null).toObservedSteerable(id.encode()))
             assertEquals(body is DynamicEventBody.AgentStopped, record.toOwnerSteerableOrNull() == null)
             assertNull(record.copy(ownerAgentId = null).toOwnerSteerableOrNull())
@@ -147,8 +162,8 @@ val dynamicEventIdTest by testSuite {
             ),
         )
         assertEquals("completion-commit:42", completedWithSource.deliveryEventKey(completedId))
-        assertEquals("event:completion-commit:42:$parent", completedWithSource.deliveryCommandId(completedId, parent))
-        assertEquals("event:completion-commit:42:$observer", completedWithSource.deliveryCommandId(completedId, observer))
+        assertEquals("event:completion-commit:42:3", completedWithSource.deliveryCommandId(completedId, parent))
+        assertEquals("event:completion-commit:42:9", completedWithSource.deliveryCommandId(completedId, observer))
         assertEquals(completedId, completedWithSource.toObservedSteerable(completedId).eventId)
         val ownerSteerable = assertIs<StableSubagentCompletedEvent>(completedWithSource.toOwnerSteerableOrNull())
         assertEquals(completedId, ownerSteerable.completionEventId)
@@ -168,7 +183,7 @@ val dynamicEventIdTest by testSuite {
                 body = (completedWithSource.body as DynamicEventBody.SubagentCompleted).copy(sourceEventId = missingSource),
             )
             assertEquals(completedId, fallback.deliveryEventKey(completedId))
-            assertEquals("event:$completedId:$parent", fallback.deliveryCommandId(completedId, parent))
+            assertEquals("event:$completedId:3", fallback.deliveryCommandId(completedId, parent))
             val occurredFallback = EventOutcome.Occurred(
                 eventId = completedId,
                 occurredAt = Instant.fromEpochSeconds(10),
@@ -195,8 +210,8 @@ val dynamicEventIdTest by testSuite {
                 body = body,
             )
             assertEquals(eventId, payload.deliveryEventKey(eventId))
-            assertEquals("event:$eventId:$parent", payload.deliveryCommandId(eventId, parent))
-            assertEquals("event:$eventId:$observer", payload.deliveryCommandId(eventId, observer))
+            assertEquals("event:$eventId:3", payload.deliveryCommandId(eventId, parent))
+            assertEquals("event:$eventId:9", payload.deliveryCommandId(eventId, observer))
             assertEquals(eventId, payload.toObservedSteerable(eventId).eventId)
             val occurred = EventOutcome.Occurred(
                 eventId = eventId,

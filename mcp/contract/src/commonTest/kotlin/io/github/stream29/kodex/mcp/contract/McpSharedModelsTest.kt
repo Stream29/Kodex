@@ -2,12 +2,14 @@ package io.github.stream29.kodex.mcp.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertIs
-import kotlin.test.assertContains
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 val mcpSharedModelsTest by testSuite {
     val http = McpManagedServerState(
@@ -40,7 +42,8 @@ val mcpSharedModelsTest by testSuite {
     test("connection diagnostic round trips and pre-diagnostic payloads still decode") {
         val detailed: McpClientState = McpClientState.Failed(McpClientFailureReason.Transport, "Executable not found")
         assertEquals(detailed, Json.decodeFromString<McpClientState>(Json.encodeToString(detailed)))
-        val legacy = Json.encodeToString<McpClientState>(McpClientState.Failed(McpClientFailureReason.Transport))
+        val legacySource = Json.encodeToString<McpClientState>(McpClientState.Failed(McpClientFailureReason.Transport))
+        val legacy = JsonObject(Json.parseToJsonElement(legacySource).jsonObject - "diagnostic").toString()
         assertNull(assertIs<McpClientState.Failed>(Json.decodeFromString<McpClientState>(legacy)).diagnostic)
     }
 
@@ -52,8 +55,9 @@ val mcpSharedModelsTest by testSuite {
         tail.append(text.copyOfRange(0, split))
         tail.append(text.copyOfRange(split, text.size))
         val rendered = checkNotNull(tail.render(listOf(secret)))
-        assertContains(rendered, "[earlier output omitted]")
-        assertContains(rendered, "Could not open ß: <redacted>")
+        assertTrue("x".repeat(14) in rendered, rendered)
+        assertFalse("x".repeat(15) in rendered, rendered)
+        assertTrue("Could not open ß:" in rendered, rendered)
         assertFalse(secret in rendered)
     }
 

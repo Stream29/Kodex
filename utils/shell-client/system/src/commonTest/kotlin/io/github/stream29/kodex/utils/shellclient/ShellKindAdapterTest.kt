@@ -9,46 +9,23 @@ import kotlin.test.assertTrue
 
 class ShellKindAdapterTest {
     @Test
-    fun inlineArgumentsAndResolvedSpecMatchAcrossAllShellKindsAndLoginModes() {
+    fun inlineArgumentsFollowShellAndLoginMode() {
         for (kind in listOf(ShellKind.Sh, ShellKind.Bash, ShellKind.Zsh, ShellKind.Fish, ShellKind.Nushell)) {
             val adapter = ShellKindAdapter(kind)
             val loginFlag = if (kind == ShellKind.Nushell) "--login" else "-l"
-            val spec = ResolvedShellSpec(kind.name.lowercase(), kind, "/bin/${kind.name.lowercase()}", listOf("--extra"))
             assertEquals(ShellCommandParts(listOf("-c"), "echo ok"), adapter.inlineParts("echo ok", login = false))
             assertEquals(ShellCommandParts(listOf(loginFlag, "-c"), "echo ok"), adapter.inlineParts("echo ok", login = true))
             assertEquals(ShellExecutionPlan.Inline(ShellCommandParts(listOf("-c"), "echo ok")), adapter.executionPlan("echo ok", false, false))
             assertEquals(ShellExecutionPlan.Inline(ShellCommandParts(listOf(loginFlag, "-c"), "echo ok")), adapter.executionPlan("echo ok", true, false))
-            val nonLogin = inlineShellParts(spec, "echo ok", login = false)
-            assertEquals(listOf("--extra", "-c"), spec.args + nonLogin.flags)
-            assertEquals("echo ok", nonLogin.operand)
-            assertFalse(nonLogin.usesWindowsCmdTail)
-            val loginParts = inlineShellParts(spec, "echo ok", login = true)
-            assertEquals(listOf("--extra", loginFlag, "-c"), spec.args + loginParts.flags)
-            assertEquals("echo ok", loginParts.operand)
-            assertFalse(loginParts.usesWindowsCmdTail)
         }
 
         val ps = ShellKindAdapter(ShellKind.PowerShell)
-        val psSpec = ResolvedShellSpec("powershell", ShellKind.PowerShell, "pwsh", listOf("-WorkingDirectory", "/tmp"))
         assertEquals(ShellCommandParts(listOf("-NoLogo", "-NoProfile", "-Command"), "Write-Output ok"), ps.inlineParts("Write-Output ok", login = false))
         assertEquals(ShellCommandParts(listOf("-Command"), "Write-Output ok"), ps.inlineParts("Write-Output ok", login = true))
-        val psNonLogin = inlineShellParts(psSpec, "Write-Output ok", login = false)
-        assertEquals(listOf("-WorkingDirectory", "/tmp", "-NoLogo", "-NoProfile", "-Command"), psSpec.args + psNonLogin.flags)
-        assertEquals("Write-Output ok", psNonLogin.operand)
-        assertFalse(psNonLogin.usesWindowsCmdTail)
-        val psLogin = inlineShellParts(psSpec, "Write-Output ok", login = true)
-        assertEquals(listOf("-WorkingDirectory", "/tmp", "-Command"), psSpec.args + psLogin.flags)
-        assertEquals("Write-Output ok", psLogin.operand)
-        assertFalse(psLogin.usesWindowsCmdTail)
 
         val cmd = ShellKindAdapter(ShellKind.Cmd)
-        val cmdSpec = ResolvedShellSpec("cmd", ShellKind.Cmd, "cmd.exe")
         for (login in listOf(false, true)) {
             assertEquals(ShellCommandParts(listOf("/d", "/s", "/c"), "echo ok"), cmd.inlineParts("echo ok", login = login))
-            val cmdParts = inlineShellParts(cmdSpec, "echo ok", login = login)
-            assertEquals(listOf("/d", "/s", "/c"), cmdSpec.args + cmdParts.flags)
-            assertEquals("echo ok", cmdParts.operand)
-            assertEquals(shellHostPlatform == ShellHostPlatform.Windows, cmdParts.usesWindowsCmdTail)
         }
 
         val python = ShellKindAdapter(ShellKind.Python)
@@ -60,21 +37,10 @@ class ShellKindAdapterTest {
         assertEquals(listOf("-u", "-c"), windowsPy.flags)
         assertTrue(windowsPy.operand.all { it.code < 128 && it != '\n' })
         assertFalse(windowsPy.usesWindowsCmdTail)
-        val pySpec = ResolvedShellSpec("python", ShellKind.Python, "py.exe", listOf("-3"))
-        val expectedPy = python.inlineParts("print(1)", login = false, windows = shellHostPlatform == ShellHostPlatform.Windows)
-        val actualPy = inlineShellParts(pySpec, "print(1)", login = false)
-        assertEquals(listOf("-3") + expectedPy.flags, pySpec.args + actualPy.flags)
-        assertEquals(expectedPy.operand, actualPy.operand)
-        assertFalse(actualPy.usesWindowsCmdTail)
 
         val node = ShellKindAdapter(ShellKind.Node)
-        val nodeSpec = ResolvedShellSpec("node", ShellKind.Node, "/bin/node", listOf("--no-warnings"))
         for (login in listOf(false, true)) {
             assertEquals(ShellCommandParts(listOf("-e"), "console.log(1)"), node.inlineParts("console.log(1)", login = login))
-            val nodeParts = inlineShellParts(nodeSpec, "console.log(1)", login = login)
-            assertEquals(listOf("--no-warnings", "-e"), nodeSpec.args + nodeParts.flags)
-            assertEquals("console.log(1)", nodeParts.operand)
-            assertFalse(nodeParts.usesWindowsCmdTail)
         }
     }
 
@@ -113,7 +79,6 @@ class ShellKindAdapterTest {
     fun rejectsNulAcrossInlineAndScriptPathsForEveryShellKind() {
         for (kind in ShellKind.entries) {
             val adapter = ShellKindAdapter(kind)
-            val spec = ResolvedShellSpec(kind.name.lowercase(), kind, "/bin/${kind.name.lowercase()}")
             for (login in listOf(false, true)) {
                 assertFailsWith<IllegalArgumentException> {
                     adapter.inlineParts("echo\u0000bad", login = login, windows = false)
@@ -123,9 +88,6 @@ class ShellKindAdapterTest {
                 }
                 assertFailsWith<IllegalArgumentException> {
                     adapter.executionPlan("line1\nline2\u0000bad", login = login, windows = true)
-                }
-                assertFailsWith<IllegalArgumentException> {
-                    inlineShellParts(spec, "echo\u0000bad", login = login)
                 }
             }
         }

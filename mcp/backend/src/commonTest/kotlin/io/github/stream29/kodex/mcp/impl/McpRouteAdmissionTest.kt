@@ -17,6 +17,9 @@ val mcpRouteAdmissionTest by testSuite {
                 "added" to old,
             ),
         ) { changed += it }
-        assertEquals(listOf("new-dev", "dev"), changed)
+        assertEquals(
+            mapOf("dev" to 1, "new-dev" to 1),
+            changed.groupingBy { it }.eachCount(),
+        )
     }
 }

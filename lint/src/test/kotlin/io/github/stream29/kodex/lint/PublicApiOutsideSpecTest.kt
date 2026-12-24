@@ -66,11 +66,12 @@ class PublicApiOutsideSpecTest {
     ).map { case ->
         dynamicTest(case.name) {
             val rule = PublicApiOutsideSpec(Config.empty)
+            val ordering = compareBy<Pair<String, Int>> { it.first }.thenBy { it.second }
             val findings = rule.lint(case.code).map {
                 val symbol = (it.entity.ktElement as KtNamedDeclaration).name ?: "<constructor>"
-                Triple(rule.ruleName.value, symbol, it.entity.location.source.line)
-            }
-            assertEquals(case.findings.map { (symbol, line) -> Triple("PublicApiOutsideSpec", symbol, line) }, findings, case.code)
+                symbol to it.entity.location.source.line
+            }.sortedWith(ordering)
+            assertEquals(case.findings.sortedWith(ordering), findings, case.code)
         }
     }
 

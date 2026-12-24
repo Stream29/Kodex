@@ -17,7 +17,16 @@ public actual fun <Input> TestSuiteScope.propertySuite(
 ) {
     require(shrinkLimit > 0) { "shrinkLimit must be positive" }
     registerCases(name, edgeCases, seeds, seedOverride, generate) { reproduction, input ->
-        checkProperty(reproduction, input, shrinkLimit, shrink, render, check)
+        checkProperty(reproduction, input, shrinkLimit, shrink, check)?.fail(render)
+    }
+}
+
+internal sealed interface Reproduction {
+    data class Seed(val value: Long) : Reproduction {
+        override fun toString() = "KODEX_TEST_SEED=$value"
+    }
+    data class Edge(val label: String) : Reproduction {
+        override fun toString() = "edge case: $label"
     }
 }
 
@@ -27,31 +36,30 @@ internal fun <Input> TestSuiteScope.registerCases(
     seeds: List<Long>,
     seedOverride: Long?,
     generate: (Random) -> Input,
-    run: suspend (String, Input) -> Unit,
+    run: suspend (Reproduction, Input) -> Unit,
 ) {
     val selectedSeeds = seedOverride?.let { listOf(it) } ?: seeds.distinct()
     require(edgeCases.isNotEmpty() || selectedSeeds.isNotEmpty()) { "$name has no cases" }
     testSuite(name) {
         if (seedOverride == null) {
             for ((label, input) in edgeCases) {
-                test("edge $label") { run("edge case: $label", input) }
+                test("edge $label") { run(Reproduction.Edge(label), input) }
             }
         }
         for (seed in selectedSeeds) {
-            test("seed $seed") { run("KODEX_TEST_SEED=$seed", generate(Random(seed))) }
+            test("seed $seed") { run(Reproduction.Seed(seed), generate(Random(seed))) }
         }
     }
 }
 
 internal suspend fun <Input> checkProperty(
-    reproduction: String,
+    reproduction: Reproduction,
     original: Input,
     shrinkLimit: Int,
     shrink: (Input) -> Sequence<Input>,
-    render: (Input) -> String,
     check: suspend (Input) -> Unit,
-) {
-    val originalFailure = captureFailure { check(original) } ?: return
+): PropertyFailure<Input>? {
+    val originalFailure = captureFailure { check(original) } ?: return null
     var current = original
     var failure = originalFailure
     var remaining = shrinkLimit
@@ -73,7 +81,18 @@ internal suspend fun <Input> checkProperty(
         }
         break
     }
-    throw AssertionError(
+    return PropertyFailure(reproduction, original, current, exhausted, originalFailure, failure)
+}
+
+internal class PropertyFailure<Input>(
+    val reproduction: Reproduction,
+    val original: Input,
+    val current: Input,
+    val exhausted: Boolean,
+    val originalFailure: Throwable,
+    val failure: Throwable,
+) {
+    fun fail(render: (Input) -> String): Nothing = throw AssertionError(
         buildString {
             appendLine("Property failed ($reproduction)")
             appendLine("Original input: ${render(original)}")

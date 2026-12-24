@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessWireException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
@@ -24,7 +25,10 @@ val valueIdWireTest by testSuite {
             ValueIdPayload(AgentId(0), null, AskId(1)) to """{"agentId":0,"parentAgentId":null,"askId":"1"}""",
             ValueIdPayload(AgentId(12), AgentId(0), AskId(3)) to """{"agentId":12,"parentAgentId":0,"askId":"3"}""",
         )) {
-            assertEquals(json, BusinessJson.encode(payloadSerializer, payload))
+            assertEquals(
+                Json.parseToJsonElement(json),
+                Json.parseToJsonElement(BusinessJson.encode(payloadSerializer, payload)),
+            )
             assertEquals(payload, BusinessJson.decode(payloadSerializer, json))
         }
 
@@ -33,7 +37,10 @@ val valueIdWireTest by testSuite {
 
         val agentIds = listOf(AgentId(0), AgentId(9))
         val listSerializer = ListSerializer(AgentId.serializer())
-        assertEquals("[0,9]", BusinessJson.encode(listSerializer, agentIds))
+        assertEquals(
+            Json.parseToJsonElement("[0,9]"),
+            Json.parseToJsonElement(BusinessJson.encode(listSerializer, agentIds)),
+        )
         assertEquals(agentIds, BusinessJson.decode(listSerializer, "[0,9]"))
     }
 

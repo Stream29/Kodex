@@ -45,8 +45,10 @@ val shellSessionStateIntentTest by testSuite {
         )
         val encoded = Json.encodeToString(SessionSpawnRequest.serializer(), spawn)
         assertEquals(
-            """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}}""",
-            encoded,
+            Json.parseToJsonElement(
+                """{"cwd":{"environmentId":"env-macbook-pro","path":"/work/root/sub"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}}""",
+            ),
+            Json.parseToJsonElement(encoded),
         )
         assertEquals(spawn, Json.decodeFromString<SessionSpawnRequest>(encoded))
 
@@ -54,10 +56,11 @@ val shellSessionStateIntentTest by testSuite {
             path = "sub",
             launchBaseDirectory = "/work/root",
         )
-        assertEquals("""{"path":"sub","launchBaseDirectory":"/work/root"}""", Json.encodeToString(DirectoryQuery.serializer(), query))
+        val queryEncoded = Json.encodeToString(DirectoryQuery.serializer(), query)
         assertEquals(
-            query,
-            Json.decodeFromString<DirectoryQuery>(Json.encodeToString(DirectoryQuery.serializer(), query)),
+            Json.parseToJsonElement("""{"path":"sub","launchBaseDirectory":"/work/root"}"""),
+            Json.parseToJsonElement(queryEncoded),
         )
+        assertEquals(query, Json.decodeFromString<DirectoryQuery>(queryEncoded))
     }
 }

@@ -4,45 +4,20 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
-import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.*
-import kotlinx.coroutines.flow.onEach
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlin.test.assertIs
-import kotlin.test.assertNull
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
-import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
-import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.contract.TurnPhase
-import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
-import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
-import io.github.stream29.kodex.openai.ContentItem
-import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 private class FakeClock(var currentMs: Long = 1_000_000L) {
@@ -202,41 +177,86 @@ val inMemoryTurnStoreTest by testSuite(
     }
 
     test("idle wakeups coalesce; duplicates and conflicts do not wake; Stop release wakes remaining work") {
-        val clock = FakeClock()
-        val wakes = mutableListOf<AgentId>()
+        val claimTtlMs = 10_000L
         val agent = AgentId(1)
         val command = TurnControl.Resume("first")
-        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes.add(it) }).use { store ->
+
+        val markerClock = FakeClock()
+        val markerWakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(
+            nowMs = markerClock::now,
+            claimTtlMs = claimTtlMs,
+            onWakeup = { markerWakes.add(it) },
+        ).use { store ->
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+            assertEquals(listOf(agent), markerWakes.toList().also { markerWakes.clear() })
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
-            assertEquals(listOf(agent), wakes)
+            assertTrue(markerWakes.isEmpty(), "an idempotent duplicate does not wake again")
+            assertEquals(
+                ControlAdmission.PayloadConflict,
+                store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))),
+            )
+            assertTrue(markerWakes.isEmpty(), "conflict did not wake")
+
+            markerClock.advance(claimTtlMs - 1)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("coalesced")))
+            assertTrue(markerWakes.isEmpty(), "a fresh control before marker expiry is coalesced")
+
+            markerClock.advance(1)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("expired")))
+            assertEquals(
+                listOf(agent),
+                markerWakes.toList().also { markerWakes.clear() },
+                "marker expiry wakes a fresh control",
+            )
+
+            store.clearWakeup(agent)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("cleared")))
+            assertEquals(
+                listOf(agent),
+                markerWakes.toList().also { markerWakes.clear() },
+                "clearWakeup wakes before natural expiry",
+            )
+        }
+
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(
+            nowMs = clock::now,
+            claimTtlMs = claimTtlMs,
+            onWakeup = { wakes.add(it) },
+        ).use { store ->
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+            assertEquals(listOf(agent), wakes.toList().also { wakes.clear() })
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
+            assertTrue(wakes.isEmpty(), "an idempotent duplicate does not wake again")
             store.clearWakeup(agent)
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))))
-            assertEquals(listOf(agent), wakes, "conflict did not wake")
+            assertTrue(wakes.isEmpty(), "conflict did not wake")
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
-            assertEquals(listOf(agent), wakes, "an idempotent duplicate does not wake again")
-            clock.advance(10_000L)
+            assertTrue(wakes.isEmpty(), "an idempotent duplicate does not wake again")
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("fresh")))
-            assertEquals(2, wakes.size, "a fresh control wakes after marker expiry")
+            assertEquals(listOf(agent), wakes.toList().also { wakes.clear() }, "a fresh control wakes after clearWakeup")
 
             val firstLease = store.startTurn(agent, TurnLeaseId("running")).leaseId
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("second")))
-            assertEquals(2, wakes.size)
+            assertTrue(wakes.isEmpty(), "queued work does not wake an active turn")
             assertEquals(TurnReleasePhase.Active, store.releaseAndWake(agent, firstLease))
+            assertEquals(listOf(agent), wakes.toList().also { wakes.clear() })
             assertFailsWith<TurnInvalidException> { store.releaseAndWake(agent, firstLease) }
-            assertEquals(3, wakes.size)
 
             val stopped = store.startTurn(agent, TurnLeaseId("stopped")).leaseId
             store.signalCancel(agent, stopped)
             assertFailsWith<TurnCancellingException> { store.releaseAndWake(agent, stopped, stopSettled = false) }
             assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, stopped, stopSettled = true))
-            assertEquals(4, wakes.size, "Stop release wakes remaining queued work")
+            assertEquals(listOf(agent), wakes.toList().also { wakes.clear() }, "Stop release wakes remaining queued work")
             assertEquals(listOf("first", "fresh", "second"), store.listControlsWithVersion(agent).commands.map { it.commandId })
-            clock.advance(10_000L)
+            clock.advance(claimTtlMs)
             val queuedOnly = store.claimExpiredWatchdog().single()
             assertEquals(null, queuedOnly.expiredTurn, "Stop release re-armed Watchdog for remaining queued work")
             assertFailsWith<TurnRecoveryPendingException> { store.startTurn(agent, TurnLeaseId("queued-claim")) }
             assertTrue(store.wakeWatchdogWorkIfClaimed(queuedOnly))
+            assertEquals(listOf(agent), wakes.toList().also { wakes.clear() })
 
             val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
             repeat(3) {
@@ -246,7 +266,7 @@ val inMemoryTurnStoreTest by testSuite(
             }
             assertTrue(store.finishTurnIfIdle(agent, cleanup, store.listRawControlsWithVersion(agent).version))
             assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
-            assertEquals(5, wakes.size, "a deduplicated retry does not wake an empty queue")
+            assertTrue(wakes.isEmpty(), "a deduplicated retry does not wake an empty queue")
         }
     }
 

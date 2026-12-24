@@ -1,7 +1,5 @@
 package io.github.stream29.kodex.agentturn.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -85,12 +83,8 @@ val turnModelsSerializationTest by testSuite {
             val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), control)
             val decoded = TurnControlJson.decodeFromString(TurnControl.serializer(), encoded)
             assertEquals(control, decoded)
-            val targetEpoch = control.targetEpoch
-            if (targetEpoch != null) {
-                assertTrue(encoded.contains("\"targetEpoch\":${targetEpoch.value}"), encoded)
-            } else {
-                assertFalse(encoded.contains("\"targetEpoch\""), encoded)
-            }
+            val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+            assertEquals(control.targetEpoch?.let { JsonPrimitive(it.value) }, fields["targetEpoch"])
         }
     }
 
@@ -103,11 +97,11 @@ val turnModelsSerializationTest by testSuite {
         val command = TurnControl.Resume("new", targetEpoch = RevertClock(2L), traceparent = parent, enqueuedAtEpochMs = 123L)
         val encoded = TurnControlJson.encodeToString(TurnControl.serializer(), command)
         assertEquals(command, TurnControlJson.decodeFromString(TurnControl.serializer(), encoded))
-        assertTrue(encoded.contains("\"traceparent\":\"$parent\""))
+        assertEquals(JsonPrimitive(parent), TurnControlJson.parseToJsonElement(encoded).jsonObject["traceparent"])
         assertEquals(command.copy(traceparent = null, enqueuedAtEpochMs = null).canonicalIdentity(), command.canonicalIdentity())
 
         val wakeupJson = TurnControlJson.encodeToString(TurnWakeupEvent.serializer(), TurnWakeupEvent(AgentId(1)))
-        assertFalse(wakeupJson.contains("traceparent"))
+        assertFalse("traceparent" in TurnControlJson.parseToJsonElement(wakeupJson).jsonObject)
 
         val note = TurnControl.ProgressNote(
             commandId = "pn-1",
@@ -117,7 +111,7 @@ val turnModelsSerializationTest by testSuite {
             enqueuedAtEpochMs = 456L,
         )
         val noteJson = TurnControlJson.encodeToString(TurnControl.serializer(), note)
-        assertTrue(noteJson.contains("\"type\":\"progress_note\""), noteJson)
+        assertEquals(JsonPrimitive("progress_note"), TurnControlJson.parseToJsonElement(noteJson).jsonObject["type"])
         assertEquals(note, TurnControlJson.decodeFromString(TurnControl.serializer(), noteJson))
         assertEquals(
             note.copy(traceparent = null, enqueuedAtEpochMs = null).canonicalIdentity(),
@@ -139,7 +133,6 @@ val turnModelsSerializationTest by testSuite {
             assertEquals(control.canonicalIdentity(), control.withQueueObservation("trace", 1L).canonicalIdentity())
             assertFailsWith<IllegalArgumentException> { control.copy(targetEpoch = RevertClock(1)) }
         }
-        assertEquals(listOf(ResumeReason.UserRequest, ResumeReason.Recovery, ResumeReason.Handoff), ResumeReason.entries)
     }
 
     test("Workspace round-trips as an execution configuration intent") {
@@ -246,19 +239,7 @@ val turnModelsSerializationTest by testSuite {
 
     }
 
-    test("StopResult preserves existing entries, appends parked stop outcomes, and round-trips") {
-        assertEquals(
-            listOf(
-                StopResult.Requested,
-                StopResult.AlreadyRequested,
-                StopResult.NoActiveLease,
-                StopResult.LeaseChanged,
-                StopResult.SettledParked,
-                StopResult.TargetChanged,
-                StopResult.NoActiveWork,
-            ),
-            StopResult.entries,
-        )
+    test("StopResult round-trips") {
         for (result in StopResult.entries) {
             val encoded = TurnControlJson.encodeToString(StopResult.serializer(), result)
             assertEquals(result, TurnControlJson.decodeFromString(StopResult.serializer(), encoded))

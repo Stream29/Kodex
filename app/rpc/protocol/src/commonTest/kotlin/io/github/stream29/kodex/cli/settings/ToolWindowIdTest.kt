@@ -8,7 +8,7 @@ import kotlin.test.assertNull
 
 class ToolWindowIdTest {
     @Test
-    fun leftToolsShareTheirSideAndKeepExistingJsonNames() {
+    fun toolWindowsKeepJsonNamesAndToggleWithinTheirSide() {
         val names = mapOf(
             ToolWindowId.Sessions to "sessions",
             ToolWindowId.HistoryIndex to "history_index",
@@ -26,23 +26,17 @@ class ToolWindowIdTest {
             assertEquals(id, Json.decodeFromString<ToolWindowId>(encoded))
         }
         assertEquals(ToolWindowId.Sessions, Json.decodeFromString<ToolWindowId>("\"acp_sessions\""))
-        for (id in listOf(ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)) {
-            assertEquals(ToolWindowSide.Left, id.side)
-            assertEquals(id, id.toggle(ToolWindowId.Sessions))
-            assertEquals(ToolWindowId.Sessions, ToolWindowId.Sessions.toggle(id))
+        for (id in ToolWindowId.entries) {
+            assertEquals(id, id.toggle(null))
             assertNull(id.toggle(id))
-            assertFailsWith<IllegalArgumentException> { id.toggle(ToolWindowId.HistoryIndex) }
+            for (current in ToolWindowId.entries) {
+                if (current == id) continue
+                if (current.side == id.side) {
+                    assertEquals(id, id.toggle(current))
+                } else {
+                    assertFailsWith<IllegalArgumentException> { id.toggle(current) }
+                }
+            }
         }
-        assertEquals(ToolWindowSide.Right, ToolWindowId.SessionConfig.side)
-        assertEquals(ToolWindowId.SessionConfig, ToolWindowId.SessionConfig.toggle(null))
-        assertEquals(ToolWindowId.SessionConfig, ToolWindowId.SessionConfig.toggle(ToolWindowId.HistoryIndex))
-        assertEquals(ToolWindowId.HistoryIndex, ToolWindowId.HistoryIndex.toggle(ToolWindowId.SessionConfig))
-        assertNull(ToolWindowId.SessionConfig.toggle(ToolWindowId.SessionConfig))
-        assertFailsWith<IllegalArgumentException> { ToolWindowId.SessionConfig.toggle(ToolWindowId.Sessions) }
-        assertEquals(ToolWindowSide.Right, ToolWindowId.Subagents.side)
-        assertEquals(ToolWindowId.Subagents, ToolWindowId.Subagents.toggle(ToolWindowId.HistoryIndex))
-        assertEquals(ToolWindowSide.Right, ToolWindowId.Preview.side)
-        assertEquals(ToolWindowId.Preview, ToolWindowId.Preview.toggle(ToolWindowId.HistoryIndex))
-        assertNull(ToolWindowId.Preview.toggle(ToolWindowId.Preview))
     }
 }

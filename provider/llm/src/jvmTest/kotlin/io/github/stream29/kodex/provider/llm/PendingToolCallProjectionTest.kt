@@ -14,12 +14,11 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
-import io.github.stream29.kodex.utils.applypatch.parsePatch
+import io.github.stream29.kodex.utils.applypatch.DeleteFileHunk
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
-import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
@@ -112,23 +111,7 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
     }
 
     test("projects read_media and apply_patch, and rejects retired or unknown namespaced calls") {
-        val handlers = listOf(ReadMediaTools.spec, ApplyPatchTools.spec, ReadMediaTools.spec)
-        assertEquals(
-            listOf(SpawnTerminalTools.spec, ApplyPatchTools.spec, ReadMediaTools.spec, AwaitEventTools.spec),
-            visibleToolSpecs(handlers),
-        )
-        for ((name, arguments) in listOf(
-            "update_plan" to """{"plan":[]}""",
-            "exec_command" to """{"cmd":"pwd","name":"Inspect cwd","yield_time_ms":250}""",
-            "set_cwd" to """{"cwd":"dev:/repo"}""",
-            "write_stdin" to """{"session_id":9,"chars":"","yield_time_ms":250}""",
-        )) {
-            val call = functionCall(name, arguments)
-            assertEquals(
-                PendingToolDraft.Ready(PendingInvalidToolCall(call.callId, ItemId, PendingInvalidToolInvocation.Function(name, arguments = arguments), "Unknown or unsupported tool call: $name.")),
-                call.toPendingToolDraft(),
-            )
-        }
+        assertInvalidCall(functionCall("update_plan", """{"plan":[]}"""))
 
         val readMedia = ReadMediaToolArguments(path = "diagram.png", detail = MediaDetail.Original)
         val readCall = functionCall(ReadMediaTools.Name, OpenAiJsonCodec.encodeToString(ReadMediaToolArguments.serializer(), readMedia))
@@ -136,44 +119,35 @@ val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.
 
         val searchArguments = buildJsonObject { put("query", "connected drive tools"); put("limit", 3) }
         val searchCall = ResponseItem.ClientToolSearchCall(id = ItemId, callId = "call_search", arguments = searchArguments)
-        assertEquals(
-            PendingToolDraft.Ready(
-                PendingInvalidToolCall(
-                    searchCall.callId, ItemId,
-                    PendingInvalidToolInvocation.Function("tool_search", arguments = searchArguments.toString()),
-                    "Client tool_search is no longer supported.",
-                ),
-            ),
-            searchCall.toPendingToolDraft(),
-        )
+        val search = assertIs<PendingInvalidToolCall>(assertIs<PendingToolDraft.Ready>(searchCall.toPendingToolDraft()).record)
+        assertEquals(searchCall.callId, search.callId)
+        assertEquals(ItemId, search.itemId)
+        val invocation = assertIs<PendingInvalidToolInvocation.Function>(search.invocation)
+        assertEquals("tool_search", invocation.name)
+        assertEquals(null, invocation.namespace)
+        assertEquals(searchArguments, OpenAiJsonCodec.parseToJsonElement(invocation.arguments))
 
         val patchText = "*** Begin Patch\n*** Delete File: obsolete.txt\n*** End Patch"
         val patchCall = ResponseItem.CustomToolCall(id = ItemId, callId = "call_patch", name = ApplyPatchTools.Name, input = patchText)
-        assertEquals(PendingToolDraft.Ready(PendingPatch(patchCall.callId, ItemId, patchText.parsePatch())), patchCall.toPendingToolDraft())
+        val patch = assertIs<PendingPatch>(assertIs<PendingToolDraft.Ready>(patchCall.toPendingToolDraft()).record)
+        assertEquals(patchCall.callId, patch.callId)
+        assertEquals(ItemId, patch.itemId)
+        assertEquals(DeleteFileHunk("obsolete.txt"), patch.diff.hunks.single())
 
         val namespaced = functionCall("search", """{"query":"design context"}""").copy(namespace = "google_drive")
-        assertEquals(
-            PendingToolDraft.Ready(
-                PendingInvalidToolCall(
-                    namespaced.callId, ItemId,
-                    PendingInvalidToolInvocation.Function(namespaced.name, namespaced.namespace, namespaced.arguments),
-                    "Unknown or unsupported tool call: google_drive.search.",
-                ),
-            ),
-            namespaced.toPendingToolDraft(),
-        )
+        assertInvalidCall(namespaced)
     }
 }
 
 private fun functionCall(name: String, arguments: String) =
     ResponseItem.FunctionCall(id = ItemId, callId = "call_$name", name = name, arguments = arguments)
 
-private fun assertInvalidArguments(name: String, arguments: String) {
-    val call = functionCall(name, arguments)
-    val ready = assertIs<PendingToolDraft.Ready>(call.toPendingToolDraft(), arguments)
-    val pending = assertIs<PendingInvalidToolCall>(ready.record, arguments)
+private fun assertInvalidArguments(name: String, arguments: String) = assertInvalidCall(functionCall(name, arguments))
+
+private fun assertInvalidCall(call: ResponseItem.FunctionCall) {
+    val ready = assertIs<PendingToolDraft.Ready>(call.toPendingToolDraft(), call.arguments)
+    val pending = assertIs<PendingInvalidToolCall>(ready.record, call.arguments)
     assertEquals(call.callId, pending.callId)
     assertEquals(ItemId, pending.itemId)
-    assertEquals(PendingInvalidToolInvocation.Function(name, arguments = arguments), pending.invocation)
-    assertTrue(pending.message.startsWith("Invalid JSON arguments for $name:"), pending.message)
+    assertEquals(PendingInvalidToolInvocation.Function(call.name, call.namespace, call.arguments), pending.invocation)
 }

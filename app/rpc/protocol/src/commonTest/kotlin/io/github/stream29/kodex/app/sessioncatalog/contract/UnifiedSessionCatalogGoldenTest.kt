@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -38,12 +39,12 @@ class UnifiedSessionCatalogGoldenTest {
             ),
         )
         val wire =
-            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1","hasAwaitingEvent":false},"archived":{"hasRunning":true,"hasError":true,"latestUpdatedAt":"$t2","hasAwaitingEvent":true}}}"""
+            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"2026-12-13T01:00:00Z","hasAwaitingEvent":false},"archived":{"hasRunning":true,"hasError":true,"latestUpdatedAt":"2026-12-13T02:00:00Z","hasAwaitingEvent":true}}}"""
         val serializer = UnifiedSessionGroupSummary.serializer()
-        assertEquals(wire, BusinessJson.encode(serializer, summary))
+        assertEquals(Json.parseToJsonElement(wire), Json.parseToJsonElement(BusinessJson.encode(serializer, summary)))
         assertEquals(summary, BusinessJson.decode(serializer, wire))
         val legacyWireWithoutAwaiting =
-            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1"}}}"""
+            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"2026-12-13T01:00:00Z"}}}"""
         assertEquals(
             UnifiedSessionGroupSummary(
                 environmentId = "env-1",
@@ -98,15 +99,6 @@ class UnifiedSessionCatalogGoldenTest {
             updatedAt = archivedAt,
             clientConfigId = "acp-1",
         )
-        assertEquals(
-            listOf(
-                TaskSessionStatus.AwaitingReply,
-                TaskSessionStatus.Running,
-                TaskSessionStatus.Error,
-                TaskSessionStatus.Idle,
-            ),
-            TaskSessionStatus.entries,
-        )
         assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
         assertEquals(TaskSessionStatus.AwaitingReply, entry.copy(hasPendingAsk = true, awaitingEvent = true).taskStatus)
         assertEquals(TaskSessionStatus.Running, entry.copy(hasPendingAsk = false, running = true).taskStatus)
@@ -142,10 +134,6 @@ class UnifiedSessionCatalogGoldenTest {
         assertEquals(archivedAt, baseSummary.copy(running = false, awaitingEvent = false).visibleUpdatedAt())
         assertEquals(null, baseSummary.copy(running = false, awaitingEvent = true).visibleUpdatedAt())
         assertEquals(null, baseSummary.copy(running = false, awaitingEvent = null).visibleUpdatedAt())
-        assertEquals(
-            listOf("Awaiting reply", "Running", "Awaiting event"),
-            baseSummary.copy(hasPendingAsk = true, running = false, awaitingEvent = true).statusTokens(),
-        )
 
         val serializer = UnifiedSessionEntry.serializer()
         val encoded = BusinessJson.encode(serializer, entry)
@@ -196,8 +184,11 @@ class UnifiedSessionCatalogGoldenTest {
         )
         val scheduleSerializer = ManagedScheduleEntry.serializer()
         val scheduleWire = BusinessJson.encode(scheduleSerializer, schedule)
-        val recordWire = """{"schedule_id":"1","agent_id":9,"trigger_at":null,"cron":"CRON_TZ=Asia/Shanghai 0 9 * * 1-5","description":"check","message":"Read mail","enabled":false,"created_at":"$t"}"""
-        assertEquals(recordWire, BusinessJson.encode(ScheduleRecord.serializer(), schedule.record))
+        val recordWire = """{"schedule_id":"1","agent_id":9,"trigger_at":null,"cron":"CRON_TZ=Asia/Shanghai 0 9 * * 1-5","description":"check","message":"Read mail","enabled":false,"created_at":"2026-12-13T04:00:00Z"}"""
+        assertEquals(
+            Json.parseToJsonElement(recordWire),
+            Json.parseToJsonElement(BusinessJson.encode(ScheduleRecord.serializer(), schedule.record)),
+        )
         assertEquals(schedule, BusinessJson.decode(scheduleSerializer, scheduleWire))
         for (legacyField in listOf(""""sessionArchived":true""", """"sessionCompletionStatus":"success"""")) {
             assertFailsWith<SerializationException>(legacyField) {

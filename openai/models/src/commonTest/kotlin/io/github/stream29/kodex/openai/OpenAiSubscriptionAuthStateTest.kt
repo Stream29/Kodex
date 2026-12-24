@@ -35,6 +35,10 @@ val openAiSubscriptionAuthStateTest by testSuite {
     }
 
     test("ProMax appends to existing plans and retains authentication summary wire names") {
+        val legacyWireValues = listOf(
+            "free", "go", "plus", "pro", "prolite", "team", "self_serve_business_usage_based",
+            "business", "enterprise_cbp_usage_based", "enterprise", "edu",
+        )
         val legacy = listOf(
             OpenAiSubscriptionPlan.Free, OpenAiSubscriptionPlan.Go, OpenAiSubscriptionPlan.Plus,
             OpenAiSubscriptionPlan.Pro, OpenAiSubscriptionPlan.ProLite, OpenAiSubscriptionPlan.Team,
@@ -42,15 +46,27 @@ val openAiSubscriptionAuthStateTest by testSuite {
             OpenAiSubscriptionPlan.EnterpriseCbpUsageBased, OpenAiSubscriptionPlan.Enterprise,
             OpenAiSubscriptionPlan.Edu,
         )
-        assertEquals(legacy + OpenAiSubscriptionPlan.ProMax, OpenAiSubscriptionPlan.entries.toList())
-        assertEquals(
-            listOf("free", "go", "plus", "pro", "prolite", "team", "self_serve_business_usage_based",
-                "business", "enterprise_cbp_usage_based", "enterprise", "edu"),
-            legacy.map { it.rawValue },
+        assertEquals(legacy, OpenAiSubscriptionPlan.entries.take(legacy.size))
+        assertEquals(OpenAiSubscriptionPlan.ProMax, OpenAiSubscriptionPlan.entries.getOrNull(legacy.size))
+        assertEquals(legacyWireValues, legacy.map { it.rawValue })
+
+        val summaryWireSamples = listOf(
+            OpenAiSubscriptionPlan.Free to "Free",
+            OpenAiSubscriptionPlan.Go to "Go",
+            OpenAiSubscriptionPlan.Plus to "Plus",
+            OpenAiSubscriptionPlan.Pro to "Pro",
+            OpenAiSubscriptionPlan.ProLite to "ProLite",
+            OpenAiSubscriptionPlan.Team to "Team",
+            OpenAiSubscriptionPlan.SelfServeBusinessUsageBased to "SelfServeBusinessUsageBased",
+            OpenAiSubscriptionPlan.Business to "Business",
+            OpenAiSubscriptionPlan.EnterpriseCbpUsageBased to "EnterpriseCbpUsageBased",
+            OpenAiSubscriptionPlan.Enterprise to "Enterprise",
+            OpenAiSubscriptionPlan.Edu to "Edu",
+            OpenAiSubscriptionPlan.ProMax to "ProMax",
         )
-        for (plan in OpenAiSubscriptionPlan.entries) {
+        for ((plan, wireName) in summaryWireSamples) {
             val encoded = Json.encodeToString(OpenAiSubscriptionPlan.serializer(), plan)
-            assertEquals("\"${plan.name}\"", encoded)
+            assertEquals("\"$wireName\"", encoded)
             assertEquals(plan, Json.decodeFromString(OpenAiSubscriptionPlan.serializer(), encoded))
         }
     }

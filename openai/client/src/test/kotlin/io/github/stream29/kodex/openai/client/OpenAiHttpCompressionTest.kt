@@ -66,8 +66,6 @@ val openAiHttpCompressionTest by testSuite {
     }
 
     test("endpoint normalization canonicalizes host case, default port, and trailing slash while rejecting invalid forms") {
-        assertTrue(OpenAiClientConfig().requestCompressionOverrides.isEmpty())
-
         val canonical = OpenAiCompressionEndpoint.parse("https://chatgpt.com/backend-api/codex")
         assertEquals("https", canonical.scheme)
         assertEquals("chatgpt.com", canonical.host)

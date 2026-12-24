@@ -2,7 +2,6 @@ package io.github.stream29.kodex.provider.llm
 
 import io.github.stream29.kodex.provider.llm.acp.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
-import io.github.stream29.kodex.provider.llm.responses.ResponsesLlmProvider
 
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
@@ -11,9 +10,6 @@ import io.github.stream29.kodex.env.protocol.QualifiedCwd
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 
-import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -21,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.readmedia.*
@@ -56,35 +51,15 @@ internal fun testGeminiProvider(store: Boolean = false): GeminiLlmProvider {
     return GeminiLlmProvider(resolveTarget = { id -> target.takeIf { it.providerId == id } }, toolSpecs = emptyList())
 }
 
-/** Offline provider factory forcing zero-delay [retryDelay] by default so Concurrent suites never sleep. */
-internal fun testResponsesProvider(
-    client: OpenAiClient,
-    toolSpecs: List<ToolSpec> = emptyList(),
-    providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
-    contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
-    clock: Clock = Clock.System,
-    retryDelay: suspend (Long) -> Unit = {},
-): ResponsesLlmProvider = ResponsesLlmProvider(
-    client = client,
-    toolSpecs = toolSpecs,
-    providerResolver = providerResolver ?: { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
-    contextBudgetTokens = contextBudgetTokens,
-    clock = clock,
-    retryDelay = retryDelay,
-)
-
 internal class TestTurnOwner(
     override val storage: MutableKodexAgentStorage,
     val clock: Clock = Clock.System,
 ) : RequestWrites, RequestControl, RemoteToolWrites {
     private var owner: MainTrackFrontier? = null
 
-    fun modelRequest(writes: RequestWrites = this, control: RequestControl = this) =
-        ModelRequest(writes, control, this)
+    fun modelRequest() = ModelRequest(this, this, this)
 
-    fun bind(frontier: MainTrackFrontier) { owner = frontier }
     suspend fun acquire(): MainTrackFrontier = storage.beginTurn().second.also { owner = it }
-    fun rebindRevertClock(newClock: RevertClock) { owner = owner?.copy(revertClock = newClock) }
 
     override suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
     override suspend fun requireActiveTurn() {
@@ -193,13 +168,6 @@ internal class TestTurnOwner(
         commit(frontier, listOf(Continuation.Invalid(reason, historyUpperBound)))
         return true
     }
-}
-
-internal fun acpSwitchCodec(allowReuse: Boolean = true): SwitchCodec = object : SwitchCodec {
-    override fun canReuseContinuation(source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings): Boolean =
-        allowReuse && continuation is Continuation.Acp && continuation.cwd == target.cwd &&
-            continuation.clientConfigId == (target.runner.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId
-    override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean = false
 }
 
 internal fun Flow<ObservedResponseEvent>.asObservedWireFlow(): Flow<ResponsesStreamEvent> =

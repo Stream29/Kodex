@@ -9,18 +9,22 @@ private val json = OpenAiJsonCodec
 
 val agentModelsSerializationTest by testSuite {
     test("thread goal uses Rust camel case status and fields") {
-        val encoded = json.encodeToString(
-            ThreadGoal(
-                objective = "Finish the implementation.",
-                status = ThreadGoalStatus.BudgetLimited,
-                tokenBudget = 100,
-                tokensUsed = 80,
-                timeUsedSeconds = 12,
+        val encoded = json.parseToJsonElement(
+            json.encodeToString(
+                ThreadGoal(
+                    objective = "Finish the implementation.",
+                    status = ThreadGoalStatus.BudgetLimited,
+                    tokenBudget = 100,
+                    tokensUsed = 80,
+                    timeUsedSeconds = 12,
+                ),
             ),
         )
 
         assertEquals(
-            """{"objective":"Finish the implementation.","status":"budgetLimited","tokenBudget":100,"tokensUsed":80,"timeUsedSeconds":12}""",
+            json.parseToJsonElement(
+                """{"objective":"Finish the implementation.","status":"budgetLimited","tokenBudget":100,"tokensUsed":80,"timeUsedSeconds":12}""",
+            ),
             encoded,
         )
     }

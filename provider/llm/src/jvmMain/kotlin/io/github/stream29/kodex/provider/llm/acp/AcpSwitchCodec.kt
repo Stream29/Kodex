@@ -65,6 +65,21 @@ internal object AcpSwitchCodec : SwitchCodec {
         window: List<AgentCommit>,
         retained: List<CompactionRetainedItem> = emptyList(),
     ): CompactionPoint.Summary {
+        val lines = transcriptItems(window, retained).asSequence().flatMap(::plaintext).filter { it.isNotBlank() }.toList()
+        val separator = "\n\n"
+        val selected = boundedTranscript(lines, ManualSummaryCharBudget, separator.length)
+        return CompactionPoint.Summary(
+            summary = selected.joinToString(separator) { (line, length) ->
+                if (length == line.length) line else "${line.take(length - 1)}…"
+            },
+            retainedItems = retained,
+        )
+    }
+
+    internal fun transcriptItems(
+        window: List<AgentCommit>,
+        retained: List<CompactionRetainedItem>,
+    ): List<AgentCommit> {
         val remaining = retained.groupingBy { it }.eachCount().toMutableMap()
         fun retainedElsewhere(item: AgentCommit): Boolean {
             if (item !is CompactionRetainedItem) return false
@@ -72,29 +87,30 @@ internal object AcpSwitchCodec : SwitchCodec {
             if (count == 1) remaining.remove(item) else remaining[item] = count - 1
             return true
         }
-        val lines = window.asReversed().asSequence()
+        return window.asReversed().asSequence()
             .flatMap { commit ->
                 when {
                     retainedElsewhere(commit) -> emptySequence()
                     commit is CompactionPoint -> {
                         val items = commit.retainedItems.asReversed().asSequence()
-                            .filterNot(::retainedElsewhere).flatMap(::plaintext)
-                        if (commit is CompactionPoint.Summary) sequenceOf(commit.summary) + items else items
+                            .filterNot(::retainedElsewhere)
+                        if (commit is CompactionPoint.Summary) sequenceOf(commit) + items else items
                     }
-                    else -> plaintext(commit)
+                    else -> sequenceOf(commit)
                 }
             }
-            .filter { it.isNotBlank() }
             .toList().asReversed()
-        return CompactionPoint.Summary(
-            summary = boundedTranscript(lines, ManualSummaryCharBudget),
-            retainedItems = retained,
-        )
     }
 
+    internal data class AskPayload(val answers: String, val questions: String)
+
+    internal fun askPayload(event: StableAskUserEvent) = AskPayload(
+        OpenAiJsonCodec.encodeToString(RequestUserInputResponse.serializer(), event.response),
+        OpenAiJsonCodec.encodeToString(RequestUserInputArgs.serializer(), event.arguments),
+    )
+
     private fun plaintext(commit: AgentCommit): Sequence<String> = when (commit) {
-        is CompactionPoint -> commit.retainedItems.asSequence().flatMap(::plaintext) +
-            (if (commit is CompactionPoint.Summary) sequenceOf(commit.summary) else emptySequence())
+        is CompactionPoint.Summary -> sequenceOf(commit.summary)
         is StableUserMessage -> sequenceOf("User: ${commit.content.plaintext()}")
         is AssistantMessage -> {
             val role = if (commit.phase == MessagePhase.Commentary) "Assistant commentary" else "Assistant"
@@ -105,11 +121,10 @@ internal object AcpSwitchCodec : SwitchCodec {
             "Agent ${commit.author} to ${commit.recipient}: " +
                 commit.content.filterIsInstance<AgentMessageInputContent.InputText>().joinToString("\n") { it.text },
         )
-        is StableAskUserEvent -> sequenceOf(
-            "ask_user #${commit.askId} answered.\n" +
-                "answers: ${OpenAiJsonCodec.encodeToString(RequestUserInputResponse.serializer(), commit.response)}\n" +
-                "questions: ${OpenAiJsonCodec.encodeToString(RequestUserInputArgs.serializer(), commit.arguments)}",
-        )
+        is StableAskUserEvent -> {
+            val (answers, questions) = askPayload(commit)
+            sequenceOf("ask_user #${commit.askId} answered.\nanswers: $answers\nquestions: $questions")
+        }
         is AgentCommit.Steerable -> formatSteerAsPromptParts(listOf(commit)).asSequence()
             .filterIsInstance<AcpPromptPart.Text>().map { it.text }
         is IndexEvent.NoSteer.SubagentCreated -> sequenceOf(commit.notice)
@@ -126,16 +141,16 @@ internal object AcpSwitchCodec : SwitchCodec {
             }
         }.joinToString("\n")
 
-    private fun boundedTranscript(lines: List<String>, budget: Int): String {
-        val selected = ArrayDeque<String>()
+    internal fun boundedTranscript(lines: List<String>, budget: Int, separatorLength: Int): List<Pair<String, Int>> {
+        val selected = ArrayDeque<Pair<String, Int>>()
         var remaining = budget
         for (line in lines.asReversed()) {
-            val separatorLength = if (selected.isEmpty()) 0 else 2
-            val available = remaining - separatorLength
+            val available = remaining - if (selected.isEmpty()) 0 else separatorLength
             if (available <= 1) break
-            selected.addFirst(if (line.length <= available) line else "${line.take(available - 1)}…")
-            remaining -= separatorLength + selected.first().length
+            val length = minOf(line.length, available)
+            selected.addFirst(line to length)
+            remaining = available - length
         }
-        return selected.joinToString("\n\n")
+        return selected
     }
 }

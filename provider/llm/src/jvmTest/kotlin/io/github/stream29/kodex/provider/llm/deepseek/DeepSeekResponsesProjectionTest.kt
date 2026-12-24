@@ -12,6 +12,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.*
 
 private val deepSeek = OpenAiResponsesProtocol.DeepSeekResponses
@@ -28,6 +31,18 @@ private val reasoning = ResponseItem.Reasoning(
     summary = listOf(ReasoningItemReasoningSummary.SummaryText("summary")),
     content = listOf(ReasoningItemContent.Text("first"), ReasoningItemContent.ReasoningText("second")),
 )
+
+private fun assertMediaPair(call: ResponseItem, output: ResponseItem, id: String, path: String) {
+    val request = assertIs<ResponseItem.FunctionCall>(call)
+    assertNull(request.id)
+    assertEquals(id, request.callId)
+    assertEquals("read_media", request.name)
+    assertEquals(JsonPrimitive(path), OpenAiJsonCodec.parseToJsonElement(request.arguments).jsonObject["path"])
+    val result = assertIs<ResponseItem.FunctionCallOutput>(output)
+    assertEquals(id, result.callId)
+    val body = assertIs<FunctionCallOutputBody.ContentItems>(result.output.body)
+    assertIs<FunctionCallOutputContentItem.InputImage>(body.items.single())
+}
 
 val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("normalization keeps source text but never replays a DeepSeek placeholder as OpenAI ciphertext") {
@@ -57,16 +72,25 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         val note = IndexEvent.NoSteer.SubagentCreated(AgentId(4), "private-name", "private-prompt")
         val commits = listOf(StableReasoning(reasoning), note, media, note, patch, testAssistantMessage("next"), media)
         val replay = projectDeepSeekHistory(commits, pro)
-        val pair = media.copy(itemId = null).toResponseHistoryItems()
-        val failed = patch.toResponseHistoryItems()
-        assertEquals(listOf(pair.first(), failed.first(), pair.last(), failed.last()), replay.subList(1, 5))
+        assertEquals(10, replay.size)
+        assertMediaPair(replay[1], replay[3], "3", "frame.png")
+        val failed = assertIs<ResponseItem.CustomToolCall>(replay[2])
+        assertEquals("1", failed.callId)
+        assertEquals("apply_patch", failed.name)
+        assertEquals("bad", failed.input)
+        val result = assertIs<ResponseItem.CustomToolCallOutput>(replay[4])
+        assertEquals("1", result.callId)
+        assertEquals(false, result.output.success)
         for (event in replay.subList(5, 7)) {
             val notice = assertIs<ResponseItem.Message>(event)
             assertEquals(MessageRole.User, notice.role)
-            assertEquals(listOf(ContentItem.InputText("[Event] Subagent #4 created")), notice.content)
+            val text = assertIs<ContentItem.InputText>(notice.content.single()).text
+            assertTrue("4" in text)
+            assertFalse("private-name" in text || "private-prompt" in text)
         }
         assertNull(assertIs<ResponseItem.Message>(replay[7]).phase)
-        assertEquals(pair, replay.takeLast(2))
+        val pair = replay.takeLast(2)
+        assertEquals(listOf(replay[1], replay[3]), pair)
         assertTrue(estimateHistoryItemsTokens(pair) < 500)
         assertTrue(estimateResponsesSuffixTokens(listOf(StableReasoning(reasoning)), deepSeek) > 0)
         assertFailsWith<ReplayProjectionFailure> { projectDeepSeekHistory(listOf(media, note, media), flash) }
@@ -90,12 +114,21 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         checkBoundary(emptyReasoning)
         checkBoundary(AssistantMessage.Final(emptyList()))
 
-        val pair = media.copy(itemId = null).toResponseHistoryItems()
         val user = testUserMessage("new")
         val older = listOf(first, ReplaySlot(emptyReasoning, generation = 2L), second, ReplaySlot(user, inbound = true))
-        assertEquals(pair + pair + user.toResponseHistoryItems(), window.project(older).input)
+        val input = window.project(older).input
+        assertEquals(5, input.size)
+        assertMediaPair(input[0], input[1], "1", "image.png")
+        assertMediaPair(input[2], input[3], "1", "image.png")
+        assertEquals(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("new"))), input.last())
         val event = StableSubagentCompletedEvent(AgentId(3))
-        assertEquals(pair + event.toResponseHistoryItems() + pair, projectDeepSeekHistory(listOf(media, event, media), flash))
+        val split = projectDeepSeekHistory(listOf(media, event, media), flash)
+        assertEquals(5, split.size)
+        assertMediaPair(split[0], split[1], "1", "image.png")
+        val notice = assertIs<ResponseItem.Message>(split[2])
+        assertEquals(MessageRole.User, notice.role)
+        assertTrue("3" in assertIs<ContentItem.InputText>(notice.content.single()).text)
+        assertMediaPair(split[3], split[4], "1", "image.png")
     }
 
     test("switch validation checks the target even without a budget and rejects native checkpoints and hosted tools") {
@@ -105,7 +138,9 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         assertFalse(codec.canReplay(listOf(StableServerToolSearch(testSearchCall(), testSearchOutput())), settings))
         val developer = IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("history")))
         assertFalse(codec.canReplay(listOf(developer), settings))
-        assertEquals(developer.toResponseHistoryItems(), projectDeepSeekHistory(listOf(developer), flash))
+        val projected = assertIs<ResponseItem.Message>(projectDeepSeekHistory(listOf(developer), flash).single())
+        assertEquals(MessageRole.Developer, projected.role)
+        assertEquals(developer.content, projected.content)
         assertTrue(codec.canReplay(listOf(CompactionPoint.Summary("handoff")), settings))
         assertFalse(codec.canReuseContinuation(settings, Continuation.Responses(
             "ds", pro, settings.cwd, previousResponseId = "old",

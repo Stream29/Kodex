@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import kotlinx.serialization.builtins.ListSerializer
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
 
 private val indexGoldenInputs = listOf(
     """{"type":"IndexEvent.Steer.AskUserAnswered","ask_id":1,"arguments":{"questions":[{"id":"q1","header":"Scope","question":"Continue?","isOther":false,"isSecret":false,"isMultiSelect":false}]},"response":{"answers":{"q1":{"answers":["yes"]}}}}""",
@@ -14,14 +16,8 @@ private val indexGoldenInputs = listOf(
     """{"type":"IndexEvent.Steer.TurnAborted","abort_reason":"cancelled","message":"User cancelled"}""",
 )
 
-private val retainedProjectionGoldens = listOf(
-    """[{"type":"message","role":"user","content":[{"type":"input_text","text":"ask_user #1 answered.\nquestions: {\"questions\":[{\"id\":\"q1\",\"header\":\"Scope\",\"question\":\"Continue?\",\"isOther\":false,\"isSecret\":false,\"isMultiSelect\":false}]}\nanswers: {\"answers\":{\"q1\":{\"answers\":[\"yes\"]}}}"}]}]""",
-    """[{"type":"message","role":"user","content":[{"type":"input_text","text":"Synthetic"}]}]""",
-)
-
 val stableTimelineGoldenTest by testSuite {
     test("index and retained serializers agree") {
-        var retainedIndex = 0
         for (source in indexGoldenInputs) {
             val event = OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), source)
             val canonical = OpenAiJsonCodec.encodeToJsonElement(AgentCommit.serializer(), event)
@@ -29,14 +25,9 @@ val stableTimelineGoldenTest by testSuite {
             assertEquals(event, OpenAiJsonCodec.decodeFromJsonElement(AgentCommit.serializer(), canonical))
             if (event is CompactionRetainedItem) {
                 assertEquals(canonical, OpenAiJsonCodec.encodeToJsonElement(CompactionRetainedItem.serializer(), event))
-                val projection = OpenAiJsonCodec.encodeToString(
-                    ListSerializer(ResponseItem.HistoryItem.serializer()),
-                    event.toResponseHistoryItems(),
-                )
-                assertEquals(
-                    OpenAiJsonCodec.parseToJsonElement(retainedProjectionGoldens[retainedIndex++]),
-                    OpenAiJsonCodec.parseToJsonElement(projection),
-                )
+                val message = assertIs<ResponseItem.Message>(event.toResponseHistoryItems().single())
+                assertEquals(MessageRole.User, message.role)
+                assertIs<ContentItem.InputText>(message.content.single())
             }
         }
     }
