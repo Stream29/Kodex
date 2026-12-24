@@ -134,7 +134,7 @@ val pendingToolEventHierarchySerializationTest by testSuite {
         }
     }
 
-    test("decodes both mailbox wait kinds through PendingAwaitRecord and preserves historical waits without deadlines") {
+    test("decodes both event wait kinds through PendingAwaitRecord and preserves historical waits without deadlines") {
         val legacy: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
             """{"type":"await_event","call_id":"legacy","arguments":{"name":"Wait for input","events":[{"type":"user_message"}]}}""",
         )
@@ -145,15 +145,15 @@ val pendingToolEventHierarchySerializationTest by testSuite {
             pendingHierarchyJson.encodeToString<PendingAwaitRecord>(await),
         ))
 
-        val mailboxWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
+        val eventWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
             """{"type":"await_event","call_id":"await","arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt"}""",
         )
-        val mailboxAwait = assertIs<PendingAwait>(mailboxWait)
-        assertEquals(timeoutAt, mailboxAwait.timeoutAt)
-        assertNull(mailboxAwait.immediateOutcome)
-        assertFalse(mailboxAwait.hasImmediateOutcome)
-        val mailboxJson = pendingHierarchyJson.encodeToJsonElement(PendingAwaitRecord.serializer(), mailboxAwait).jsonObject
-        assertNull(mailboxJson["immediate_outcome"])
+        val eventAwait = assertIs<PendingAwait>(eventWait)
+        assertEquals(timeoutAt, eventAwait.timeoutAt)
+        assertNull(eventAwait.immediateOutcome)
+        assertFalse(eventAwait.hasImmediateOutcome)
+        val eventJson = pendingHierarchyJson.encodeToJsonElement(PendingAwaitRecord.serializer(), eventAwait).jsonObject
+        assertNull(eventJson["immediate_outcome"])
 
         val frozenOutcome = EventOutcome.Occurred(
             eventId = "agent:42:completed",

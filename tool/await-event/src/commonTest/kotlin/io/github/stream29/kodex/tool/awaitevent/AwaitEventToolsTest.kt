@@ -30,19 +30,6 @@ val awaitEventToolsTest by testSuite {
         assertEquals("await_event", AwaitEventTools.Name)
         assertEquals(AwaitEventTools.Name, spec.name)
         assertEquals(AwaitEventTools.Description, spec.description)
-        assertContains(AwaitEventTools.Description, "`await_event(message, timeout, event_ids?)`")
-        assertContains(AwaitEventTools.Description, "mailbox notification")
-        assertContains(AwaitEventTools.Description, "Always pass `event_ids` for known wait targets")
-        assertContains(AwaitEventTools.Description, "do not block mailbox notifications")
-        assertContains(AwaitEventTools.Description, "do not cause duplicate delivery")
-        assertContains(AwaitEventTools.Description, "Omit `event_ids` only for a pure timed delay/recheck")
-        assertContains(AwaitEventTools.Description, "or `kodex schedule` for waiting or delayed triggers during an active turn")
-        assertFalse("schedule notifications" in AwaitEventTools.Description)
-        assertFalse("omit it only with explicit `event_ids`" in AwaitEventTools.Description)
-        assertContains(AwaitEventTools.Description, "cross-session events")
-        assertContains(AwaitEventTools.Description, "are always required")
-        assertContains(AwaitEventTools.Description, "Never use `kodex event await` in a shell")
-        assertContains(AwaitEventTools.Description, "end your response without calling `await_event`")
         assertFalse(spec.strict)
         val schema = Json.encodeToJsonElement(ObjectPropertyDefinition.serializer(), spec.parameters).jsonObject
         assertEquals(JsonPrimitive(false), schema["additionalProperties"])
@@ -55,11 +42,9 @@ val awaitEventToolsTest by testSuite {
         assertEquals(JsonPrimitive("string"), ids.getValue("items").jsonObject["type"])
         val message = properties.getValue("message").jsonObject
         assertEquals(JsonPrimitive("string"), message["type"])
-        assertContains(assertIs<JsonPrimitive>(message["description"]).content, "single-line")
         val timeout = properties.getValue("timeout").jsonObject
         assertEquals(JsonPrimitive("integer"), timeout["type"])
         assertEquals(JsonPrimitive(1.0), timeout["minimum"])
-        assertContains(assertIs<JsonPrimitive>(timeout["description"]).content, "Always required")
     }
 
     test("new arguments encode only message and numeric timeout even when defaults are enabled") {

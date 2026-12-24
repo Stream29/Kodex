@@ -72,9 +72,9 @@ val stableTerminalExitedEventTest by testSuite {
         val anchor = AwaitTimeoutAnchor.Acp(0, 4, 1, listOf("agent:7:stopped:1", "agent:8:completed"))
         val encoded = OpenAiJsonCodec.encodeToString(serializer, anchor)
         assertEquals(anchor, OpenAiJsonCodec.decodeFromString(serializer, encoded))
-        val mailbox = OpenAiJsonCodec.decodeFromString(serializer,
+        val decodedAnchor = OpenAiJsonCodec.decodeFromString(serializer,
             """{"type":"acp","revertClock":0,"turnClock":4,"promptSeq":1}""")
-        assertEquals(emptyList(), assertIs<AwaitTimeoutAnchor.Acp>(mailbox).eventIds)
+        assertEquals(emptyList(), assertIs<AwaitTimeoutAnchor.Acp>(decodedAnchor).eventIds)
     }
 
     test("terminal exit and disconnect preserve status and share their notice with Responses replay") {

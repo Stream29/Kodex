@@ -20,7 +20,7 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                 description = "Distinct event IDs to wait for (any one wakes you). Pass known targets (such as a " +
                     "child's completion_event_id, background terminal exited_event_id, asynchronous ask " +
                     "resolved_event_id, or cross-session event IDs). Omit only for a pure timed delay/recheck " +
-                    "or when waiting for unknown mailbox notifications."
+                    "or when waiting for events without known IDs."
                 minItems = 1
                 ofString { }
             }

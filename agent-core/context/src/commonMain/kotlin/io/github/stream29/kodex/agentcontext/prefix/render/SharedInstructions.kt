@@ -26,8 +26,8 @@ internal fun StringBuilder.appendAgentInstructions() {
 
 internal fun StringBuilder.appendWaitTargets(eventArgument: String) {
     appendLine("  Always pass `$eventArgument` for known targets: a direct child's `completion_event_id`, a background terminal's `exited_event_id`, an asynchronous question's `resolved_event_id`, or a cross-session event ID.")
-    appendLine("  Explicit targets neither block nor duplicate mailbox notifications. Events that occurred within the 24-hour retention window return immediately.")
-    appendLine("  Omit `$eventArgument` only for a timed delay or recheck (such as CI, a remote job or retry backoff) or when waiting for unknown mailbox notifications.")
+    appendLine("  Explicit targets neither block nor duplicate other events. Events that occurred within the 24-hour retention window return immediately.")
+    appendLine("  Omit `$eventArgument` only for a timed delay or recheck (such as CI, a remote job or retry backoff) or when waiting for events without known IDs.")
     appendLine("  Never use `sleep` or `kodex schedule` to wait or delay a follow-up check.")
 }
 
