@@ -50,6 +50,21 @@ public val AgentSummary.role: AgentTabRole get() {
 }
 
 /**
+ * Whether this summary belongs to a completed Agent Tab that may be closed:
+ * the role is resolved (Root or Subagent), [durablePosition] holds an
+ * [AgentStateValue.Completed] result (Success or Failure, including cancellation),
+ * and [displayRunning] is explicitly false. Missing summaries, unresolved roles,
+ * non-terminal positions, running or waiting tabs, and unknown display-running
+ * states are false. This only answers whether the tab is a closable completed
+ * Agent Tab; it does not authorize deletion or stopping backend work.
+ */
+public val AgentSummary?.isCompletedAgentTab: Boolean
+    get() = this != null &&
+        role != AgentTabRole.Resolving &&
+        durablePosition?.completion != null &&
+        displayRunning == false
+
+/**
  * Only explicit absence of both running and waiting counts as idle. A null receiver
  * means the summary is missing, not idle. This alone does not authorize deletion.
  */

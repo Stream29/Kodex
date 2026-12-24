@@ -402,14 +402,10 @@ internal class ApplicationViewModelImpl(
             else tabs.partitionRemoval { it !== target }
         }
 
-    override suspend fun closeTabsToRight(target: AgentTabViewModel): Boolean =
+    override suspend fun closeCompletedAgentTabs(): Boolean =
         removeTabs { tabs ->
-            val index = tabs.indexOfFirst { it === target }
-            if (index !in 0 until tabs.lastIndex) null
-            else TabPartition(
-                removed = tabs.subList(index + 1, tabs.size).toList(),
-                remaining = tabs.subList(0, index + 1).toList(),
-            )
+            val table = summaries.value
+            tabs.partitionRemoval { tab -> table[tab.agentId].isCompletedAgentTab }
         }
 
     override suspend fun closeAllTabs(): Boolean =

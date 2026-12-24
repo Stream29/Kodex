@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.canDelete
+import io.github.stream29.kodex.app.sessioncatalog.contract.isCompletedAgentTab
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -85,7 +86,8 @@ public actual fun ApplicationMenusContent(
     val reader = LocalAgentSummaryReader.current
     val openingIndex = tabOpening?.let { opening -> navigation.tabs.indexOfFirst { it === opening.target } } ?: -1
     val closeOthersEnabled = openingIndex >= 0 && navigation.tabs.size > 1
-    val closeToRightEnabled = openingIndex >= 0 && openingIndex < navigation.tabs.lastIndex
+    val closeCompletedEnabled = openingIndex >= 0 &&
+        navigation.tabs.any { tab -> reader.readSummary(tab.agentId).isCompletedAgentTab }
     ApplicationTabMenuContent(
         opening = tabOpening,
         targetIsOpen = openingIndex >= 0,
@@ -129,9 +131,9 @@ public actual fun ApplicationMenusContent(
             }
         },
         closeOthersEnabled = closeOthersEnabled,
-        closeToRightEnabled = closeToRightEnabled,
+        closeCompletedEnabled = closeCompletedEnabled,
         onCloseOthers = { request -> if (consumeTab(request)) command { viewModel.closeOtherTabs(request.target) } },
-        onCloseToRight = { request -> if (consumeTab(request)) command { viewModel.closeTabsToRight(request.target) } },
+        onCloseCompleted = { request -> if (consumeTab(request)) command { viewModel.closeCompletedAgentTabs() } },
         onCloseAll = { request -> if (consumeTab(request)) command { viewModel.closeAllTabs() } },
     )
     ApplicationHistoryMenuContent(

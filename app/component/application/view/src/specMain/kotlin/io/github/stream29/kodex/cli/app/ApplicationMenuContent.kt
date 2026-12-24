@@ -91,9 +91,9 @@ public expect fun applicationTabMenuEntries(
     statusLabels: List<String> = emptyList(),
     running: Boolean = false,
     closeOthersEnabled: Boolean = false,
-    closeToRightEnabled: Boolean = false,
+    closeCompletedEnabled: Boolean = false,
     onCloseOthers: () -> Unit = {},
-    onCloseToRight: () -> Unit = {},
+    onCloseCompleted: () -> Unit = {},
     onCloseAll: () -> Unit = {},
 ): List<ApplicationMenuEntry>
 
@@ -121,9 +121,9 @@ public expect fun ApplicationTabMenuContent(
     onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit = { _, _ -> },
     onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit = {},
     closeOthersEnabled: Boolean = false,
-    closeToRightEnabled: Boolean = false,
+    closeCompletedEnabled: Boolean = false,
     onCloseOthers: (ApplicationTabMenuTarget) -> Unit = {},
-    onCloseToRight: (ApplicationTabMenuTarget) -> Unit = {},
+    onCloseCompleted: (ApplicationTabMenuTarget) -> Unit = {},
     onCloseAll: (ApplicationTabMenuTarget) -> Unit = {},
 ): Unit
 
