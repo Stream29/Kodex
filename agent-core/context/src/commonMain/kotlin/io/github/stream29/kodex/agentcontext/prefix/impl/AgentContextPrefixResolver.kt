@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdIn
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.ProjectInstructionBudget
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.consumeProjectInstruction
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
+import io.github.stream29.kodex.agentcontext.prefix.contract.ContextScanRejected
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope

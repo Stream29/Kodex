@@ -1,9 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
-import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
-import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.contract.AgentRuntimeFactory
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -17,13 +15,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-
-public data class PostgresKodexSessionRepositoryDependencies(
-    public val agent: KodexAgentDependencies,
-    public val acpBridgeRegistry: AcpBridgeRegistry? = null,
-    public val streamPublisher: TurnStreamPublisher? = null,
-    public val executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
-)
+import kotlin.time.Clock
 
 /**
  * Opens a [PostgresKodexSessionRepository] borrowing caller-owned [database] (whose schema must
@@ -37,19 +29,15 @@ public data class PostgresKodexSessionRepositoryDependencies(
  */
 public suspend fun CoroutineScope.PostgresKodexSessionRepository(
     database: PostgresDatabase,
-    dependencies: KodexAgentDependencies,
+    turnStore: TurnStore,
+    clock: Clock,
+    runtimeFactory: AgentRuntimeFactory,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
     onDeleteInTransaction: (tx: JdbcTransaction, rootAgentId: AgentId) -> (suspend () -> Unit) = { _, _ -> {} },
     onTreeDeleted: suspend (Set<AgentId>) -> Unit = {},
     catalogNotifier: CatalogRefreshBus = SessionGroupNonces(),
-    acpBridgeRegistry: AcpBridgeRegistry? = null,
-    streamPublisher: TurnStreamPublisher? = null,
-    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     publishCatalogOnDelete: Boolean = true,
 ): PostgresKodexSessionRepository {
-    val turnStore = requireNotNull(dependencies.turnStore) {
-        "PostgresKodexSessionRepository requires an explicit TurnStore in KodexAgentDependencies."
-    }
     return supervisorChildScope().closeOnFailure(CoroutineScope::cancelAndJoin) { scope ->
         withContext(dispatcher) {
             requireKodexPostgresSchema(database)
@@ -58,9 +46,8 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
             PostgresKodexSessionRepository(
                 scope = scope,
                 database = database,
-                dependencies = PostgresKodexSessionRepositoryDependencies(
-                    dependencies, acpBridgeRegistry, streamPublisher, executionReconfigureHooks,
-                ),
+                clock = clock,
+                runtimeFactory = runtimeFactory,
                 turnStore = turnStore,
                 dispatcher = dispatcher,
                 catalogNotifier = catalogNotifier,

@@ -1,49 +1,51 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
-import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
-import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
-import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.SwitchCodec
-import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
+import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
-import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.openai.CompactionPhase
-import io.github.stream29.kodex.openai.CompactionReason
-import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.provider.llm.CheckpointCommit
+import io.github.stream29.kodex.provider.llm.ExecutionAdmission
+import io.github.stream29.kodex.provider.llm.LlmProvider
+import io.github.stream29.kodex.provider.llm.LlmTurn
+import io.github.stream29.kodex.provider.llm.ModelResponse
+import io.github.stream29.kodex.provider.llm.ProviderTurn
+import io.github.stream29.kodex.provider.llm.RemoteToolWrites
+import io.github.stream29.kodex.provider.llm.RequestControl
+import io.github.stream29.kodex.provider.llm.RequestWrites
+import io.github.stream29.kodex.provider.llm.SteerPreflightResult
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlinx.coroutines.flow.MutableStateFlow
 
 internal val testAgent = AgentId(101)
 internal val testSettings = KodexAgentSettings(
@@ -70,54 +72,98 @@ internal fun pendingAwait(id: String, timeout: Long = 1, now: Instant = testNow)
 internal fun runtimeForTest(
     storage: MutableKodexAgentStorage,
     store: TurnStore,
-    catalog: OpenAiModelCatalogStore,
-    client: OpenAiClient,
-    provider: AgentLlmProvider,
-    bridges: AcpBridgeRegistry? = null,
-    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
-    tools: List<Tool> = emptyList(),
+    provider: LlmProvider,
     spawnTerminalClient: SpawnTerminalClient = NoopSpawnTerminalClient,
     turnNotificationCallbacks: TurnNotificationCallbacks? = null,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
-        providerResolver = { id -> ProviderExecutionTarget(id, ProviderTarget("https://example.invalid", "test-token"), ResponsesCompactionMode.RemoteV2) },
-        client = client,
-        modelCatalog = catalog,
+        llm = provider,
         contextSettings = TestAgentContextSettings,
         cwdEnvironmentName = { "test" },
         loadAgentPath = { emptyList() },
-        toolSetFactory = { _, _, _ -> tools to spawnTerminalClient },
+        toolSetFactory = { _, _, _ -> emptyList<Tool>() to spawnTerminalClient },
     ),
     turnStore = store,
-    acpBridgeRegistry = bridges,
-    executionReconfigureHooks = executionReconfigureHooks,
+    executionReconfigureHooks = object : ExecutionReconfigureHooks {
+        override suspend fun onReconfigured(
+            agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+        ) {
+            check(previous.cwd == applied.cwd)
+        }
+
+        override suspend fun onEnvironmentReverted(agentId: AgentId) {
+            check(agentId == testAgent)
+        }
+    },
     turnNotificationCallbacks = turnNotificationCallbacks,
-    responsesProvider = provider,
 )
 
-internal open class ScriptedProvider(
-    private val sample: suspend ProviderHost.(ProviderTurn) -> RequestFinish = { RequestFinish.Finish },
-) : AgentLlmProvider {
-    override val switchCodec = object : SwitchCodec {
-        override fun canReuseContinuation(
-            source: KodexAgentSettings, continuation: Continuation, target: KodexAgentSettings,
-        ): Boolean = false
+internal val scriptedAdmission = ExecutionAdmission(
+    resolveResponses = { current, patch ->
+        patch.applyTo(AgentRunnerSettings.Responses(checkNotNull(current))).providerConfig
+    },
+    resolveGemini = { error("Unexpected Gemini configuration.") },
+    acpDefaultModel = { _, _ -> error("Unexpected ACP configuration.") },
+    guardDirectory = { _, _ -> error("Unexpected directory change.") },
+)
 
-        override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean = true
+internal class ScriptedProvider(
+    private val allowModelChange: Boolean = false,
+    private val sample: suspend RequestWrites.(ProviderTurn) -> RequestFinish,
+) : LlmProvider {
+    override val admission = scriptedAdmission
+    override suspend fun retire(agentId: AgentId) = Unit
+
+    override fun openTurn(
+        agentId: AgentId,
+        specs: List<ToolSpec>,
+        readAcpHistoryBound: (suspend (AgentId, MainTrackFrontier) -> Long)?,
+        writes: RequestWrites,
+        control: RequestControl,
+        remote: RemoteToolWrites,
+    ): LlmTurn = object : LlmTurn {
+        override suspend fun beforeConsumeSteer(settings: KodexAgentSettings, controlsVersion: Long) =
+            SteerPreflightResult.Ready
+
+        override suspend fun requestLlm(
+            settings: KodexAgentSettings, turn: ProviderTurn,
+            prefix: AgentContextPrefixSource, workspacePrefix: AgentContextPrefixSource,
+        ) = ModelResponse(writes.sample(turn), batch = null)
+
+        override suspend fun compact(
+            settings: KodexAgentSettings, prefix: AgentContextPrefixSource, commandId: String, checkpoint: CheckpointCommit,
+        ): Long = error("Unexpected compaction.")
+
+        override suspend fun reconfigure(
+            frontier: MainTrackFrontier, source: KodexAgentSettings, target: KodexAgentSettings,
+            prefixSource: AgentContextPrefixSource, frozenPending: List<PendingRecord>,
+            settled: List<AgentCommit.CompletedTool>, resume: Boolean, commandId: String,
+        ): SwitchLlmResult {
+            // Safepoint traces only change the Responses model and park without resuming.
+            val runner = source.runner as? AgentRunnerSettings.Responses
+            val next = target.runner as? AgentRunnerSettings.Responses
+            if (!allowModelChange || resume || runner == null || next == null ||
+                target != source.copy(runner = runner.copy(providerConfig = runner.providerConfig.copy(model = next.providerConfig.model)))
+            ) return SwitchLlmResult.Rejected(SwitchLlmRejection.Unsupported)
+            require(frozenPending.all { it is PendingAwait } && settled.size == frozenPending.size)
+            val commits = buildList<AgentCommit> {
+                if (frozenPending.isNotEmpty()) {
+                    add(Snapshot.PendingTools(emptyList()))
+                    addAll(settled)
+                }
+                add(target)
+            }
+            val index = writes.commit(
+                frontier, commits, replayThrough = writes.storage.currentHead().headIndex,
+                expectedPending = frozenPending.takeIf { it.isNotEmpty() },
+            )
+            return SwitchLlmResult.Applied(index, compacted = false, continuationReused = false)
+        }
+
+        override fun reset() = Unit
+        override fun close() = Unit
     }
-
-    override suspend fun requestLlm(
-        host: ProviderHost, turn: ProviderTurn, prefix: AgentContextPrefixSource,
-    ) = host.sample(turn)
-
-    override suspend fun compact(
-        host: ProviderHost, prefix: AgentContextPrefixSource, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
-    ): Long = error("Unexpected compaction.")
-
-    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
-        error("Unexpected tool completion.")
-
 }
 
 internal object NoopSpawnTerminalClient : SpawnTerminalClient {

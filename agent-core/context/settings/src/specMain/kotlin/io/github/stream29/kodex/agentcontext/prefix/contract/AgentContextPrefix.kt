@@ -23,6 +23,9 @@ public data class AgentSessionMeta private constructor(
     }
 }
 
+/** An explicit workspace scan rejection, distinct from loading history or losing the lease. */
+public class ContextScanRejected(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+
 /** Context available for one sampling or compaction boundary. */
 public data class AgentContextPrefix(
     /** The Agent's configured workspace for display, not a claim that the directory is accessible. */

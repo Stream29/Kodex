@@ -3,11 +3,8 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
-import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -45,12 +42,7 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
-import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
@@ -61,9 +53,7 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -74,16 +64,6 @@ import kotlinx.coroutines.launch
 private val defaultTurnRunnerSeeds: List<Long> = (1L..100L).toList()
 
 val turnRunnerSafepointStateMachineTest by testSuite {
-    val infra = testFixture {
-        val scope = CoroutineScope(SupervisorJob())
-        val client = OfflineModelClient
-        val catalog = scope.ownedProviderModelCatalog(client, config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "test-token")))
-        SharedTestInfra(scope, client, catalog)
-    } closeWith {
-        catalog.close()
-        scope.cancel()
-    }
-
     test("model commit rejects Cancelling before entry and finishes a write already in progress") {
         coroutineScope {
             val memory = InMemoryKodexAgentStorage(testSettings, testAgent)
@@ -112,14 +92,15 @@ val turnRunnerSafepointStateMachineTest by testSuite {
             }
             val batch = listOf(LlmRequestMeta.Response(1, 1, 1))
             val worker = launch {
-                val host = RuntimeProviderHost(
+                val owner = TurnOwner(
                     storage, store, testAgent, lease, frontier, currentCoroutineContext().job,
                     ControlsMirror(store, testAgent, lease), Clock.System, streamPublisher = null,
+                    admission = scriptedAdmission,
                 )
-                assertFailsWith<TurnStopRequested> { host.commitModelResponse(frontier, batch) }
+                assertFailsWith<TurnStopRequested> { owner.commitModelResponse(frontier, batch) }
                 assertFalse(entered.isCompleted)
                 phase = TurnPhase.Running
-                host.commitModelResponse(frontier, batch)
+                owner.commitModelResponse(frontier, batch)
             }
             entered.await()
             worker.cancel()
@@ -134,7 +115,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     stateMachineSuite(
         name = "TurnRunner safepoint priority and AwaitPending lease release",
         modelFactory = { SafepointOracleModel() },
-        sutFactory = { createTurnRunnerSut(infra()) },
+        sutFactory = { createTurnRunnerSut() },
         actions = ::generateSafepointTrace,
         applyModel = { model, action -> model.apply(action) },
         applySut = { sut, action -> sut.apply(action) },
@@ -163,12 +144,6 @@ val turnRunnerSafepointStateMachineTest by testSuite {
     )
 
 }
-
-private class SharedTestInfra(
-    val scope: CoroutineScope,
-    val client: OpenAiClient,
-    val catalog: OpenAiModelCatalogStore,
-)
 
 private enum class ObservedPhase {
     Empty,
@@ -644,7 +619,6 @@ private class SampleController {
 }
 
 private fun createTurnRunnerSut(
-    infra: SharedTestInfra,
     sampleStopReason: TurnStopReason = TurnStopReason.Cancelled,
 ): TurnRunnerSut {
     val now = AtomicLong(1_000L)
@@ -653,9 +627,7 @@ private fun createTurnRunnerSut(
     val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
     val sampleInputs = mutableListOf<List<String>>()
     val controller = SampleController()
-    val responses = ResponsesLlmProvider(infra.client)
-
-    val provider = object : ScriptedProvider({ turn ->
+    val provider = ScriptedProvider(allowModelChange = true) { turn ->
         if (controller.cancelDuringSample) {
             controller.cancelDuringSample = false
             val active = rawStore.getTurnState(testAgent) as? TurnState.Active
@@ -680,8 +652,8 @@ private fun createTurnRunnerSut(
         sampleInputs += texts
         when (val outcome = controller.nextOutcome) {
             SampleOutcome.Finish -> {
-                commit(
-                    currentFrontier(),
+                commitModelResponse(
+                    frontier,
                     listOf(
                         AssistantMessage.Final(
                             listOf(ContentItem.OutputText("ok-${sampleInputs.size}")),
@@ -693,21 +665,15 @@ private fun createTurnRunnerSut(
             }
             is SampleOutcome.ParkAwait -> {
                 controller.nextOutcome = SampleOutcome.Finish
-                commit(currentFrontier(), listOf(Snapshot.PendingTools(listOf(pendingAwait(outcome.callId)))))
+                commitModelResponse(frontier, listOf(Snapshot.PendingTools(listOf(pendingAwait(outcome.callId)))))
                 RequestFinish.Continue
             }
         }
-    }) {
-        override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Long =
-            responses.completeToolCall(host, completed)
-
     }
 
     val runtime = runtimeForTest(
         storage = storage,
         store = hookedStore,
-        catalog = infra.catalog,
-        client = infra.client,
         provider = provider,
     )
     return TurnRunnerSut(runtime, rawStore, hookedStore, storage, now, sampleInputs, controller)

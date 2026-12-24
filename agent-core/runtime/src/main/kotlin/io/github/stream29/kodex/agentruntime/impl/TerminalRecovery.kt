@@ -198,13 +198,12 @@ internal suspend fun SpawnTerminalClient.observeBinding(
 }
 
 internal suspend fun recoverBoundPendingSpawnTerminal(
-    host: RuntimeProviderHost,
+    host: TurnOwner.Settlement,
     pending: PendingSpawnTerminal,
     spawnTerminalClient: SpawnTerminalClient,
     clock: Clock,
     startedAt: Instant,
     frontier: MainTrackFrontier,
-    cleanup: Boolean,
     complete: suspend (StableSpawnTerminalResult) -> Unit,
 ) {
     var observed = spawnTerminalClient.observeBinding(pending, startedAt, closing = false)
@@ -214,11 +213,11 @@ internal suspend fun recoverBoundPendingSpawnTerminal(
         is BoundTerminalRecoveryResult.UnknownOutcome -> StableSpawnTerminalResult.Failure(decision.message)
         is BoundTerminalRecoveryResult.Exited -> checkNotNull(observed.output(clock, null))
         else -> {
-            val exit = recoveryOperation { host.controls.refresh() }.terminalExits(frontier.revertClock)[observed.ref]
+            val exit = recoveryOperation { host.terminalControls() }.terminalExits(frontier.revertClock)[observed.ref]
             if (args.timeout > 0L) {
                 if (exit == null) {
-                    host.confirmTerminalWrite(frontier, pending, cleanup, null, startedAt) {
-                        host.replacePendingWithTerminalAwait(pending, startedAt, args.timeout, cleanup, recovering = true)
+                    host.confirmTerminalWrite(frontier, pending, null, startedAt) {
+                        host.awaitTerminal(pending, startedAt)
                     }
                     return
                 }
@@ -229,14 +228,13 @@ internal suspend fun recoverBoundPendingSpawnTerminal(
             } ?: StableSpawnTerminalResult.Failure("Unknown outcome: no snapshot for terminal ${observed.ref.value}.")
         }
     }
-    host.confirmTerminalWrite(frontier, pending, cleanup, result, startedAt) { complete(result) }
+    host.confirmTerminalWrite(frontier, pending, result, startedAt) { complete(result) }
 }
 
 /** A lost reply is not permission to register a new deadline or issue a second completion. */
-private suspend fun RuntimeProviderHost.confirmTerminalWrite(
+private suspend fun TurnOwner.Settlement.confirmTerminalWrite(
     before: MainTrackFrontier,
     original: PendingSpawnTerminal,
-    cleanup: Boolean,
     result: StableSpawnTerminalResult?,
     startedAt: Instant,
     write: suspend () -> Unit,
@@ -246,9 +244,8 @@ private suspend fun RuntimeProviderHost.confirmTerminalWrite(
         recoveryProgress()
     } catch (failure: Exception) {
         if (failure !is RecoverableTurnInterruptionException) failure.propagateRecoveryFence()
-        val view = if (cleanup) pendingCleanupHost() else this
         val confirmed = recoveryOperation {
-            val after = view.currentFrontier()
+            val after = currentFrontier()
             val remaining = storage.getStateAndPendingAt(before.revertClock, after.mainTrackIndex).pending
             if (after.mainTrackIndex <= before.mainTrackIndex || original in remaining) false
             else if (result == null) remaining.filterIsInstance<PendingSpawnTerminalAwait>().any {

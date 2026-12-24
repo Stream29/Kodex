@@ -5,7 +5,8 @@ import io.github.stream29.kodex.agentruntime.composition.WorkspaceMount
 import io.github.stream29.kodex.agentruntime.composition.WorkspaceOwner
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
@@ -128,19 +129,23 @@ private class WorkspaceToolPermit(
  * Dispatches pending local tools against a static borrowed [tools] catalog.
  */
 internal class KodexToolRuntime(
-    private val host: RuntimeProviderHost,
+    private val host: TurnOwner,
     tools: List<Tool>,
     private val spawnTerminalClient: SpawnTerminalClient,
     private val clock: Clock,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Long,
-    private val bindPendingSpawnTerminal: suspend (PendingSpawnTerminal, String) -> BoundPendingSpawnTerminal,
+    private val bindPendingSpawnTerminal: suspend (MainTrackFrontier, PendingSpawnTerminal, String) -> BoundPendingSpawnTerminal,
     private val replacePendingWithTerminalAwait: suspend (PendingSpawnTerminal, Instant, Long) -> TerminalAwaitTransition,
     private val hasActionableControl: suspend (MainTrackFrontier, PendingToolCall) -> Boolean,
     private val workspace: TurnWorkspace?,
-    origin: MainTrackFrontier,
+    private val origin: MainTrackFrontier,
+    originalBatch: List<PendingRecord>,
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
+    private fun List<PendingRecord>.ordinary() = filterIsInstance<PendingToolCall>().filterNot { it is PendingAwaitRecord }
+    private val authorized = originalBatch.ordinary()
+    private var consumed = 0
     private var expected: MainTrackFrontier? = origin
     private var permit: WorkspaceToolPermit? = null
 
@@ -156,17 +161,23 @@ internal class KodexToolRuntime(
         while (true) {
             host.requireActiveTurn()
             val frontier = recoveryOperation { host.currentFrontier() }
-            if (expected != null && expected != frontier) {
-                throw RecoverableTurnInterruptionException("Pending batch changed before dispatch.")
+            if (frontier.revertClock != origin.revertClock || frontier.turnClock != origin.turnClock ||
+                (expected != null && expected != frontier)
+            ) throw RecoverableTurnInterruptionException("Pending batch changed before dispatch.")
+            val position = recoveryOperation { host.storage.getStateAndPendingAt(frontier.revertClock, frontier.mainTrackIndex) }
+            val remaining = position.pending.ordinary()
+            if (remaining != authorized.subList(consumed, authorized.size)) {
+                throw RecoverableTurnInterruptionException("Pending calls no longer match the authorized batch.")
             }
-            val phase = recoveryOperation { host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) }
-            if (phase !is AgentState.ToolPending) return ToolDispatchOutcome.BatchCompleted
-            val nextOrdinary = phase.events.asSequence()
-                .filterIsInstance<PendingToolCall>()
-                .firstOrNull { it !is PendingAwaitRecord }
-                ?: return ToolDispatchOutcome.BatchCompleted
+            val nextOrdinary = remaining.firstOrNull() ?: return ToolDispatchOutcome.BatchCompleted
+            if (position.state !is AgentState.ToolPending) {
+                throw RecoverableTurnInterruptionException("Tool batch is no longer dispatchable.")
+            }
             suspend fun checkControl() {
                 if (recoveryOperation { hasActionableControl(frontier, nextOrdinary) }) throw YieldToControl()
+                if (recoveryOperation { host.currentFrontier() } != frontier) {
+                    throw RecoverableTurnInterruptionException("Tool frontier changed before dispatch.")
+                }
             }
             expected = frontier
             permit?.let {
@@ -195,7 +206,7 @@ internal class KodexToolRuntime(
                 is PendingSpawnTerminal -> {
                     val toolName = ToolRouting.requireName(nextOrdinary)
                     logger.tool(toolName.toString(), nextOrdinary.callId).runToolCall {
-                        spawnTerminal(nextOrdinary)
+                        spawnTerminal(frontier, nextOrdinary)
                     }
                 }
 
@@ -209,13 +220,14 @@ internal class KodexToolRuntime(
                     }
                 }
             }
+            consumed++
             permit = null
             expected = null
         }
     }
 
     @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
-    private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {
+    private suspend fun KLogger.spawnTerminal(frontier: MainTrackFrontier, pending: PendingSpawnTerminal) {
         val args = pending.arguments
         if (pending.terminalId == null) {
             permit?.let { grant ->
@@ -237,7 +249,7 @@ internal class KodexToolRuntime(
             null
         }
         // Durably bind the terminal address and preparing ticket before dispatch.
-        val bound = recoveryOperation { bindPendingSpawnTerminal(pending, dispatchTicket) }
+        val bound = recoveryOperation { bindPendingSpawnTerminal(frontier, pending, dispatchTicket) }
         val boundPending = bound.updatedPending
 
         suspend fun complete(result: StableSpawnTerminalResult) {
@@ -255,17 +267,18 @@ internal class KodexToolRuntime(
             val current = recoveryOperation { host.currentFrontier() }
             val starts = host.storage.bindingStarts(current, listOf(boundPending))
             recoverBoundPendingSpawnTerminal(
-                host = host,
+                host = host.Settlement(cleanup = false),
                 pending = boundPending,
                 spawnTerminalClient = spawnTerminalClient,
                 clock = clock,
                 startedAt = starts.getValue(boundPending),
                 frontier = current,
-                cleanup = false,
                 complete = ::complete,
             )
             return
         }
+        host.requireActiveTurn()
+        currentCoroutineContext().ensureActive()
         val start = try {
             spawnTerminalClient.spawnTerminal(args, bound.terminalId, bound.dispatchTicket, prepareDeadline)
         } catch (cancellation: CancellationException) {
@@ -311,7 +324,7 @@ internal class KodexToolRuntime(
         }
         // State-bound tools may atomically persist their own specialized output.
         val storage = host.storage
-        val remainsPending = storage.getPendingToolsAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)
+        val remainsPending = storage.getPendingToolsAtOrNull(host.currentFrontier().mainTrackIndex)
             ?.contains(pending) == true
         if (remainsPending) {
             try {

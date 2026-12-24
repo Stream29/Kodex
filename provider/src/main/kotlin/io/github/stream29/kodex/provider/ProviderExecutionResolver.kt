@@ -42,10 +42,11 @@ private val BackendSettings.preferredLlmProviderId: String?
 public class ProviderExecutionResolver internal constructor(private val manager: ProviderManager) {
     /** Resolves only the bound ID, even if another provider is available. */
     public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = manager.writes.withLock {
-        val target = manager.loadedRecords[providerId]?.toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
+        val record = manager.loadedRecords[providerId] ?: return@withLock null
+        val target = record.toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
             ?: return@withLock null
-        val catalog = manager.catalogManager.snapshots.value[providerId] ?: return@withLock null
-        target.copy(baseModels = catalog.models)
+        val catalog = executionCatalog(record) ?: return@withLock null
+        target.copy(baseModels = catalog.baseModels)
     }
 
     public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = manager.writes.withLock {
@@ -94,8 +95,12 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             if (manager.catalogManager.storeOrNull(record.id) == null) return null
             return manager.providerCatalogs.value.llmProviderFor(record.id)
         }
+        return executionCatalog(record)
+    }
+
+    private fun executionCatalog(record: StoredProvider): ProviderCatalogEntry? {
         val snapshot = manager.catalogManager.snapshots.value[record.id] ?: return null
-        return ProviderCatalogEntry(record.toSummary(), snapshot.models, snapshot.status)
+        return manager.catalogEntry(record, snapshot)
     }
 
     public suspend fun resolveResponses(
@@ -132,7 +137,7 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             ProviderProtocol.CodexApi, ProviderProtocol.GeminiInteractions -> null
             ProviderProtocol.DeepSeekResponses -> {
                 val models = if (ProviderCapability.Llm in record.capabilities) {
-                    manager.catalogManager.snapshots.value[id]?.models.orEmpty()
+                    executionCatalog(record)?.baseModels.orEmpty()
                 } else target.protocol.builtInCatalog
                 DeepSeekSearchModels.firstNotNullOfOrNull { model ->
                     val row = exactModelOrNull(models, model) ?: return@firstNotNullOfOrNull null

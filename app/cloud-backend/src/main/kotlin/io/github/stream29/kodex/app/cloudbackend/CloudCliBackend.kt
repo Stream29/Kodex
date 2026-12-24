@@ -2,7 +2,8 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
+import io.github.stream29.kodex.provider.llm.ExecutionAdmission
+import io.github.stream29.kodex.provider.llm.RejectedControl
 import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentControlOperations
@@ -17,8 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -27,7 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
-import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerChange
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
@@ -52,7 +50,7 @@ import io.github.stream29.kodex.cli.server.streaming.CliOAuthBackend
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.GeminiDefaultModel
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -126,6 +124,7 @@ internal class CloudCliBackend(
     private val backendUrl: () -> String,
     override val clock: Clock,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
+    private val executionAdmission: ExecutionAdmission,
     private val refreshMcpAuthorizing: suspend () -> Unit = {},
 ) : CliCoreBackend, CliOAuthBackend, CliImageBackend {
     override val publicBackendUrl: String? get() = backendUrl().takeIf(String::isNotEmpty)
@@ -280,95 +279,41 @@ internal class CloudCliBackend(
                     throw CliOperationRejected("InvalidWorkspace", "Environment '${named.environmentName}' has been revoked.")
             }
         }
-        val preflightCwd = workspace?.let {
-            AgentCwd(it.environmentId ?: previous.cwd.environmentId, it.path)
-        } ?: previous.cwd
         if (change.hasAcpOptions && change.hasProviderOptions) {
             throw CliOperationRejected("Unsupported", "Provider and model options cannot be used with ACP options.")
         }
-        val (config, runnerChange) = when {
-            change.hasAcpOptions -> {
-                val oldAcp = old as? AgentProviderConfig.Acp
-                val id = change.acpClientId ?: oldAcp?.clientConfigId
-                    ?: throw CliOperationRejected("AcpEnvironmentMismatch", "Specify --acp-client to select an ACP profile.")
-                val overrides = oldAcp?.takeIf { it.clientConfigId == id }?.configOverrides.orEmpty().toMutableMap()
-                for ((name, value) in change.acpOverrides) {
-                    if (value == null) overrides.remove(name) else overrides[name] = value
-                }
-                val sameClient = oldAcp != null && oldAcp.clientConfigId == id
-                AgentProviderConfig.Acp(id, overrides) to if (sameClient) {
-                    RunnerPatch.AcpOptions(change.acpOverrides)
-                } else {
-                    ExecutionRunnerTarget.Acp(id, overrides)
-                }
-            }
-            change.hasProviderOptions -> resolveProviderChange(previous.runner, change)
-            else -> old to null
-        }
-        val validator = CloudExecutionTargetValidator(
-            environmentBridge,
-            findAcpClient = { id -> admission.run { acp.listClientConfigs() }.firstOrNull { it.id == id } },
-            resolveResponses = providers.execution::resolveResponses,
-            resolveGemini = providers.execution::resolveGemini,
-        )
-        val validated = when (val result = validator.validate(previous, preflightCwd, config)) {
-            is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
-            is Validation.Accepted -> result
-        }
-        // Preflight never owns the Turn; the worker validates again under its own guard.
         val intent = try {
+            val runnerChange = when {
+                change.hasAcpOptions -> {
+                    val currentId = (old as? AgentProviderConfig.Acp)?.clientConfigId
+                    val id = change.acpClientId ?: currentId
+                        ?: throw CliOperationRejected("AcpEnvironmentMismatch", "Specify --acp-client to select an ACP profile.")
+                    if (id == currentId) RunnerPatch.AcpOptions(change.acpOverrides)
+                    else ExecutionRunnerTarget.Acp(id, change.acpOverrides.mapNotNull { (key, value) ->
+                        value?.let { key to it }
+                    }.toMap())
+                }
+                change.hasProviderOptions -> {
+                    val entry = change.providerId?.let { id -> getProviderCatalogs().firstOrNull { it.provider.id == id } }
+                    executionAdmission.providerChange(
+                        previous.runner, change.providerId, change.model, change.reasoningEffort, change.serviceTier,
+                        GeminiDefaultModel.takeIf { entry?.provider?.protocol == ProviderProtocol.GeminiInteractions },
+                    )
+                }
+                else -> null
+            }
             when (runnerChange) {
                 null -> ExecutionConfigurationIntent.Workspace(requireNotNull(workspace))
                 is RunnerPatch -> workspace?.let { ExecutionConfigurationIntent.Target(it, runnerChange) } ?: runnerChange
                 is ExecutionRunnerTarget -> ExecutionConfigurationIntent.Target(workspace, runnerChange)
+            }.also {
+                // Queue the intent, never the settings or permission observed during preflight.
+                executionAdmission.resolve(previous, it).releaseGuard?.invoke()
             }
-        } finally {
-            validated.releaseGuard?.invoke()
+        } catch (rejected: RejectedControl) {
+            throw CliOperationRejected(rejected.code, requireNotNull(rejected.message))
         }
         return agent.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.revertClock, intent, resume))
-    }
-
-    private suspend fun resolveProviderChange(
-        previous: AgentRunnerSettings,
-        change: CliAgentConfigChange,
-    ): Pair<AgentProviderConfig, ExecutionRunnerChange> {
-        val currentGemini = previous as? AgentRunnerSettings.Gemini
-        val explicitProvider = change.providerId
-        val entry = explicitProvider?.let { id -> getProviderCatalogs().firstOrNull { it.provider.id == id } }
-        val effort = (change.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
-        if (entry?.provider?.protocol == ProviderProtocol.GeminiInteractions || (explicitProvider == null && currentGemini != null)) {
-            if (change.serviceTier != null) {
-                throw CliOperationRejected("Unsupported", "Gemini Interactions does not support --service-tier.")
-            }
-            if (explicitProvider == null) {
-                val patch = RunnerPatch.GeminiPatch(change.model, change.reasoningEffort)
-                return patch.applyTo(requireNotNull(currentGemini)).providerConfig to patch
-            }
-            val inheritedModel = currentGemini?.providerConfig?.takeIf { it.providerId == explicitProvider }?.model
-            val selected = entry?.chooseGemini(change.model ?: inheritedModel, effort) ?: throw CliOperationRejected(
-                "Unsupported",
-                "Check `kodex provider models list $explicitProvider` and specify --model and a supported --reasoning-effort or default.",
-            )
-            return selected to ExecutionRunnerTarget.Gemini(selected.providerId, selected.model, selected.reasoningEffort)
-        }
-        if (change.reasoningEffort == GeminiReasoningEffortChange.Clear) {
-            throw CliOperationRejected("Unsupported", "--reasoning-effort default is only supported by Gemini Interactions.")
-        }
-
-        val patch = RunnerPatch.ResponsesPatch(
-            providerId = explicitProvider,
-            model = change.model,
-            reasoningEffort = effort,
-            serviceTier = change.serviceTier,
-        )
-        val previousResponses = previous.providerConfig as? AgentProviderConfig.Responses
-        val providerId = explicitProvider ?: previousResponses?.providerId
-        val selected = providers.execution.resolveResponses(previousResponses, patch) ?: throw CliOperationRejected(
-            "Unsupported",
-            providerId?.let { "Responses provider '$it' is unavailable or does not support the requested configuration." }
-                ?: "No available provider supports the requested Responses configuration.",
-        )
-        return selected to patch
     }
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest) = sessions.spawnSubagent(request)

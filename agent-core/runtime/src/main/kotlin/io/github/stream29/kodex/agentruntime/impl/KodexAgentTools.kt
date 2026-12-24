@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
+import io.github.stream29.kodex.provider.llm.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient

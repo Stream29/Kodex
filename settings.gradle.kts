@@ -197,9 +197,6 @@ moduleTree("agent-core") {
     moduleTree("context") {
         module("settings")
     }
-    moduleTree("execution") {
-        module("test")
-    }
     module("history")
     moduleTree("runtime") {
         module("contract")
@@ -309,7 +306,11 @@ moduleTree("app") {
 
 moduleTree("auth") {}
 
-moduleTree("provider") {}
+moduleTree("provider") {
+    moduleTree("llm") {
+        module("test")
+    }
+}
 
 moduleTree("environment") {
     module("protocol")

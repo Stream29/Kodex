@@ -2,11 +2,3 @@ spec-api:
   CrossModuleImplImport:
     compositionRootImports:
       - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.clearInterruptedPending'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.compactAtSafePoint'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.consumeSteer'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.switchLlm'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.GeminiLlmProvider'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObservation'
-      - 'agent-core/runtime/src/main/kotlin/io/github/stream29/kodex/agentruntime/impl/KodexAgentRuntimeComposition.kt|io.github.stream29.kodex.agentstate.impl.TurnExecutionObserver'

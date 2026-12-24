@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentstate.contract
 
 /**
- * Normal result of one [AgentLlmProvider.requestLlm] call, after provider-owned retries.
+ * Normal result of one model request, after provider-owned retries.
  */
 public enum class RequestFinish {
     /** The server completed this request and ended the logical turn. */

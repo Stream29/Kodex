@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -35,20 +34,6 @@ public expect suspend fun KodexAgentStorage.latestActiveContinuationWithIndex(
     throughIndex: Long,
 ): IndexedContinuation<Continuation>?
 
-public expect suspend fun KodexAgentStorage.activeAcpContinuationWithIndex(
-    settings: KodexAgentSettings,
-    frontier: MainTrackFrontier,
-): IndexedContinuation<Continuation.Acp>?
-
-/**
- * Resolves the active ACP continuation skipping any in-place compaction copies whose commit group
- * also contains a [CompactionPoint], returning the original dispatch `C` or handover `H` position.
- */
-public expect suspend fun KodexAgentStorage.latestNonCompactionAcpContinuationWithIndex(
-    settings: KodexAgentSettings,
-    frontier: MainTrackFrontier,
-): IndexedContinuation<Continuation.Acp>?
-
 public expect suspend fun KodexAgentStorage.modelWindowAt(
     index: Long,
     expectedRevertClock: RevertClock,
@@ -64,25 +49,4 @@ public expect suspend fun MutableKodexAgentStorage.appendCompaction(
     continuation: Continuation? = null,
 ): Long
 
-public expect suspend fun KodexAgentStorage.buildCompactionRetainedItems(
-    upToIndex: Long,
-    expectedRevertClock: RevertClock? = null,
-    requiredInbound: List<CompactionRetainedItem> = emptyList(),
-): List<CompactionRetainedItem>
-
-/** Apply the same retention budget to an existing checkpoint prefix, without later timeline rows. */
-public expect fun CompactionPoint.boundedHistoryPrefix(): List<CompactionRetainedItem>
-
-/** Keeps only non-system progress notes for pure-handoff local fallback. */
-public expect fun List<CompactionRetainedItem>.essentialHandoffRetainedItems(): List<CompactionRetainedItem>
-
 public val List<AgentCommit>.selectsRetention: Boolean get() = any { it is CompactionPoint }
-
-public expect suspend fun KodexAgentStorage.commitRetainedView(
-    commits: List<AgentCommit>,
-    through: Long,
-    epoch: RevertClock,
-    validate: suspend (List<AgentCommit>) -> Unit = {},
-    rebuild: (suspend (Long) -> List<AgentCommit>)? = null,
-    write: suspend (List<AgentCommit>, Long) -> Long,
-): Long

@@ -34,6 +34,3 @@ public expect class AgentContextPrefixResolver(
         workspaceScan: (suspend (AgentContextSourceSettings) -> List<RemoteContextDocument>?)? = null,
     ): AgentContextPrefix
 }
-
-/** An explicit workspace scan rejection, distinct from loading agent history or losing the lease. */
-public class ContextScanRejected(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)

@@ -6,7 +6,6 @@ plugins {
 dependencies {
     api(project(":acp-backend"))
     api(project(":acp-contract"))
-    api(project(":agent-core-runtime"))
     api(project(":agent-core-runtime-contract"))
     api(project(":agent-core-storage-postgres"))
     api(project(":agent-core-turn"))

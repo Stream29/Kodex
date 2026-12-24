@@ -4,10 +4,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.test.OfflineModelClient
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Completed
@@ -26,15 +23,11 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
-import io.github.stream29.kodex.openai.modelcatalog.ownedProviderModelCatalog
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -44,19 +37,16 @@ import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
 import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 
 private fun validEntry(index: Int, control: TurnControl): QueuedControlEntry.Valid =
     QueuedControlEntry.Valid(rawToken = "tok-$index", index = index, control = control)
@@ -199,33 +189,28 @@ val controlSelectionPolicyTest by testSuite {
         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
         val frontier = storage.currentMainTrackFrontier()
         val epoch = frontier.revertClock
-        assertFalse(storage.hasValidPreemptingHead(listOf(noteControl("n1", epoch.value)), frontier))
+        assertFalse(storage.hasValidPreemptingHead(listOf(noteControl("n1", epoch.value)), frontier, scriptedAdmission))
         assertTrue(
             storage.hasValidPreemptingHead(
                 listOf(noteControl("n1", epoch.value), steerControl("s1", epoch.value)),
-                frontier,
+                frontier, scriptedAdmission,
             ),
         )
         assertTrue(
             storage.hasValidPreemptingHead(
                 listOf(noteControl("n1", epoch.value), revertControl("r1", epoch.value)),
-                frontier,
+                frontier, scriptedAdmission,
             ),
         )
         assertFalse(
             storage.hasValidPreemptingHead(
                 listOf(noteControl("n1", epoch.value), TurnControl.Resume("res-1", epoch)),
-                frontier,
+                frontier, scriptedAdmission,
             ),
         )
     }
 
     test("idle pure ProgressNote drains silently without bumping turnClock or firing turn callbacks") {
-        val scope = CoroutineScope(SupervisorJob())
-        val catalog = scope.ownedProviderModelCatalog(
-            OfflineModelClient,
-            config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "tok")),
-        )
         val wakes = mutableListOf<AgentId>()
         val store = InMemoryTurnStore(onWakeup = { wakes += it })
         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
@@ -239,8 +224,6 @@ val controlSelectionPolicyTest by testSuite {
             val runtime = runtimeForTest(
                 storage = storage,
                 store = store,
-                catalog = catalog,
-                client = OfflineModelClient,
                 provider = ScriptedProvider { error("Provider must not run for idle ProgressNote") },
                 turnNotificationCallbacks = callbacks,
             )
@@ -264,17 +247,10 @@ val controlSelectionPolicyTest by testSuite {
             assertEquals(listOf("idle note", "second note"), notes)
         } finally {
             store.close()
-            catalog.close()
-            scope.cancel()
         }
     }
 
     test("PendingSpawnTerminalAwait parks cleanly with deferred ProgressNote and orders concurrent Steer strictly as StableSpawnTerminal -> ProgressNote -> UserMessage") {
-        val scope = CoroutineScope(SupervisorJob())
-        val catalog = scope.ownedProviderModelCatalog(
-            OfflineModelClient,
-            config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "tok")),
-        )
         var nowMs = 1_000L
         val wakes = mutableListOf<AgentId>()
         val store = InMemoryTurnStore(nowMs = { nowMs }, onWakeup = { wakes += it })
@@ -322,11 +298,9 @@ val controlSelectionPolicyTest by testSuite {
             val runtime = runtimeForTest(
                 storage = storage,
                 store = store,
-                catalog = catalog,
-                client = OfflineModelClient,
                 spawnTerminalClient = fakeTerminalClient,
                 provider = ScriptedProvider {
-                    commit(
+                    commitModelResponse(
                         currentFrontier(),
                         listOf(AssistantMessage.Final(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)),
                     )
@@ -360,25 +334,16 @@ val controlSelectionPolicyTest by testSuite {
             assertTrue(store.listControlsWithVersion(testAgent).commands.isEmpty())
         } finally {
             store.close()
-            catalog.close()
-            scope.cancel()
         }
     }
 
     test("active Stop flushes current-epoch ProgressNote before TurnAborted and Completed.Failure and leaves queue clean") {
-        val scope = CoroutineScope(SupervisorJob())
-        val catalog = scope.ownedProviderModelCatalog(
-            OfflineModelClient,
-            config = ProviderCatalogConfig("test", ProviderTarget("https://example.invalid", "tok")),
-        )
         val store = InMemoryTurnStore()
         val storage = InMemoryKodexAgentStorage(testSettings, testAgent)
         try {
             val runtime = runtimeForTest(
                 storage = storage,
                 store = store,
-                catalog = catalog,
-                client = OfflineModelClient,
                 provider = ScriptedProvider {
                     store.enqueueControl(testAgent, noteControl("pn-before-stop", 0L, "almost done"))
                     val active = store.getTurnState(testAgent) as TurnState.Active
@@ -404,8 +369,6 @@ val controlSelectionPolicyTest by testSuite {
             )
         } finally {
             store.close()
-            catalog.close()
-            scope.cancel()
         }
     }
 }

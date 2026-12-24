@@ -5,10 +5,9 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
-import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
-import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
-import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.AgentRuntimeFactory
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentschedule.ManagedScheduleCatalogPort
 import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -36,6 +35,7 @@ import io.github.stream29.kodex.scheduler.postgres.SchedulerDiagnostic
 import io.github.stream29.kodex.scheduler.postgres.postgresScheduler
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -75,16 +75,16 @@ private val DefaultSchedulerEngineOptions: EngineOptions = EngineOptions(
 public suspend fun openCloudStorage(
     persistenceScope: CoroutineScope,
     database: PostgresDatabase,
-    effectiveDependencies: KodexAgentDependencies,
+    turnStore: TurnStore,
+    clock: Clock,
+    runtimeFactory: AgentRuntimeFactory,
     checkAdmission: () -> Unit,
     redis: SharedRedisClient?,
     environments: () -> List<EnvironmentDescriptor>,
     environmentChanges: Flow<List<EnvironmentDescriptor>>,
     acpClientConfigService: AcpClientConfigService,
     acpUsage: AcpAccountUsageStore,
-    acpBridges: DefaultAcpBridgeRegistry,
-    executionReconfigureHooks: ExecutionReconfigureHooks,
-    streamPublisher: TurnStreamPublisher?,
+    acpBridges: AcpBridgeRegistry,
 ): CloudStorage {
     val dispatcher = database.ioDispatcher
     val listenHub = PostgresListenHub(database = database, scope = persistenceScope)
@@ -93,12 +93,11 @@ public suspend fun openCloudStorage(
     val sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
             database = database,
-            dependencies = effectiveDependencies,
+            turnStore = turnStore,
+            clock = clock,
+            runtimeFactory = runtimeFactory,
             dispatcher = dispatcher,
             catalogNotifier = refresh,
-            acpBridgeRegistry = acpBridges,
-            streamPublisher = streamPublisher,
-            executionReconfigureHooks = executionReconfigureHooks,
             publishCatalogOnDelete = false,
             onDeleteInTransaction = { tx, _ ->
                 tx.pgNotifyChannel(sessionCatalogChannel(database.config.schema))
@@ -108,7 +107,7 @@ public suspend fun openCloudStorage(
                 for (agentId in agentIds) {
                     try {
                         withTimeout(2.seconds) {
-                            (effectiveDependencies.turnStore as? RedisTurnStoreHandle)?.clearDeletedAgentWork(agentId)
+                            (turnStore as? RedisTurnStoreHandle)?.clearDeletedAgentWork(agentId)
                         }
                     } catch (failure: Exception) {
                         persistenceLogger.warn(failure) { "Watchdog must clear deleted Agent $agentId." }

@@ -334,7 +334,7 @@ dependencies {
     implementation(project(":agent-schedule-contract"))
     implementation(project(":agent-session-contract"))
     implementation(project(":agent-core-state"))
-    implementation(project(":agent-core-execution"))
+    implementation(project(":provider-llm"))
     implementation(project(":agent-core-history"))
     implementation(project(":agent-core-storage"))
     implementation(project(":mcp-backend"))

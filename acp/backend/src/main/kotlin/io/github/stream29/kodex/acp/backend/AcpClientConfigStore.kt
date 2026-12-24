@@ -8,13 +8,13 @@ public class AcpClientConfigConflict(
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
 
-internal data class AcpLaunchKey(
-    val environmentId: String,
-    val command: String,
-    val args: List<String>,
+public data class AcpLaunchKey(
+    public val environmentId: String,
+    public val command: String,
+    public val args: List<String>,
 )
 
-internal fun AcpClientConfig.launchKey(): AcpLaunchKey = AcpLaunchKey(environmentId, command, args)
+public fun AcpClientConfig.launchKey(): AcpLaunchKey = AcpLaunchKey(environmentId, command, args)
 
 public fun acpEnvironmentChangeConflict(configId: String): AcpClientConfigConflict =
     AcpClientConfigConflict(

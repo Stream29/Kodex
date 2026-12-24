@@ -4,18 +4,16 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.acp.backend.AcpLlmProvider
-import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentUsagePort
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.*
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResult
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
-import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTitle
 import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -94,6 +92,10 @@ import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.provider.OpenAiTitleResult
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogSnapshot
+import io.github.stream29.kodex.provider.llm.createLlmProvider
+import io.github.stream29.kodex.provider.llm.acp.probeAcpConfigOptions
+import io.github.stream29.kodex.provider.llm.listModels
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService
@@ -187,6 +189,9 @@ internal class CloudBackendAssembly(
         val api = createClient().also { client = it }
         val providers = ProviderManager(
             owner, PostgresProviderStore(database, sharedRedis, config.commandAdmissionNamespace), unified, login, api,
+            listModels = { id, protocol, extras, snapshot ->
+                listModels(id, protocol, extras, snapshot, ::ProviderCatalogSnapshot)
+            },
         ).also { providerManager = it; it.start() }
         owner.launch { unified.observeRevisions() }
         owner.launch { mcpAuthorizing.observe() }
@@ -216,50 +221,59 @@ internal class CloudBackendAssembly(
         val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(
             environmentBridge.getEnvironmentsFlow(), environmentBridge::currentMount, { environmentBridge.currentHub()?.usageProbe },
         ))
-        val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage)
+        val acpClientConfigService = AcpClientConfigService(
+            persistenceScope, acpConfigStore, acpEnvironments, acpUsage, probe = ::probeAcpConfigOptions,
+        )
         val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
             sessionStore.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")
         }
         val shellCatalog = ShellCatalogService(shellStore, shellProbe(environmentBridge::currentHub))
-        val acpBridges = DefaultAcpBridgeRegistry(
+        val executionAdmission = cloudExecutionAdmission(environmentBridge, providers, acpClientConfigService::getClientConfig)
+        val clock = Clock.System
+        val (llm, acpBridges) = createLlmProvider(
             persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
             injectKodexSystemPrompt = config.injectKodexSystemPrompt,
-        )
-        // Agent runtime borrows the same session, ACP, shell and environment adapters as HTTP and CLI.
-        val dependencies = KodexAgentDependencies(
             client = api,
-            contextSettings = unified.settings.map { ContextSnapshot(it.contextSources) }
-                .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(unified.settings.value.contextSources)),
-            clock = Clock.System,
-            turnStore = turnStore,
-            providerResolver = { providers.execution.resolveLlmExecutionTarget(it) },
+            providerResolver = providers.execution::resolveLlmExecutionTarget,
             geminiProviderResolver = providers.execution::resolveGeminiExecutionTarget,
-            resolveResponses = providers.execution::resolveResponses,
-            modelResolver = { id, model -> providers.execution.resolveModel(id, model) },
-            loadAgentPath = sessionStore::getAgentAncestry,
-            readAgentState = { sessionStore.readAgentState(it) },
-            availableShellsProvider = { readAvailableShellNames(shellCatalog, it) },
-            toolSetFactory = { storage, deps, invocation -> environmentBridge.createRemoteToolSet(storage, invocation, deps.clock) },
-            acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(agentId = id, registry = acpBridges) },
-            cwdEnvironmentName = environmentBridge::cwdEnvironmentName,
-            workspaceMount = environmentBridge::currentMount,
+            modelResolver = providers.execution::resolveModel,
+            admission = executionAdmission,
+            clock = clock,
         )
+        val executionHooks = CloudExecutionReconfigureHooks(database, environmentBridge, acpBridges)
+        val contextSettings = unified.settings.map { ContextSnapshot(it.contextSources) }
+            .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(unified.settings.value.contextSources))
         val persistence = openCloudStorage(
-            persistenceScope, database, dependencies, checkAdmission, sharedRedis,
+            persistenceScope, database, turnStore, clock,
+            runtimeFactory = { storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound ->
+                buildMasterAgentRuntime(
+                    storage = storage,
+                    dependencies = KodexAgentDependencies(
+                        llm = llm,
+                        contextSettings = contextSettings,
+                        clock = clock,
+                        turnStore = turnStore,
+                        loadAgentPath = loadAgentPath,
+                        readAgentState = readAgentState,
+                        readAcpHistoryBound = readAcpHistoryBound,
+                        availableShellsProvider = { readAvailableShellNames(shellCatalog, it) },
+                        toolSetFactory = { agentStorage, deps, invocation ->
+                            environmentBridge.createRemoteToolSet(agentStorage, invocation, deps.clock)
+                        },
+                        cwdEnvironmentName = environmentBridge::cwdEnvironmentName,
+                        workspaceMount = environmentBridge::currentMount,
+                    ),
+                    recoverInterruptedTurns = true,
+                    streamPublisher = turnStreaming,
+                    executionReconfigureHooks = executionHooks,
+                    isSubagent = isSubagent,
+                )
+            },
+            checkAdmission = checkAdmission,
+            redis = sharedRedis,
             environments = { environmentBridge.currentHub()?.channel?.inventory?.environmentsFlow?.value.orEmpty() },
             environmentChanges = environmentBridge.getEnvironmentsFlow(),
             acpClientConfigService = acpClientConfigService, acpUsage = acpUsage, acpBridges = acpBridges,
-            executionReconfigureHooks = CloudExecutionReconfigureHooks(
-                CloudExecutionTargetValidator(
-                    environmentBridge, acpClientConfigService::getClientConfig,
-                    resolveResponses = { previous, patch -> dependencies.resolveResponses?.invoke(previous, patch) },
-                    resolveGemini = providers.execution::resolveGemini,
-                ),
-                database,
-                environmentBridge,
-                acpBridges,
-            ),
-            streamPublisher = turnStreaming,
         ).also { storage = it }
         sessionStore = persistence.sessions
         val repository: KodexSessionRepository = sessionStore
@@ -413,7 +427,7 @@ internal class CloudBackendAssembly(
                     acpUsage, shellCatalog, mcp, mcpLogin, agent, asks, repository, remote, api,
                     turnStore, terminalOperations, environmentConnectStore, oauth,
                     resolvedBackendUrl::get, activeHub.clock,
-                    environmentBridge,
+                    environmentBridge, executionAdmission,
                     refreshMcpAuthorizing = { mcpAuthorizing.refresh() },
                 )
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))

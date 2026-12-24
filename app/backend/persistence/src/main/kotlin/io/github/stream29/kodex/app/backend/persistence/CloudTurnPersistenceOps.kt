@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.composition.TurnReportedFailures
+import io.github.stream29.kodex.agentruntime.contract.TurnReportedFailures
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.hasImmediateOutcome

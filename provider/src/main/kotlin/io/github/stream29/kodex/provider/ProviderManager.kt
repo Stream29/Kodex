@@ -28,6 +28,8 @@ import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderTarget
@@ -37,8 +39,6 @@ import io.github.stream29.kodex.openai.accountusage.sameCodexUsageAccount
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
-import io.github.stream29.kodex.openai.enrichModelCatalog
-import io.github.stream29.kodex.openai.enrichesCatalogWithBuiltIn
 import io.github.stream29.kodex.openai.modelcatalog.MultiProviderModelCatalogManager
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
@@ -89,6 +89,9 @@ public class ProviderManager(
     internal val settingsStore: ToolRoutingConfigPort,
     private val loginClient: OpenAiLoginClient,
     private val openAiClient: OpenAiClient,
+    private val listModels: (
+        String, OpenAiResponsesProtocol?, List<OpenAiModelId>, ProviderCatalogSnapshot?,
+    ) -> ProviderCatalogSnapshot,
     private val clock: Clock = Clock.System,
     internal val defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
     internal val defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
@@ -195,24 +198,23 @@ public class ProviderManager(
                 if (!recordsChanged && snapshot === previousSnapshots[record.id]) {
                     return@mapIndexed previousEntries[index]
                 }
-                val base = snapshot?.models ?: if (record.protocol != ProviderProtocol.GeminiInteractions &&
-                    ProviderCapability.Llm in record.capabilities
-                ) {
-                    val builtIn = record.protocol.builtInModels()
-                    if (record.extraModelIds.isEmpty()) builtIn else enrichModelCatalog(
-                        builtIn, record.extraModelIds,
-                        enrichWithBuiltIn = record.protocol.responsesProtocol?.enrichesCatalogWithBuiltIn == true,
-                    )
-                } else emptyList()
-                ProviderCatalogEntry(
-                    record.toSummary(), base,
-                    snapshot?.status ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = base.size),
-                )
+                catalogEntry(record, snapshot)
             }
             mutableProviderCatalogs.value = nextEntries
             lastPublishedRecordsRevision = loadedRecordsRevision
             lastPublishedSnapshots = snapshots
         }
+    }
+
+    internal fun catalogEntry(record: StoredProvider, snapshot: ProviderCatalogSnapshot?): ProviderCatalogEntry {
+        val provider = record.toSummary()
+        val catalog = if (ProviderCapability.Llm in record.capabilities) {
+            listModels(provider.id, provider.protocol.responsesProtocol, provider.extraModelIds, snapshot)
+        } else snapshot
+        return ProviderCatalogEntry(
+            provider, catalog?.models.orEmpty(),
+            catalog?.status ?: ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0),
+        )
     }
 
     private fun hasPendingRemoteCatalogReconcileLocked(): Boolean =

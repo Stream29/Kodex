@@ -10,7 +10,7 @@ dependencies {
     api(project(":utils-redis"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlin.logging)
-    api(project(":agent-core-runtime"))
+    api(project(":agent-core-runtime-contract"))
     implementation(project(":eventbus-contract"))
     implementation(project(":eventbus-postgres"))
     implementation(project(":openai-json-codec"))

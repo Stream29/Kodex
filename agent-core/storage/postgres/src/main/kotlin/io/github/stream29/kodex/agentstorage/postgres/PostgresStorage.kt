@@ -1144,8 +1144,10 @@ public class PostgresAgentStorage private constructor(
     ): BoundPendingSpawnTerminal = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock, expectedLeaseId)
         val previous = latestPending()
-        val position = previous.indexOfFirst { it is PendingSpawnTerminal && it.callId == pending.callId && it.itemId == pending.itemId }
-        if (position < 0) throw PendingRecordMismatchException()
+        val position = previous.indexOf(pending)
+        if (position < 0 || (pending.dispatchTicket != null && pending.dispatchTicket != dispatchTicket)) {
+            throw PendingRecordMismatchException()
+        }
         val existing = previous[position] as PendingSpawnTerminal
         if (existing.terminalId != null && existing.dispatchTicket != null) {
             return@writeTimeline WriteOutcome(

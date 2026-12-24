@@ -16,7 +16,7 @@ import kotlin.time.TimeSource
 
 /** Owned by the serial TurnRunner, not by the resident runtime or its shared tools. */
 internal class TurnWorkspace(
-    private val host: RuntimeProviderHost,
+    private val host: TurnOwner,
     private val currentMount: () -> WorkspaceMount?,
     private val clock: TimeSource,
 ) {

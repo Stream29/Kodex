@@ -10,7 +10,9 @@ import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.postgres.readAgentState
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.AgentRuntimeFactory
+import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
@@ -98,6 +100,7 @@ import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
 import java.sql.SQLException
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -106,7 +109,8 @@ private val RepositoryLogger = KotlinLogging.logger {}
 public class PostgresKodexSessionRepository internal constructor(
     scope: CoroutineScope,
     private val database: PostgresDatabase,
-    private val dependencies: PostgresKodexSessionRepositoryDependencies,
+    private val clock: Clock,
+    private val runtimeFactory: AgentRuntimeFactory,
     override val turnStore: TurnStore,
     private val dispatcher: CoroutineDispatcher,
     private val catalogNotifier: CatalogRefreshBus,
@@ -120,7 +124,7 @@ public class PostgresKodexSessionRepository internal constructor(
         database = database,
         dispatcher = dispatcher,
         turnStore = turnStore,
-        clock = dependencies.agent.clock,
+        clock = clock,
         catalogNotifier = catalogNotifier,
         requireOpen = ::requireOpen,
         publish = ::publishCatalogChange,
@@ -374,7 +378,7 @@ public class PostgresKodexSessionRepository internal constructor(
             settings.runner.providerConfig,
             agentName = settings.name,
         )
-        val timestamp = dependencies.agent.clock.now().normalizeToPostgresMicros()
+        val timestamp = clock.now().normalizeToPostgresMicros()
         val maxIndex = AgentCommitsTable.commitIndex.max()
         val parentHead = AgentCommitsTable.select(maxIndex)
             .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
@@ -484,7 +488,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 readSourceTurnState = { turnStore.getTurnState(sourceAgentId) },
                 untilExclusive = untilExclusive,
                 expectedRevertClock = expectedRevertClock,
-                timestamp = dependencies.agent.clock.now(),
+                timestamp = clock.now(),
             )
         } ?: return null
         enqueueHead(outcome.targetAgent, outcome.finalHead)
@@ -492,20 +496,23 @@ public class PostgresKodexSessionRepository internal constructor(
         return AgentForkCopy(outcome.targetAgent, outcome.boundarySettings)
     }
 
-    /** Compatibility for callers still passing their execution owner during the RPC migration. */
     public override suspend fun newRuntime(agentId: AgentId): AgentRuntime? {
         val record = getAgentRecord(agentId) ?: return null
         return try {
-            runtimeFor(openStorage(record, ::requireOpen), record)
+            runtimeFactory.create(
+                storage = openStorage(record, ::requireOpen),
+                isSubagent = record.parentAgentId != null,
+                loadAgentPath = this::getAgentAncestry,
+                readAgentState = ::readAgentState,
+                readAcpHistoryBound = ::readAcpHistoryBound,
+            )
         } catch (_: NoSuchElementException) {
             null
         }
     }
 
-    private val runtimeDependencies = dependencies.agent.copy(
-        readAgentState = dependencies.agent.readAgentState ?: ::readAgentState,
-        readAcpHistoryBound = { agentId, frontier ->
-            database.suspendTransaction(dispatcher) {
+    private suspend fun readAcpHistoryBound(agentId: AgentId, frontier: MainTrackFrontier): Long =
+        database.suspendTransaction(dispatcher) {
                 val jdbc = connection.connection as Connection
                 // The discriminator is finer than commit_type. Do not let another leaf mask a prior watermark.
                 jdbc.prepareStatement(
@@ -536,20 +543,7 @@ public class PostgresKodexSessionRepository internal constructor(
                         result.getLong(2)
                     }
                 }
-            }
-        },
-    )
-
-    private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(
-        storage = storage,
-        dependencies = runtimeDependencies,
-        turnStore = turnStore,
-        recoverInterruptedTurns = true,
-        acpBridgeRegistry = dependencies.acpBridgeRegistry,
-        streamPublisher = dependencies.streamPublisher,
-        executionReconfigureHooks = dependencies.executionReconfigureHooks,
-        isSubagent = record.parentAgentId != null,
-    )
+        }
 
     public override suspend fun delete(rootAgentId: AgentId): Boolean {
         val caller = currentCoroutineContext()

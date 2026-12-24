@@ -158,7 +158,7 @@ public class RemoteAcpTransport(
         if (reason.compareAndSet(null, cause.diagnostic(bridgeId))) closed.complete(cause)
     }
 
-    internal fun closeUrgently(): Unit = end(AcpBridgeCloseCause.LostOwner)
+    public fun closeUrgently(): Unit = end(AcpBridgeCloseCause.LostOwner)
 
     public override fun close(): Unit = end(AcpBridgeCloseCause.LocalClose)
 }

@@ -2,11 +2,11 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
-import io.github.stream29.kodex.agentstate.contract.ResponsesExplicitFields
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.AutoCompactionTokenLimit
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.AcpOptions
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch
@@ -16,69 +16,96 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.ExecutionWorkspace
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.provider.llm.ExecutionAdmission
+import io.github.stream29.kodex.provider.llm.RejectedControl
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
-private val epoch = RevertClock(0)
 private val acp = AgentProviderConfig.Acp("client", mapOf("keep" to "x", "change" to "old", "remove" to "y"))
 private val acpSettings = testSettings.copy(runner = AgentRunnerSettings.Acp(acp))
 
+private suspend fun KodexAgentSettings.admit(
+    intent: ExecutionConfigurationIntent,
+    entry: AgentProviderConfig.Responses? = null,
+    observe: (ResponsesPatch) -> Unit = {},
+): KodexAgentSettings {
+    val admission = ExecutionAdmission(
+        resolveResponses = { previous, patch ->
+            observe(patch)
+            previous?.let { patch.applyTo(AgentRunnerSettings.Responses(it)).providerConfig } ?: entry
+        },
+        resolveGemini = { error("Unexpected Gemini selection") },
+        acpDefaultModel = { _, _ -> null },
+        guardDirectory = { _, target -> target to {} },
+    )
+    val admitted = admission.resolve(this, intent)
+    return try {
+        admitted.settings
+    } finally {
+        admitted.releaseGuard?.invoke()
+    }
+}
+
 val executionIntentTest by testSuite {
     test("combined changes retain explicit fields and entering from ACP requires a real selection") {
-        val patch = Target(testSettings.cwd.copy(path = "child"), ResponsesPatch(reasoningEffort = ReasoningEffort.High))
-        val request = assertNotNull(testSettings.resolveIntent(patch, epoch, null))
+        val effort = ResponsesPatch(reasoningEffort = ReasoningEffort.High)
+        val patch = Target(testSettings.cwd.copy(path = "child"), effort)
+        val observed = mutableListOf<ResponsesPatch>()
+        val request = testSettings.admit(patch) { observed.add(it) }
         assertEquals("/test/child", request.cwd.path)
-        assertEquals(ResponsesExplicitFields(false, false, true, false), request.explicit)
-        assertNull(acpSettings.resolveIntent(patch, epoch, null))
+        assertEquals(effort, observed.single())
+        assertEquals(SwitchLlmRejection.TargetUnavailable.name, assertFailsWith<RejectedControl> {
+            acpSettings.admit(patch)
+        }.code)
         val entry = AgentProviderConfig.Responses("catalog", OpenAiModelId("deepseek-flash"), ReasoningEffort.High)
-        assertEquals(entry, acpSettings.resolveIntent(patch, epoch, null, entry)?.providerConfig)
-        assertEquals(ResponsesExplicitFields(true, false, false, false),
-            testSettings.resolveIntent(ResponsesPatch(providerId = "gateway"), epoch, null)?.explicit)
+        assertEquals(entry, acpSettings.admit(patch, entry).runner.providerConfig)
+        val gateway = ResponsesPatch(providerId = "gateway")
+        testSettings.admit(gateway) { observed.add(it) }
+        assertEquals(listOf(effort, gateway), observed)
     }
 
     test("working directory patches resolve relative paths and preserve the runner for both protocols") {
         for (settings in listOf(testSettings, acpSettings)) {
             for ((input, expected) in listOf("child" to "/test/child", "/absolute" to "/absolute", "~/home" to "~/home")) {
-                val request = assertNotNull(settings.resolveIntent(Workspace(ExecutionWorkspace(input)), epoch, null))
+                val request = settings.admit(Workspace(ExecutionWorkspace(input)))
                 assertEquals(settings.cwd.copy(path = expected), request.cwd)
-                assertEquals(settings.runner.providerConfig, request.providerConfig)
+                assertEquals(settings.runner.providerConfig, request.runner.providerConfig)
             }
         }
         val windows = testSettings.copy(cwd = AgentCwd("windows", "C:\\repo"))
-        assertEquals("C:\\repo\\child", windows.resolveIntent(Workspace(ExecutionWorkspace("child")), epoch, null)?.cwd?.path)
+        assertEquals("C:\\repo\\child", windows.admit(Workspace(ExecutionWorkspace("child"))).cwd.path)
     }
 
     test("workspace changes keep the runner; cross-environment ACP and relative cross-environment paths are rejected") {
         val sameEnvironment = Workspace(acpSettings.cwd.copy(path = "sibling"))
-        assertEquals(AgentCwd("test-env", "/test/sibling"), acpSettings.resolveIntent(sameEnvironment, epoch, null)?.cwd)
+        assertEquals(AgentCwd("test-env", "/test/sibling"), acpSettings.admit(sameEnvironment).cwd)
         for (path in listOf("/dest", "~", "relative")) {
             val target = AgentCwd("other-env", path)
             val intent = Workspace(target)
             assertEquals(SwitchLlmRejection.AcpEnvironmentMismatch.name, assertFailsWith<RejectedControl> {
-                acpSettings.resolveIntent(intent, epoch, null)
+                acpSettings.admit(intent)
             }.code)
             if (path == "relative") {
                 assertEquals(SwitchLlmRejection.InvalidWorkspace.name, assertFailsWith<RejectedControl> {
-                    testSettings.resolveIntent(intent, epoch, null)
+                    testSettings.admit(intent)
                 }.code)
             } else {
-                val request = assertNotNull(testSettings.resolveIntent(intent, epoch, null))
+                val request = testSettings.admit(intent)
                 assertEquals(target, request.cwd)
-                assertEquals(testSettings.runner.providerConfig, request.providerConfig)
+                assertEquals(testSettings.runner.providerConfig, request.runner.providerConfig)
             }
         }
     }
 
     test("ACP option patches preserve unlisted keys and remove keys set to null") {
         val intent = AcpOptions(mapOf("change" to "new", "remove" to null, "add" to "z"))
-        val config = acpSettings.resolveIntent(intent, epoch, null)?.providerConfig
+        val config = acpSettings.admit(intent).runner.providerConfig
         assertEquals(acp.copy(configOverrides = mapOf("keep" to "x", "change" to "new", "add" to "z")), config)
-        assertNull(testSettings.resolveIntent(intent, epoch, null))
+        assertEquals("INVALID_PAYLOAD", assertFailsWith<RejectedControl> { testSettings.admit(intent) }.code)
         assertEquals(
             acp.copy(configOverrides = acp.configOverrides - "remove"),
-            acpSettings.resolveIntent(AcpOptions(mapOf("remove" to null)), epoch, null)?.providerConfig,
+            acpSettings.admit(AcpOptions(mapOf("remove" to null))).runner.providerConfig,
         )
 
         val frozen = testSettings.copy(
@@ -87,49 +114,48 @@ val executionIntentTest by testSuite {
                 frozenDefaultModel = "model-a",
             ),
         )
+        suspend fun acpTarget(change: ExecutionConfigurationIntent) = frozen.admit(change).runner as AgentRunnerSettings.Acp
         // Non-model patches and workspace changes retain frozenDefaultModel.
         assertEquals(
             "model-a",
-            frozen.resolveIntent(AcpOptions(mapOf("thought_level" to "high")), epoch, null)?.acpOptions?.frozenDefaultModel,
+            acpTarget(AcpOptions(mapOf("thought_level" to "high"))).frozenDefaultModel,
         )
         assertEquals(
             "model-a",
-            frozen.resolveIntent(Workspace(ExecutionWorkspace("child")), epoch, null)?.acpOptions?.frozenDefaultModel,
+            acpTarget(Workspace(ExecutionWorkspace("child"))).frozenDefaultModel,
         )
         // ACP manages its own context, so neither setting nor clearing a host limit applies.
-        assertNull(frozen.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null))
-        assertNull(frozen.resolveIntent(AutoCompactionTokenLimit(null), epoch, null))
+        for (limit in listOf(180_000L, null)) {
+            assertEquals("INVALID_PAYLOAD", assertFailsWith<RejectedControl> {
+                frozen.admit(AutoCompactionTokenLimit(limit))
+            }.code)
+        }
         // Explicit model set or explicit model unset clears frozenDefaultModel.
-        val setModel = assertNotNull(frozen.resolveIntent(AcpOptions(mapOf("model" to "model-b")), epoch, null))
-        assertEquals(mapOf("keep" to "x", "model" to "model-b"), (setModel.providerConfig as AgentProviderConfig.Acp).configOverrides)
-        assertNull(setModel.acpOptions?.frozenDefaultModel)
-        val unsetModel = assertNotNull(frozen.resolveIntent(AcpOptions(mapOf("model" to null)), epoch, null))
-        assertEquals(mapOf("keep" to "x"), (unsetModel.providerConfig as AgentProviderConfig.Acp).configOverrides)
-        assertNull(unsetModel.acpOptions?.frozenDefaultModel)
+        val setModel = acpTarget(AcpOptions(mapOf("model" to "model-b")))
+        assertEquals(mapOf("keep" to "x", "model" to "model-b"), setModel.providerConfig.configOverrides)
+        assertNull(setModel.frozenDefaultModel)
+        val unsetModel = acpTarget(AcpOptions(mapOf("model" to null)))
+        assertEquals(mapOf("keep" to "x"), unsetModel.providerConfig.configOverrides)
+        assertNull(unsetModel.frozenDefaultModel)
         // Same-client ExecutionRunnerTarget keeps frozenDefaultModel only when model is absent.
         assertEquals(
             "model-a",
-            frozen.resolveIntent(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("keep" to "y"))), epoch, null)
-                ?.acpOptions?.frozenDefaultModel,
+            acpTarget(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("keep" to "y")))).frozenDefaultModel,
         )
         assertNull(
-            frozen.resolveIntent(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("model" to "model-b"))), epoch, null)
-                ?.acpOptions?.frozenDefaultModel,
+            acpTarget(Target(runner = ExecutionRunnerTarget.Acp("client", mapOf("model" to "model-b")))).frozenDefaultModel,
         )
     }
 
     test("auto-compaction token limit patches preserve cwd and runner while updating or clearing the limit") {
-        val setRequest = assertNotNull(testSettings.resolveIntent(AutoCompactionTokenLimit(180_000L), epoch, null))
+        val setRequest = testSettings.admit(AutoCompactionTokenLimit(180_000L))
         assertEquals(testSettings.cwd, setRequest.cwd)
-        assertEquals(testSettings.runner.providerConfig, setRequest.providerConfig)
-        assertEquals(true, setRequest.updateAutoCompactionTokenLimit)
+        assertEquals(testSettings.runner.providerConfig, setRequest.runner.providerConfig)
+        assertEquals(testSettings.copy(autoCompactionTokenLimit = 180_000L), setRequest)
         assertEquals(180_000L, setRequest.autoCompactionTokenLimit)
 
-        val clearRequest = assertNotNull(
-            testSettings.copy(autoCompactionTokenLimit = 180_000L)
-                .resolveIntent(AutoCompactionTokenLimit(null), epoch, null),
-        )
-        assertEquals(true, clearRequest.updateAutoCompactionTokenLimit)
+        val clearRequest = setRequest.admit(AutoCompactionTokenLimit(null))
+        assertEquals(testSettings, clearRequest)
         assertNull(clearRequest.autoCompactionTokenLimit)
     }
 }
