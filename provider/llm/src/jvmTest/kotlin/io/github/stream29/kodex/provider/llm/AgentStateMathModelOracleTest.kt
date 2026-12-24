@@ -55,7 +55,7 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         val codec = ResponsesSwitchCodec(
             { _, _ -> 512L },
             emptyList(),
-            io.github.stream29.kodex.openai.OpenAiResponsesProtocol.Unknown,
+            io.github.stream29.kodex.openai.OpenAiResponsesProtocol.CodexApi,
             agentId = OracleAgentId,
         )
         val message = testUserMessage("task")
@@ -71,7 +71,7 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             listOf(testUserMessage("z".repeat(8096))) to CompactionPoint.Handoff(through.commitIndex, through.partIndex),
         )
         assertEquals(
-            SwitchCommitPlan(listOf(settings, Resume()), continuationReused = false),
+            SwitchCommitPlan(listOf(settings, Continuation.Invalid("switch_llm"), Resume()), continuationReused = false),
             codec.switchCommits(settings, settings, listOf(message), through, cursor, true),
         )
         for ((window, checkpoint) in cases) {

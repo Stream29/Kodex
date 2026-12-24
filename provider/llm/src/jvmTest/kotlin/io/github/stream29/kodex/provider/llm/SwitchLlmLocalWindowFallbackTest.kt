@@ -85,7 +85,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         val essential = listOf<CompactionRetainedItem>(user, progress, systemNote).essentialHandoffRetainedItems()
         assertEquals(listOf<CompactionRetainedItem>(progress), essential)
 
-        val baseCodec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), OpenAiResponsesProtocol.Unknown, agentId = AgentId(1))
+        val baseCodec = ResponsesSwitchCodec({ _, _ -> 512L }, emptyList(), OpenAiResponsesProtocol.CodexApi, agentId = AgentId(1))
         val rejectToolCodec = object : SwitchCodec by baseCodec {
             override fun canReplay(window: List<AgentCommit>, target: KodexAgentSettings): Boolean =
                 tool !in window && baseCodec.canReplay(window, target)

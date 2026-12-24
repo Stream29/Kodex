@@ -10,6 +10,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.openai.*
 import kotlin.test.*
 
@@ -56,7 +57,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         val note = IndexEvent.NoSteer.SubagentCreated(AgentId(4), "private-name", "private-prompt")
         val commits = listOf(StableReasoning(reasoning), note, media, note, patch, testAssistantMessage("next"), media)
         val replay = projectDeepSeekHistory(commits, pro)
-        val pair = media.toResponseHistoryItems()
+        val pair = media.copy(itemId = null).toResponseHistoryItems()
         val failed = patch.toResponseHistoryItems()
         assertEquals(listOf(pair.first(), failed.first(), pair.last(), failed.last()), replay.subList(1, 5))
         for (event in replay.subList(5, 7)) {
@@ -73,13 +74,28 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
 
     test("active rounds cannot lose a known boundary; older rounds stay paired") {
         val media = testCompletedTool(testFunctionCall("image", "1"), "x")
-        val turns = listOf(media, StableReasoning(reasoning.copy(content = null)), media)
-        assertEquals(2, assertFailsWith<ReplayProjectionFailure> { projectDeepSeekHistory(turns, flash) }.position)
-        assertEquals(5, projectDeepSeekHistory(turns + testUserMessage("new"), flash).size)
-        assertEquals(5, projectDeepSeekHistory(listOf(media, StableSubagentCompletedEvent(AgentId(3)), media), flash).size)
-        assertFailsWith<ReplayProjectionFailure> {
-            projectDeepSeekHistory(listOf(media, AssistantMessage.Final(emptyList()), media), flash)
+        val window = ResponsesWindow(flashSettings, deepSeek, "", emptyList(), null, 0L)
+        val pending = listOf(PendingReadMedia(media.callId, media.itemId, media.arguments))
+        val first = ReplaySlot(media, generation = 1L, expected = pending)
+        val second = first.copy(generation = 2L)
+        val plain = StableReasoning(reasoning.copy(encryptedContent = null))
+        fun checkBoundary(separator: AgentCommit) {
+            val active = listOf(
+                ReplaySlot(plain, generation = 1L), first,
+                ReplaySlot(separator, generation = 2L), second,
+            )
+            assertEquals(3, assertFailsWith<ReplayProjectionFailure> { window.project(active) }.position)
         }
+        val emptyReasoning = plain.copy(item = plain.item.copy(content = null))
+        checkBoundary(emptyReasoning)
+        checkBoundary(AssistantMessage.Final(emptyList()))
+
+        val pair = media.copy(itemId = null).toResponseHistoryItems()
+        val user = testUserMessage("new")
+        val older = listOf(first, ReplaySlot(emptyReasoning, generation = 2L), second, ReplaySlot(user, inbound = true))
+        assertEquals(pair + pair + user.toResponseHistoryItems(), window.project(older).input)
+        val event = StableSubagentCompletedEvent(AgentId(3))
+        assertEquals(pair + event.toResponseHistoryItems() + pair, projectDeepSeekHistory(listOf(media, event, media), flash))
     }
 
     test("switch validation checks the target even without a budget and rejects native checkpoints and hosted tools") {

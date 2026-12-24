@@ -42,42 +42,67 @@ val responsesLlmProviderCompactionFallbackTest by testSuite(compartment = { Test
         assertTrue(storage.modelWindowAt(storage.currentHead().headIndex, storage.currentHead().revertClock).none { it.commit is CompactionPoint })
     }
 
-    test("ContextLengthExceeded degrades Pruned+Handoff -> pure Handoff retaining ProgressNote and works under Disabled mode") {
-        val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = AgentId(503))
-        storage.appendTestCommits(
-            testUserMessage("oversized-user-" + "u".repeat(1200)),
-            testCompletedTool(testFunctionCall("scan", "call-1"), "t".repeat(400)),
-        )
-        val frontier = storage.currentMainTrackFrontier()
-        storage.appendProgressNoteIfAt(
-            frontier.revertClock,
-            frontier.turnClock,
-            "kept progress note",
-            "control:kept-note",
-            Instant.parse("2026-12-20T01:00:00Z"),
-        )
-        val client = FallbackResponsesClient(
-            onCompaction = { throw IllegalStateException("native unavailable") },
-            onSample = { attempt, _ -> if (attempt <= 2) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok")) },
-        )
-        assertEquals(RequestFinish.Finish, fallbackProvider(client, ResponsesCompactionMode.RemoteV2).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
-        assertEquals(1, client.compactionCalls)
-        assertEquals(3, client.sampleInputs.size)
-        val checkpoints = storage.getCommitsIn(1L..storage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>()
-        assertEquals(2, checkpoints.size)
-        assertIs<CompactionPoint.Pruned>(checkpoints[0])
-        val handoff = assertIs<CompactionPoint.Handoff>(checkpoints[1])
-        assertTrue(handoff.retainedItems.none { it is StableUserMessage })
-        assertTrue(handoff.retainedItems.any { it is IndexEvent.NoSteer.ProgressNote && it.message == "kept progress note" })
+    test("ContextLengthExceeded strictly shrinks protected Pruned windows twice and also recovers when Disabled") {
+        suspend fun recover(mode: ResponsesCompactionMode, agent: AgentId, rejections: Int) {
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = agent)
+            val history = testUserMessage("delivered history ".repeat(2000))
+            val answer = "previous answer ".repeat(1000)
+            val oldIndex = storage.appendTestCommits(history)
+            // The success covers the old input, not the answer written in the receipt's own group.
+            val seed = FallbackResponsesClient(
+                onCompaction = { error("Unexpected seed compaction") },
+                onSample = { _, _ -> emit(completedAnswer(answer)) },
+            )
+            assertEquals(RequestFinish.Finish, fallbackProvider(seed, mode).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
+            assertTrue(seed.sampleInputs.single().containsAll(history.toResponseHistoryItems()))
+            val receipt = storage.getCommitsIn(1L..storage.currentHead().headIndex)
+                .single { it.commit.responsesReceipt()?.responses?.outcome == "Success" }
+            assertTrue(oldIndex < receipt.commitIndex)
+            val previous = storage.groupAt(receipt.commitIndex).filterIsInstance<AssistantMessage>().single()
+            assertEquals(answer, previous.text)
 
-        val disabledStorage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = null), agentId = AgentId(504))
-        disabledStorage.appendTestCommits(testUserMessage("req"), testCompletedTool(testFunctionCall("dump", "c1"), "x".repeat(300)))
-        val disabledClient = FallbackResponsesClient(
-            onCompaction = { error("Primary compaction must not run when Disabled") },
-            onSample = { attempt, _ -> if (attempt == 1) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok")) },
-        )
-        assertEquals(RequestFinish.Finish, fallbackProvider(disabledClient, ResponsesCompactionMode.Disabled).requestLlm(fallbackHost(disabledStorage), ProviderTurn(), testPrefix()))
-        assertIs<CompactionPoint.Pruned>(disabledStorage.getCommitsIn(1L..disabledStorage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>().single())
+            val user = testUserMessage("oversized-user-" + "u".repeat(1200))
+            val tool = testCompletedTool(testFunctionCall("scan", "call-1"), "t".repeat(400))
+            assertTrue(storage.appendTestCommits(user, tool) > receipt.commitIndex)
+            val frontier = storage.currentMainTrackFrontier()
+            val note = "ordinary progress must not reappear"
+            val noteIndex = storage.appendProgressNoteIfAt(
+                frontier.revertClock, frontier.turnClock, note, "control:ordinary", Instant.parse("2026-12-20T01:00:00Z"),
+            )
+            assertEquals(note, storage.groupAt(noteIndex).filterIsInstance<IndexEvent.NoSteer.ProgressNote>().single().message)
+
+            val client = FallbackResponsesClient(
+                onCompaction = { error("native unavailable") },
+                onSample = { attempt, _ ->
+                    if (attempt <= rejections) emit(contextLengthExceededEvent()) else emit(completedAnswer("ok"))
+                },
+            )
+            assertEquals(RequestFinish.Finish, fallbackProvider(client, mode).requestLlm(fallbackHost(storage), ProviderTurn(), testPrefix()))
+            assertEquals(if (mode == ResponsesCompactionMode.Disabled) 0 else 1, client.compactionCalls)
+            assertEquals(rejections + 1, client.sampleInputs.size)
+            val points = storage.getCommitsIn(1L..storage.currentHead().headIndex).map { it.commit }.filterIsInstance<CompactionPoint>()
+            assertEquals(rejections, points.size)
+            assertTrue(points.size <= 2)
+            for ((index, point) in points.withIndex()) {
+                val items = assertIs<CompactionPoint.Pruned>(point).items
+                val pointer = assertIs<CompactionPoint.Handoff>(items.first())
+                assertTrue(pointer.retainedItems.isEmpty())
+                assertTrue(items.none { it is IndexEvent.NoSteer.ProgressNote })
+                assertEquals(if (index == 0) listOf(previous, user, tool) else listOf(user, tool), items.drop(1))
+                assertTrue(client.sampleCosts[index + 1] < client.sampleCosts[index])
+            }
+            for ((index, input) in client.sampleInputs.withIndex()) {
+                assertEquals(index == 0, history.toResponseHistoryItems().single() in input)
+                assertEquals(index < 2, previous.toResponseHistoryItems().single() in input)
+                assertTrue(input.containsAll(user.toResponseHistoryItems()))
+                assertTrue(input.containsAll(tool.toResponseHistoryItems()))
+                assertTrue(input.filterIsInstance<ResponseItem.Message>().flatMap { it.content }.none {
+                    it is ContentItem.InputText && note in it.text || it is ContentItem.OutputText && note in it.text
+                })
+            }
+        }
+        recover(ResponsesCompactionMode.RemoteV2, AgentId(503), rejections = 2)
+        recover(ResponsesCompactionMode.Disabled, AgentId(504), rejections = 1)
     }
 
     test("manual compact never silently falls back and control-flow/ownership failures never swallow in pre- or forced compaction") {
@@ -179,6 +204,7 @@ private class FallbackResponsesClient(
 ) : OpenAiClient by OfflineModelClient {
     var compactionCalls = 0
     val sampleInputs = mutableListOf<List<ResponseItem>>()
+    val sampleCosts = mutableListOf<Long>()
 
     override suspend fun createRemoteCompactionV2Response(
         request: ResponsesApiRequest,
@@ -199,6 +225,8 @@ private class FallbackResponsesClient(
     ): Flow<ResponsesStreamEvent> = flow {
         onResponseHeaders(OpenAiResponseHeaders(null, "req", httpStatus = 200))
         sampleInputs += input
+        sampleCosts += ResponsesRequestInput(instructions, input.map { assertIs<ResponseItem.HistoryItem>(it) }, tools)
+            .cost(OpenAiResponsesProtocol.CodexApi)
         onSample(sampleInputs.size, input)
     }.map { event ->
         ObservedResponseEvent(event, if (event is ResponsesStreamEvent.Completed) ObservedResponseCompletion(1.milliseconds, null, null) else null)
