@@ -9,6 +9,13 @@ function makeClientError(kind, sqliteCode, message) {
     return err;
 }
 
+function beforeDispatch(error) {
+    const failure = makeClientError(error?.kind === 'invalid_result' ? 'invalid_result' : 'io',
+        null, error?.message || 'SQLite initialization failed.');
+    failure.definitelyNotDispatched = true;
+    return failure;
+}
+
 function normalizeError(error, fallbackMessage) {
     if (error && typeof error === 'object' && typeof error.kind === 'string') {
         return makeClientError(
@@ -126,8 +133,9 @@ function openWorker(config, { onFatal } = {}) {
             function done({ ok, result, error }) {
                 clearTimeout(timer);
                 pending.delete(id);
-                if (ok) resolve(result);
-                else reject(normalizeError(error, 'SQLite worker operation failed.'));
+                if (ok === true) resolve(result);
+                else if (ok === false) reject(normalizeError(error, 'SQLite worker operation failed.'));
+                else reject(makeClientError('invalid_result', null, 'Invalid SQLite worker response.'));
             }
             pending.set(id, done);
             try {
@@ -140,6 +148,11 @@ function openWorker(config, { onFatal } = {}) {
 
     const ready = send({ type: 'initialize', config }, defaultWorkerMillis, (id) => {
         initRequestId = id;
+    }).then((persistent) => {
+        if (typeof persistent !== 'boolean') {
+            throw makeClientError('invalid_result', null, 'Invalid SQLite worker durability.');
+        }
+        return persistent;
     });
     // Avoid unhandled rejection if the lock callback starts the worker before a local exec call.
     ready.catch((err) => failFatal(normalizeError(err, 'SQLite worker initialization failed.')));
@@ -149,8 +162,9 @@ function openWorker(config, { onFatal } = {}) {
         exec: (statements, transactional) => ready.then((persistent) =>
             send({ type: 'exec', statements, transactional }).then((results) => ({
                 results,
-                persistent: Boolean(persistent),
+                persistent,
             })),
+            (error) => { throw beforeDispatch(error); },
         ),
         async close(immediate = false) {
             closing = true;
@@ -247,10 +261,14 @@ export function createSqliteClient(config) {
             if (!session) {
                 let dead = false;
                 let created;
-                created = openSession(config, () => {
-                    dead = true;
-                    if (session === created) session = undefined;
-                });
+                try {
+                    created = openSession(config, () => {
+                        dead = true;
+                        if (session === created) session = undefined;
+                    });
+                } catch (error) {
+                    return Promise.reject(beforeDispatch(error));
+                }
                 if (!dead) {
                     session = created;
                     addEventListener('pagehide', pagehide);
@@ -490,7 +508,8 @@ function openSession(config, onDead) {
                 serve(data);
             }
         } else if (data.type === 'rpc-res' && data.targetId === tabId) {
-            pending.get(data.id)?.finish(data);
+            const request = pending.get(data.id);
+            if (request?.dispatchedEpoch !== undefined) request.finish(data);
         }
     };
 
@@ -544,10 +563,15 @@ function openSession(config, onDead) {
                     message,
                     dispatchedEpoch: undefined,
                     finish({ ok, results, persistent, error }) {
+                        if (pending.get(id) !== request) return;
                         clearTimeout(timer);
                         pending.delete(id);
-                        if (ok) {
-                            resolve({ results, persistent: Boolean(persistent) });
+                        if (ok === true && typeof persistent === 'boolean') {
+                            resolve({ results, persistent });
+                        } else if (ok !== false) {
+                            reject(makeClientError('invalid_result', null, 'Invalid SQLite RPC response.'));
+                        } else if (request.dispatchedEpoch === undefined) {
+                            reject(beforeDispatch(error));
                         } else {
                             reject(normalizeError(error, 'SQLite operation failed.'));
                         }

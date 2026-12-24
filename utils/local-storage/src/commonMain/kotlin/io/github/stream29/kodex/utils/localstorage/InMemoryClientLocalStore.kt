@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.utils.localstorage
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 
 public actual fun inMemoryClientLocalStore(): ClientLocalStore = InMemoryClientLocalStore()
 
-internal class InMemoryClientLocalStore : ClientLocalStore {
+internal class InMemoryClientLocalStore : ConditionalClientLocalStore {
     private data class Namespace(val scope: LocalStorageScope, val name: String)
     private val state = MutableStateFlow<Map<Namespace, Map<String, String>>?>(emptyMap())
 
@@ -21,6 +23,26 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
         value = get(scope, namespace, key),
         durability = ClientLocalStoreDurability.InMemory,
     )
+
+    override suspend fun getSnapshotWithDurability(
+        scope: LocalStorageScope,
+        keysByNamespace: Map<String, Set<String>>,
+    ): ClientLocalStoreSnapshot {
+        val table = snapshot()
+        val values = buildMap {
+            for ((name, keys) in keysByNamespace) {
+                if (keys.isEmpty()) continue
+                validateNamespace(scope, name)
+                val entries = table[Namespace(scope, name)].orEmpty()
+                put(name, keys.associateWith { entries[it.also(::validateKey)] })
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        return ClientLocalStoreSnapshot(
+            values,
+            if (values.isEmpty()) ClientLocalStoreDurability.Unknown else ClientLocalStoreDurability.InMemory,
+        )
+    }
 
     override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> {
         validateNamespace(scope, namespace)
@@ -57,6 +79,69 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
         return ClientLocalStoreDurability.InMemory
     }
 
+    override suspend fun compareAndSetWithDurability(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+        expected: String?,
+        value: String?,
+    ): ClientLocalStoreDurability? {
+        snapshot()
+        validateNamespace(scope, namespace)
+        validateKey(key)
+        validateConditionalValues(expected, value)
+        val context = currentCoroutineContext()
+        return update(scope, namespace) { entries ->
+            context.ensureActive()
+            when {
+                entries[key] != expected -> null
+                value == null -> entries - key
+                else -> (entries + (key to value)).also(::validateCapacity)
+            }
+        }
+    }
+
+    override suspend fun clearNamespaces(
+        targets: Map<LocalStorageScope, Set<String>>,
+    ): ClientLocalStoreDurability {
+        var current = snapshot()
+        val addresses = buildSet {
+            for ((scope, names) in targets) {
+                for (name in names) {
+                    validateNamespace(scope, name)
+                    add(Namespace(scope, name))
+                }
+            }
+        }
+        if (addresses.isEmpty()) return ClientLocalStoreDurability.Unknown
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (state.compareAndSet(current, current - addresses)) return ClientLocalStoreDurability.InMemory
+            current = snapshot()
+        }
+    }
+
+    override suspend fun moveDeviceNamespaceIfBackendEmpty(
+        backend: LocalStorageScope.Backend,
+        namespace: String,
+    ): ClientLocalStoreDurability {
+        var current = snapshot()
+        validateNamespace(backend, namespace)
+        val source = Namespace(LocalStorageScope.Device, namespace)
+        val target = Namespace(backend, namespace)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val entries = current[source]
+            if (entries.isNullOrEmpty() || !current[target].isNullOrEmpty()) return ClientLocalStoreDurability.InMemory
+            // Writes validate and replace private maps; sharing the same map preserves every entry.
+            val updated = current.toMutableMap()
+            updated[target] = entries
+            updated.remove(source)
+            if (state.compareAndSet(current, updated)) return ClientLocalStoreDurability.InMemory
+            current = snapshot()
+        }
+    }
+
     override suspend fun probeDurability(
         scope: LocalStorageScope,
         namespace: String,
@@ -69,13 +154,18 @@ internal class InMemoryClientLocalStore : ClientLocalStore {
 
     private fun snapshot() = checkNotNull(state.value) { "Client local store is closed." }
 
-    private fun update(scope: LocalStorageScope, namespace: String, edit: (Map<String, String>) -> Map<String, String>) {
+    private fun update(
+        scope: LocalStorageScope,
+        namespace: String,
+        edit: (Map<String, String>) -> Map<String, String>?,
+    ): ClientLocalStoreDurability? {
         validateNamespace(scope, namespace)
         val address = Namespace(scope, namespace)
         do {
             val current = snapshot()
-            val next = edit(current[address].orEmpty())
+            val next = edit(current[address].orEmpty()) ?: return null
             val updated = if (next.isEmpty()) current - address else current + (address to next)
         } while (!state.compareAndSet(current, updated))
+        return ClientLocalStoreDurability.InMemory
     }
 }

@@ -100,6 +100,11 @@ private class DefaultOnlyLocalStore(
 
     override suspend fun put(scope: LocalStorageScope, namespace: String, key: String, value: String) = Unit
     override suspend fun delete(scope: LocalStorageScope, namespace: String, key: String) = Unit
+    override suspend fun moveDeviceNamespaceIfBackendEmpty(
+        backend: LocalStorageScope.Backend,
+        namespace: String,
+    ): ClientLocalStoreDurability = error("Unexpected namespace migration.")
+
     override suspend fun closeAsync() = Unit
 }
 

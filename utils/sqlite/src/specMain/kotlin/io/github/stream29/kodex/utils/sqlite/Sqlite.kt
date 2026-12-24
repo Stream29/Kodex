@@ -47,6 +47,8 @@ public interface SqlRow {
     public fun getDoubleOrNull(columnIndex: Int): Double?
     public fun getString(columnIndex: Int): String
     public fun getStringOrNull(columnIndex: Int): String?
+    /** Reject non-text wire values before conversion on transports with dynamically typed cells. */
+    public fun getTextOrNull(columnIndex: Int): String? = getStringOrNull(columnIndex)
     public fun getBlob(columnIndex: Int): ByteArray
     public fun getBlobOrNull(columnIndex: Int): ByteArray?
 }
@@ -170,10 +172,18 @@ public class SqliteStorageFullException(
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
 
-public class SqliteIOException(
+/** [definitelyNotDispatched] is local evidence for this batch only, never inferred from a lost reply. */
+public open class SqliteIOException(
     message: String,
-    cause: Throwable? = null,
-) : RuntimeException(message, cause)
+    cause: Throwable?,
+    public val definitelyNotDispatched: Boolean,
+) : RuntimeException(message, cause) {
+    public constructor(message: String, cause: Throwable? = null) : this(message, cause, false)
+
+    /** The transport rejected an invalid result rather than failing to obtain one. */
+    public class InvalidResult(message: String, definitelyNotDispatched: Boolean = false) :
+        SqliteIOException(message, null, definitelyNotDispatched)
+}
 
 /**
  * Unified client SQLite handle. Opens lazily on first [exec] call.

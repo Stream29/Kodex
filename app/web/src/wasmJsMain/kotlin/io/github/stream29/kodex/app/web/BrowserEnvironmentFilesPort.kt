@@ -40,8 +40,7 @@ internal class BrowserEnvironmentFilesPort(
         canonicalPath: String,
         expectedSha256: String,
         bytes: ByteArray,
-        submittedSha256: String,
-    ): EnvironmentFileWriteResult = content.write(environmentId, canonicalPath, expectedSha256, bytes, submittedSha256)
+    ): EnvironmentFileWriteResult = content.write(environmentId, canonicalPath, expectedSha256, bytes)
 
     override suspend fun openLocally(
         environmentId: String,

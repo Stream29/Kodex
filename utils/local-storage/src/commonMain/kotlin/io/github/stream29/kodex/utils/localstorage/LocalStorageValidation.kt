@@ -21,8 +21,19 @@ internal fun validateKey(key: String) {
     if (!keyPattern.matches(key)) throw LocalStorageValidationException("Invalid client local entry key.")
 }
 
-internal fun validateValue(value: String) {
-    if (value.encodeToByteArray().size > MaxValueBytes) {
+internal fun validateValue(value: String) = validateValueSize(value.encodeToByteArray().size)
+
+internal fun validateConditionalValues(expected: String?, value: String?) {
+    try {
+        expected?.encodeToByteArray(throwOnInvalidSequence = true)
+        if (value != null) validateValueSize(value.encodeToByteArray(throwOnInvalidSequence = true).size)
+    } catch (_: CharacterCodingException) {
+        throw LocalStorageValidationException("Client local text cannot be encoded as UTF-8.")
+    }
+}
+
+private fun validateValueSize(size: Int) {
+    if (size > MaxValueBytes) {
         throw LocalStorageValidationException("Client local value exceeds 64 KiB.")
     }
 }

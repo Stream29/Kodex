@@ -28,8 +28,16 @@ internal class BrowserSqliteDatabase(
         transactional: Boolean,
     ): SqlBatchResult = mutex.withLock {
         check(!closed) { "SQLite database is closed." }
-        val activeClient = ensureClientLocked()
-        val jsStatements = buildJsStatements(statements)
+        val activeClient: JsAny
+        val jsStatements: JsAny
+        try {
+            activeClient = ensureClientLocked()
+            jsStatements = buildJsStatements(statements)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            throw SqliteIOException(failure.message ?: "SQLite initialization failed.", failure, true)
+        }
         val envelope = try {
             execBrowserSqlite(activeClient, jsStatements, transactional).await<JsAny>()
         } catch (cancelled: CancellationException) {
@@ -43,7 +51,8 @@ internal class BrowserSqliteDatabase(
             throw when (kind) {
                 "constraint" -> SqliteConstraintException(message)
                 "storage_full" -> SqliteStorageFullException(message)
-                else -> SqliteIOException(message)
+                "invalid_result" -> SqliteIOException.InvalidResult(message, jsNotDispatched(envelope))
+                else -> SqliteIOException(message, null, jsNotDispatched(envelope))
             }
         }
         val durability = if (jsEnvelopeIsPersistent(envelope)) {
@@ -146,6 +155,11 @@ internal class BrowserSqlRow(
     override fun getStringOrNull(columnIndex: Int): String? {
         if (isNull(columnIndex)) return null
         return jsRowCellAsString(jsRow, columnIndex)
+    }
+
+    override fun getTextOrNull(columnIndex: Int): String? {
+        checkBounds(columnIndex)
+        return if (jsRowCellIsText(jsRow, columnIndex)) jsRowCellAsString(jsRow, columnIndex) else null
     }
 
     override fun getBlob(columnIndex: Int): ByteArray =
@@ -255,13 +269,19 @@ private external fun createBrowserSqlite(clientUrl: String, config: JsAny): Prom
 
 @JsFun("""(client, statements, transactional) =>
     client.exec(statements, transactional).then(
-        (res) => ({
-            ok: true,
-            results: res.results,
-            persistent: Boolean(res.persistent),
-        }),
+        (res) => {
+            const invalid = { ok: false, kind: 'invalid_result', message: 'Invalid SQLite batch response.' };
+            if (typeof res?.persistent !== 'boolean' || !Array.isArray(res.results) ||
+                res.results.length !== statements.length) return invalid;
+            for (const rows of res.results) {
+                if (!Array.isArray(rows)) return invalid;
+                for (const row of rows) if (!Array.isArray(row)) return invalid;
+            }
+            return { ok: true, results: res.results, persistent: res.persistent };
+        },
         (err) => ({
             ok: false,
+            definitelyNotDispatched: err?.definitelyNotDispatched === true,
             kind: typeof err?.kind === 'string' ? err.kind : 'io',
             sqliteCode: typeof err?.sqliteCode === 'number' ? err.sqliteCode : -1,
             message: typeof err?.message === 'string' ? err.message : String(err ?? 'Browser SQLite operation failed.'),
@@ -349,7 +369,10 @@ private external fun jsNewStatement(sql: String, params: JsAny, expectRows: Bool
 @JsFun("(env) => Boolean(env.ok)")
 private external fun jsEnvelopeIsOk(env: JsAny): Boolean
 
-@JsFun("(env) => Boolean(env.persistent)")
+@JsFun("(env) => env.definitelyNotDispatched === true")
+private external fun jsNotDispatched(env: JsAny): Boolean
+
+@JsFun("(env) => env.persistent === true")
 private external fun jsEnvelopeIsPersistent(env: JsAny): Boolean
 
 @JsFun("(env) => env.results")
@@ -382,6 +405,9 @@ private external fun jsRowCellAsLong(row: JsAny, index: Int): Long
     return Object.is(d, -0) ? 0 : d;
 }""")
 private external fun jsRowCellAsDouble(row: JsAny, index: Int): Double
+
+@JsFun("(row, index) => typeof row[index] === 'string'")
+private external fun jsRowCellIsText(row: JsAny, index: Int): Boolean
 
 @JsFun("(row, index) => typeof row[index] === 'string' ? row[index] : String(row[index])")
 private external fun jsRowCellAsString(row: JsAny, index: Int): String

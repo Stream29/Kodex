@@ -125,10 +125,9 @@ internal class BrowserEnvironmentFileContent(
         path: String,
         expectedSha256: String,
         bytes: ByteArray,
-        submittedSha256: String,
     ): EnvironmentFileWriteResult {
-        if (!expectedSha256.isSha256() || !submittedSha256.isSha256()) {
-            return EnvironmentFileWriteResult.NotApplied("Expected lowercase SHA-256 revisions.")
+        if (!expectedSha256.isSha256()) {
+            return EnvironmentFileWriteResult.NotApplied("Expected a lowercase SHA-256 revision.")
         }
         if (bytes.size > EnvironmentTextMaxBytes) {
             return EnvironmentFileWriteResult.NotApplied("Text exceeds the 512 KiB editing limit.")
@@ -136,8 +135,7 @@ internal class BrowserEnvironmentFileContent(
         if (environmentId.isBlank() || path.isBlank() || '\u0000' in environmentId || '\u0000' in path) {
             return EnvironmentFileWriteResult.NotApplied("Expected a environment and file path.")
         }
-        val kind = environmentFilePreview(path, bytes, EnvironmentTextMaxBytes).kind
-        if (kind != EnvironmentFileKind.Text && kind != EnvironmentFileKind.Markdown) {
+        if (!hasWritableEnvironmentTextContent(path, bytes)) {
             return EnvironmentFileWriteResult.NotApplied("Only plain UTF-8 and Markdown files can be saved.")
         }
         val url = contentUrl(environmentId, path) + "&expectedSha256=$expectedSha256"
@@ -147,11 +145,6 @@ internal class BrowserEnvironmentFileContent(
             exchange(url, body) { response ->
                 if (status(response) == 200) {
                     val written = decodeJson(response, EnvironmentFileWrittenWire.serializer())
-                    protocolCheck(
-                        written.canonicalPath == path &&
-                            written.bytesWritten == bytes.size.toLong() &&
-                            written.contentSha256 == submittedSha256,
-                    ) { "Incorrect environment file save receipt." }
                     EnvironmentFileWriteResult.Written(written.canonicalPath, written.bytesWritten, written.contentSha256)
                 } else {
                     val error = readBusinessError(response)
@@ -261,7 +254,12 @@ private fun EnvironmentFileConflictReasonWire.toPort() = when (this) {
 private fun EnvironmentFileStatWire.toPort(): EnvironmentFileStat {
     val sizeBytes = this.sizeBytes
     val sha256 = this.sha256
-    protocolCheck((sizeBytes == null || sizeBytes >= 0) && (sha256 == null || sha256.isSha256())) {
+    val canonicalPath = this.canonicalPath
+    protocolCheck(
+        (sizeBytes == null || sizeBytes >= 0) &&
+            (sha256 == null || sha256.isSha256()) &&
+            (canonicalPath == null || (canonicalPath.isNotBlank() && '\u0000' !in canonicalPath)),
+    ) {
         "Invalid environment file stat."
     }
     return EnvironmentFileStat(exists, when (kind) {
@@ -269,7 +267,7 @@ private fun EnvironmentFileStatWire.toPort(): EnvironmentFileStat {
         EnvironmentFileKindWire.Directory -> EnvironmentEntryKind.Directory
         EnvironmentFileKindWire.Other -> EnvironmentEntryKind.Other
         null -> null
-    }, sizeBytes, sha256)
+    }, sizeBytes, sha256, canonicalPath)
 }
 
 private const val BinaryType = "application/octet-stream"
