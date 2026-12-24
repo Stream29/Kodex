@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
+import io.github.stream29.kodex.app.runtimeconfiguration.singleLineMenuText
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
@@ -210,6 +211,3 @@ private fun RuntimeNodeLabel(entry: RuntimeMenuEntry) {
         }
     }
 }
-
-private fun String.singleLineMenuText(): String =
-    lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")

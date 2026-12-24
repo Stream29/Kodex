@@ -68,6 +68,7 @@ import kotlinx.coroutines.launch
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.KeyboardEvent
+import androidx.compose.ui.unit.Density
 import kotlin.math.ceil
 
 @Composable
@@ -210,14 +211,6 @@ private fun GraphicalApplication(
     fun clearToolWindowOverlay(side: ToolWindowSide) {
         if (side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
     }
-    fun collapse(side: ToolWindowSide) {
-        val active = if (side == ToolWindowSide.Left) sidebarSettings.state.value.activeLeft else sidebarSettings.state.value.activeRight
-        clearToolWindowOverlay(side)
-        command {
-            sidebarSettings.collapse(side)
-            focusRail(side, active)
-        }
-    }
     val rightSide = SessionSidebarSide.Right
     val currentAgent by rememberUpdatedState(frame.selectedAgent)
     val rightRenderer = rememberComposeSessionSidebarRenderer(
@@ -266,20 +259,20 @@ private fun GraphicalApplication(
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned {
                     htmlPlacement.environmentOrigin = it.positionInRoot()
                 }) {
-                    val railWidth = minOf(40.dp, maxWidth / 4f)
                     val viewportPixels = with(density) { maxWidth.toPx() }
                     val viewportColumns = (viewportPixels / columnPixels).toInt().coerceAtLeast(1)
                     LaunchedEffect(sidebarSettings, viewportColumns) { sidebarSettings.initializeViewport(viewportColumns) }
-                    val viewportWidth = with(density) { maxWidth.roundToPx() }
-                    val railPixels = with(density) { railWidth.roundToPx() }
-                    val panelSpace = viewportWidth - 2 * railPixels
-                    val dockBudget = panelSpace - with(density) { ceil(MinimumGraphicalBodyWidth.toPx()).toInt() }
-                    val splitterPixels = with(density) { GraphicalSidebarSplitterWidth.roundToPx() }
+                    val viewportWidth = constraints.maxWidth
+                    val spaceForTools = WorkspaceToolSpace(viewportWidth, density)
+                    val dockSingle = spaceForTools.capacity >= 1
+                    val dockBoth = spaceForTools.capacity >= 2
+                    val railPixels = spaceForTools.railPixels
+                    val panelSpace = spaceForTools.panelSpace
+                    val dockBudget = spaceForTools.dockBudget
+                    val splitterPixels = spaceForTools.splitterPixels
                     val hitPixels = with(density) { GraphicalSidebarHitWidth.roundToPx() }
-                    val minimumSidebar = with(density) { ceil(MinimumGraphicalSidebarWidth.toPx()).toInt() }
+                    val minimumSidebar = spaceForTools.minimumSidebar
                     val drawerMinimum = with(density) { MinimumGraphicalSidebarWidth.roundToPx() }
-                    val dockBoth = dockBudget >= 2 * (minimumSidebar + splitterPixels)
-                    val dockSingle = dockBudget >= minimumSidebar + splitterPixels
                     val canShowPanel = panelSpace >= drawerMinimum
                     var preferredNarrowSide by remember(dockBoth) { mutableStateOf<ToolWindowSide?>(null) }
                     val showPreviewOnNarrowScreen by rememberUpdatedState<() -> Unit> {
@@ -409,7 +402,15 @@ private fun GraphicalApplication(
                     }
                     fun collapsePanel(side: ToolWindowSide) {
                         if (!dockBoth) preferredNarrowSide = side
-                        collapse(side)
+                        val active = if (side == ToolWindowSide.Left) configuration.activeLeft else configuration.activeRight
+                        clearToolWindowOverlay(side)
+                        command {
+                            sidebarSettings.collapse(side)
+                            val live = liveEnlargedSnapshot()
+                            if (live.overlayInteractive && enlargedController.activePreview(live) == null) {
+                                focusRail(side, active)
+                            }
+                        }
                     }
                     fun togglePreviewExpansion() {
                         val live = liveEnlargedSnapshot()
@@ -735,13 +736,34 @@ private fun GraphicalApplication(
                             }
                         }
                     }
-                    Box(Modifier.fillMaxSize().workspaceBackground(hasEnlargedPreview, workspaceFocused)) {
+                    var focusedTool by remember { mutableStateOf<ToolWindowId?>(null) }
+                    // Capture before the old buttons detach and publish their focus loss.
+                    val restoreTool = remember(dockSingle) { focusedTool }
+                    LaunchedEffect(dockSingle) {
+                        val id = restoreTool ?: return@LaunchedEffect
+                        val live = liveEnlargedSnapshot()
+                        if (live.overlayInteractive && enlargedController.activePreview(live) == null &&
+                            browserFocusHost?.allowsRecovery != false && scene?.hasFocus != true
+                        ) focusRail(id.side, id)
+                    }
+                    fun toolFocusChanged(id: ToolWindowId, focused: Boolean) {
+                        if (focused) focusedTool = id else if (focusedTool == id) focusedTool = null
+                    }
+                    val visibleLeft = configuration.activeLeft.takeIf { leftShown }
+                    val visibleRight = configuration.activeRight.takeIf { rightShown }
+                    Column(Modifier.fillMaxSize().workspaceBackground(hasEnlargedPreview, workspaceFocused)) {
+                    if (!dockSingle) {
+                        ComposeToolWindowRow(
+                            visibleLeft ?: visibleRight, ::toggle, toolRailRequesters::get, ::toolFocusChanged,
+                            leftRailFocus, rightRailFocus, workspaceAvailable,
+                        )
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
                     Row(Modifier.fillMaxSize()) {
-                        ComposeToolWindowRail(
-                            ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
-                            Modifier.width(railWidth).focusRequester(leftRailFocus),
-                            itemFocusRequester = toolRailRequesters::get,
-                            workspaceAvailable = workspaceAvailable,
+                        if (dockSingle) ComposeToolWindowRail(
+                            ToolWindowSide.Left, visibleLeft, ::toggle,
+                            Modifier.focusRequester(leftRailFocus),
+                            toolRailRequesters::get, ::toolFocusChanged, workspaceAvailable,
                         )
                         if (leftDocked) {
                             leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
@@ -862,12 +884,11 @@ private fun GraphicalApplication(
                             }
                             if (drawerSide != null) {
                                 val isLeft = drawerSide == ToolWindowSide.Left
-                                val columns = if (isLeft) configuration.leftWidth else configuration.rightWidth
                                 val maxDrawerWidth = with(density) { MaximumGraphicalDrawerWidth.roundToPx() }
-                                val drawerWidth = (columns * columnPixels)
+                                val drawerWidth = (panelSpace * 0.8f)
                                     .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
                                 UiEditorOverlay(UiEditorOverlayStratum.Drawer) {
-                                    val enabled = !isUiEditorObscured() && !hasEnlargedPreview && overlaysUncovered
+                                    val enabled = !isUiEditorObscured() && !hasEnlargedPreview && overlaysUncovered && !modalCovered
                                     overlayBack.Handler(
                                         enabled = enabled,
                                         onClose = { collapsePanel(drawerSide) },
@@ -922,11 +943,10 @@ private fun GraphicalApplication(
                             }
                             rightPanel(Modifier.width(with(density) { rightPixels.toDp() }).fillMaxHeight())
                         }
-                        ComposeToolWindowRail(
-                            ToolWindowSide.Right, configuration.activeRight.takeIf { rightShown || !canShowPanel }, ::toggle,
-                            Modifier.width(railWidth).focusRequester(rightRailFocus),
-                            itemFocusRequester = toolRailRequesters::get,
-                            workspaceAvailable = workspaceAvailable,
+                        if (dockSingle) ComposeToolWindowRail(
+                            ToolWindowSide.Right, visibleRight, ::toggle,
+                            Modifier.focusRequester(rightRailFocus),
+                            toolRailRequesters::get, ::toolFocusChanged, workspaceAvailable,
                         )
                     }
                     // Only these two strips are in front of the Row. They don't participate in
@@ -945,6 +965,7 @@ private fun GraphicalApplication(
                     if (rightDocked) Splitter(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
+                    }
                     }
                     if (activeEnlarged != null) {
                         UiEditorOverlay(UiEditorOverlayStratum.EnlargedPreview) {
@@ -1114,6 +1135,21 @@ private class InSceneOverlayBack {
 }
 
 private class DockedLayoutHistory(var previous: DockedSidebarLayout? = null)
+
+internal val ToolRailWidth = 40.dp
+internal val ToolRowHeight = 44.dp
+
+internal class WorkspaceToolSpace(width: Int, density: Density) {
+    private val candidateRail = with(density) { ToolRailWidth.roundToPx() }
+    private val body = with(density) { ceil(MinimumGraphicalBodyWidth.toPx()).toInt() }
+    val splitterPixels = with(density) { GraphicalSidebarSplitterWidth.roundToPx() }
+    val minimumSidebar = with(density) { ceil(MinimumGraphicalSidebarWidth.toPx()).toInt() }
+    // Always qualify with both rails reserved, even when the actual layout removes them.
+    val capacity = ((width - 2 * candidateRail - body) / (minimumSidebar + splitterPixels)).coerceIn(0, 2)
+    val railPixels = if (capacity == 0) 0 else candidateRail
+    val panelSpace = width - 2 * railPixels
+    val dockBudget = panelSpace - body
+}
 
 private val GraphicalSidebarSplitterWidth = 8.dp
 private val MinimumGraphicalBodyWidth = 320.dp

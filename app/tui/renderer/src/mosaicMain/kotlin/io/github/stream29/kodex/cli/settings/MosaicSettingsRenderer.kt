@@ -27,6 +27,7 @@ import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.EllipsizedTextWithTrailingContent
 import io.github.stream29.kodex.cli.components.LeadingWithWrappingTrailingRow
 import io.github.stream29.kodex.cli.components.TuiCheckbox
+import io.github.stream29.kodex.cli.components.dropdownTriggerLabel
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
 import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
@@ -42,6 +43,8 @@ import io.github.stream29.kodex.cli.history.WrappedHistoryText
 internal class MosaicSettingsRenderer(
     private val choices: Map<String, TuiDropdownState> = emptyMap(),
 ) : PasswordSettingsRenderer {
+    override fun choiceTriggerText(label: String): String = dropdownTriggerLabel(label.lineSequence().joinToString("\n"))
+
     private val menus = mutableStateMapOf<String, ChoiceBinding>()
 
     fun dismissAll() {

@@ -29,6 +29,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -81,6 +82,7 @@ import kotlin.io.encoding.Base64
 import kotlin.js.JsAny
 import kotlin.js.Promise
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 internal data class MarkdownImage(
     val id: String,
@@ -1295,12 +1297,24 @@ internal fun AssistantMarkdownImage(
                 var measuredWidthPx by remember { mutableIntStateOf(0) }
                 val ratio = aspectRatio
                 val reserve = Modifier
-                    .widthIn(max = 640.dp)
+                    .sizeIn(maxWidth = 640.dp, minHeight = 52.dp, maxHeight = 420.dp)
                     .fillMaxWidth()
-                    .then(
-                        if (ratio != null) Modifier.heightIn(min = 52.dp, max = 420.dp).aspectRatio(ratio)
-                        else Modifier.height(52.dp),
-                    )
+                    .layout { measurable, constraints ->
+                        val h = if (ratio != null && ratio.isFinite() && ratio > 0f) {
+                            (constraints.maxWidth / ratio).coerceIn(
+                                constraints.minHeight.toFloat(),
+                                constraints.maxHeight.toFloat(),
+                            ).roundToInt()
+                        } else {
+                            constraints.minHeight
+                        }
+                        val placeable = measurable.measure(
+                            constraints.copy(minHeight = h, maxHeight = h),
+                        )
+                        layout(placeable.width, placeable.height) {
+                            placeable.placeRelative(0, 0)
+                        }
+                    }
                 Column(Modifier.fillMaxWidth().onSizeChanged { measuredWidthPx = it.width }) {
                     Box(
                         reserve.then(trackVisibility).then(interact),

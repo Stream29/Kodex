@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.settings
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.runtimeconfiguration.modelPickerBaseLabels
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -65,15 +66,13 @@ private class DefaultNewSessionSettingsViewModel(
             selectedEntry?.baseModels.orEmpty().mapNotNull { selectedEntry?.chooseGemini(it.slug)?.model }.distinct()
         } else selectedEntry?.selectableModels().orEmpty()
         val rows = selectedEntry?.baseModels.orEmpty().associateBy { it.slug }
-        val names = modelOptions.associateWith { rows.getValue(it).displayName.ifBlank { it.value } }
-        val counts = names.values.groupingBy { it }.eachCount()
         return NewSessionSettingsState(
             revision = if (draft != staged) revision + 1 else revision,
             settings = value,
             providerOptions = llmEntries.map { it.provider },
             modelOptions = modelOptions,
             pendingGeminiId = pendingGeminiId,
-            modelLabels = names.mapValues { (id, name) -> if (counts.getValue(name) > 1) "$name (${id.value})" else name },
+            modelLabels = modelPickerBaseLabels(modelOptions.map { rows.getValue(it) }),
             defaultEffort = model?.let { rows[it]?.defaultReasoningLevel },
             pendingResponses = staged,
             reasoningOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableReasoningEfforts(it) }.orEmpty(),

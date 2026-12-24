@@ -4,6 +4,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,6 +37,19 @@ import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 @Composable
 public actual fun FrontendToastOverlay(toasts: List<FrontendToast>, dismiss: (Long) -> Unit, modifier: Modifier) {
     if (toasts.isEmpty()) return
+    BoxWithConstraints(modifier, contentAlignment = Alignment.TopEnd) {
+        val space = WorkspaceToolSpace(constraints.maxWidth, LocalDensity.current)
+        val horizontal = space.capacity == 0
+        ToastList(toasts, dismiss, Modifier.padding(
+            top = 52.dp + if (horizontal) ToolRowHeight else 0.dp,
+            end = 12.dp + if (horizontal) 0.dp else ToolRailWidth,
+            start = 12.dp, bottom = 12.dp,
+        ).heightIn(max = maxHeight / 2))
+    }
+}
+
+@Composable
+private fun ToastList(toasts: List<FrontendToast>, dismiss: (Long) -> Unit, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
     Column(
         modifier.widthIn(max = 380.dp).verticalScroll(rememberScrollState()),

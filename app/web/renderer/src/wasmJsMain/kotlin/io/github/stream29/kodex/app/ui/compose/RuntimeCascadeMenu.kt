@@ -85,7 +85,9 @@ internal fun RuntimeCascadeMenu(
     if (!state.isOpen) return
 
     val position = remember { CascadeWindowPosition() }
-    val columns = (0..state.path.size).map(state::entries)
+    val generation = state.eventGeneration
+    val path = state.path
+    val columns = (0..path.size).map(state::entries)
     val textMeasurer = rememberTextMeasurer()
     val rowTextStyle = MaterialTheme.typography.labelLarge
     val panels = columns.indices.map { level ->
@@ -237,6 +239,7 @@ internal fun RuntimeCascadeMenu(
                 ?: IntSize(constraints.maxWidth, constraints.maxHeight)
             val anchor = anchorBoundsInWindow ?: position.anchor
             val surfaces = columns.mapIndexed { level, entries ->
+                val parents = path.take(level)
                 val minimumWidth = 120.dp.roundToPx()
                 val maximumWidth = 220.dp.roundToPx()
                 val horizontalPadding = 12.dp.roundToPx()
@@ -252,13 +255,16 @@ internal fun RuntimeCascadeMenu(
                         if (entry is RuntimeMenuEntry.Branch) branchWidth else 0
                 } ?: minimumWidth
                 val columnWidth = preferredWidth.coerceIn(minimumWidth, maximumWidth)
-                subcompose(state.path.take(level)) {
+                subcompose(parents) {
                     CascadeSurface(
                         entries, panels[level], field, state.path.getOrNull(level),
                         fallback = noFocusableRows && level == 0,
                         onFocus = { focused = CascadeFocus(state.path.take(level), it) },
-                        target = { state.target(level, it) },
-                        generation = state.eventGeneration,
+                        target = { key ->
+                            if (state.eventGeneration == generation) {
+                                RuntimeCascadeMenuState.Target(generation, parents, key)
+                            } else null
+                        },
                         onActivate = ::activate,
                     )
                 }.single().measure(Constraints(
@@ -303,7 +309,6 @@ private fun CascadeSurface(
     fallback: Boolean,
     onFocus: (Any) -> Unit,
     target: (Any) -> RuntimeCascadeMenuState.Target?,
-    generation: Long,
     onActivate: (RuntimeCascadeMenuState.Target) -> Unit,
 ) {
     panel.requesters.keys.retainAll(entries.map { it.key }.toSet())
@@ -326,7 +331,7 @@ private fun CascadeSurface(
                 entries.forEach { entry ->
                     key(entry.key) {
                         val requester = panel.requesters.getOrPut(entry.key) { FocusRequester() }
-                        val eventTarget = target(entry.key)?.takeIf { it.generation == generation }
+                        val eventTarget = if (entry.enabled) target(entry.key) else null
                         val colors = MaterialTheme.colorScheme
                         val shape = MaterialTheme.shapes.extraSmall
                         val textColor = when {

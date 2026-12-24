@@ -62,11 +62,7 @@ public actual fun TuiDropdownTrigger(
     LaunchedEffect(enabled) {
         if (!enabled) dropdownState.dismiss()
     }
-    val displayLabel = when {
-        label.endsWith("▾") -> label
-        label.isEmpty() -> "▾"
-        else -> "$label ▾"
-    }
+    val displayLabel = dropdownTriggerLabel(label)
     TuiButton(
         label = displayLabel,
         modifier = modifier.tuiPopupAnchor(dropdownState.anchor),
@@ -128,4 +124,10 @@ public actual fun <T : Any> BoxScope.TuiDropdownMenu(
             }
         },
     )
+}
+
+public actual fun dropdownTriggerLabel(label: String): String = when {
+    label.endsWith("▾") -> label
+    label.isEmpty() -> "▾"
+    else -> "$label ▾"
 }

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
@@ -34,6 +35,17 @@ public actual fun createRuntimeConfigurationViewModel(
     ownerScope: CoroutineScope,
     reportFailure: (Throwable) -> Unit,
 ): RuntimeConfigurationViewModel = DefaultRuntimeConfigurationViewModel(dependencies, ownerScope, reportFailure)
+
+public actual fun modelPickerBaseLabels(rows: List<ModelInfo>): Map<OpenAiModelId, String> = buildMap {
+    rows.forEach { row ->
+        put(row.slug, row.displayName.ifBlank { row.slug.value })
+    }
+    val counts = values.groupingBy { it }.eachCount()
+    entries.forEach { entry ->
+        val name = entry.value
+        if (counts.getValue(name) > 1) entry.setValue("$name (${entry.key.value})")
+    }
+}
 
 private class DefaultRuntimeConfigurationViewModel(
     private val dependencies: RuntimeConfigurationDependencies,
@@ -181,14 +193,13 @@ private fun project(
         .distinctBy { it.provider.id }
         .map { entry ->
             val rows = entry.baseModels.distinctBy { it.slug }
-            val names = rows.groupingBy { it.displayName.ifBlank { it.slug.value } }.eachCount()
+            val labels = modelPickerBaseLabels(rows)
             RuntimeConfigurationProviderOption(
                 providerId = entry.provider.id,
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
                 models = rows.mapNotNull { row ->
-                    val name = row.displayName.ifBlank { row.slug.value }
-                    val label = if (names.getValue(name) > 1) "$name (${row.slug.value})" else name
+                    val label = labels.getValue(row.slug)
                     val efforts = entry.availableReasoningEfforts(row.slug)
                     if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
                         return@mapNotNull entry.chooseGemini(row.slug)?.let {

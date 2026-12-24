@@ -23,7 +23,9 @@ import io.github.stream29.kodex.app.providerssettings.parseRuleDraft
 import io.github.stream29.kodex.app.providerssettings.compactionKinds
 import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
+import io.github.stream29.kodex.app.runtimeconfiguration.displayChoices
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
+import io.github.stream29.kodex.app.runtimeconfiguration.isAcpModelOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -310,7 +312,8 @@ private fun AcpClientDetailContent(
                 UiText("No options cached. Probe options to discover what this client supports.", UiTextRole.Supporting)
             }
             client.cachedConfigOptions.forEach { option ->
-                val value = option.displayValue(client.defaults[option.id] ?: option.currentValue)
+                val displayOption = option.copy(options = option.displayChoices())
+                val value = displayOption.displayValue(client.defaults[option.id] ?: option.currentValue)
                 UiProse("${option.name}: $value")
             }
             val cachedIds = client.cachedConfigOptions.mapTo(mutableSetOf()) { it.id }
@@ -1429,13 +1432,23 @@ private fun EditAcpClientModal(
             for (option in visibleCachedOptions) {
                 key(option.id) {
                     val savedValue = draft.defaults[option.id]
+                    val modelOption = option.isAcpModelOption()
+                    val outOfTableValue = savedValue?.takeIf { value -> option.options.none { it.value == value } }
+                    val choiceButtonText: ((String) -> String)? =
+                        if (modelOption) renderer::choiceTriggerText else null
+                    val projectedChoices = option.displayChoices(
+                        extraValues = if (modelOption) listOfNotNull(outOfTableValue) else emptyList(),
+                        fixedMenuLabels = if (modelOption) listOf("Agent default") else emptyList(),
+                        fixedButtonLabels = if (modelOption) listOf("Agent default") else emptyList(),
+                        buttonText = choiceButtonText,
+                    )
                     val choiceOptions = buildList {
                         add(UiChoiceOption("", "Agent default"))
-                        option.options.forEach { choice ->
-                            add(UiChoiceOption("value:${choice.value}", choice.name.ifBlank { choice.value }))
+                        projectedChoices.forEach { choice ->
+                            add(UiChoiceOption("value:${choice.value}", choice.name))
                         }
-                        if (savedValue != null && option.options.none { it.value == savedValue }) {
-                            add(UiChoiceOption("value:$savedValue", option.displayValue(savedValue)))
+                        if (!modelOption && outOfTableValue != null) {
+                            add(UiChoiceOption("value:$outOfTableValue", option.displayValue(outOfTableValue)))
                         }
                     }
                     renderer.Choice(

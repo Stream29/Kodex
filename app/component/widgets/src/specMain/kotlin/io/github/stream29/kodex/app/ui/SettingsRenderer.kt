@@ -15,6 +15,8 @@ public data class UiChoiceOption(
  * A renderer instance scopes [Choice]'s field keys; unmounting a field releases its menu.
  */
 public interface SettingsRenderer {
+    public fun choiceTriggerText(label: String): String
+
     @Composable
     public fun Section(title: String, content: @Composable () -> Unit): Unit
 

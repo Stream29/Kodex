@@ -4,6 +4,14 @@ import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.key
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -41,21 +49,49 @@ import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.delay
 
 @Composable
+internal fun ComposeToolWindowRow(
+    active: ToolWindowId?,
+    onToggle: (ToolWindowId) -> Unit,
+    itemFocusRequester: (ToolWindowId) -> FocusRequester?,
+    onFocus: (ToolWindowId, Boolean) -> Unit,
+    leftFocus: FocusRequester,
+    rightFocus: FocusRequester,
+    workspaceAvailable: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    val scroll = rememberScrollState()
+    BoxWithConstraints(Modifier.fillMaxWidth().height(ToolRowHeight).background(colors.surfaceContainer)) {
+        val viewport = maxWidth
+        Row(
+            Modifier.horizontalScroll(scroll).widthIn(min = viewport).fillMaxHeight(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            for (side in ToolWindowSide.entries) {
+                Row(Modifier.focusRequester(if (side == ToolWindowSide.Left) leftFocus else rightFocus)) {
+                    ToolWindowItems(side, active, onToggle, itemFocusRequester, onFocus, workspaceAvailable, viewport)
+                }
+            }
+        }
+        HorizontalDivider(Modifier.align(Alignment.BottomCenter), color = colors.outlineVariant.copy(alpha = 0.55f))
+    }
+}
+
+@Composable
 internal fun ComposeToolWindowRail(
     side: ToolWindowSide,
     active: ToolWindowId?,
     onToggle: (ToolWindowId) -> Unit,
     modifier: Modifier = Modifier,
-    itemFocusRequester: (ToolWindowId) -> FocusRequester? = { null },
+    itemFocusRequester: (ToolWindowId) -> FocusRequester?,
+    onFocus: (ToolWindowId, Boolean) -> Unit,
     workspaceAvailable: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val outerOnStart = (side == ToolWindowSide.Left) == isLtr
-    val indicatorAlignment = if (outerOnStart) Alignment.CenterStart else Alignment.CenterEnd
     val hairline = colors.outlineVariant.copy(alpha = 0.55f)
     Column(
-        modifier.width(40.dp).fillMaxHeight().background(colors.surfaceContainer)
+        modifier.width(ToolRailWidth).fillMaxHeight().background(colors.surfaceContainer)
             .drawBehind {
                 val stroke = 1.dp.toPx()
                 val x = if (outerOnStart) size.width - stroke / 2f else stroke / 2f
@@ -65,49 +101,82 @@ internal fun ComposeToolWindowRail(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        val ordered = when (side) {
-            ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)
-            ToolWindowSide.Right -> listOf(
-                ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents,
-                ToolWindowId.TerminalSessions, ToolWindowId.Preview,
-            )
+        ToolWindowItems(side, active, onToggle, itemFocusRequester, onFocus, workspaceAvailable, null)
+    }
+}
+
+@Composable
+private fun ToolWindowItems(
+    side: ToolWindowSide,
+    active: ToolWindowId?,
+    onToggle: (ToolWindowId) -> Unit,
+    itemFocusRequester: (ToolWindowId) -> FocusRequester?,
+    onFocus: (ToolWindowId, Boolean) -> Unit,
+    workspaceAvailable: Boolean,
+    rowViewport: Dp?,
+) {
+    val horizontal = rowViewport != null
+    val outerOnStart = (side == ToolWindowSide.Left) == (LocalLayoutDirection.current == LayoutDirection.Ltr)
+    val colors = MaterialTheme.colorScheme
+    val ordered = when (side) {
+        ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)
+        ToolWindowSide.Right -> listOf(
+            ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents,
+            ToolWindowId.TerminalSessions, ToolWindowId.Preview,
+        )
+    }
+    for (id in ordered) {
+        if (!workspaceAvailable && (id == ToolWindowId.Files || id == ToolWindowId.Preview)) continue
+        val label = when (id) {
+            ToolWindowId.Sessions -> "Sessions"
+            ToolWindowId.Tasks -> "Tasks"
+            ToolWindowId.Schedules -> "Schedules"
+            ToolWindowId.SessionConfig -> "Session Config"
+            ToolWindowId.HistoryIndex -> "History Index"
+            ToolWindowId.Subagents -> "Subagents"
+            ToolWindowId.TerminalSessions -> "Terminal"
+            ToolWindowId.Files -> "Files"
+            ToolWindowId.Preview -> "Preview"
         }
-        for (id in ordered) {
-            if (!workspaceAvailable && (id == ToolWindowId.Files || id == ToolWindowId.Preview)) continue
-            val label = when (id) {
-                ToolWindowId.Sessions -> "Sessions"
-                ToolWindowId.Tasks -> "Tasks"
-                ToolWindowId.Schedules -> "Schedules"
-                ToolWindowId.SessionConfig -> "Session Config"
-                ToolWindowId.HistoryIndex -> "History Index"
-                ToolWindowId.Subagents -> "Subagents"
-                ToolWindowId.TerminalSessions -> "Terminal"
-                ToolWindowId.Files -> "Files"
-                ToolWindowId.Preview -> "Preview"
-            }
-            val icon = when (id) {
-                ToolWindowId.Sessions -> ToolWindowIcon.Sessions
-                ToolWindowId.Tasks -> ToolWindowIcon.Tasks
-                ToolWindowId.Schedules -> ToolWindowIcon.Schedules
-                ToolWindowId.SessionConfig -> ToolWindowIcon.SessionConfig
-                ToolWindowId.HistoryIndex -> ToolWindowIcon.History
-                ToolWindowId.Subagents -> ToolWindowIcon.Subagents
-                ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
-                ToolWindowId.Files -> ToolWindowIcon.Folder
-                ToolWindowId.Preview -> ToolWindowIcon.Preview
+        val icon = when (id) {
+            ToolWindowId.Sessions -> ToolWindowIcon.Sessions
+            ToolWindowId.Tasks -> ToolWindowIcon.Tasks
+            ToolWindowId.Schedules -> ToolWindowIcon.Schedules
+            ToolWindowId.SessionConfig -> ToolWindowIcon.SessionConfig
+            ToolWindowId.HistoryIndex -> ToolWindowIcon.History
+            ToolWindowId.Subagents -> ToolWindowIcon.Subagents
+            ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
+            ToolWindowId.Files -> ToolWindowIcon.Folder
+            ToolWindowId.Preview -> ToolWindowIcon.Preview
+        }
+        key(id) {
+            val reveal = remember { BringIntoViewRequester() }
+            var focused by remember { mutableStateOf(false) }
+            val selected = id == active
+            LaunchedEffect(rowViewport, selected, focused) {
+                if (horizontal && (selected || focused)) reveal.bringIntoView()
             }
             val itemModifier = itemFocusRequester(id)?.let { Modifier.focusRequester(it) } ?: Modifier
-            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+            val bounds = if (horizontal) Modifier.width(40.dp).fillMaxHeight() else Modifier.fillMaxWidth()
+            Box(bounds.bringIntoViewRequester(reveal), contentAlignment = Alignment.Center) {
                 ToolWindowIconButton(
                     label, icon, { onToggle(id) },
-                    modifier = itemModifier.sceneFocusAnchor(enabled = id == ordered.first(), fallback = true),
-                    size = 32.dp,
-                    selected = id == active,
-                    tooltipSide = side,
+                    modifier = itemModifier.onFocusChanged {
+                        focused = it.isFocused
+                        onFocus(id, focused)
+                    }.sceneFocusAnchor(enabled = id == ordered.first(), fallback = true),
+                    size = if (horizontal) 40.dp else 32.dp,
+                    selected = selected,
+                    tooltipSide = side.takeUnless { horizontal },
                 )
-                if (id == active) {
-                    Box(Modifier.align(indicatorAlignment).width(2.5.dp).height(18.dp)
-                        .background(colors.primary, RoundedCornerShape(2.dp)))
+                if (selected) {
+                    val indicator = if (horizontal) {
+                        Modifier.align(Alignment.BottomCenter).width(20.dp).height(3.dp)
+                    } else {
+                        Modifier.align(if (outerOnStart) Alignment.CenterStart else Alignment.CenterEnd)
+                            .width(2.5.dp).height(18.dp)
+                    }
+                    Box(indicator.background(colors.primary, RoundedCornerShape(2.dp)))
                 }
             }
         }

@@ -38,6 +38,8 @@ import io.github.stream29.kodex.cli.settings.PasswordSettingsRenderer
 internal fun rememberComposeSettingsRenderer(): PasswordSettingsRenderer = remember { ComposeSettingsRenderer() }
 
 private class ComposeSettingsRenderer : PasswordSettingsRenderer {
+    override fun choiceTriggerText(label: String): String = label.lineSequence().take(2).joinToString("\n")
+
     @Composable
     override fun Section(title: String, content: @Composable () -> Unit) {
         val colors = MaterialTheme.colorScheme

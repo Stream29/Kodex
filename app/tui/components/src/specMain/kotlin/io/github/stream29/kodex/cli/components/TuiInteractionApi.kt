@@ -244,3 +244,5 @@ public expect fun InteractionFreeForm(
 public expect fun InteractionText(
     value: String, columns: Int, textStyle: TextStyle, color: Color = Color.Unspecified,
 ): Unit
+
+public expect fun dropdownTriggerLabel(label: String): String

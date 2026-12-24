@@ -5,12 +5,26 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * Derives base display labels for model picker rows from one provider's catalog.
+ *
+ * [rows] must contain one [ModelInfo] per [OpenAiModelId] in provider order, and this whole
+ * input is the duplicate-counting scope. Each row carries its own slug and original display
+ * name: IDs alone cannot determine names, and selectable options alone cannot determine
+ * duplicates. A blank display name falls back to the slug value; non-blank names are equal only
+ * by exact string match without trimming or case folding, and every label whose fallback name
+ * occurs more than once becomes `name (slug)`. The result does not guarantee final uniqueness
+ * after suffixing, and labels are presentation text rather than model identity.
+ */
+public expect fun modelPickerBaseLabels(rows: List<ModelInfo>): Map<OpenAiModelId, String>
 
 /**
  * Runtime-editable Responses values, not a complete settings snapshot or a writable settings store.

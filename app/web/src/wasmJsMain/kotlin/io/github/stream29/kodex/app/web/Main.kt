@@ -930,8 +930,7 @@ internal fun CloudBrowserApplication(
 
     val active = activeWorkspace.takeIf { phase == CloudAuthPhase.Authenticated }
 
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val viewportHeight = maxHeight
+    Box(Modifier.fillMaxSize()) {
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize()) {
             if (active == null) {
@@ -988,9 +987,7 @@ internal fun CloudBrowserApplication(
                             key(toastHost) {
                                 FrontendToastOverlay(
                                     toastHost.toasts.collectAsState().value, toastHost::dismissToast,
-                                    Modifier.align(Alignment.TopEnd)
-                                        .padding(top = 52.dp, end = 52.dp, start = 12.dp, bottom = 12.dp)
-                                        .heightIn(max = viewportHeight / 2),
+                                    Modifier.align(Alignment.TopEnd),
                                 )
                             }
                         }

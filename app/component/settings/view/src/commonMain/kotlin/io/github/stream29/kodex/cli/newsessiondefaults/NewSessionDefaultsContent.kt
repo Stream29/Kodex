@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.newsessiondefaults
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.runtimeconfiguration.modelPickerLabels
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -29,7 +30,11 @@ public actual fun NewSessionDefaultsContent(
                 val unselected = state.pendingEnvironment != null && staged == null && pendingGemini == null
                 val acpId = (state.settings.providerConfig as? AgentProviderConfig.Acp)?.clientConfigId.takeUnless { unselected || staged != null || pendingGemini != null }
                 val environmentId = state.effectiveEnvironmentId
-                val stagedLabel = staged?.let { state.modelLabels[it.model] ?: it.model.value }
+                val labels = modelPickerLabels(
+                    state.modelOptions.associate { it.value to (state.modelLabels[it] ?: it.value) },
+                    renderer::choiceTriggerText,
+                )
+                val stagedLabel = staged?.let { labels[it.model.value] ?: state.modelLabels[it.model] ?: it.model.value }
                 val stagingMessage = when {
                     pendingGemini != null -> "Choose a model to apply the pending settings."
                     state.pendingEnvironment != null && staged != null ->
@@ -90,7 +95,7 @@ public actual fun NewSessionDefaultsContent(
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Model.name,
                         label = "Model",
-                        options = state.modelOptions.map { UiChoiceOption(it.value, state.modelLabels[it] ?: it.value) },
+                        options = state.modelOptions.map { UiChoiceOption(it.value, labels.getValue(it.value)) },
                         selectedKey = selectedModel?.value ?: "Choose model",
                         onSelect = { selected ->
                             state.modelOptions.firstOrNull { it.value == selected }?.let {
