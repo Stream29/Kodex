@@ -230,7 +230,7 @@ const revalidateReleaseTimeoutMs = 1_500;
 const manualRevalidateTimeoutMs = 1_000;
 const navFallbackTimeoutMs = 4_500;
 const defaultUpdateBannerMessage =
-    "A Kodex Web update is available. Save your work, then reload when ready.";
+    "A Kodex update is available. Save your work, then reload when ready.";
 const draftRiskUpdateBannerMessage =
     "Drafts may not be saved. Check your work before reloading.";
 const reloadTimeoutUpdateBannerMessage =
@@ -861,7 +861,7 @@ async function verifyProductionRelease(response, signal) {
         return {
             state: "mismatch",
             release: headerValue,
-            diagnostic: "A newer Kodex Web release is active on the server. Reload to continue.",
+            diagnostic: "A newer Kodex release is active on the server. Reload to continue.",
         };
     }
 
@@ -882,7 +882,7 @@ async function verifyProductionRelease(response, signal) {
             return {
                 state: "proof-failed",
                 release: null,
-                diagnostic: `${manifestUrl.pathname}: HTTP ${manifestResponse.status}; could not verify Kodex Web release after missing X-Kodex-Web-Release header.`,
+                diagnostic: `${manifestUrl.pathname}: HTTP ${manifestResponse.status}; could not verify Kodex release after missing X-Kodex-Web-Release header.`,
             };
         }
         const manifest = await readBoundedJson(manifestResponse, maxManifestResponseBytes, { label: "Manifest" });
@@ -892,7 +892,7 @@ async function verifyProductionRelease(response, signal) {
             return {
                 state: "proof-failed",
                 release: null,
-                diagnostic: `${manifestUrl.pathname}: invalid release identity while verifying Kodex Web release.`,
+                diagnostic: `${manifestUrl.pathname}: invalid release identity while verifying Kodex release.`,
             };
         }
         if (freshRelease === docRelease) {
@@ -901,13 +901,13 @@ async function verifyProductionRelease(response, signal) {
         return {
             state: "mismatch",
             release: freshRelease,
-            diagnostic: "A newer Kodex Web release is active on the server. Reload to continue.",
+            diagnostic: "A newer Kodex release is active on the server. Reload to continue.",
         };
     } catch (error) {
         return {
             state: "proof-failed",
             release: null,
-            diagnostic: withDiagnostic("Could not verify Kodex Web release from asset-manifest.json.", error).message,
+            diagnostic: withDiagnostic("Could not verify Kodex release from asset-manifest.json.", error).message,
         };
     }
 }
@@ -1129,7 +1129,7 @@ async function workspaceSession() {
                 transientUnavailable: false,
                 releaseMismatch: true,
                 protocolMismatch: false,
-                failure: status.releaseDiagnostic || "A newer Kodex Web release is active on the server. Reload to continue.",
+                failure: status.releaseDiagnostic || "A newer Kodex release is active on the server. Reload to continue.",
             };
         }
         if (status.protocolMismatch) {
@@ -2243,7 +2243,7 @@ function surfaceModuleFailure(error) {
     cancelSpeculativeFonts();
     app.hidden = true;
     app.replaceChildren();
-    const diagnostic = withDiagnostic("Could not start Kodex Web.", error).message;
+    const diagnostic = withDiagnostic("Could not start Kodex.", error).message;
     bootGuard?.markModuleFailure?.(diagnostic);
     if (isProductionManifest && !hasDeviceParam && !deviceCode && !workspaceActive && !isRecoveringEntry) {
         const badUrls = ["app-script", "app-wasm", "skiko-wasm"]
@@ -2393,7 +2393,7 @@ function registerAppMount(mountFn) {
 }
 
 function reportModuleFailure(error) {
-    if (!moduleFailure) moduleFailure = error ?? new Error("Kodex Web runtime failed to initialize.");
+    if (!moduleFailure) moduleFailure = error ?? new Error("Kodex runtime failed to initialize.");
     if (authAdmitted) {
         surfaceModuleFailure(moduleFailure);
     }
@@ -2443,7 +2443,7 @@ function issueHandoffAndAdmit(gen, status) {
     }
     authAdmitted = true;
     // Start a fresh wait after interactive sign-in, even if the renderer can mount immediately.
-    bootGuard?.showLoading?.(appAwaitingReady ? "Initializing renderer…" : "Loading Kodex Web…");
+    bootGuard?.showLoading?.(appAwaitingReady ? "Initializing renderer…" : "Loading Kodex…");
     if ([...startupWasms.values()].some(asset => asset.loaded > 0)) showWasmProgress();
     tryCompleteAdmission();
 }
@@ -2567,7 +2567,7 @@ function renderGate(status, message = "", {
     const card = template.content.firstElementChild.cloneNode(true);
     const find = (id) => card.querySelector(`#${id}`);
     const gate = view = { card, message: find("auth-message"), busy: false };
-    if (!status || status.authenticated) find("auth-title").textContent = "Kodex Web";
+    if (!status || status.authenticated) find("auth-title").textContent = "Kodex";
     setGateMessage(gate, message, isError);
     find("device-note").hidden = !deviceCode || !status || status.authenticated;
     const retryButton = find("auth-retry");
@@ -2642,7 +2642,7 @@ function renderGate(status, message = "", {
 
 async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000) {
     if (shellManifest.corrupted) {
-        const diagnostic = "Kodex Web shell manifest is invalid. Reload to continue.";
+        const diagnostic = "Kodex shell manifest is invalid. Reload to continue.";
         if (!bootGuard?.recoverOnce?.("corrupted-manifest", diagnostic)) {
             handleVersionOrReleaseConflict(diagnostic);
         }
@@ -2750,7 +2750,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             if (status.authenticated && (status.releaseMismatch || status.releaseState === "proof-failed") && !status.protocolMismatch) {
                 hideBfCacheVeil();
                 showUpdateBanner(status.releaseDiagnostic ||
-                    "A newer version of Kodex Web is available. Save or finish editing, then reload when ready.");
+                    "A newer version of Kodex is available. Save or finish editing, then reload when ready.");
                 reconcileUpdate({ conflict: status.releaseMismatch, wake: true });
                 workspaceHooks?.onBfCacheResume?.("release-mismatch");
                 return;

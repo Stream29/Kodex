@@ -1,4 +1,4 @@
-# Kodex Web — browser frontend
+# Kodex — browser frontend
 
 - This Compose Wasm frontend is served directly by `kodex-cloud-backend` over HTTPS and authenticates with same-origin browser cookies, passkeys, passwords, or device tokens.
 - It consumes the shared Application, ViewModels and page composition.

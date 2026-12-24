@@ -1,4 +1,4 @@
-// Kodex Web Shell Service Worker (Step D).
+// Kodex Shell Service Worker (Step D).
 // Sole writer for scoped static object cache O[u], immutable release snapshots C[r],
 // and single release pointer `current`. Never caches API, auth, query navigations,
 // SQLite bundles, or user data; never calls skipWaiting() or clients.claim().
@@ -401,7 +401,7 @@ function offlineRetryPageResponse() {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="light dark">
-    <title>Kodex Web - Offline</title>
+    <title>Kodex - Offline</title>
     <style>
         html, body { height: 100%; margin: 0; font: 1rem/1.5 system-ui, -apple-system, sans-serif; color-scheme: light dark; background: light-dark(#F9F9FF, #111318); color: light-dark(#191C20, #E1E2E9); display: grid; align-items: start; padding: 3rem 1rem; box-sizing: border-box; }
         .card { max-width: 26rem; width: 100%; margin: 0 auto; padding: 1.5rem; border-radius: 10px; border: 1px solid light-dark(#C4C6D0, #44474F); background: light-dark(#F3F3FA, #191C23); }
@@ -412,7 +412,7 @@ function offlineRetryPageResponse() {
 </head>
 <body>
     <main class="card" role="alert">
-        <h1>Kodex Web is offline</h1>
+        <h1>Kodex is offline</h1>
         <p id="offline-status">Cannot reach the Kodex server and no verified static shell snapshot is available yet.</p>
         <button id="offline-retry" type="button">Try again</button>
     </main>

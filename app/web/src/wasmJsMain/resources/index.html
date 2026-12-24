@@ -6,7 +6,7 @@
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F9F9FF">
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#111318">
     <meta name="referrer" content="strict-origin">
-    <title>Kodex Web</title>
+    <title>Kodex</title>
     <meta http-equiv="Cache-Control" content="no-cache">
     <link rel="manifest" href="./manifest.webmanifest" type="application/manifest+json">
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" sizes="180x180" type="image/png">
@@ -15,14 +15,14 @@
     <script id="kodex-shell-manifest" type="application/json">{}</script>
 </head>
 <body>
-    <noscript>Kodex Web requires JavaScript.</noscript>
+    <noscript>Kodex requires JavaScript.</noscript>
     <section id="kodex-boot-fallback" class="boot-fallback" aria-live="polite">
         <div class="auth-card">
-            <h1 id="boot-fallback-title">Kodex Web<span id="boot-fallback-size" aria-hidden="true" hidden></span></h1>
+            <h1 id="boot-fallback-title">Kodex<span id="boot-fallback-size" aria-hidden="true" hidden></span></h1>
             <div id="boot-fallback-progress" role="progressbar" aria-labelledby="boot-fallback-message" hidden></div>
-            <p id="boot-fallback-message" role="status">Starting Kodex Web…</p>
+            <p id="boot-fallback-message" role="status">Starting Kodex…</p>
             <div class="boot-fallback-actions">
-                <a id="boot-fallback-reload" class="fallback-link" href="./?kodex-recover=1">Reload Kodex Web</a>
+                <a id="boot-fallback-reload" class="fallback-link" href="./?kodex-recover=1">Reload Kodex</a>
             </div>
         </div>
     </section>
@@ -42,13 +42,13 @@
     </section>
     <div id="kodex-bfcache-veil" class="bfcache-veil" hidden aria-live="polite">
         <div class="auth-card">
-            <h1>Kodex Web</h1>
+            <h1>Kodex</h1>
             <p id="bfcache-veil-message" role="status">Checking Kodex session…</p>
             <button id="bfcache-veil-retry" type="button" hidden>Check session again</button>
         </div>
     </div>
     <div id="kodex-update-banner" class="update-banner" hidden role="status" aria-live="polite">
-        <span id="update-banner-message">A newer version of Kodex Web is available. Save or finish editing, then reload when ready.</span>
+        <span id="update-banner-message">A newer version of Kodex is available. Save or finish editing, then reload when ready.</span>
         <button id="update-banner-reload" type="button">Reload</button>
     </div>
 
@@ -197,7 +197,7 @@
                 fallback.hidden = false;
                 if (messageEl) {
                     messageEl.setAttribute("role", "alert");
-                    messageEl.textContent = text || "Could not start Kodex Web.";
+                    messageEl.textContent = text || "Could not start Kodex.";
                 }
             }
 
@@ -214,14 +214,14 @@
             function handleEarlyFailure(reason, diagnostic, badAssetUrl) {
                 if (appMounted || gateVisible) return;
                 if (!recoverOnce(reason, diagnostic, badAssetUrl)) {
-                    showFallbackError(diagnostic || "Could not load Kodex Web. Reload to try again.");
+                    showFallbackError(diagnostic || "Could not load Kodex. Reload to try again.");
                 }
             }
 
             document.addEventListener("error", (event) => {
                 const target = event?.target;
                 if (target && target.id === "kodex-gate-script") {
-                    handleEarlyFailure("gate-script-error", "Could not load Kodex Web sign-in script.", target.src || null);
+                    handleEarlyFailure("gate-script-error", "Could not load Kodex sign-in script.", target.src || null);
                 }
             }, true);
 
@@ -229,7 +229,7 @@
                 if (gateReady) return;
                 const src = typeof event?.filename === "string" ? event.filename : "";
                 if (!src || src.includes("browser-auth.js")) {
-                    handleEarlyFailure("gate-runtime-error", "Could not initialize Kodex Web.");
+                    handleEarlyFailure("gate-runtime-error", "Could not initialize Kodex.");
                 }
             });
 
@@ -252,7 +252,7 @@
                 markModuleFailure: (diagnostic) => {
                     moduleFailed = true;
                     if (!gateVisible && !appMounted) {
-                        showFallbackError(diagnostic || "Could not start Kodex Web.");
+                        showFallbackError(diagnostic || "Could not start Kodex.");
                     }
                 },
                 markAppMounted: () => {

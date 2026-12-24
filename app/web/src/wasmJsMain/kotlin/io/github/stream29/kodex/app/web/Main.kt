@@ -343,12 +343,12 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
         lastSessionGeneration = result.generation
         if (result.releaseMismatch) {
             throw ReleaseMismatchSessionFailure(
-                result.failure ?: "A newer Kodex Web release is active on the server. Reload to continue.",
+                result.failure ?: "A newer Kodex release is active on the server. Reload to continue.",
             )
         }
         if (result.protocolMismatch || result.httpStatus == 426) {
             throw ProtocolConflictSessionFailure(
-                result.failure ?: "Cloud backend protocol requires reloading Kodex Web.",
+                result.failure ?: "Cloud backend protocol requires reloading Kodex.",
             )
         }
         result.failure?.let {
@@ -1015,7 +1015,7 @@ internal fun CloudBrowserApplication(
                                 message?.let { UiProse(it, UiTextRole.Error) }
                                 UiActions {
                                     if (phase == CloudAuthPhase.ReloadRequired) {
-                                        UiAction("Reload Kodex Web", onClick = { host.reloadForUpdateNow() },
+                                        UiAction("Reload Kodex", onClick = { host.reloadForUpdateNow() },
                                             autoFocus = true, role = UiActionRole.Primary)
                                     } else {
                                         UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ },
