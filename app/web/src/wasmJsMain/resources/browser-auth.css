@@ -3,6 +3,22 @@ html, body, #kodex-app {
     height: 100%;
     margin: 0;
     overflow: hidden;
+    color-scheme: light dark;
+    background: light-dark(#F9F9FF, #111318);
+}
+
+#kodex-app {
+    position: relative;
+}
+
+#kodex-frame-snapshot {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    z-index: 0;
+    pointer-events: none;
 }
 
 #kodex-gate, .boot-fallback, .bfcache-veil, .renderer-recovery {

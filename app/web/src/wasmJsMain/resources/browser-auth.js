@@ -1077,6 +1077,7 @@ function revokePasskeyAndSlot() {
 }
 
 function revokeSessionUi() {
+    revokeWorkspaceFrame();
     revokePasskeyAndSlot();
     activeBackendInstanceId = null;
     browserAuthenticated = false;
@@ -2005,8 +2006,9 @@ function invalidateWorkspaceSave() {
     updateRecoveryCardControls();
 }
 
-function advanceAuthGeneration() {
+function advanceAuthGeneration({ retainWorkspace = false } = {}) {
     authGeneration++;
+    revokeWorkspaceFrame(retainWorkspace);
     if (currentSave) {
         invalidateWorkspaceSave();
         if (rendererFailure && !navDispatched && activeReloadLock !== null) invalidateNavigationLock();
@@ -2146,6 +2148,7 @@ function recordRendererFailure(generation, rawReason) {
         ? rawReason
         : "renderer-failed";
     rendererFailure = Object.freeze({ generation: normalizedGen, reason });
+    revokeWorkspaceFrame();
     cancelUpdateCheck();
     hideUpdateBanner();
     invalidateNavigationLock();
@@ -2174,6 +2177,255 @@ function ensureRendererFailureListener() {
 }
 
 ensureRendererFailureListener();
+
+// Only a live workspace activation can authorize a copy. Session probes and
+// renderer recovery may invalidate a frame, but cannot grant that authority.
+let frameOwner = false;
+let frameHost = null;
+let surface = null;
+
+function isMainCanvas(canvas) {
+    if (!app || !canvas?.isConnected) return false;
+    const root = canvas.getRootNode();
+    return root.host?.parentElement?.parentElement === app && root.host.shadowRoot === root &&
+        root.querySelector("canvas") === canvas;
+}
+
+function dropShot(target) {
+    const shot = target.shot;
+    if (!shot) return;
+    target.shot = null;
+    shot.remove();
+    shot.width = shot.height = 0;
+}
+
+function maskCanvas(target) {
+    if (!target || !frameHost || target.opacity != null) return;
+    target.opacity = target.canvas.style.opacity;
+    target.canvas.style.opacity = "0";
+}
+
+function revealCanvas(target) {
+    if (target.opacity == null) return;
+    target.canvas.style.opacity = target.opacity;
+    target.opacity = null;
+}
+
+function cancelFrame(target) {
+    target.capturable = false;
+    const pending = target.pending;
+    if (!pending) return;
+    target.pending = null;
+    if (pending.raf != null) cancelAnimationFrame(pending.raf);
+    pending.resize?.disconnect();
+    if (pending.installed) setFrameCallback(pending.host, null);
+}
+
+function revokeWorkspaceFrame(retainWorkspace = false) {
+    if (!retainWorkspace) {
+        if (workspaceActive || frameOwner) maskCanvas(surface);
+        frameOwner = false;
+    }
+    if (!surface) return;
+    cancelFrame(surface);
+    dropShot(surface);
+    requestFrame();
+}
+
+function setFrameCallback(host, callback) {
+    try {
+        host.setter(callback);
+    } catch (error) {
+        // A missing draw observer must never leave the application invisible.
+        console.warn("Workspace frame observer unavailable", error);
+        if (frameHost === host) unregisterFrameHost(host);
+    }
+}
+
+function unregisterFrameHost(host) {
+    if (frameHost !== host) return;
+    frameHost = null;
+    if (!surface) return;
+    cancelFrame(surface);
+    dropShot(surface);
+    revealCanvas(surface);
+}
+
+function registerWorkspaceFrame(setter) {
+    if (frameHost) unregisterFrameHost(frameHost);
+    const host = frameHost = { setter };
+    if (surface?.awaitingReattach) maskCanvas(surface);
+    requestFrame();
+    return () => unregisterFrameHost(host);
+}
+
+function drawable(target) {
+    return appMounted && !app.hidden && !view && !pageHidden && !moduleFailure && !rendererFailure &&
+        !target.awaitingReattach && isMainCanvas(target.canvas) && !target.gl.isContextLost();
+}
+
+function matchesLayout(canvas) {
+    const width = app.clientWidth;
+    const height = app.clientHeight;
+    const dpr = Math.fround(devicePixelRatio);
+    const backing = css => Math.trunc(Math.fround(css * dpr));
+    return width > 0 && height > 0 && canvas.width > 0 && canvas.height > 0 &&
+        canvas.style.width === `${width}px` && canvas.style.height === `${height}px` &&
+        canvas.width === backing(width) && canvas.height === backing(height);
+}
+
+function requestFrame() {
+    const target = surface;
+    if (!target || !frameHost || target.pending || pageHidden || rendererFailure || moduleFailure ||
+        (target.opacity == null && (!frameOwner || signingOut || target.capturable))) return;
+    const pending = target.pending = { host: frameHost };
+    const auth = authGeneration;
+    const owner = workspaceOwnerGeneration;
+    const activation = pageActivationGeneration;
+    const current = () => target === surface && target.pending === pending && pending.host === frameHost &&
+        auth === authGeneration && owner === workspaceOwnerGeneration && activation === pageActivationGeneration;
+    const visible = () => document.visibilityState === "visible" && drawable(target);
+
+    // Activation precedes the Kotlin state assignment; a gate may also hide
+    // the app later in this same stack. Never install a request for either old view.
+    queueMicrotask(() => {
+        if (!current()) return;
+        if (!visible()) return cancelFrame(target);
+        pending.installed = true;
+        setFrameCallback(pending.host, isWorkspace => {
+            if (!current() || pending.raf != null || isWorkspace !== workspaceActive) return;
+            if (pending.resize && !matchesLayout(target.canvas)) return;
+            const { canvas } = target;
+            const { width, height } = canvas;
+            // The root draw precedes Skiko's flush. Confirm on the next frame,
+            // not from inside drawContent or from a context-restored event.
+            function confirm(retry) {
+                if (!current()) return;
+                pending.raf = null;
+                if (!visible() || isWorkspace !== workspaceActive) return cancelFrame(target);
+                const sameBacking = width > 0 && height > 0 && width === canvas.width && height === canvas.height;
+                if (!sameBacking || !matchesLayout(canvas)) {
+                    if (retry && app.clientWidth > 0 && app.clientHeight > 0) {
+                        pending.raf = requestAnimationFrame(() => confirm(false));
+                        return;
+                    }
+                    // Layout can bounce without a Skiko reattach. Keep the shot
+                    // and wait for layout or a new draw, never poll for a resize.
+                    if (sameBacking) {
+                        revealCanvas(target);
+                        if (!isWorkspace) return cancelFrame(target);
+                    }
+                    if (!pending.resize && typeof ResizeObserver === "function") {
+                        pending.resize = new ResizeObserver(() => {
+                            if (current() && pending.raf == null && matchesLayout(canvas)) {
+                                cancelFrame(target);
+                                requestFrame();
+                            }
+                        });
+                        pending.resize.observe(app);
+                    }
+                    return;
+                }
+                dropShot(target);
+                revealCanvas(target);
+                cancelFrame(target);
+                target.capturable = isWorkspace && frameOwner && !signingOut && frameHost === pending.host;
+            }
+            pending.raf = requestAnimationFrame(() => confirm(true));
+        });
+    });
+}
+
+function captureHiddenFrame() {
+    const target = surface;
+    if (!target) return;
+    const capture = target.capturable && frameOwner && workspaceActive && !signingOut && !target.shot &&
+        document.visibilityState === "hidden" && (!veil || veil.hidden) && (!shell || shell.hidden) &&
+        drawable(target) && matchesLayout(target.canvas);
+    cancelFrame(target);
+    if (!capture) return;
+    try {
+        const shot = target.shot = document.createElement("canvas");
+        shot.id = "kodex-frame-snapshot";
+        shot.setAttribute("aria-hidden", "true");
+        shot.width = target.canvas.width;
+        shot.height = target.canvas.height;
+        const context = shot.getContext("2d");
+        context.drawImage(target.canvas, 0, 0);
+        if (context.isContextLost?.() || target.gl.isContextLost()) return dropShot(target);
+        app.prepend(shot);
+    } catch (error) {
+        dropShot(target);
+        console.warn("Workspace frame copy unavailable", error);
+    }
+}
+
+function detachSurface() {
+    const target = surface;
+    if (!target) return;
+    surface = null;
+    target.canvas.removeEventListener("webglcontextlost", target.invalidate);
+    target.canvas.removeEventListener("webglcontextrestored", target.invalidate);
+    cancelFrame(target);
+    dropShot(target);
+    revealCanvas(target);
+}
+
+function attachSurface(canvas, gl) {
+    if (surface && (surface.canvas !== canvas || surface.gl !== gl)) detachSurface();
+    if (gl.isContextLost()) {
+        surface?.invalidate();
+        return;
+    }
+    if (!gl.getContextAttributes()?.preserveDrawingBuffer) {
+        detachSurface();
+        console.warn("Workspace drawing buffer not preserved");
+        return;
+    }
+    if (!surface) {
+        const target = surface = { canvas, gl };
+        target.invalidate = () => {
+            target.awaitingReattach = true;
+            cancelFrame(target);
+            maskCanvas(target);
+        };
+        canvas.addEventListener("webglcontextlost", target.invalidate);
+        canvas.addEventListener("webglcontextrestored", target.invalidate);
+    }
+    cancelFrame(surface);
+    surface.awaitingReattach = false;
+    requestFrame();
+}
+
+// Intercept only Skiko's parameterized creation, not its instance forwarding
+// or subsequent getContext("webgl2") lookups. The original call owns failures.
+try {
+    const prototype = HTMLCanvasElement.prototype;
+    const original = prototype.getContext;
+    prototype.getContext = function (...args) {
+        if (args[0] !== "webgl2" || !args[1] || !isMainCanvas(this) || args[1].majorVersion !== 2 ||
+            moduleFailure || rendererFailure) return Reflect.apply(original, this, args);
+        let gl;
+        try {
+            const options = { ...args[1], preserveDrawingBuffer: true };
+            gl = Reflect.apply(original, this, [args[0], options, ...args.slice(2)]);
+        } catch {
+            // Retry once below with the exact original arguments.
+        }
+        gl ??= Reflect.apply(original, this, args);
+        try {
+            if (gl) attachSurface(this, gl);
+            else if (surface?.canvas === this) surface.invalidate();
+            else detachSurface();
+        } catch (error) {
+            detachSurface();
+            console.warn("Workspace surface unavailable", error);
+        }
+        return gl;
+    };
+} catch (error) {
+    console.warn("Workspace canvas observation unavailable", error);
+}
 
 recoveryReloadBtn?.addEventListener?.("click", () => handleRecoveryAction("reload"));
 recoveryRetrySaveBtn?.addEventListener?.("click", () => handleRecoveryAction("retry-save"));
@@ -2239,6 +2491,7 @@ function handleVersionOrReleaseConflict(diagnostic, conflict = true) {
 }
 
 function surfaceModuleFailure(error) {
+    detachSurface();
     revokeSessionUi();
     cancelSpeculativeFonts();
     app.hidden = true;
@@ -2280,6 +2533,7 @@ function surfaceModuleFailure(error) {
 }
 
 function onAppMountedSuccessfully() {
+    requestFrame();
     startupWasms.clear();
     bootGuard?.markAppMounted?.();
     signalAppAdmission();
@@ -2357,6 +2611,7 @@ function tryCompleteAdmission() {
         browserAuthenticated = true;
         passkeyRegistrationAllowed = true;
         globalThis.kodexRegisterPasskey = registerPasskey;
+        maskCanvas(surface);
         app.hidden = false;
         onAppMountedSuccessfully();
         waiter.resolve(null);
@@ -2725,15 +2980,17 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
     if (!workspaceActive || activeBfCacheRecheck) return activeBfCacheRecheck;
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
-    const gen = advanceAuthGeneration();
+    const gen = advanceAuthGeneration({ retainWorkspace: true });
     pendingHandoff = null;
     showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
     const run = (async () => {
         try {
             const status = await session(true);
             if (gen !== authGeneration || !workspaceActive) return;
+            const backendChanged = activeBackendInstanceId != null && status.backendInstanceId !== activeBackendInstanceId;
+            if (!status.authenticated || backendChanged) revokeWorkspaceFrame();
             if (status.authenticated && status.releaseState !== "proof-failed" && !status.releaseMismatch && !status.protocolMismatch) {
-                if (activeBackendInstanceId != null && status.backendInstanceId !== activeBackendInstanceId) {
+                if (backendChanged) {
                     hideBfCacheVeil();
                     workspaceUpgradeRequired = false;
                     deferredSaveFailureTargetKey = null;
@@ -2827,7 +3084,7 @@ function handlePageHide() {
     pageActivationGeneration++;
     invalidateNavigationLock();
     pendingHandoff = null;
-    advanceAuthGeneration();
+    advanceAuthGeneration({ retainWorkspace: true });
     cancelSpeculativeFonts();
     view?.cancelSessionRetry?.();
     view?.conditional?.abort();
@@ -2844,6 +3101,7 @@ function handlePageShow(event) {
     pageActivationGeneration++;
     invalidateWorkspaceSave();
     pageHidden = false;
+    requestFrame();
     if (workspaceActive) {
         void recheckActiveWorkspaceAfterBfCache(1_000);
         return;
@@ -2869,8 +3127,10 @@ globalThis.addEventListener?.("pageshow", handlePageShow);
 globalThis.addEventListener?.("online", () => reconcileUpdate({ wake: true }));
 document.addEventListener?.("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+        requestFrame();
         reconcileUpdate({ wake: true });
     } else {
+        captureHiddenFrame();
         cancelUpdateCheck(true);
         if (!navDispatched && activeReloadLock !== null && !isRecoveryCardAllowed()) {
             invalidateNavigationLock({ releaseCommittedInert: false });
@@ -2881,6 +3141,7 @@ document.addEventListener?.("visibilitychange", () => {
 // Sign-in resumes the loaded app after an intentional session check. Only a separately
 // proven server update can automatically replace this document.
 globalThis.kodexBrowserAuth = {
+    registerWorkspaceFrame,
     registerProtocol: (protocol) => {
         if (isProductionManifest || typeof protocol !== "string" || !protocol.trim()) return;
         developmentProtocol = protocol;
@@ -2922,6 +3183,7 @@ globalThis.kodexBrowserAuth = {
     reportModuleFailure,
     onSignOutStarted: () => {
         signingOut = true;
+        revokeWorkspaceFrame(true);
         cancelUpdateCheck(true);
         invalidateNavigationLock();
         hideUpdateBanner();
@@ -2929,6 +3191,7 @@ globalThis.kodexBrowserAuth = {
     },
     onSignOutAborted: () => {
         signingOut = false;
+        requestFrame();
         reconcileUpdate({ wake: true });
     },
     onSessionRevoked: () => {
@@ -2940,6 +3203,8 @@ globalThis.kodexBrowserAuth = {
         if (nextActive !== wasActive || hooks !== workspaceHooks) {
             const mountedTransition = !wasActive && nextActive;
             workspaceOwnerGeneration++;
+            revokeWorkspaceFrame();
+            frameOwner = nextActive && !rendererFailure && !moduleFailure;
             invalidateWorkspaceSave();
             if (mountedTransition && updateCheck && !updateCheck.paused && !updateCheck.expired &&
                 (updateCheck.phase === "probing" || updateCheck.phase === "preparing")) {
@@ -2951,6 +3216,7 @@ globalThis.kodexBrowserAuth = {
         }
         workspaceActive = nextActive;
         workspaceHooks = nextActive ? hooks : null;
+        requestFrame();
         if (!workspaceActive) {
             workspaceUpgradeRequired = false;
             deferredSaveFailureTargetKey = null;
@@ -2974,6 +3240,7 @@ globalThis.kodexBrowserAuth = {
     signOut: async () => {
         if (!browserAuthenticated && !workspaceActive) throw new DisplayError("Browser sign-out is unavailable.");
         signingOut = true;
+        revokeWorkspaceFrame(true);
         cancelUpdateCheck(true);
         invalidateNavigationLock();
         hideUpdateBanner();

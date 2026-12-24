@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -493,6 +494,14 @@ internal fun CloudBrowserApplication(
     var message by remember { mutableStateOf<String?>(null) }
     var transientUnavailable by remember { mutableStateOf(false) }
     var retryDelay by remember { mutableStateOf(1_000L) }
+    var workspaceFrameRequest by remember { mutableStateOf<((Boolean) -> Unit)?>(null) }
+
+    DisposableEffect(Unit) {
+        val unregister = registerBrowserWorkspaceFrame { request ->
+            workspaceFrameRequest = request
+        }
+        onDispose { unregister?.invoke() }
+    }
 
     DisposableEffect(host) {
         host.setKotlinResumeHook {
@@ -928,9 +937,18 @@ internal fun CloudBrowserApplication(
 
     if (phase == CloudAuthPhase.BrowserSignIn) return
 
-    val active = activeWorkspace.takeIf { phase == CloudAuthPhase.Authenticated }
+    val composedPhase = phase
+    val active = activeWorkspace.takeIf { composedPhase == CloudAuthPhase.Authenticated }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier.fillMaxSize().drawWithContent {
+            val request = workspaceFrameRequest
+            drawContent()
+            if (request != null && composedPhase == phase && active === activeWorkspace) {
+                request(active != null)
+            }
+        },
+    ) {
         val colors = MaterialTheme.colorScheme
         Column(Modifier.fillMaxSize()) {
             if (active == null) {
@@ -1088,6 +1106,16 @@ private external fun isBrowserAuthAdmitted(): Boolean
     return Boolean(register(mount));
 }""")
 private external fun registerBrowserAppMount(mount: () -> Unit): Boolean
+
+@JsFun("""(setter) => {
+    const register = globalThis.kodexBrowserAuth?.registerWorkspaceFrame;
+    if (typeof register !== "function") return null;
+    const unregister = register(setter);
+    return typeof unregister === "function" ? unregister : null;
+}""")
+private external fun registerBrowserWorkspaceFrame(
+    setter: (((Boolean) -> Unit)?) -> Unit,
+): (() -> Unit)?
 
 @JsFun("""(error) => {
     const auth = globalThis.kodexBrowserAuth;
