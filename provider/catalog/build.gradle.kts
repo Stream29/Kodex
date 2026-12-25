@@ -9,6 +9,7 @@ plugins {
 
 kotlin {
     sourceSets.named("specMain").dependencies {
+        api(project(":agent-core-identity"))
         api(project(":agent-core-history"))
         api(project(":openai-models"))
         api(project(":openai-account-usage"))

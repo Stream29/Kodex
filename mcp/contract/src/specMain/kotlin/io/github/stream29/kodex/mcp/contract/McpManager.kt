@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.mcp.contract
 
+import io.github.stream29.kodex.identity.ResourceOwner
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 /** Transport kind safe to render without exposing a configured endpoint. */
@@ -36,6 +39,7 @@ public sealed interface McpAuthenticationState {
 }
 
 /** Complete sanitized state for one Kodex-owned MCP server. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class McpManagedServerState(
     public val serverName: String,
@@ -50,6 +54,9 @@ public data class McpManagedServerState(
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
     public val stdioCommand: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val serverId: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val readOnly: Boolean = false,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP server name must not be blank." }

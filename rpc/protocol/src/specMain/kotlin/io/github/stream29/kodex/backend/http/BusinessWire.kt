@@ -137,6 +137,7 @@ public enum class BusinessErrorCode(public val status: Int) {
     PROVIDER_FAILED(502),
     UNAVAILABLE(503), PROVIDER_UNAVAILABLE(503), RESPONSE_LIMIT(503),
     DEADLINE_EXCEEDED(504),
+    LAST_OWNER_PROTECTED(409), INVITATION_INVALID(400), RESOURCE_NAME_CONFLICT(409), FORBIDDEN_SCOPE(403),
 }
 
 /** [requestId] is for correlation, not idempotency. [details] must be safe structured diagnostics. */

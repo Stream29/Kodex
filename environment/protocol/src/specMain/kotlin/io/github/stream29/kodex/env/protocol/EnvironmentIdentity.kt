@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.env.protocol
 
+import io.github.stream29.kodex.identity.ResourceOwner
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
@@ -109,16 +112,6 @@ public enum class OsPlatform {
 }
 
 /**
- * Authorization role bound to an authentication token or session credential.
- */
-@Serializable
-public enum class TokenRole {
-    FrontendClient,
-    EnvironmentAgent,
-    AgentCli,
-}
-
-/**
  * Lifecycle status of a registered execution environment.
  */
 @Serializable
@@ -131,6 +124,7 @@ public enum class EnvironmentStatus {
 /**
  * Public status snapshot describing a registered execution environment.
  */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class EnvironmentDescriptor(
     public val environmentId: EnvironmentId,
@@ -140,4 +134,6 @@ public data class EnvironmentDescriptor(
     public val status: EnvironmentStatus,
     public val connectionGeneration: ConnectionGeneration? = null,
     public val lastHeartbeatEpochMillis: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val readOnly: Boolean = false,
 )

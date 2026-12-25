@@ -9,6 +9,7 @@ plugins {
 
 kotlin {
     sourceSets.named("specMain").dependencies {
+        api(project(":agent-core-identity"))
         api(project(":environment-protocol"))
         api(libs.kotlinx.serialization.json)
     }

@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.acp.contract
 
+import io.github.stream29.kodex.identity.ResourceOwner
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlin.time.Instant
@@ -14,6 +17,7 @@ public val AcpContractJson: Json = Json {
 }
 
 /** An operator-managed ACP executable and its last observed session options. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class AcpClientConfig(
     public val id: String,
@@ -26,6 +30,8 @@ public data class AcpClientConfig(
     public val cachedConfigOptions: List<AcpConfigOption> = emptyList(),
     public val online: Boolean = false,
     public val updatedAt: Instant,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val readOnly: Boolean = false,
 )
 
 /** Selectable choice within an [AcpConfigOption]. */

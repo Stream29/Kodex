@@ -10,6 +10,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            api(project(":agent-core-identity"))
             implementation(project(":cli-usage"))
             api(project(":mcp-result"))
             api(project(":utils-diagnostics"))

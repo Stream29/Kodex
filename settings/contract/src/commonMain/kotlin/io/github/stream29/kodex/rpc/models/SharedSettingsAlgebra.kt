@@ -1,0 +1,52 @@
+package io.github.stream29.kodex.rpc.models
+
+import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.rpc.models.SettingChoice.Default
+import io.github.stream29.kodex.rpc.models.SettingChoice.Set
+import io.github.stream29.kodex.rpc.models.SettingChoice.Unset
+
+public actual infix fun <T> SettingChoice<T>.overrideOr(fallback: SettingChoice<T>): SettingChoice<T> =
+    if (this == Default) fallback else this
+
+public actual fun <T> evalSettingChoice(
+    user: SettingChoice<T>,
+    tenant: SettingChoice<T>,
+    systemDefault: SettingChoice<T>,
+): SettingChoice<T> = user overrideOr tenant overrideOr systemDefault
+
+public actual fun <T> bindSettingChoice(choice: SettingChoice<T>, isCompatible: (T) -> Boolean): BoundSetting<T> =
+    when (choice) {
+        Default, Unset -> BoundSetting.Unset
+        is Set -> if (isCompatible(choice.value)) BoundSetting.Resolved(choice.value)
+                  else BoundSetting.MissingOrIncompatible(choice.value)
+    }
+
+public actual fun evalSharedSettings(user: SharedSettingsPatch, tenant: SharedSettingsPatch): EffectiveSharedSettings =
+    EffectiveSharedSettings(
+        newLineKey = evalSettingChoice(user.newLineKey, tenant.newLineKey, Set(NewLineKey.ShiftEnter)),
+        defaultEnvironment = evalSettingChoice(user.defaultEnvironment, tenant.defaultEnvironment, Unset),
+        defaultRunner = evalSettingChoice(user.defaultRunner, tenant.defaultRunner, Unset),
+        sessionTitle = evalSettingChoice(user.sessionTitle, tenant.sessionTitle, Unset),
+        webSearchProvider = evalSettingChoice(user.webSearchProvider, tenant.webSearchProvider, Unset),
+        imageProvider = evalSettingChoice(user.imageProvider, tenant.imageProvider, Unset),
+        environmentAgentsHome = evalSettingChoice(user.environmentAgentsHome, tenant.environmentAgentsHome, Set(true)),
+        gitRoot = evalSettingChoice(user.gitRoot, tenant.gitRoot, Set(true)),
+    )
+
+private val repeatedSlashes = Regex("/{2,}")
+
+public actual fun normalizeContextPath(raw: String): String {
+    val path = raw.trim()
+    require(path.isNotEmpty() && '\u0000' !in path)
+    return path.replace(repeatedSlashes, "/").trimEnd('/').ifEmpty { "/" }
+}
+
+public actual fun effectiveContextDirs(
+    tenantDirs: Iterable<String>,
+    rejectedTenantDirs: Iterable<String>,
+    customDirs: Iterable<String>,
+): List<String> {
+    val result = tenantDirs.mapTo(linkedSetOf(), ::normalizeContextPath)
+    for (path in rejectedTenantDirs) result.remove(normalizeContextPath(path))
+    return customDirs.mapTo(result, ::normalizeContextPath).toList()
+}

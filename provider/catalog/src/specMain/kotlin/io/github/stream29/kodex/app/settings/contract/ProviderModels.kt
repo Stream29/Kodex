@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.CatalogModelRow
 import io.github.stream29.kodex.openai.ExtraModelMetadata
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
@@ -127,6 +129,7 @@ public enum class ProviderHealth {
 }
 
 /** Public masked projection of one Postgres-managed provider in `cloud_providers`. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class ProviderSummary(
     public val id: String,
@@ -148,6 +151,8 @@ public data class ProviderSummary(
     public val generation: Long = 0L,
     public val updatedAt: Instant,
     public val geminiStore: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val owner: ResourceOwner? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val readOnly: Boolean = false,
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }
@@ -323,6 +328,7 @@ public data class ProviderImageModelPatch(
 }
 
 /** G90 keeps the original route and defaults omitted protocol to CodexApi. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class UpsertApiKeyProviderRequest(
     public val id: String? = null,
@@ -342,6 +348,7 @@ public data class UpsertApiKeyProviderRequest(
     public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
     /** Omit to default on creation; on update omission preserves the stored value. */
     public val geminiStore: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val scope: ResourceScope? = null,
 ) {
     init {
         require(id == null || id.isNotBlank()) { "Provider id must be null or non-blank." }
@@ -371,6 +378,7 @@ public data class UpsertApiKeyProviderRequest(
 }
 
 /** Request to update mutable configuration of an existing provider with CAS. */
+@OptIn(ExperimentalSerializationApi::class)
 @Serializable
 public data class UpdateProviderRequest(
     public val id: String,
@@ -384,6 +392,7 @@ public data class UpdateProviderRequest(
     public val extraModelIds: List<OpenAiModelId>? = null,
     public val modelOverrides: List<ProviderModelOverrideRule>? = null,
     public val geminiStore: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) public val scope: ResourceScope? = null,
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }

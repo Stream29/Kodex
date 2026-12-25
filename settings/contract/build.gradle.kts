@@ -9,10 +9,14 @@ plugins {
 
 kotlin {
     sourceSets.named("specMain").dependencies {
+        api(project(":agent-core-identity"))
         api(project(":provider-catalog"))
         api(project(":environment-protocol"))
         api(project(":mcp-contract"))
         api(libs.kotlinx.serialization.json)
+    }
+    sourceSets.commonMain.dependencies {
+        implementation(libs.kotlincrypto.sha2)
     }
     sourceSets.commonTest.dependencies {
         implementation(project(":rpc-protocol"))
