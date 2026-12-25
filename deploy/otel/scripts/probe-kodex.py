@@ -6,6 +6,8 @@ import http.client
 import math
 import os
 import signal
+import socket
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +29,7 @@ def timed_out(_signum, _frame):
     raise TimeoutError("probe deadline")
 
 
-def measure(origin, path, timeout):
+def measure(origin, path, timeout, desktop_host):
     connection_type = (
         http.client.HTTPSConnection if origin.scheme == "https" else http.client.HTTPConnection
     )
@@ -37,6 +39,11 @@ def measure(origin, path, timeout):
     # Bound the entire DNS/connect/TLS/headers attempt, including slow-trickle responses.
     try:
         signal.setitimer(signal.ITIMER_REAL, timeout)
+        if desktop_host:
+            # Route directly to launchd, even when the certificate names a public
+            # DNS origin. Keep Host, SNI and hostname verification on that origin.
+            with socket.create_connection(("host.docker.internal", connection.port), timeout) as sock:
+                connection.sock = ssl.create_default_context().wrap_socket(sock, server_hostname=origin.hostname)
         connection.request("GET", path, headers={"User-Agent": "kodex-independent-probe/1"})
         with connection.getresponse() as response:
             return response.status, response.first_byte - started
@@ -84,6 +91,7 @@ def positive(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-url", default=os.environ.get("KODEX_PROBE_BASE_URL"))
+    parser.add_argument("--desktop-host", action="store_true", help="Dial host.docker.internal for an HTTPS origin")
     parser.add_argument("--listen", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9115)
     parser.add_argument("--interval", type=positive, default=10)
@@ -100,6 +108,8 @@ def main():
             raise ValueError
     except ValueError:
         parser.error("set KODEX_PROBE_BASE_URL or --base-url to an HTTP(S) origin (no credentials or path)")
+    if args.desktop_host and origin.scheme != "https":
+        parser.error("--desktop-host requires HTTPS")
     if args.max_age <= args.interval + 2 * args.timeout:
         parser.error("--max-age must be greater than --interval plus twice --timeout")
 
@@ -138,7 +148,7 @@ def main():
             while True:
                 started = time.monotonic()
                 for path in ENDPOINTS:
-                    status, ttfb = measure(origin, path, args.timeout)
+                    status, ttfb = measure(origin, path, args.timeout, args.desktop_host)
                     with lock:
                         results[path] = (time.monotonic(), time.time(), status, ttfb)
                 time.sleep(max(0, args.interval - (time.monotonic() - started)))

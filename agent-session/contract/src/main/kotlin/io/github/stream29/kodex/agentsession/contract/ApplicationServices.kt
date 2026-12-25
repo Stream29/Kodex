@@ -113,6 +113,9 @@ public interface AgentSnapshotReadScope {
 
     /**
      * Reads [agentId]'s persisted neighbors in the same snapshot as [storage].
+     * With [includeChildren], returns direct children and the selected working directory,
+     * even when there are no children. Otherwise reads the selected Agent and its immediate
+     * parent for the open snapshot, retaining the selected root's lifecycle.
      *
      * [AgentNeighborhood.selected]'s [StoredAgentSummary.hasPendingAsk] must be evaluated at
      * [storage]'s `currentHead()` cut and left unredacted for both root Agents and subagents.

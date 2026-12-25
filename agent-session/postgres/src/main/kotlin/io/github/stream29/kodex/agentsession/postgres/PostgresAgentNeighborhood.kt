@@ -23,12 +23,12 @@ import kotlin.time.Instant
 internal fun JdbcTransaction.readAgentNeighborhood(
     agentId: AgentId,
     includeCompleted: Boolean,
-    idleLimit: Int?,
+    completedLimit: Int?,
     running: Set<AgentId>,
     includeChildren: Boolean,
     selectedHead: Long = Long.MAX_VALUE,
 ): AgentNeighborhood? {
-    require(idleLimit == null || idleLimit >= 0) { "idleLimit must not be negative: $idleLimit" }
+    require(completedLimit == null || completedLimit >= 0) { "completedLimit must not be negative: $completedLimit" }
     val jdbc = connection.connection as Connection
     val ids = jdbc.createArrayOf("integer", running.map { it.value }.toTypedArray())
     try {
@@ -40,27 +40,23 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        ?::bigint AS head_index,
                        (a.parent_agent_id IS NULL) AS is_root,
                        a.archived_at AS root_archived_at,
-                       a.session_type
+                       a.session_type,
+                       a.cwd_environment,
+                       a.cwd_path
                 FROM agents a
                 WHERE a.agent_id = ?
             ), args AS (
                 SELECT ?::integer[] AS running, ?::boolean AS include_completed,
-                       ?::boolean AS include_children, ?::integer AS idle_limit
+                       ?::boolean AS include_children, ?::integer AS completed_limit
             ), child_states AS MATERIALIZED (
                 SELECT a.agent_id, agent_history_frontier(a.agent_id) AS phase
                 FROM selected CROSS JOIN args CROSS JOIN agents a
                 WHERE args.include_children AND a.parent_agent_id = selected.agent_id
             ), children AS (
                 SELECT a.agent_id,
-                       (
-                           NOT ${pendingAskSql("a.agent_id")}
-                           AND NOT (a.agent_id = ANY(args.running))
-                           AND a.phase NOT IN ('await_pending', 'error')
-                       ) AS tail
+                       (NOT (a.agent_id = ANY(args.running)) AND a.phase <> 'await_pending') AS is_completed
                 FROM child_states a CROSS JOIN args
-                WHERE args.include_completed OR a.agent_id = ANY(args.running)
-                   OR a.phase NOT IN ('completed_success', 'error')
-            ), ordered_tail AS (
+            ), ordered_completed AS (
                 SELECT c.agent_id,
                        activity.commit_index,
                        activity.created_at AS updated_at
@@ -70,29 +66,30 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                     WHERE agent_id = c.agent_id
                     ORDER BY commit_index DESC, part_index DESC LIMIT 1
                 ) activity ON TRUE
-                WHERE c.tail AND (SELECT idle_limit IS DISTINCT FROM 0 FROM args)
+                WHERE c.is_completed IS TRUE
+                  AND (SELECT include_completed AND completed_limit IS DISTINCT FROM 0 FROM args)
                 ORDER BY updated_at DESC NULLS LAST, c.agent_id DESC
-                LIMIT (SELECT idle_limit FROM args)
+                LIMIT (SELECT completed_limit FROM args)
             ), chosen AS (
                 SELECT agent_id,
                        false AS from_page,
                        NULL::bigint AS page_index,
                        NULL::timestamptz AS page_at
                 FROM children
-                WHERE NOT tail
+                WHERE is_completed IS NOT TRUE
                 UNION ALL
                 SELECT agent_id,
                        true AS from_page,
                        commit_index AS page_index,
                        updated_at AS page_at
-                FROM ordered_tail
+                FROM ordered_completed
                 UNION ALL
-                SELECT parent_agent_id,
+                SELECT selected.parent_agent_id,
                        false AS from_page,
                        NULL::bigint AS page_index,
                        NULL::timestamptz AS page_at
-                FROM selected
-                WHERE parent_agent_id IS NOT NULL
+                FROM selected CROSS JOIN args
+                WHERE NOT args.include_children AND selected.parent_agent_id IS NOT NULL
                 UNION ALL
                 SELECT selected.agent_id,
                        false AS from_page,
@@ -123,16 +120,21 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                    END AS row_updated_at,
                    origin.created_at,
                    ${pendingAskSql("a.agent_id", "boundary.head_index")},
-                   (SELECT count(*) FROM children WHERE tail) - (SELECT count(*) FROM ordered_tail),
+                   CASE WHEN (SELECT include_completed FROM args) THEN
+                       (SELECT count(*) FROM children WHERE is_completed IS TRUE) - (SELECT count(*) FROM ordered_completed)
+                   ELSE 0 END AS hidden_completed_count,
                    selected.is_root,
                    selected.root_archived_at,
                    selected.session_type,
+                   selected.cwd_environment AS selected_cwd_environment,
+                   selected.cwd_path AS selected_cwd_path,
                    agent_state.*
             FROM selected
             LEFT JOIN chosen ON TRUE
             LEFT JOIN agents a ON a.agent_id = chosen.agent_id
             CROSS JOIN LATERAL (
-                SELECT CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index ELSE 2147483647 END AS head_index
+                SELECT CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index
+                            ELSE 9223372036854775807::bigint END AS head_index
             ) boundary
             ${agentStateJoinSql("a.agent_id", "boundary.head_index")}
             LEFT JOIN LATERAL (
@@ -149,7 +151,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             statement.setArray(3, ids)
             statement.setBoolean(4, includeCompleted)
             statement.setBoolean(5, includeChildren)
-            if (idleLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, idleLimit)
+            if (completedLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, completedLimit)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()
@@ -165,6 +167,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 } else {
                     null
                 }
+                val selectedCwd = AgentCwd(rows.getString(15), rows.getString(16))
                 do {
                     val id = rows.getInt(1)
                     if (rows.wasNull()) continue
@@ -198,7 +201,8 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                 AgentNeighborhood(
                     children = children,
                     parent = parent,
-                    hiddenIdleCount = hidden,
+                    hiddenCompletedCount = hidden,
+                    selectedCwd = selectedCwd,
                     selected = selected,
                     selectedSessionLifecycle = selectedSessionLifecycle,
                 )

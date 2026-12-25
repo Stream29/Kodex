@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -183,9 +184,10 @@ public interface RuntimeConfigurationDependencies {
 }
 
 /**
- * One model's menu capabilities. Both lists are nonempty in ViewModel-produced state.
- * Exact advertised efforts and tiers are constrained by the provider protocol. Missing
- * capabilities do not inherit a saved value. A missing default requires explicit selection.
+ * One model's menu capabilities. Responses options have nonempty efforts and tiers; Gemini options
+ * may have empty lists when only server default thinking is allowed (including user-configured IDs).
+ * Exact advertised efforts and tiers are constrained by the provider protocol and row [source].
+ * Missing capabilities do not inherit a saved value. A missing default requires explicit selection.
  * Capability choices never correct the saved configuration, even when it is not among them.
  * Ultrafast requires its exact id in the metadata; a menu capability is not account entitlement.
  */
@@ -195,6 +197,7 @@ public data class RuntimeConfigurationModelOption(
     public val tiers: List<ServiceTier>,
     public val defaultEffort: ReasoningEffort? = null,
     public val label: String = model.value,
+    public val source: ModelCatalogRowSource = ModelCatalogRowSource.Remote,
 )
 
 /**
@@ -206,6 +209,7 @@ public data class RuntimeConfigurationProviderOption(
     public val protocol: ProviderProtocol,
     public val models: List<RuntimeConfigurationModelOption>,
     public val defaultModel: OpenAiModelId? = null,
+    public val emptyReason: String? = null,
 )
 
 /**

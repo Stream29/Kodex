@@ -4,10 +4,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.resolveModel
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
-import io.github.stream29.kodex.openai.exactModelOrNull
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.openai.effectiveContextWindow
 
 public actual fun agentPageStatusMetrics(
@@ -22,15 +23,22 @@ public actual fun agentPageStatusMetrics(
     val window = when (runner) {
         is AgentRunnerSettings.Responses -> {
             val config = runner.providerConfig
-            val entry = providerCatalog.firstOrNull { it.provider.id == config.providerId }
-            val catalogWindow = entry?.resolveModel(config.model)?.effectiveContextWindow()
-            catalogWindow?.takeIf { it > 0L } ?: llmRequestMeta?.contextWindowTokens
+            providerCatalog.responsesProviderFor(config.providerId)
+                ?.takeIf {
+                    it.chooseResponses(
+                        model = config.model,
+                        reasoningEffort = config.reasoningEffort,
+                        serviceTier = config.serviceTier,
+                    ) != null
+                }
+                ?.exactCatalogRow(config.model, applyOverrides = true)?.model
+                ?.effectiveContextWindow()?.takeIf { it > 0L }
         }
         is AgentRunnerSettings.Gemini -> {
             val config = runner.providerConfig
             providerCatalog.llmProviderFor(config.providerId)
                 ?.takeIf { it.chooseGemini(config.model, config.reasoningEffort) != null }
-                ?.let { exactModelOrNull(it.baseModels, config.model, it.provider.modelOverrides) }
+                ?.exactCatalogRow(config.model, applyOverrides = true)?.model
                 ?.effectiveContextWindow()?.takeIf { it > 0L }
         }
         is AgentRunnerSettings.Acp -> llmRequestMeta?.contextWindowTokens

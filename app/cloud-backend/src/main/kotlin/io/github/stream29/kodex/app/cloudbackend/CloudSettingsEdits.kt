@@ -64,8 +64,13 @@ internal class CloudSettingsEdits(
     ): Boolean {
         val snapshot = unified.current
         if (snapshot.backend != expect) return false
-        val normalized = providers.validateSettingsChange(expect, update) { acp.getClientConfig(it)?.environmentId }
-        return compareAndSetSettings(snapshot, normalized, hookRejection = hookRejection)
+        val validated = providers.validateSettingsChangeWithRevalidation(expect, update) { acp.getClientConfig(it)?.environmentId }
+        return compareAndSetSettings(
+            snapshot,
+            validated.settings,
+            hookRejection = hookRejection,
+            extraValidate = validated.revalidateAtCas,
+        )
     }
 
     private suspend fun compareAndSetSettings(
@@ -73,6 +78,7 @@ internal class CloudSettingsEdits(
         update: BackendSettings,
         stdioRejection: BusinessErrorCode = BusinessErrorCode.INVALID_SETTINGS,
         hookRejection: BusinessErrorCode = BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
+        extraValidate: () -> Unit = {},
     ): Boolean =
         mcpManager.commitConfigurationChange(snapshot.backend.mcpServers, update.mcpServers) {
             if (unified.current != snapshot) return@commitConfigurationChange false
@@ -99,6 +105,7 @@ internal class CloudSettingsEdits(
                         unavailableFrontendErrorHooks,
                         hookRejection,
                     )
+                    extraValidate()
                 } catch (failure: IllegalArgumentException) {
                     if (failure.cause is GlobalOperationRejected) throw failure
                     // This block is only the pure validator, not a store write or MCP reconnect.

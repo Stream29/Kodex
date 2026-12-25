@@ -61,6 +61,14 @@ public data class ModelInfo(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("max_output_tokens")
     public val maxOutputTokens: Long? = null,
+    /** Upstream-declared input modalities (e.g. `"text"`, `"image"`). Null/omitted means unknown. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("input_modalities")
+    public val inputModalities: List<String>? = null,
+    /** Upstream API support flag decoded for Codex API only; null/omitted means unknown. */
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("supported_in_api")
+    public val supportedInApi: Boolean? = null,
 )
 
 /** One server-advertised reasoning effort and its UI-facing description. */

@@ -22,6 +22,7 @@ public actual fun AgentPageContent(
     renderer: AgentPageRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    awaitingParentReply: Boolean,
 ) {
     key(AgentPageOwnerKey(viewModel)) {
         val state = viewModel.state.collectAsState().value
@@ -73,6 +74,7 @@ public actual fun AgentPageContent(
             providerSelectionRequired = pendingWorkspace != null,
             timelineCommandInProgress = timelineCommandInProgress,
             canStopParked = canStopParked,
+            awaitingParentReply = awaitingParentReply,
         )
         val session = remember { AgentPageAskSession() }
         val autoFocus = coreReady && pendingRequest == null && session.allowComposerAutoFocus
@@ -97,6 +99,7 @@ public actual fun AgentPageContent(
                     environment = environment,
                     coreSync = coreSync,
                     canStopParked = canStopParked,
+                    awaitingParentReply = inputs.awaitingParentReply,
                 )
             }
         }

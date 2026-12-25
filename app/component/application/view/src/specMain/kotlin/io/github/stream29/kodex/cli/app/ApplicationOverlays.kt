@@ -5,7 +5,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.cli.historyindex.*
-import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 
 /** One fresh root menu opening; placement and child handles are borrowed, not command authority. */
 public sealed interface ApplicationOverlayMenu {
@@ -71,10 +71,14 @@ public interface ApplicationOverlayState {
     public fun clear(): Unit
 }
 
-/** Context changes clear sidebar overlays; an Application popup additionally clears all root menus. */
+/**
+ * Context changes clear sidebar overlays; an Application popup additionally clears all root menus.
+ * @param selectedAgent Null when no Agent is selected.
+ * @param rightBody Null when the right side has no shared body, even if another tool is open.
+ */
 @Composable
 public expect fun rememberApplicationOverlays(
-    selectedAgent: AgentViewModel?, left: SidebarContent, right: SidebarContent, popup: ApplicationPopupState,
+    selectedAgent: AgentViewModel?, rightBody: ToolWindowId?, popup: ApplicationPopupState,
 ): ApplicationOverlayState
 
 /** Filters exact selected children before delegating existing Shell/Index content and read lifetimes. */

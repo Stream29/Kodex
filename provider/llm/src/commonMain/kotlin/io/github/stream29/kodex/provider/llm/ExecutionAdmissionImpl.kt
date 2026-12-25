@@ -24,14 +24,27 @@ public actual class ExecutionAdmission actual constructor(
     private val resolveGemini: suspend (AgentProviderConfig.Gemini) -> AgentProviderConfig.Gemini?,
     private val acpDefaultModel: suspend (clientId: String, environmentId: String) -> String?,
     private val guardDirectory: suspend (previous: AgentCwd, target: AgentCwd) -> Pair<AgentCwd, () -> Unit>,
+    private val captureCatalogBasis: (suspend (KodexAgentSettings) -> (suspend () -> Unit)?)?,
 ) {
     /** Pure eligibility only. The owner must bind its frontier before calling resolve. */
     public actual fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean {
         val change = intent.runnerChangeOrNull()
-        if (change !is ExecutionRunnerTarget.Gemini && change !is RunnerPatch.GeminiPatch && change != null) return false
+        val eligible = when (change) {
+            is ExecutionRunnerTarget.Gemini,
+            is ExecutionRunnerTarget.Responses,
+            is ResponsesPatch -> true
+            is RunnerPatch.GeminiPatch -> previous.runner is AgentRunnerSettings.Gemini
+            null -> previous.runner is AgentRunnerSettings.Gemini || previous.runner is AgentRunnerSettings.Responses
+            else -> false
+        }
+        if (!eligible) return false
         return try {
             previous.targetCwd(intent)
-            gemini(previous.runner, change) != null
+            when (change) {
+                is ExecutionRunnerTarget.Gemini, is RunnerPatch.GeminiPatch -> gemini(previous.runner, change) != null
+                null -> if (previous.runner is AgentRunnerSettings.Gemini) gemini(previous.runner, null) != null else true
+                else -> true
+            }
         } catch (_: RejectedControl) {
             false
         }
@@ -59,17 +72,20 @@ public actual class ExecutionAdmission actual constructor(
         val cwd = previous.targetCwd(intent)
         val responses = current as? AgentRunnerSettings.Responses
         val acp = current as? AgentRunnerSettings.Acp
+        var responsesRevalidationPatch: ResponsesPatch? = null
         val next = when (change) {
             is ExecutionRunnerTarget.Responses -> with(change) {
                 val patch = ResponsesPatch(providerId ?: responses?.providerConfig?.providerId, model,
                     reasoning.effort, reasoning.summary, reasoning.context, serviceTier, toolChoice,
                     parallelToolCalls, include, text)
+                responsesRevalidationPatch = patch
                 AgentRunnerSettings.Responses(
                     select(responses, patch), reasoning.summary, reasoning.context, toolChoice,
                     parallelToolCalls, include, text, promptCacheKey,
                 )
             }
             is ResponsesPatch -> {
+                responsesRevalidationPatch = change
                 val selected = select(responses, change)
                 change.applyTo(responses ?: AgentRunnerSettings.Responses(selected)).copy(providerConfig = selected)
             }
@@ -88,10 +104,48 @@ public actual class ExecutionAdmission actual constructor(
             }
             is ExecutionRunnerTarget.Gemini, is RunnerPatch.GeminiPatch -> gemini(current, change) ?: invalid()
             null -> when (current) {
-                is AgentRunnerSettings.Responses -> current.copy(providerConfig = select(current, ResponsesPatch()))
+                is AgentRunnerSettings.Responses -> {
+                    val emptyPatch = ResponsesPatch()
+                    responsesRevalidationPatch = emptyPatch
+                    current.copy(providerConfig = select(current, emptyPatch))
+                }
                 is AgentRunnerSettings.Gemini -> current
                 is AgentRunnerSettings.Acp -> if (intent is ExecutionConfigurationIntent.AutoCompactionTokenLimit) invalid() else current
             }
+        }
+        val nextLimit = previous.limit(intent)
+        val preliminary = previous.copy(cwd = cwd, runner = next, autoCompactionTokenLimit = nextLimit)
+        val catalogRevalidate: (suspend () -> Unit)? = when (next) {
+            is AgentRunnerSettings.Responses -> {
+                val code = if (responses == null) SwitchLlmRejection.TargetUnavailable.name else SwitchLlmRejection.Unsupported.name
+                captureCatalogBasis?.let { capture ->
+                    try {
+                        capture(preliminary)
+                    } catch (failure: ProviderUnavailableException) {
+                        val detail = failure.message?.takeIf(String::isNotBlank)
+                            ?: "Provider '${next.providerConfig.providerId}' is unavailable."
+                        throw RejectedControl(code, detail, failure, unavailable = true)
+                    }
+                }
+            }
+            is AgentRunnerSettings.Gemini -> {
+                val config = next.providerConfig
+                if (captureCatalogBasis != null) {
+                    try {
+                        captureCatalogBasis.invoke(preliminary)
+                    } catch (failure: ProviderUnavailableException) {
+                        val detail = failure.message?.takeIf(String::isNotBlank)
+                            ?: "Gemini provider '${config.providerId}' is unavailable."
+                        throw RejectedControl(SwitchLlmRejection.Unsupported.name, detail, failure, unavailable = true)
+                    }
+                } else {
+                    if (resolveGemini(config) != config) {
+                        rejectGeminiUnavailable(config)
+                    }
+                    null
+                }
+            }
+            is AgentRunnerSettings.Acp -> null
         }
         val clientDefault = if (next is AgentRunnerSettings.Acp) {
             acpDefaultModel(next.providerConfig.clientConfigId, cwd.environmentId)
@@ -101,6 +155,33 @@ public actual class ExecutionAdmission actual constructor(
             val target = guard?.first ?: cwd
             val runner = when (next) {
                 is AgentRunnerSettings.Responses -> {
+                    if (guard != null) {
+                        if (catalogRevalidate != null) {
+                            try {
+                                catalogRevalidate()
+                            } catch (failure: ProviderUnavailableException) {
+                                val code = if (responses == null) {
+                                    SwitchLlmRejection.TargetUnavailable.name
+                                } else {
+                                    SwitchLlmRejection.Unsupported.name
+                                }
+                                val detail = failure.message?.takeIf(String::isNotBlank)
+                                    ?: "Provider '${next.providerConfig.providerId}' is unavailable."
+                                throw RejectedControl(code, detail, failure, unavailable = true)
+                            }
+                        } else {
+                            val rechecked = select(responses, responsesRevalidationPatch ?: ResponsesPatch())
+                            if (rechecked != next.providerConfig) {
+                                val detail = "Provider '${next.providerConfig.providerId}' catalog changed during workspace validation."
+                                throw RejectedControl(
+                                    SwitchLlmRejection.Unsupported.name,
+                                    detail,
+                                    ProviderUnavailableException(next.providerConfig.providerId, detail),
+                                    unavailable = true,
+                                )
+                            }
+                        }
+                    }
                     val same = responses?.takeIf {
                         target == previous.cwd && it.providerConfig.providerId == next.providerConfig.providerId
                     }
@@ -119,34 +200,68 @@ public actual class ExecutionAdmission actual constructor(
                 }
                 is AgentRunnerSettings.Gemini -> {
                     // The catalog may have changed while directory validation was suspended.
-                    val config = next.providerConfig
-                    if (resolveGemini(config) != config) {
-                        val detail = "Gemini provider '${config.providerId}' is unavailable or does not support " +
-                            "model '${config.model.value}' with reasoning effort '${config.reasoningEffort?.wireName ?: "default"}'. " +
-                            "Refresh the catalog or choose another configuration."
-                        throw RejectedControl(SwitchLlmRejection.Unsupported.name, detail,
-                            ProviderUnavailableException(config.providerId, detail), unavailable = true)
+                    if (guard != null) {
+                        val config = next.providerConfig
+                        if (catalogRevalidate != null) {
+                            try {
+                                catalogRevalidate()
+                            } catch (failure: ProviderUnavailableException) {
+                                val detail = failure.message?.takeIf(String::isNotBlank)
+                                    ?: "Gemini provider '${config.providerId}' is unavailable."
+                                throw RejectedControl(SwitchLlmRejection.Unsupported.name, detail, failure, unavailable = true)
+                            }
+                        } else if (resolveGemini(config) != config) {
+                            rejectGeminiUnavailable(config)
+                        }
                     }
                     next
                 }
             }
-            val settings = previous.copy(cwd = target, runner = runner, autoCompactionTokenLimit = previous.limit(intent))
-            return AdmittedTarget(settings, runner is AgentRunnerSettings.Gemini && settings == previous, guard?.second)
+            val settings = previous.copy(cwd = target, runner = runner, autoCompactionTokenLimit = nextLimit)
+            return AdmittedTarget(
+                settings = settings,
+                unchanged = runner is AgentRunnerSettings.Gemini && settings == previous,
+                releaseGuard = guard?.second,
+                revalidateCatalog = catalogRevalidate,
+            )
         } catch (failure: Throwable) {
             guard?.second?.invoke()
             throw failure
         }
     }
 
+    private fun rejectGeminiUnavailable(config: AgentProviderConfig.Gemini): Nothing {
+        val detail = "Gemini provider '${config.providerId}' is unavailable or does not support " +
+            "model '${config.model.value}' with reasoning effort '${config.reasoningEffort?.wireName ?: "default"}'. " +
+            "Refresh the catalog or choose another configuration."
+        throw RejectedControl(
+            SwitchLlmRejection.Unsupported.name,
+            detail,
+            ProviderUnavailableException(config.providerId, detail),
+            unavailable = true,
+        )
+    }
+
     private suspend fun select(old: AgentRunnerSettings.Responses?, patch: ResponsesPatch): AgentProviderConfig.Responses =
         resolveResponses(old?.providerConfig, patch) ?: if (old == null) {
-            throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name,
-                patch.providerId?.let { "Responses provider '$it' is unavailable or incompatible." }
-                    ?: "No compatible Responses target.")
+            val detail = patch.providerId?.let { "Responses provider '$it' is unavailable or incompatible." }
+                ?: "No compatible Responses target."
+            throw RejectedControl(
+                SwitchLlmRejection.TargetUnavailable.name,
+                detail,
+                ProviderUnavailableException(patch.providerId.orEmpty(), detail),
+                unavailable = true,
+            )
         } else {
-            throw RejectedControl(SwitchLlmRejection.Unsupported.name,
-                "Provider '${patch.providerId ?: old.providerConfig.providerId}' is unavailable or does not support the requested model, " +
-                    "reasoning effort '${patch.reasoningEffort?.wireName ?: "default"}' or service tier.")
+            val targetProviderId = patch.providerId ?: old.providerConfig.providerId
+            val detail = "Provider '$targetProviderId' is unavailable or does not support the requested model, " +
+                "reasoning effort '${patch.reasoningEffort?.wireName ?: "default"}' or service tier."
+            throw RejectedControl(
+                SwitchLlmRejection.Unsupported.name,
+                detail,
+                ProviderUnavailableException(targetProviderId, detail),
+                unavailable = true,
+            )
         }
 
     /** Convert untyped provider flags to the existing queue protocol, not to resolved settings. */

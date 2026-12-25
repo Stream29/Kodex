@@ -95,10 +95,24 @@ public inline fun AgentSummary?.displayTitleOrFallback(fallbackId: AgentId): Str
 
 public fun AgentSummary.displayTitle(): String = displayTitleOrFallback(agentId)
 
-public fun AgentSummary.taskStatus(): TaskSessionStatus? = when (hasPendingAsk) {
-    true -> TaskSessionStatus.AwaitingReply
+public enum class PendingReply { None, User, Parent }
+
+/** Null means the pending fact or the identity of the respondent is unknown. */
+public val AgentSummary.pendingReply: PendingReply?
+    get() = when (hasPendingAsk) {
+        null -> null
+        false -> PendingReply.None
+        true -> when (role) {
+            AgentTabRole.Root -> PendingReply.User
+            is AgentTabRole.Subagent -> PendingReply.Parent
+            AgentTabRole.Resolving -> null
+        }
+    }
+
+public fun AgentSummary.taskStatus(): TaskSessionStatus? = when (pendingReply) {
+    PendingReply.User -> TaskSessionStatus.AwaitingReply
     null -> null
-    false -> when (displayRunning) {
+    PendingReply.None, PendingReply.Parent -> when (displayRunning) {
         true -> TaskSessionStatus.Running
         null -> null
         false -> when (hasError) {
@@ -116,7 +130,11 @@ public fun AgentSummary.statusTokens(bindingPhase: String? = null): List<String>
     bindingPhase?.takeIf(String::isNotBlank)?.let { add(it) }
     if (archived) add("Archived")
     if (hasSchedule) add("Scheduled")
-    if (hasPendingAsk == true) add("Awaiting reply")
+    when (pendingReply) {
+        PendingReply.User -> add("Awaiting reply")
+        PendingReply.Parent -> add("Awaiting parent reply")
+        PendingReply.None, null -> Unit
+    }
     if (displayRunning == true) add("Running")
     if (awaitingEvent == true) add("Awaiting event")
     if (hasError == true) add("Error")
@@ -124,7 +142,7 @@ public fun AgentSummary.statusTokens(bindingPhase: String? = null): List<String>
 
 public fun TabLookup.Found.summary(): AgentSummary = AgentSummary(
     agentId, rootAgentId, Known(parentAgentId), Known(name), Known(cwd), lifecycle = Known(lifecycle),
-    running = running, durablePosition = state.durablePosition, hasPendingAsk = parentAgentId == null && hasPendingAsk,
+    running = running, durablePosition = state.durablePosition, hasPendingAsk = hasPendingAsk,
 )
 
 public fun AgentProviderConfig.runnerKind(): SessionRunnerKind = when (this) {

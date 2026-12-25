@@ -4,15 +4,18 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.chooseResponses
-import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.defaultEffort
+import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
+import io.github.stream29.kodex.app.settings.contract.modelPickerRows
+import io.github.stream29.kodex.app.settings.contract.remoteModels
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.app.settings.contract.availableReasoningEfforts
-import io.github.stream29.kodex.app.settings.contract.availableServiceTiers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -192,26 +195,27 @@ private fun project(
         .filter { ProviderCapability.Llm in it.provider.capabilities }
         .distinctBy { it.provider.id }
         .map { entry ->
-            val rows = entry.baseModels.distinctBy { it.slug }
-            val labels = modelPickerBaseLabels(rows)
+            val rows = entry.modelPickerRows()
+            val labels = modelPickerBaseLabels(rows.map { it.row.model })
+            val models = rows.mapNotNull { candidate ->
+                if (!candidate.selectable) return@mapNotNull null
+                val slug = candidate.row.model.slug
+                RuntimeConfigurationModelOption(
+                    model = slug,
+                    efforts = candidate.efforts,
+                    tiers = candidate.tiers,
+                    defaultEffort = candidate.defaultEffort,
+                    label = labels.getValue(slug),
+                    source = candidate.row.source,
+                )
+            }
             RuntimeConfigurationProviderOption(
                 providerId = entry.provider.id,
                 label = entry.provider.label,
                 protocol = entry.provider.protocol,
-                models = rows.mapNotNull { row ->
-                    val label = labels.getValue(row.slug)
-                    val efforts = entry.availableReasoningEfforts(row.slug)
-                    if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
-                        return@mapNotNull entry.chooseGemini(row.slug)?.let {
-                            RuntimeConfigurationModelOption(row.slug, efforts, emptyList(), row.defaultReasoningLevel, label)
-                        }
-                    }
-                    val tiers = entry.availableServiceTiers(row.slug)
-                    if (efforts.isEmpty() || tiers.isEmpty()) null else RuntimeConfigurationModelOption(
-                        row.slug, efforts, tiers, entry.chooseResponses(model = row.slug)?.reasoningEffort, label,
-                    )
-                },
+                models = models,
                 defaultModel = entry.chooseGemini()?.model ?: entry.chooseResponses()?.model,
+                emptyReason = if (models.isEmpty()) entry.runtimeEmptyReason() else null,
             )
         }
     return RuntimeConfigurationState(
@@ -220,4 +224,18 @@ private fun project(
         effectiveEnvironmentId = effectiveEnvironmentId,
         acpClients = acpClients,
     )
+}
+
+private fun ProviderCatalogEntry.runtimeEmptyReason(): String {
+    val gemini = provider.protocol == ProviderProtocol.GeminiInteractions
+    if (!isLlmCatalogConnected) return "not connected"
+    if (catalogStatus.source != ModelCatalogSource.Remote) {
+        return when {
+            catalogStatus.refreshing -> "loading catalog"
+            catalogStatus.lastAttempt?.succeeded == false -> "refresh failed"
+            else -> "catalog not loaded"
+        }
+    }
+    if (remoteModels.isEmpty()) return if (gemini) "no remote candidates" else "no remote models"
+    return if (gemini) "no eligible candidates" else "no eligible models"
 }

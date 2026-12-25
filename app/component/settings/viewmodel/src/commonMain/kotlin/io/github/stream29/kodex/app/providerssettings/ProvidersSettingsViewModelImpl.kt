@@ -15,7 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.canRefreshCatalog
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -44,6 +44,8 @@ import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.parseEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.parseHumanTokenCount
+import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateGeminiExtraModelIds
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +74,8 @@ private class DefaultProvidersSettingsViewModel(
     private val owner = SupervisorJob(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private var nextToken: Long = 1L
+    private var nextConnectionTestEpoch = 0L
+    private val connectionTestTrackers = mutableMapOf<String, ConnectionTestTracker>()
     private var nextCatalogRefreshEpoch = 0L
     private val catalogRefreshTrackers = mutableMapOf<String, CatalogRefreshTracker>()
     private var usageObservationJob: Job? = null
@@ -130,7 +134,7 @@ private class DefaultProvidersSettingsViewModel(
     private fun reconcileProviderCatalogs(catalogs: List<ProviderCatalogEntry>) {
         val current = mutableState.value
         val validIds = catalogs.mapTo(HashSet(catalogs.size)) { it.provider.id }
-        val nextTestStates = current.testStates.filterKeys { it in validIds }
+        val nextTestStates = reconcileConnectionTests(current, catalogs)
         val nextRefreshStates = reconcileCatalogRefreshes(current, catalogs)
         val route = current.route
         val detailProvider = (route as? ProvidersRoute.ProviderDetail)?.let { detail ->
@@ -657,8 +661,9 @@ private class DefaultProvidersSettingsViewModel(
                 val nextDialog = if (currentDialogToken() == token) ProvidersDialog.Hidden else mutableState.value.dialog
                 mutableState.value = mutableState.value.copy(
                     dialog = nextDialog,
-                    testStates = mutableState.value.testStates - providerId,
-                    catalogRefreshStates = removeCatalogRefresh(providerId),
+                    testStates = removeConnectionTest(providerId),
+                    catalogRefreshStates = if (draft.protocol.isApiKey) removeCatalogRefresh(providerId)
+                    else mutableState.value.catalogRefreshStates,
                 )
             },
         )
@@ -762,7 +767,6 @@ private class DefaultProvidersSettingsViewModel(
     override fun openAddExtraModel(providerId: String) {
         if (!active) return
         val provider = findProvider(providerId) ?: return
-        if (provider.protocol == ProviderProtocol.GeminiInteractions) return
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
             detailError = null,
@@ -797,10 +801,16 @@ private class DefaultProvidersSettingsViewModel(
             token = token,
             fallbackError = "Could not add extra model ID.",
             buildRequest = {
+                val nextIds = provider.extraModelIds + OpenAiModelId(trimmed)
+                if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+                    validateGeminiExtraModelIds(nextIds)
+                } else {
+                    validateExtraModelIds(nextIds)
+                }
                 UpdateProviderRequest(
                     id = current.providerId,
                     expectedGeneration = current.expectedGeneration,
-                    extraModelIds = provider.extraModelIds + OpenAiModelId(trimmed),
+                    extraModelIds = nextIds,
                 )
             },
             onSuccess = { _ -> closeDialogIfCurrent(token) },
@@ -966,39 +976,88 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun testProviderConnection(providerId: String) {
         if (!active || providerId.isBlank()) return
+        val provider = findProvider(providerId) ?: return
+        val tracker = ConnectionTestTracker(
+            epoch = ++nextConnectionTestEpoch,
+            generation = provider.generation,
+            connection = provider.catalogConnection(),
+        )
+        connectionTestTrackers[providerId] = tracker
         mutableState.value = mutableState.value.copy(
             testStates = mutableState.value.testStates + (providerId to ProviderConnectionTestState.Testing),
         )
         scope.launch {
             try {
                 val result = dataSource.testProviderConnection(providerId)
-                if (!active || findProvider(providerId) == null) return@launch
+                if (!isCurrentConnectionTest(providerId, tracker)) return@launch
                 mutableState.value = mutableState.value.copy(
                     testStates = mutableState.value.testStates + (
                         providerId to ProviderConnectionTestState.Completed(result)
                     ),
                 )
             } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                if (active && findProvider(providerId) != null) {
+                if (isCurrentConnectionTest(providerId, tracker)) {
                     mutableState.value = mutableState.value.copy(
-                        testStates = mutableState.value.testStates + (
-                            providerId to ProviderConnectionTestState.Failed(
-                                failure.diagnosticMessage("Connection test failed."),
-                            )
-                        ),
+                        testStates = removeConnectionTest(providerId),
                     )
                 }
+                throw cancelled
+            } catch (failure: Throwable) {
+                if (!isCurrentConnectionTest(providerId, tracker)) return@launch
+                mutableState.value = mutableState.value.copy(
+                    testStates = mutableState.value.testStates + (
+                        providerId to ProviderConnectionTestState.Failed(
+                            failure.diagnosticMessage("Connection test failed."),
+                        )
+                    ),
+                )
                 dataSource.reportFailure(failure)
             }
         }
     }
 
+    private fun isCurrentConnectionTest(providerId: String, tracker: ConnectionTestTracker): Boolean {
+        if (!active || connectionTestTrackers[providerId] != tracker) return false
+        val current = findProvider(providerId) ?: return false
+        return current.generation == tracker.generation &&
+            current.catalogConnection() == tracker.connection
+    }
+
+    private fun removeConnectionTest(
+        providerId: String,
+        states: Map<String, ProviderConnectionTestState> = mutableState.value.testStates,
+    ): Map<String, ProviderConnectionTestState> {
+        connectionTestTrackers.remove(providerId)
+        return states - providerId
+    }
+
+    private fun reconcileConnectionTests(
+        current: ProvidersSettingsState,
+        catalogs: List<ProviderCatalogEntry>,
+    ): Map<String, ProviderConnectionTestState> {
+        if (current.testStates.isEmpty() && connectionTestTrackers.isEmpty()) return current.testStates
+        val byId = catalogs.associateBy { it.provider.id }
+        var retained = current.testStates
+        val trackedIds = (current.testStates.keys + connectionTestTrackers.keys).toList()
+        for (id in trackedIds) {
+            val nextProvider = byId[id]?.provider
+            val tracker = connectionTestTrackers[id]
+            val valid = nextProvider != null &&
+                tracker != null &&
+                nextProvider.generation == tracker.generation &&
+                nextProvider.catalogConnection() == tracker.connection
+            if (!valid) {
+                retained = removeConnectionTest(id, retained)
+            }
+        }
+        return retained
+    }
+
     override fun refreshProviderModels(providerId: String) {
-        if (!active || mutableState.value.providerCatalogs.llmProviderFor(providerId) == null) return
+        if (!active) return
+        val startEntry = mutableState.value.providerCatalogs.refreshableCatalog(providerId) ?: return
         if (mutableState.value.catalogRefreshStates[providerId] is ProviderModelRefreshState.Refreshing) return
-        val tracker = CatalogRefreshTracker(++nextCatalogRefreshEpoch)
+        val tracker = CatalogRefreshTracker(++nextCatalogRefreshEpoch, startEntry.provider.catalogConnection())
         catalogRefreshTrackers.put(providerId, tracker)?.cooldownJob?.cancel()
         setCatalogRefresh(providerId, ProviderModelRefreshState.Refreshing)
         scope.launch {
@@ -1010,7 +1069,11 @@ private class DefaultProvidersSettingsViewModel(
                 throw cancelled
             } catch (failure: Throwable) {
                 if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
-                val entry = mutableState.value.providerCatalogs.llmProviderFor(providerId) ?: return@launch
+                val entry = mutableState.value.providerCatalogs.refreshableCatalog(providerId)
+                if (entry == null || entry.provider.catalogConnection() != tracker.startedConnection) {
+                    setCatalogRefresh(providerId, null)
+                    return@launch
+                }
                 tracker.anchor = entry.catalogStatus.refreshAnchor(entry.provider)
                 val message = failure.settingsDiagnostic("Could not refresh model catalog")
                 setCatalogRefresh(providerId, ProviderModelRefreshState.Failed(message))
@@ -1018,7 +1081,11 @@ private class DefaultProvidersSettingsViewModel(
                 return@launch
             }
             if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
-            val entry = mutableState.value.providerCatalogs.llmProviderFor(providerId) ?: return@launch
+            val entry = mutableState.value.providerCatalogs.refreshableCatalog(providerId)
+            if (entry == null || entry.provider.catalogConnection() != tracker.startedConnection) {
+                setCatalogRefresh(providerId, null)
+                return@launch
+            }
             val feedback = when (result.outcome) {
                 ModelCatalogRefreshOutcome.Succeeded, ModelCatalogRefreshOutcome.Failed -> {
                     setCatalogRefresh(providerId, null)
@@ -1080,15 +1147,17 @@ private class DefaultProvidersSettingsViewModel(
         if (retained.isEmpty()) return retained
         val now = Clock.System.now()
         for ((id, state) in current.catalogRefreshStates) {
-            val previous = current.providerCatalogs.llmProviderFor(id)
-            val next = catalogs.llmProviderFor(id)
-            val anchor = catalogRefreshTrackers[id]?.anchor
+            val previous = current.providerCatalogs.refreshableCatalog(id)
+            val next = catalogs.refreshableCatalog(id)
+            val tracker = catalogRefreshTrackers[id]
+            val anchor = tracker?.anchor
+            val baselineConnection = anchor?.connection ?: tracker?.startedConnection ?: previous?.provider?.catalogConnection()
             val stale = when {
                 previous == null || next == null -> true
-                next.provider.catalogConnection() != (anchor?.connection ?: previous.provider.catalogConnection()) -> true
-                anchor == null -> false // Still in flight: only a connection change can invalidate this request.
-                else -> state.isExpiredAt(now) || next.catalogStatus.hasAdvancedPast(anchor) ||
-                    next.catalogStatus.wasResetFrom(previous.catalogStatus)
+                next.provider.catalogConnection() != baselineConnection -> true
+                next.catalogStatus.wasResetFrom(previous.catalogStatus) -> true
+                anchor == null -> false
+                else -> state.isExpiredAt(now) || next.catalogStatus.hasAdvancedPast(anchor)
             }
             if (stale) retained = removeCatalogRefresh(id, retained)
         }
@@ -1171,7 +1240,7 @@ private class DefaultProvidersSettingsViewModel(
                     detailUpdating = if (wasOnDeletedDetail) false else mutableState.value.detailUpdating,
                     detailError = if (wasOnDeletedDetail) null else mutableState.value.detailError,
                     showAllEffectiveModels = if (wasOnDeletedDetail) false else mutableState.value.showAllEffectiveModels,
-                    testStates = mutableState.value.testStates - deletedId,
+                    testStates = removeConnectionTest(deletedId),
                     catalogRefreshStates = removeCatalogRefresh(deletedId),
                 )
             } catch (cancelled: CancellationException) {
@@ -1520,10 +1589,12 @@ private class DefaultProvidersSettingsViewModel(
         stopUsageObservation()
         stopAcpUsageObservation()
         acpRefreshJob?.cancel()
+        connectionTestTrackers.clear()
         catalogRefreshTrackers.values.forEach { it.cooldownJob?.cancel() }
         catalogRefreshTrackers.clear()
         mutableState.value = mutableState.value.copy(
             dialog = ProvidersDialog.Hidden,
+            testStates = emptyMap(),
             catalogRefreshStates = emptyMap(),
             detailUsage = SettingsAccountUsageState.Unavailable,
             acpClientUsage = null,
@@ -1963,24 +2034,41 @@ private data class ProviderAccountConnection(
 private fun ProviderSummary.accountConnection(): ProviderAccountConnection =
     ProviderAccountConnection(id, accountId, email, health)
 
-private class CatalogRefreshTracker(val epoch: Long) {
+private data class ConnectionTestTracker(
+    val epoch: Long,
+    val generation: Long,
+    val connection: CatalogConnectionSignature,
+)
+
+private class CatalogRefreshTracker(
+    val epoch: Long,
+    val startedConnection: CatalogConnectionSignature,
+) {
     var anchor: CatalogRefreshAnchor? = null
     var cooldownJob: Job? = null
 }
 
+private fun List<ProviderCatalogEntry>.refreshableCatalog(id: String): ProviderCatalogEntry? =
+    firstOrNull { it.provider.id == id && it.canRefreshCatalog }
+
 private data class CatalogConnectionSignature(
+    val protocol: ProviderProtocol,
     val llmEnabled: Boolean,
+    val searchEnabled: Boolean,
     val baseUrl: String?,
     val apiKeyMasked: String?,
     val account: ProviderAccountConnection,
-    val geminiGeneration: Long?,
+    val apiKeyGeneration: Long?,
 )
 
-// A same-account renewal can itself cause Superseded. lastRefreshAt must not dismiss that feedback.
+// A same-account OAuth renewal can itself cause Superseded; keep apiKeyGeneration null for OAuth
+// so token renewals never clear cooldown, while any API key generation change prevents stale
+// in-flight or settled feedback from crossing a same-mask key rotation.
 private fun ProviderSummary.catalogConnection(): CatalogConnectionSignature =
     CatalogConnectionSignature(
-        ProviderCapability.Llm in capabilities, baseUrl, apiKeyMasked, accountConnection(),
-        generation.takeIf { protocol == ProviderProtocol.GeminiInteractions },
+        protocol, ProviderCapability.Llm in capabilities, ProviderCapability.WebSearch in capabilities,
+        baseUrl, apiKeyMasked, accountConnection(),
+        generation.takeIf { protocol.isApiKey },
     )
 
 private data class CatalogRefreshAnchor(

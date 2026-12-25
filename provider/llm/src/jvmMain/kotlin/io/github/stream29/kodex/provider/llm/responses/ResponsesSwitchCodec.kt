@@ -20,20 +20,116 @@ internal data class ResponsesRequestInput(
     fun cost(protocol: OpenAiResponsesProtocol): Long = estimateResponsesInputTokens(input, instructions, tools, protocol)
 }
 
-/** Check the exact row and derive the budget from the same snapshot as the request credentials. */
-internal fun ProviderExecutionTarget?.executionBudget(
-    config: AgentProviderConfig.Responses,
-    sessionLimit: Long?,
-    fallback: (AgentProviderConfig.Responses, Long?) -> Long?,
-): Long? {
-    val catalog = this?.baseModels ?: return fallback(config, sessionLimit)
-    val info = protocol.policy.model(this, catalog, config)
-    return info.compactionThreshold(sessionLimit)
+/** Provenance-aware Responses binding derived from one live catalog snapshot. */
+internal class ResponsesBinding(
+    val config: AgentProviderConfig.Responses,
+    val executionTarget: ProviderExecutionTarget,
+    val rowSource: ModelCatalogRowSource,
+    val effectiveWindow: Long?,
+    val threshold: Long?,
+) {
+    val providerId: String get() = executionTarget.providerId
+    val target: ProviderTarget get() = executionTarget.target
+    val protocol: OpenAiResponsesProtocol get() = executionTarget.protocol
+    val compactionMode: ResponsesCompactionMode get() = executionTarget.compactionMode
+
+    fun requireSame(actual: ResponsesBinding) {
+        if (actual.config != config ||
+            actual.providerId != providerId ||
+            actual.executionTarget.catalogIdentity !== executionTarget.catalogIdentity ||
+            actual.rowSource != rowSource ||
+            actual.protocol != protocol ||
+            actual.target != target ||
+            actual.compactionMode != compactionMode ||
+            actual.effectiveWindow != effectiveWindow ||
+            actual.threshold != threshold
+        ) {
+            throw ProviderUnavailableException(
+                config.providerId,
+                "Responses binding changed. Refresh the catalog or select another model.",
+            )
+        }
+    }
 }
 
-internal fun ProviderExecutionTarget?.responsesCapacity(config: AgentProviderConfig.Responses): Long? {
-    val catalog = this?.baseModels ?: return null
-    return protocol.policy.model(this, catalog, config).effectiveContextWindow()?.takeIf { it > 0L }
+internal fun tryResolveResponsesBinding(
+    settings: KodexAgentSettings,
+    resolved: ProviderExecutionTarget?,
+    requireImage: Boolean = false,
+): ResponsesBinding? {
+    val config = (settings.runner as AgentRunnerSettings.Responses).providerConfig
+    val target = resolved?.takeIf {
+        it.providerId == config.providerId &&
+            it.catalogIdentity != null &&
+            it.protocol != OpenAiResponsesProtocol.Unknown
+    } ?: return null
+    val protocol = target.protocol
+    val row = target.catalogRow(config.model) ?: return null
+    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage)) {
+        return null
+    }
+    val normalizedEffort = protocol.normalizeEffort(config.reasoningEffort)
+    if (normalizedEffort !is ReasoningEffort.Known ||
+        normalizedEffort !in row.model.availableReasoningEfforts(protocol, row.source) ||
+        config.serviceTier !in row.model.availableServiceTiers(protocol, row.source)
+    ) {
+        return null
+    }
+    return ResponsesBinding(
+        config = config,
+        executionTarget = target,
+        rowSource = row.source,
+        effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+        threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+    )
+}
+
+internal fun resolveResponsesBinding(
+    settings: KodexAgentSettings,
+    resolved: ProviderExecutionTarget?,
+    requireImage: Boolean = false,
+): ResponsesBinding {
+    val config = (settings.runner as AgentRunnerSettings.Responses).providerConfig
+    val target = resolved?.takeIf {
+        it.providerId == config.providerId &&
+            it.catalogIdentity != null &&
+            it.protocol != OpenAiResponsesProtocol.Unknown
+    } ?: throw ProviderUnavailableException(config.providerId)
+    val protocol = target.protocol
+    val row = target.catalogRow(config.model) ?: throw ProviderUnavailableException(
+        config.providerId,
+        "Model '${config.model.value}' is unavailable for provider '${config.providerId}'. Refresh the catalog or select another model.",
+    )
+    if (!row.model.isResponsesEligible(protocol, row.source, requireImage = requireImage)) {
+        val detail = when {
+            !row.model.isApiSupported(protocol, row.source) ->
+                "Model '${config.model.value}' is not supported in the API for provider '${config.providerId}'."
+            !row.model.supportsTextInput(row.source) ->
+                "Model '${config.model.value}' does not support text input for provider '${config.providerId}'."
+            requireImage && !row.model.supportsImageInput(row.source) ->
+                "Model '${config.model.value}' does not support image input for provider '${config.providerId}'."
+            else ->
+                "Model '${config.model.value}' is not eligible for Responses execution on provider '${config.providerId}'."
+        }
+        throw ProviderUnavailableException(config.providerId, detail)
+    }
+    val normalizedEffort = protocol.normalizeEffort(config.reasoningEffort)
+    if (normalizedEffort !is ReasoningEffort.Known ||
+        normalizedEffort !in row.model.availableReasoningEfforts(protocol, row.source) ||
+        config.serviceTier !in row.model.availableServiceTiers(protocol, row.source)
+    ) {
+        throw ProviderUnavailableException(
+            config.providerId,
+            "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
+        )
+    }
+    return ResponsesBinding(
+        config = config,
+        executionTarget = target,
+        rowSource = row.source,
+        effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+        threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+    )
 }
 
 /** Shared synchronous full-window history projection used by ordinary requests and switch preflight. */
@@ -72,13 +168,16 @@ internal suspend fun projectResponsesRequestInput(
 }
 
 internal class ResponsesSwitchCodec(
-    private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long?,
+    private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, _ -> null },
     private val tools: List<ToolSpec>,
     private val protocol: OpenAiResponsesProtocol,
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     private val agentId: AgentId? = null,
     private val decision: CompactionPoint? = null,
     private val prepared: Boolean = false,
+    private val preparedTarget: KodexAgentSettings? = null,
+    private val preparedBinding: ResponsesBinding? = null,
+    private val preparedRequireImage: Boolean = false,
 ) : SwitchCodec {
     override suspend fun prepare(
         source: KodexAgentSettings,
@@ -87,15 +186,13 @@ internal class ResponsesSwitchCodec(
     ): SwitchCodec {
         val targetRunner = target.runner as? AgentRunnerSettings.Responses ?: return this
         val targetConfig = targetRunner.providerConfig
-        val resolvedTarget = providerResolver?.let { resolve ->
-            resolve(targetConfig.providerId) ?: throw ProviderUnavailableException(targetConfig.providerId)
-        }
-        val resolvedProtocol = resolvedTarget?.protocol ?: protocol
-        val resolvedBudget = resolvedTarget.executionBudget(
-            targetConfig,
-            target.autoCompactionTokenLimit,
-            contextBudgetTokens,
-        ).takeUnless { resolvedTarget?.compactionMode == ResponsesCompactionMode.Disabled }
+        val resolver = providerResolver ?: throw ProviderUnavailableException(targetConfig.providerId)
+        val rowsRequireImage =
+            frozen.rows.containsImageRowInput() || frozen.settled.containsImageCommitInput()
+        val resolvedTarget = resolver(targetConfig.providerId)
+        val binding = resolveResponsesBinding(target, resolvedTarget, requireImage = rowsRequireImage)
+        val resolvedProtocol = binding.protocol
+        val resolvedBudget = binding.threshold.takeUnless { binding.compactionMode == ResponsesCompactionMode.Disabled }
         if (!resolvedProtocol.policy.supports(targetRunner, tools)) {
             throw SwitchTargetUnsupportedException("Unsupported DeepSeek request options or tools.")
         }
@@ -105,27 +202,35 @@ internal class ResponsesSwitchCodec(
             sourceConfig.model == targetConfig.model &&
             source.cwd == target.cwd &&
             resolvedProtocol.policy === io.github.stream29.kodex.provider.llm.openai.OpenAiResponses
+        val epoch = frozen.frontier.revertClock
+        val agent = frozen.storage.agentId
+        val deepSeek = !resolvedProtocol.policy.nativeCompaction
+        suspend fun slots(selecting: Boolean) = frozen.storage.responsesSlots(
+            frozen.rows, epoch, frozen.through, frozen.settled, deepSeek, selecting,
+        )
+        val original = slots(false)
+        val slotsRequireImage = rowsRequireImage || original.containsImageSlotInput()
+        if (slotsRequireImage && !rowsRequireImage) {
+            resolveResponsesBinding(target, resolvedTarget, requireImage = true)
+        }
         val renderedPrefix = try {
             frozen.prefixSource?.resolve(target)?.renderBuiltIn().orEmpty()
         } catch (failure: ContextScanRejected) {
             failure.cause?.let { if (it.isNonSwallowableCompactionControlFailure()) throw it }
             throw SwitchContextUnavailable(failure.message ?: "Workspace scan failed.")
         }
-        val epoch = frozen.frontier.revertClock
-        val agent = frozen.storage.agentId
         val replay = ResponsesWindow(target, resolvedProtocol, renderedPrefix, tools, agent, epoch.value, allowOpaque)
-        val deepSeek = !resolvedProtocol.policy.nativeCompaction
-        suspend fun slots(selecting: Boolean) = frozen.storage.responsesSlots(
-            frozen.rows, epoch, frozen.through, frozen.settled, deepSeek, selecting,
-        )
-        val original = slots(false)
         val input = try {
             replay.project(original)
         } catch (failure: ReplayProjectionFailure) {
             if (failure.position < 0) throw SwitchTargetUnsupportedException(failure.message.orEmpty())
             null
         }
-        val capacity = resolvedTarget.responsesCapacity(targetConfig)
+        val originalRequiresImage = slotsRequireImage || input?.containsImageInput() == true
+        if (originalRequiresImage && !slotsRequireImage) {
+            resolveResponsesBinding(target, resolvedTarget, requireImage = true)
+        }
+        val capacity = binding.effectiveWindow
         val cost = input?.cost(resolvedProtocol)
         val tooLarge = capacity != null && cost != null && cost > capacity
         val selected = if (!tooLarge && cost != null && (resolvedBudget == null || cost < resolvedBudget)) {
@@ -145,7 +250,36 @@ internal class ResponsesSwitchCodec(
             )
             candidate
         }
-        return ResponsesSwitchCodec(contextBudgetTokens, tools, resolvedProtocol, agentId = agent, decision = selected, prepared = true)
+        val finalRequiresImage = selected?.containsImageInput() == true
+        val preparedRequireImage = originalRequiresImage || finalRequiresImage
+        if (preparedRequireImage && !originalRequiresImage) {
+            resolveResponsesBinding(target, resolvedTarget, requireImage = true)
+        }
+        return ResponsesSwitchCodec(
+            contextBudgetTokens = contextBudgetTokens,
+            tools = tools,
+            protocol = resolvedProtocol,
+            providerResolver = providerResolver,
+            agentId = agent,
+            decision = selected,
+            prepared = true,
+            preparedTarget = target,
+            preparedBinding = binding,
+            preparedRequireImage = preparedRequireImage,
+        )
+    }
+
+    override suspend fun revalidate() {
+        val target = preparedTarget ?: return
+        val expected = preparedBinding ?: return
+        val resolver = providerResolver ?: throw ProviderUnavailableException(expected.providerId)
+        expected.requireSame(
+            resolveResponsesBinding(
+                target,
+                resolver(expected.providerId),
+                requireImage = preparedRequireImage,
+            ),
+        )
     }
 
     override fun replacement(

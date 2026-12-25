@@ -8,51 +8,45 @@ import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
 import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.application.contract.describeFrontendFailure
-import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.delay
 import kotlin.time.Duration.Companion.milliseconds
 
-internal fun sidebarContentLabel(content: SidebarContent): String = when (content) {
-    SidebarContent.None -> "None"
-    SidebarContent.TerminalSessions -> "Terminal sessions"
-    SidebarContent.HistoryIndex -> "History Index"
-}
-
 @Composable
 public actual fun SessionSidebarContent(
-    side: SessionSidebarSide, content: SidebarContent, selectedAgent: AgentViewModel?,
+    side: SessionSidebarSide, content: ToolWindowId?, selectedAgent: AgentViewModel?,
     renderer: SessionSidebarRenderer, onToggleExpanded: () -> Unit,
 ) {
+    val tool = content.sharedSidebarTool ?: return
+    val history = tool == ToolWindowId.HistoryIndex
     renderer.Frame(
         side,
-        header = { renderer.Header(side, content, sidebarContentLabel(content), onToggleExpanded) },
+        header = { renderer.Header(side, if (history) "History Index" else "Terminal sessions", onToggleExpanded) },
         body = {
-            when (content) {
-                SidebarContent.None -> Unit
-                SidebarContent.TerminalSessions -> {
-                    val observation = selectedAgent?.terminals?.loadState
-                    val loadState = observation?.let { source ->
-                        key(source) { source.collectAsState().value }
-                    } ?: AgentTerminalsLoadState.Loaded
+            when {
+                selectedAgent == null -> renderer.NoAgent()
+                history -> renderer.Index(
+                    selectedAgent.historyIndex, if (side == SessionSidebarSide.Left) HistoryIndexSide.Left else HistoryIndexSide.Right,
+                )
+                else -> {
+                    val observation = selectedAgent.terminals.loadState
+                    val loadState = key(observation) { observation.collectAsState().value }
                     when (loadState) {
-                        AgentTerminalsLoadState.Loading -> renderer.ShellStatus("Loading terminal sessions…")
+                        AgentTerminalsLoadState.Loading -> renderer.ShellStatus("Loading terminal sessions…", false, null)
                         is AgentTerminalsLoadState.Failed -> renderer.ShellStatus(
                             loadState.detail, failed = true,
                             onRetry = (observation as? TerminalSessionsRetry)?.let { retry -> { retry.retry(loadState) } },
                         )
                         AgentTerminalsLoadState.Loaded -> {
                             val entries = terminalEntries(selectedAgent)
-                            if (entries.isEmpty()) renderer.ShellStatus("No terminal sessions")
+                            if (entries.isEmpty()) renderer.ShellStatus("No terminal sessions", false, null)
                             else renderer.Shells(entries) { row ->
                                 terminalRow(side, row.terminal, row.lifecycle, renderer)
                             }
                         }
                     }
-                }
-                SidebarContent.HistoryIndex -> selectedAgent?.let { agent ->
-                    renderer.Index(agent.historyIndex, if (side == SessionSidebarSide.Left) HistoryIndexSide.Left else HistoryIndexSide.Right)
                 }
             }
         },
@@ -77,8 +71,7 @@ private fun terminalRow(
 }
 
 @Composable
-private fun terminalEntries(agent: AgentViewModel?): List<SidebarTerminalEntry> {
-    if (agent == null) return emptyList()
+private fun terminalEntries(agent: AgentViewModel): List<SidebarTerminalEntry> {
     return key(agent) {
         val sessions = agent.terminals.terminals.collectAsState().value
         val rows = sessions.values.sortedWith(compareByDescending<AgentTerminal> { it.createdAt }.thenBy { it.id.value })

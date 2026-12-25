@@ -46,6 +46,27 @@ private val askAnswerHelp = """
     The first valid answer wins if the question is pending at write time, even after a revert. Programs may pass the original receipt or list/get entry's revert_clock to --expected-revert-clock (never fetch a replacement clock). Success returns the actual resolved_revert_clock; revert_clock_mismatch writes nothing. On conflict or an unknown outcome, inspect kodex ask get AGENT:LOCAL; never retry automatically or drop the condition. Stop if missing, answered, or uncertain; if pending, reconfirm intent because a revert can restore an old answer.
 """.trimIndent()
 
+private const val terminalReadHelp =
+    "Without --follow, reads once non-destructively and prints only UTF-8 text. Whitespace, newlines, " +
+        "an unterminated final line and control characters are preserved; an empty slice prints nothing. " +
+        "Pipeline example: kodex terminal read ID | tail -n 100.\n\n" +
+        "--offset and --limit address raw source bytes (not characters); the omission marker does not " +
+        "count toward --limit. A short --limit or an --offset inside a multi-byte UTF-8 character can " +
+        "return fewer characters or nothing; re-read from the same requested offset with a wider limit " +
+        "(at least 4 bytes for an incomplete character) or wait for more output (a final incomplete " +
+        "character may be counted as omitted). Invalid UTF-8 in the returned slice becomes U+FFFD. If " +
+        "bytes between retained head and tail were dropped, the literal marker " +
+        "\"\\n... N bytes omitted ...\\n\" is inserted in place, even when head or tail is empty. The same " +
+        "marker can occur as literal output.\n\n" +
+        "One-shot text has no offset, cursor, next byte position, status, total size or structured gap; " +
+        "do not derive a byte cursor or a read receipt from it. terminal details gives a total at a " +
+        "separate time. With --follow (-f; incompatible with --limit, accepts --offset), stdout is JSON " +
+        "lines with status, text and byte positions; progress may advance with empty text. Follow waits " +
+        "and ends only when the terminal is non-running and rendered output reaches totalByteCount, not " +
+        "at the first terminal-status line; disconnects resume from the last checkpoint for a bounded " +
+        "window, otherwise the outcome is unknown. Exit 0 means the read or follow operation succeeded, " +
+        "not the target's exit code or that a downstream pipe consumed the output."
+
 internal val cliGroupHelp: Map<List<String>, String> = mapOf(
     listOf("acp") to "Manage ACP client profiles and discover ACP environments.",
     listOf("acp", "client") to "Manage ACP client profiles.",
@@ -100,8 +121,16 @@ private val provider = opt("provider", "ID", "Select a Responses or Gemini Inter
 private val acpClient = opt("acp-client", "ID", "Select an ACP client profile ID.")
 private val acpConfig = opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true)
 private val unsetAcpConfig = opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)
-private val model = opt("model", "MODEL", "Exact model slug from provider models list ID. Gemini requires Hydrogen when no model is explicit or inherited.")
-private val effort = opt("reasoning-effort", "EFFORT", "Reasoning effort. Gemini: use a listed level or default; otherwise omission inherits only for the same provider and model.")
+private val model = opt(
+    "model",
+    "MODEL",
+    "Exact eligible model slug from provider models list ID (remote baseModels filtered by API/text capability and reasoning options, or effectiveExtraModelIds). Configured extra IDs are unverified and may fail or incur billing. Gemini requires a remote Hydrogen candidate when no model is explicit or inherited.",
+)
+private val effort = opt(
+    "reasoning-effort",
+    "EFFORT",
+    "Reasoning effort. Use the provider's current catalog. Configured extra IDs: ChatGPT OAuth/Codex API allow medium plus supplemental levels; DeepSeek requires an explicit known level (no none/auto); Gemini allows server default or a supplemental level. Gemini omission inherits only for the same provider and model.",
+)
 private val tier = opt("service-tier", "TIER", "Set the service tier (Responses only).")
 private val providerOptions = listOf(provider, model, effort, tier)
 private val spawn = listOf(cwd, provider, acpClient, acpConfig, model, effort, tier)
@@ -124,9 +153,15 @@ private val shellUpsert = listOf(
     file.copy(description = "Read the script from a Daemon file ([<env>:]<path>)."),
     opt("description", "TEXT", "Optional human-readable description."),
 )
+private val extraModelOption = opt(
+    "extra-model",
+    "ID",
+    "Extra catalog model ID (repeatable; no '*' wildcards). Configured extra IDs are unverified, not proven supported, and may fail or incur billing.",
+    repeat = true,
+)
 private val providerModelOptions = listOf(
     opt("summary-model", "MODEL", "Retired: local Handoff does not call a model.").copy(hidden = true),
-    opt("extra-model", "ID", "Extra catalog model ID (repeatable; no '*' wildcards).", repeat = true),
+    extraModelOption,
     opt("model-override", "PATTERN:SPEC", "Model override rule (repeatable), e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeat = true),
     opt("model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
     opt("custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeat = true).copy(hidden = true),
@@ -270,10 +305,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         "Validate and queue an execution configuration change.",
         listOf(agentOrCaller) +
             spawn.filterNot { it.name == cwd.name || it.name == effort.name } + resumeChoice +
-            effort.copy(description = "Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
+            effort.copy(description = "Responses: supported level for the target model (incompatible retained effort/tier is rejected). Gemini: use a listed level or default to clear. With --provider (even the same ID), omission selects the server default. Without --provider, omission keeps the current level even on a model change.") +
             cwd.copy(description = "$cwdSyntax A name fixes the environment now; a path uses the target Agent's workspace when the change runs.") +
             unsetAcpConfig,
-        epilog = "Requires --cwd or a runner option, plus --resume true|false. Accepted means queued, not applied; check agent config get. Gemini --provider selects a complete target; otherwise only supplied fields change (incompatible retained levels are rejected; set a supported level or default). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
+        epilog = "Requires --cwd or a runner option, plus --resume true|false. Accepted means queued, not applied; check agent config get. Responses targets are validated against the provider's latest catalog (API/text support, reasoning levels, and service tiers). Gemini --provider selects a complete target; otherwise only supplied fields change (incompatible retained levels are rejected; set a supported level or default). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
     ) {
         val resume = requireResume()
         val hasRunner = validateRunnerOptions()
@@ -512,7 +547,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("label", "LABEL", "Unique Provider label."),
         opt("store", "true|false", "Whether Google stores Gemini interactions (default true)."),
         providerKeyFile,
-    ), epilog = "Uses a Google API key from --file; only the fixed Google endpoint is supported (not Vertex AI or proxies).\n\n$GeminiStorageDisclosure") {
+        extraModelOption,
+    ), epilog = "Uses a Google API key from --file; only the fixed Google endpoint is supported (not Vertex AI or proxies). " +
+        "Configured --extra-model IDs must be exact single-segment model slugs (no 'models/' or '/'); they are unverified, " +
+        "allow the server default or a listed thinking level, and may fail or incur billing.\n\n$GeminiStorageDisclosure") {
         required("--label", "--file")
         ParsedStaticArgs.None
     },
@@ -539,23 +577,23 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ProviderTest,
         "Test a provider's model-list connectivity.",
         operands = providerId,
-        epilog = "Gemini may trigger or join a catalog refresh subject to cooldown. Success exits 0 with the count of distinct candidates (may be zero); failure exits 1. Check catalogOutcome; this does not verify inference access.",
+        epilog = "Gemini may trigger or join a catalog refresh subject to cooldown. A Responses check does not populate the catalog or verify Web Search access. Success exits 0 with the remote list count (distinct candidates for Gemini, listed remote rows for Responses; may be zero); failure exits 1. Check catalogOutcome; this does not verify inference access.",
     ),
     CliLeaf(ProviderRouting, "Show or update global tool routing.", listOf(
-        opt("web-search", "ID|none", "Set Web Search provider ID, or 'none' to disable."),
+        opt("web-search", "ID|none", "Bind a provider with a webSearchModel candidate, or 'none' to disable. Run 'provider models refresh ID' first if needed. Only the ID is saved."),
         opt("image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
     )),
     CliLeaf(
         ProviderModelsList,
         "Read the cached model catalog without refreshing.",
         operands = providerId,
-        epilog = "Gemini lists candidates, not recommendations; choose by exact slug. Without listed reasoning levels, only the server default is available.",
+        epilog = "Returns ProviderCatalogEntry. webSearchModel comes only from the original remote list, not proof of access. OAuth uses the first text-compatible row without explicit effort. Search-only providers have empty baseModels but modelCount counts remote rows. LLM baseModels contains remote members before user overrides, including ineligible rows. Missing budgets and reasoning options may come from models.dev or exact built-in data. effectiveExtraModelIds lists active configured extras (absent without a live LLM catalog); extraModelMetadata contains only online fields used for those IDs, not built-ins. Extras never supply search candidates. Supplemental data is unverified; requests may fail or incur billing. Choose by exact slug.",
     ),
     CliLeaf(
         ProviderModelsRefresh,
         "Refresh the provider model catalog.",
         operands = providerId,
-        epilog = "Check outcome even on exit 0. Gemini counts distinct candidates, not verified models. A successful empty list replaces the cache; on failure or cooldown, the count reflects the cache.",
+        epilog = "Check outcome even on exit 0. Refresh also works for search-only providers, whose catalogs load on demand. This receipt describes the attempt; use 'provider models list ID' for the current backend's cached candidate and diagnostics. modelCount counts remote rows, excluding configured extras. Gemini counts distinct remote candidates, not verified models. An empty success replaces the cache; failure or cooldown retains the last complete list.",
     ),
     CliLeaf(ProviderLogin, "Add or re-authenticate a ChatGPT OAuth provider.", listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
@@ -613,7 +651,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             if (index > 0) append(if (index == descriptor.elementsCount - 1) ", and " else ", ")
             append(name)
         }
-        append('.')
+        append(". Uses the global Web Search provider, not the session model. Search-only catalogs load on first use or expiry. OAuth search access is unverified and requests may incur charges. Do not resubmit an unknown outcome.")
     }) {
         either("--query", "--json", "--file")
         requireSyntax(flag("--query") || !(flag("--domain") || flag("--recency"))) { "--domain and --recency require --query." }
@@ -706,11 +744,21 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(TerminalList, "List active and recent terminals.", listOf(env)),
     CliLeaf(TerminalDetails, "Show one terminal's metadata and lifecycle state.", operands = terminalId),
-    CliLeaf(TerminalRead, "Read or follow an environment terminal's output.", listOf(
-        opt("offset", "BYTES", "Zero-based byte offset."),
-        opt("limit", "BYTES", "Maximum bytes to return."),
-        flag("follow", "Stream incremental UTF-8 chunks via SSE until the terminal exits or disconnects.", "f"),
-    ), terminalId) {
+    CliLeaf(
+        TerminalRead,
+        "Non-destructively print buffered output as UTF-8 text once, or stream JSON lines with --follow.",
+        listOf(
+            opt("offset", "BYTES", "Zero-based raw source byte offset (default 0); may land inside a UTF-8 character."),
+            opt("limit", "BYTES", "Maximum source bytes to return (default all); the omission marker does not count."),
+            flag(
+                "follow",
+                "Stream status, text and byte positions as JSON lines until the terminal is non-running and output is drained.",
+                "f",
+            ),
+        ),
+        terminalId,
+        epilog = terminalReadHelp,
+    ) {
         exclusive("--limit", "--follow")
         ParsedStaticArgs.None
     },

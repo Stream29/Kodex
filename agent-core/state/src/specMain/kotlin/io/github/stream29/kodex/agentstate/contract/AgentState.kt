@@ -112,19 +112,36 @@ public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertC
 public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Long): AgentState =
     getStateAndPendingAt(revertClock, commitIndex).state
 
-/** The chosen durable position and the independently effective pending snapshot. */
-public class AgentStateAndPending(
-    public val state: AgentState,
-    public val pending: List<PendingRecord>,
+/**
+ * The chosen durable state position and the independently effective pending snapshot.
+ *
+ * @property pendingCommit Effective pending snapshot commit, or `null` when history has no pending
+ * snapshot. A non-null commit with an empty `pending` list is an explicit clearing snapshot, not a
+ * missing snapshot.
+ * @property stateCommit Selected state-bearing commit, or `null` when history has no state-bearing
+ * commit at or before the requested position.
+ * @property pending Pending records projected from `pendingCommit` with the existing safe cast;
+ * empty for both a missing snapshot and an explicit clearing snapshot.
+ * @property state Durable state projected once from `stateCommit` and `pending`.
+ */
+public class AgentStateAndPending internal constructor(
+    public val pendingCommit: IndexedAgentCommit?,
     public val stateCommit: IndexedAgentCommit?,
-)
+) {
+    public val pending: List<PendingRecord> =
+        (pendingCommit?.commit as? Snapshot.PendingTools)?.items.orEmpty()
+
+    public val state: AgentState =
+        projectAgentState(stateCommit?.commit?.commitType, pending) {
+            checkNotNull(stateCommit).commit
+        }
+}
 
 public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClock, commitIndex: Long): AgentStateAndPending {
     require(commitIndex >= 0L) { "Invalid history position: $commitIndex." }
-    val pending = (getEffectivePendingCommitAt(commitIndex, revertClock)?.commit as? Snapshot.PendingTools)?.items.orEmpty()
-    val selected = getLatestStateCommitAt(revertClock, commitIndex)
-    val state = projectAgentState(selected?.commit?.commitType, pending) { checkNotNull(selected).commit }
-    return AgentStateAndPending(state, pending, selected)
+    val pendingCommit = getEffectivePendingCommitAt(commitIndex, revertClock)
+    val stateCommit = getLatestStateCommitAt(revertClock, commitIndex)
+    return AgentStateAndPending(pendingCommit, stateCommit)
 }
 
 /**

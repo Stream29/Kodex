@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.ExtraModelMetadata
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
@@ -11,21 +11,23 @@ import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
-import io.github.stream29.kodex.openai.builtInCatalog
 import io.github.stream29.kodex.openai.client.GoogleModelCatalogClient
+import io.github.stream29.kodex.openai.client.ModelsDevCatalogClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
-import io.github.stream29.kodex.openai.enrichModelCatalog
-import io.github.stream29.kodex.openai.enrichesCatalogWithBuiltIn
-import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.openai.exactCatalogModelOrNull
+import io.github.stream29.kodex.openai.projectCatalogModel
+import io.github.stream29.kodex.openai.resolvedContextWindow
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -43,14 +45,6 @@ import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
 
-private data class CatalogProjectionKey(
-    val protocol: OpenAiResponsesProtocol?,
-    val fallback: List<ModelInfo>?,
-    val extraModelIds: List<OpenAiModelId>,
-)
-
-private fun ProviderCatalogConfig.projectionKey() = CatalogProjectionKey(target?.protocol, google?.fallback, extraModelIds)
-
 /**
  * In-memory single-account model metadata catalog backed by provider `/models`
  * responses, with unified diagnostic status, request coalescing, periodic
@@ -66,27 +60,26 @@ internal class OpenAiModelCatalogStoreImpl(
     private val refreshBudget: Duration = DefaultRefreshBudget,
     private val autoRefreshInterval: Duration = DefaultAutoRefreshInterval,
     private val manualRefreshCooldown: Duration = DefaultManualRefreshCooldown,
+    sharedReference: Lazy<ModelsDevCatalogClient>? = null,
 ) : OpenAiModelCatalogStore {
 
     private data class CatalogState(
+        val autoRefresh: Boolean,
         val refreshing: Boolean = false,
         val source: ModelCatalogSource = ModelCatalogSource.BuiltIn,
         val lastSucceededAt: Instant? = null,
         val lastAttempt: ModelCatalogAttemptDiagnostic? = null,
         val nextAutoRefreshAt: Instant? = null,
-        val projection: CatalogProjectionKey,
-        val models: List<ModelInfo>,
-        val rawRemoteModels: List<ModelInfo>? = null,
+        val protocol: OpenAiResponsesProtocol?,
+        val models: List<ModelInfo> = emptyList(),
+        val raw: OpenAiModelCatalogFetchResult.Success? = null,
+        val remoteMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
+        val effectiveExtras: List<OpenAiModelId>? = null,
+        val extraMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
     ) {
-        fun withProjection(config: ProviderCatalogConfig): CatalogState {
-            val key = config.projectionKey()
-            if (key == projection) return this
-            return copy(projection = key, models = projectProviderModels(source, rawRemoteModels, config))
-        }
-
         fun toStatus(): ModelCatalogStatus = ModelCatalogStatus(
             source = source,
-            modelCount = models.size,
+            modelCount = raw?.response?.models.orEmpty().size,
             lastSucceededAt = lastSucceededAt,
             refreshing = refreshing,
             lastAttempt = lastAttempt,
@@ -100,6 +93,8 @@ internal class OpenAiModelCatalogStoreImpl(
         val completion: CompletableDeferred<ModelCatalogRefreshResult> = CompletableDeferred(),
         var job: Job? = null,
         var retiredResult: ModelCatalogRefreshResult? = null,
+        var incoming: OpenAiModelCatalogFetchResult.Success? = null,
+        var referenceIds: Set<OpenAiModelId>? = null,
     )
 
     private class PendingEffects {
@@ -173,27 +168,38 @@ internal class OpenAiModelCatalogStoreImpl(
         val suppressedWarnings: Long,
     )
 
-    private fun builtInState(config: ProviderCatalogConfig) = CatalogState(
-        projection = config.projectionKey(),
-        models = projectProviderModels(ModelCatalogSource.BuiltIn, null, config),
+    private fun emptyInitialState(config: ProviderCatalogConfig) = CatalogState(
+        autoRefresh = config.autoRefresh,
+        protocol = config.target?.protocol,
+        effectiveExtras = config.extraModelIds.takeIf { config.autoRefresh },
     )
 
     private val googleClient = lazy { GoogleModelCatalogClient() }
+    private val referenceClient = sharedReference ?: lazy { ModelsDevCatalogClient() }
     private val stateLock = Any()
     private var currentProviderConfig = providerConfigFlow.value
-    private val stateFlow = MutableStateFlow(builtInState(currentProviderConfig))
+    private val stateFlow = MutableStateFlow(emptyInitialState(currentProviderConfig))
     private val state: CatalogState get() = stateFlow.value
     private val modelsFlow = MutableStateFlow(state.models)
     private val statusFlow = MutableStateFlow(state.toStatus())
+    @Volatile
+    private var firstRemoteCatalogSnapshot: List<ModelInfo>? = null
 
     internal val updates: StateFlow<Any> = stateFlow.asStateFlow()
     override val models: StateFlow<List<ModelInfo>> = modelsFlow.asStateFlow()
     override val status: StateFlow<ModelCatalogStatus> = statusFlow.asStateFlow()
 
+    internal fun firstRemoteCatalogIfCompleted(): List<ModelInfo>? = firstRemoteCatalogSnapshot
+
     private var closed = false
     private var generation: Long = 0L
     private var activeFetch: ActiveFetch? = null
     private var scheduledTimer: Job? = null
+    // The deadline survives switching off polling. Only automatic catalogs own a timer.
+    private var nextRefreshMark: ComparableTimeMark? = null
+    private var protectedBackoff = false
+    private val pendingExtras = mutableSetOf<OpenAiModelId>()
+    private var pendingRemote = false
     private var consecutiveTransientFailures: Int = 0
     private var rejectionStreak: RejectionStreak? = null
     private var lastRequestStartedMark: ComparableTimeMark? = null
@@ -204,12 +210,23 @@ internal class OpenAiModelCatalogStoreImpl(
         scope.coroutineContext[Job]?.invokeOnCompletion {
             withStateLock { closeLocked(it, cancelScope = false) }
             if (googleClient.isInitialized()) googleClient.value.close()
+            if (sharedReference == null && referenceClient.isInitialized()) referenceClient.value.close()
         }
-        scope.launch {
+        if (sharedReference == null) scope.launch {
             providerConfigFlow.collect {
                 withStateLock { applyProviderConfigLocked(providerConfigFlow.value, it) }
             }
         }
+    }
+
+    /** Called under entriesLock. Only the owner runs the returned effects, after publication and unlocking. */
+    internal fun syncManagedConfig(update: () -> Unit): () -> Unit {
+        val effects = PendingEffects()
+        synchronized(stateLock) {
+            update()
+            applyProviderConfigLocked(providerConfigFlow.value, effects)
+        }
+        return { effects.execute(scope, ::onFetchJobCompleted) }
     }
 
     private inline fun <T> withStateLock(crossinline block: (PendingEffects) -> T): T {
@@ -225,6 +242,27 @@ internal class OpenAiModelCatalogStoreImpl(
             if (state.lastAttempt == null) activeFetch?.completion else null
         }
         initial?.await()
+    }
+
+    internal suspend fun awaitForSearch(): Boolean {
+        val pending = withStateLock { effects ->
+            applyProviderConfigLocked(providerConfigFlow.value, effects)
+            if (closed) return@withStateLock null
+            if (state.autoRefresh && state.raw != null) return@withStateLock null
+            activeFetch?.let { return@withStateLock it.completion }
+            if (state.autoRefresh) return@withStateLock null
+            val now = timeSource.markNow()
+            if (nextRefreshMark?.let { now < it } == true ||
+                retryAfterDeadline?.let { now < it } == true ||
+                lastRequestStartedMark?.let { now - it < manualRefreshCooldown } == true
+            ) return@withStateLock null
+            startFetchLocked(generation, effects)?.completion
+        }
+        // This deferred is owned by the store. Cancelling a search only stops its own wait.
+        return when (pending?.await()?.outcome) {
+            ModelCatalogRefreshOutcome.Superseded, ModelCatalogRefreshOutcome.Unavailable -> false
+            else -> scope.isActive
+        }
     }
 
     override suspend fun refresh(): ModelCatalogRefreshResult {
@@ -290,15 +328,20 @@ internal class OpenAiModelCatalogStoreImpl(
         }
         if (closed) return
         closed = true
+        firstRemoteCatalogSnapshot = null
         effects.cancelJob(scheduledTimer)
         scheduledTimer = null
         val fetch = activeFetch
         activeFetch = null
-        if (currentProviderConfig.google != null) {
-            updateStateLocked(builtInState(currentProviderConfig).copy(models = emptyList()))
-        } else {
-            updateStateLocked(state.copy(refreshing = false, nextAutoRefreshAt = null))
-        }
+        updateStateLocked(
+            emptyInitialState(currentProviderConfig).copy(
+                effectiveExtras = null,
+                lastSucceededAt = null,
+                lastAttempt = state.lastAttempt,
+                refreshing = false,
+                nextAutoRefreshAt = null,
+            ),
+        )
         if (fetch != null) {
             val retired = ModelCatalogRefreshResult(
                 outcome = ModelCatalogRefreshOutcome.Unavailable,
@@ -312,17 +355,21 @@ internal class OpenAiModelCatalogStoreImpl(
 
     override fun resolve(model: OpenAiModelId): ModelInfo =
         state.let { snapshot ->
-            if (snapshot.projection.protocol == null) snapshot.models.first { it.slug == model }
-            else resolveModelInfo(snapshot.models, model)
+            exactCatalogModelOrNull(
+                snapshot.models, snapshot.effectiveExtras, model, snapshot.protocol, snapshot.extraMetadata,
+            )?.model ?: throw NoSuchElementException("Model is not in this catalog")
         }
 
     internal fun snapshotFor(config: ProviderCatalogConfig): ProviderCatalogSnapshot {
-        // A synchronous config write can precede the store's config collector.
-        val current = stateFlow.value.withProjection(config)
+        val current = stateFlow.value
         return ProviderCatalogSnapshot(
             providerId = config.providerId,
             models = current.models,
             status = current.toStatus(),
+            filteredOutModelIds = current.raw?.filteredOutIds.orEmpty(),
+            rawRemoteModels = current.raw?.response?.models,
+            effectiveExtraModelIds = current.effectiveExtras,
+            extraModelMetadata = current.extraMetadata,
         )
     }
 
@@ -343,37 +390,70 @@ internal class OpenAiModelCatalogStoreImpl(
             generation++
             cancelInFlightAndTimerLocked(effects)
             consecutiveTransientFailures = 0
+            protectedBackoff = false
+            pendingExtras.clear()
+            pendingRemote = false
             rejectionStreak = null
             lastRequestStartedMark = null
             retryAfterDeadline = null
             retryAfterWall = null
-            updateStateLocked(builtInState(nextConfig))
-            startFetchLocked(generation, effects)
+            firstRemoteCatalogSnapshot = null
+            updateStateLocked(emptyInitialState(nextConfig))
+            if (nextConfig.autoRefresh) startFetchLocked(generation, effects)
             return
         }
 
-        val projected = state.withProjection(nextConfig)
-        if (projected !== state) updateStateLocked(projected)
-
+        val modeChanged = previousConfig.autoRefresh != nextConfig.autoRefresh
+        val extras = nextConfig.effectiveExtras(state.raw)
+        val enabled = nextConfig.autoRefresh
+        val inFlight = activeFetch
+        val wasExpedited = pendingRemote || pendingExtras.isNotEmpty()
+        // Compare against incoming membership too: a retiring remote name may already be a new extra.
+        val basis = inFlight?.incoming ?: state.raw
+        val wanted = nextConfig.effectiveExtras(basis).orEmpty().toSet()
+        pendingExtras.retainAll(wanted)
+        pendingExtras += wanted - previousConfig.effectiveExtras(basis).orEmpty().toSet()
+        if (!tokenChanged) pendingExtras.removeAll(inFlight?.referenceIds.orEmpty())
+        if (modeChanged) {
+            pendingRemote = enabled && basis?.needsReference() == true &&
+                (inFlight?.incoming == null || inFlight.referenceIds.isNullOrEmpty())
+        }
+        val effective = extras.orEmpty().toSet()
+        val updated = state.copy(
+            autoRefresh = enabled,
+            effectiveExtras = extras,
+            extraMetadata = state.extraMetadata.filterKeys { it in effective },
+            remoteMetadata = if (enabled) state.remoteMetadata else emptyMap(),
+            models = when {
+                !enabled -> emptyList()
+                modeChanged -> state.raw?.projectRemote(state.protocol, emptyMap()).orEmpty()
+                else -> state.models
+            },
+        )
+        if (modeChanged) firstRemoteCatalogSnapshot = updated.models.takeIf { enabled && state.raw != null }
+        if (!modeChanged && !tokenChanged && wasExpedited == (pendingRemote || pendingExtras.isNotEmpty())) {
+            // Reordering, changing occupied IDs or trimming a still-pending batch doesn't move the timer.
+            updateStateLocked(updated)
+            return
+        }
         if (tokenChanged) {
             generation++
             cancelInFlightAndTimerLocked(effects)
             rejectionStreak = null
-            val nowMark = timeSource.markNow()
-            val nowWall = wallClock()
-            val retryUntil = activeRetryAfterAtLocked(nowMark, nowWall)
-            if (retryUntil != null) {
-                val remaining = (retryAfterDeadline!! - nowMark).coerceAtLeast(Duration.ZERO)
-                scheduleAutoRefreshLocked(generation, remaining, retryUntil, effects)
-            } else {
-                startFetchLocked(generation, effects)
-            }
+            protectedBackoff = false
+        }
+        val switched = updated.copy(refreshing = activeFetch != null, nextAutoRefreshAt = null)
+        if (activeFetch != null) {
+            updateStateLocked(switched)
+        } else {
+            rescheduleLocked(switched, effects)
         }
     }
 
     private fun cancelInFlightAndTimerLocked(effects: PendingEffects) {
         effects.cancelJob(scheduledTimer)
         scheduledTimer = null
+        nextRefreshMark = null
         val previous = activeFetch
         activeFetch = null
         if (previous != null) {
@@ -406,6 +486,7 @@ internal class OpenAiModelCatalogStoreImpl(
         }
         effects.cancelJob(scheduledTimer)
         scheduledTimer = null
+        nextRefreshMark = null
         fetch.job = job
         activeFetch = fetch
         lastRequestStartedMark = startedMark
@@ -459,12 +540,48 @@ internal class OpenAiModelCatalogStoreImpl(
 
     private suspend fun runFetch(fetch: ActiveFetch, startedMark: ComparableTimeMark) {
         val google = fetch.config.google
-        val budget = if (google == null) refreshBudget else refreshBudget - startedMark.elapsedNow()
+        val budget = refreshBudget - startedMark.elapsedNow()
         val result: OpenAiModelCatalogFetchResult = withTimeoutOrNull(budget) {
             if (google == null) client.fetchModelCatalog(target = checkNotNull(fetch.config.target))
-            else googleClient.value.fetch(google.apiKey, google.compatible)
+            else googleClient.value.fetch(google.apiKey)
         } ?: OpenAiModelCatalogFetchResult.TransportFailure(timedOut = true)
 
+        val finishedMark = timeSource.markNow()
+        val finishedWall = wallClock()
+        val primary = result as? OpenAiModelCatalogFetchResult.Success
+        val protocol = fetch.config.target?.protocol
+        val wanted = withStateLock { effects ->
+            if (closed || !scope.isActive || fetch.generation != generation || activeFetch !== fetch) return@withStateLock null
+            applyProviderConfigLocked(providerConfigFlow.value, effects)
+            if (activeFetch !== fetch) return@withStateLock null
+            if (result is OpenAiModelCatalogFetchResult.HttpFailure && result.statusCode == 429) {
+                val duration = resolveRetryAfterDuration(result.retryAfter, finishedWall)
+                if (duration != null && duration > Duration.ZERO) {
+                    retryAfterDeadline = finishedMark + duration
+                    retryAfterWall = finishedWall + duration
+                }
+            }
+            fetch.incoming = primary
+            val extras = currentProviderConfig.effectiveExtras(primary ?: state.raw)
+            val ids = buildSet<OpenAiModelId> {
+                if (extras != null && protocol != OpenAiResponsesProtocol.Unknown &&
+                    (extras.isNotEmpty() || primary?.needsReference() == true)
+                ) {
+                    addAll(extras)
+                    primary?.response?.models?.forEach { row ->
+                        if (row.resolvedContextWindow() == null || row.maxOutputTokens == null ||
+                            row.slug in primary.enrichableEffortModelIds
+                        ) add(row.slug)
+                    }
+                }
+            }
+            pendingExtras.clear()
+            pendingRemote = false
+            fetch.referenceIds = ids
+            ids
+        } ?: return
+        val reference = fetchReference(protocol, wanted, startedMark)
+        currentCoroutineContext().ensureActive()
         val elapsedMs = startedMark.elapsedNow().inWholeMilliseconds
         withStateLock { effects ->
             if (closed || !scope.isActive || fetch.generation != generation || activeFetch !== fetch) {
@@ -475,13 +592,19 @@ internal class OpenAiModelCatalogStoreImpl(
             applyProviderConfigLocked(providerConfigFlow.value, effects)
             if (activeFetch !== fetch) return@withStateLock
             activeFetch = null
-            // Only failures retain the previous raw models. Project a successful response just once.
-            val baseState = if (result is OpenAiModelCatalogFetchResult.Success) state
-            else state.withProjection(currentProviderConfig)
+            if (reference == null || reference.values.any { it == null }) {
+                effects.log { logger.warn { "Model reference unavailable for some or all requested rows" } }
+            }
+            val effective = currentProviderConfig.effectiveExtras(primary ?: state.raw)
+            pendingExtras.retainAll(effective.orEmpty().toSet())
+            val extraMetadata = buildMap<OpenAiModelId, ExtraModelMetadata> {
+                for (id in effective.orEmpty()) {
+                    adoptedReference(id, wanted, reference, state.extraMetadata)?.let { put(id, it) }
+                }
+            }
+            val baseState = state.copy(effectiveExtras = effective, extraMetadata = extraMetadata)
             val providerId = currentProviderConfig.providerId
             val service = if (google == null) "OpenAI" else "Google"
-            val finishedMark = timeSource.markNow()
-            val finishedWall = wallClock()
 
             val previousRejection = rejectionStreak
             val rejectedStatus = (result as? OpenAiModelCatalogFetchResult.HttpFailure)?.statusCode
@@ -498,6 +621,8 @@ internal class OpenAiModelCatalogStoreImpl(
                 )
             }
             rejectionStreak = rejection
+            protectedBackoff = rejection != null || result is OpenAiModelCatalogFetchResult.TransportFailure ||
+                (result is OpenAiModelCatalogFetchResult.HttpFailure && result.statusCode.isTransient())
             val suppressionSummary = if (!repeatingRejection && previouslySuppressed > 0) {
                 " previousRejectedStatus=${previousRejection?.statusCode} suppressedWarnings=$previouslySuppressed"
             } else {
@@ -506,32 +631,35 @@ internal class OpenAiModelCatalogStoreImpl(
 
             when (result) {
                 is OpenAiModelCatalogFetchResult.Success -> {
-                    val normalized = if (google == null) result.response.models.normalizeReasoningPresets()
-                    else result.response.models
-                    val published = projectProviderModels(ModelCatalogSource.Remote, normalized, currentProviderConfig)
+                    val contributions = mutableMapOf<OpenAiModelId, ExtraModelMetadata>()
+                    val published = if (effective == null) emptyList() else result.projectRemote(
+                        protocol, baseState.remoteMetadata, wanted, reference, contributions,
+                    )
+                    if (baseState.autoRefresh && firstRemoteCatalogSnapshot == null) {
+                        firstRemoteCatalogSnapshot = published
+                    }
                     consecutiveTransientFailures = 0
                     retryAfterDeadline = null
                     retryAfterWall = null
                     val nextDelay = autoRefreshInterval
                     val nextWall = finishedWall + nextDelay
-                    updateStateLocked(
-                        CatalogState(
-                            projection = currentProviderConfig.projectionKey(),
+                    scheduleNextRefreshLocked(
+                        baseState.copy(
                             models = published,
                             source = ModelCatalogSource.Remote,
-                            rawRemoteModels = normalized,
+                            raw = result,
+                            remoteMetadata = contributions,
                             lastSucceededAt = finishedWall,
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
                                 attemptedAt = finishedWall,
                                 succeeded = true,
                             ),
-                            nextAutoRefreshAt = nextWall,
                         ),
+                        finishedMark, nextDelay, nextWall, effects,
                     )
-                    scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall, effects)
                     val statusSnapshot = state.toStatus()
-                    val modelCount = published.size
+                    val modelCount = statusSnapshot.modelCount
                     effects.log {
                         logger.info {
                             "$service model catalog refreshed: source=remote modelCount=$modelCount elapsedMs=$elapsedMs$suppressionSummary providerId=$providerId"
@@ -548,21 +676,7 @@ internal class OpenAiModelCatalogStoreImpl(
 
                 is OpenAiModelCatalogFetchResult.HttpFailure -> {
                     val statusCode = result.statusCode
-                    val transient = statusCode == 408 || statusCode == 429 || statusCode in 500..599
-                    val retryAfterDuration = if (statusCode == 429) {
-                        resolveRetryAfterDuration(result.retryAfter, finishedWall)
-                    } else {
-                        null
-                    }
-                    if (retryAfterDuration != null && retryAfterDuration > Duration.ZERO) {
-                        val candidateMark = finishedMark + retryAfterDuration
-                        val candidateWall = finishedWall + retryAfterDuration
-                        if (retryAfterDeadline == null || candidateMark > retryAfterDeadline!!) {
-                            retryAfterDeadline = candidateMark
-                            retryAfterWall = candidateWall
-                        }
-                    }
-                    val nextDelay = if (transient) {
+                    val nextDelay = if (statusCode.isTransient()) {
                         consecutiveTransientFailures++
                         val backoff = computeTransientBackoff(consecutiveTransientFailures)
                         val retryRemaining = retryAfterDeadline
@@ -574,7 +688,7 @@ internal class OpenAiModelCatalogStoreImpl(
                         autoRefreshInterval * (rejection?.intervalMultiplier ?: 1)
                     }
                     val nextWall = finishedWall + nextDelay
-                    updateStateLocked(
+                    scheduleNextRefreshLocked(
                         baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
@@ -583,12 +697,11 @@ internal class OpenAiModelCatalogStoreImpl(
                                 failureReason = ModelCatalogFailureReason.HttpStatus,
                                 httpStatus = statusCode,
                             ),
-                            nextAutoRefreshAt = nextWall,
                         ),
+                        finishedMark, nextDelay, nextWall, effects,
                     )
-                    scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall, effects)
                     val statusSnapshot = state.toStatus()
-                    val retryAfterAt = activeRetryAfterAtLocked(finishedMark, finishedWall)
+                    val retryAfterAt = activeRetryAfterAtLocked(timeSource.markNow(), wallClock())
                     if (!repeatingRejection) {
                         effects.log {
                             logger.warn {
@@ -615,7 +728,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     } else {
                         ModelCatalogFailureReason.ConnectionFailed
                     }
-                    updateStateLocked(
+                    scheduleNextRefreshLocked(
                         baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
@@ -623,10 +736,9 @@ internal class OpenAiModelCatalogStoreImpl(
                                 succeeded = false,
                                 failureReason = reason,
                             ),
-                            nextAutoRefreshAt = nextWall,
                         ),
+                        finishedMark, nextDelay, nextWall, effects,
                     )
-                    scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall, effects)
                     val statusSnapshot = state.toStatus()
                     val reasonName = if (result.timedOut) "timeout" else "connection_failed"
                     effects.log {
@@ -647,7 +759,7 @@ internal class OpenAiModelCatalogStoreImpl(
                     consecutiveTransientFailures = 0
                     val nextDelay = autoRefreshInterval
                     val nextWall = finishedWall + nextDelay
-                    updateStateLocked(
+                    scheduleNextRefreshLocked(
                         baseState.copy(
                             refreshing = false,
                             lastAttempt = ModelCatalogAttemptDiagnostic(
@@ -655,10 +767,9 @@ internal class OpenAiModelCatalogStoreImpl(
                                 succeeded = false,
                                 failureReason = ModelCatalogFailureReason.DecodeFailed,
                             ),
-                            nextAutoRefreshAt = nextWall,
                         ),
+                        finishedMark, nextDelay, nextWall, effects,
                     )
-                    scheduleAutoRefreshLocked(fetch.generation, nextDelay, nextWall, effects)
                     val statusSnapshot = state.toStatus()
                     effects.log {
                         logger.warn {
@@ -677,29 +788,78 @@ internal class OpenAiModelCatalogStoreImpl(
         }
     }
 
-    private fun scheduleAutoRefreshLocked(
-        targetGeneration: Long,
+    private suspend fun fetchReference(
+        protocol: OpenAiResponsesProtocol?,
+        wanted: Set<OpenAiModelId>,
+        startedMark: ComparableTimeMark,
+    ): Map<OpenAiModelId, ExtraModelMetadata?>? {
+        if (wanted.isEmpty()) return emptyMap()
+        val remaining = refreshBudget - startedMark.elapsedNow()
+        if (remaining <= Duration.ZERO) return null
+        return try {
+            withTimeoutOrNull(remaining) {
+                val client = referenceClient.value
+                currentCoroutineContext().ensureActive()
+                if (startedMark.elapsedNow() >= refreshBudget) null else client.fetch(protocol, wanted)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+    }
+
+    private fun scheduleNextRefreshLocked(
+        next: CatalogState,
+        now: ComparableTimeMark,
         delayDuration: Duration,
         scheduledWall: Instant,
         effects: PendingEffects,
     ) {
+        nextRefreshMark = now + delayDuration
+        rescheduleLocked(next, effects, scheduledWall)
+    }
+
+    /** Keep the original deadline so withdrawing an unconsumed nudge restores the normal cycle. */
+    private fun rescheduleLocked(next: CatalogState, effects: PendingEffects, scheduledWall: Instant? = null) {
         effects.cancelJob(scheduledTimer)
         scheduledTimer = null
         if (closed || !scope.isActive) {
             closeLocked(effects, cancelScope = false)
             return
         }
+        if (!next.autoRefresh) {
+            updateStateLocked(next.copy(nextAutoRefreshAt = null))
+            return
+        }
+        val now = timeSource.markNow()
+        val expedite = (pendingRemote || pendingExtras.isNotEmpty()) && !protectedBackoff
+        var deadline = if (expedite) now else nextRefreshMark ?: now
+        retryAfterDeadline?.let { deadline = maxOf(deadline, it) }
+        lastRequestStartedMark?.let { deadline = maxOf(deadline, it + manualRefreshCooldown) }
+        val delayDuration = (deadline - now).coerceAtLeast(Duration.ZERO)
+        if (scheduledWall == null && delayDuration == Duration.ZERO) {
+            // A newly enabled catalog with no previous list must already be joinable when sync returns.
+            updateStateLocked(next)
+            startFetchLocked(generation, effects)
+            return
+        }
+        val wall = scheduledWall?.takeIf { deadline == nextRefreshMark } ?: (wallClock() + delayDuration)
+        updateStateLocked(next.copy(nextAutoRefreshAt = wall))
+        val targetGeneration = generation
         val timer = scope.launch(start = CoroutineStart.LAZY) {
-            delay(delayDuration)
+            delay((deadline - timeSource.markNow()).coerceAtLeast(Duration.ZERO))
             val selfJob = coroutineContext[Job]
             withStateLock { timerEffects ->
+                applyProviderConfigLocked(providerConfigFlow.value, timerEffects)
                 if (scheduledTimer !== selfJob) return@withStateLock
                 scheduledTimer = null
                 if (closed || !scope.isActive) {
                     closeLocked(timerEffects, cancelScope = false)
                     return@withStateLock
                 }
-                if (targetGeneration != generation || activeFetch != null) {
+                if (!state.autoRefresh || targetGeneration != generation || activeFetch != null) {
                     return@withStateLock
                 }
                 startFetchLocked(targetGeneration, timerEffects)
@@ -711,9 +871,6 @@ internal class OpenAiModelCatalogStoreImpl(
         }
         scheduledTimer = timer
         effects.timerToStart = timer
-        if (state.refreshing || state.nextAutoRefreshAt != scheduledWall) {
-            updateStateLocked(state.copy(refreshing = false, nextAutoRefreshAt = scheduledWall))
-        }
     }
 
     private fun computeTransientBackoff(failureNumber: Int): Duration {
@@ -770,32 +927,39 @@ internal val DefaultRefreshBudget: Duration = 20.seconds
 internal val DefaultAutoRefreshInterval: Duration = 15.minutes
 internal val DefaultManualRefreshCooldown: Duration = 10.seconds
 
-private fun projectProviderModels(
-    source: ModelCatalogSource,
-    rawRemote: List<ModelInfo>?,
-    config: ProviderCatalogConfig,
-): List<ModelInfo> {
-    config.google?.let { return rawRemote ?: it.fallback }
-    val protocol = checkNotNull(config.target).protocol
-    // Preserve OpenAI fallback and enrichment for legacy ProviderTarget(url, token) callers only.
-    val enrichWithBuiltIn = protocol == OpenAiResponsesProtocol.Unknown || protocol.enrichesCatalogWithBuiltIn
-    val models = if (source == ModelCatalogSource.Remote && rawRemote != null) {
-        if (!enrichWithBuiltIn && config.extraModelIds.isEmpty()) return rawRemote
-        rawRemote
-    } else {
-        val fallbackModels = if (protocol == OpenAiResponsesProtocol.Unknown) BuiltInModelCatalog else protocol.builtInCatalog
-        if (config.extraModelIds.isEmpty()) return fallbackModels
-        fallbackModels
-    }
-    return enrichModelCatalog(models, config.extraModelIds, enrichWithBuiltIn)
+private fun Int.isTransient(): Boolean = this == 408 || this == 429 || this in 500..599
+
+private fun ProviderCatalogConfig.effectiveExtras(raw: OpenAiModelCatalogFetchResult.Success?): List<OpenAiModelId>? {
+    if (!autoRefresh) return null
+    if (raw == null || extraModelIds.isEmpty()) return extraModelIds
+    val occupied = raw.response.models.mapTo(hashSetOf()) { it.slug }
+    return extraModelIds.filter { it !in occupied && it !in raw.filteredOutIds }
 }
 
-private fun List<ModelInfo>.normalizeReasoningPresets(): List<ModelInfo> =
-    map { model ->
-        val normalizedPresets = model.supportedReasoningLevels.distinctBy { preset -> preset.effort }
-        if (normalizedPresets.size == model.supportedReasoningLevels.size) {
-            model
-        } else {
-            model.copy(supportedReasoningLevels = normalizedPresets)
-        }
-    }
+private fun OpenAiModelCatalogFetchResult.Success.needsReference(): Boolean =
+    enrichableEffortModelIds.isNotEmpty() || response.models.any { it.resolvedContextWindow() == null }
+
+private fun adoptedReference(
+    id: OpenAiModelId,
+    wanted: Set<OpenAiModelId>,
+    reference: Map<OpenAiModelId, ExtraModelMetadata?>?,
+    previous: Map<OpenAiModelId, ExtraModelMetadata>,
+): ExtraModelMetadata? = when {
+    id !in wanted -> null
+    reference == null || (id in reference && reference[id] == null) -> previous[id]
+    else -> reference[id]?.takeUnless { it.contextWindow == null && it.maxOutputTokens == null && it.supportedReasoningLevels.isEmpty() }
+}
+
+private fun OpenAiModelCatalogFetchResult.Success.projectRemote(
+    protocol: OpenAiResponsesProtocol?,
+    previous: Map<OpenAiModelId, ExtraModelMetadata>,
+    wanted: Set<OpenAiModelId> = emptySet(),
+    reference: Map<OpenAiModelId, ExtraModelMetadata?>? = null,
+    contributions: MutableMap<OpenAiModelId, ExtraModelMetadata> = mutableMapOf(),
+): List<ModelInfo> = response.models.map { row ->
+    val projected = projectCatalogModel(
+        row, protocol, row.slug in enrichableEffortModelIds, adoptedReference(row.slug, wanted, reference, previous),
+    )
+    projected.contribution?.let { contributions[row.slug] = it }
+    projected.model
+}

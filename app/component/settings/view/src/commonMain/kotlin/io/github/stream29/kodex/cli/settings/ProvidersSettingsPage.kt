@@ -34,7 +34,11 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
-import io.github.stream29.kodex.app.settings.contract.builtInModels
+import io.github.stream29.kodex.app.settings.contract.baseCatalogRows
+import io.github.stream29.kodex.app.settings.contract.canRefreshCatalog
+import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
+import io.github.stream29.kodex.app.settings.contract.remoteModels
+import io.github.stream29.kodex.app.settings.contract.webSearchUnavailableReason
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -56,6 +60,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.EffectiveModelProjection
 import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelFieldSource
 import io.github.stream29.kodex.openai.ModelOverrideWarning
@@ -215,23 +220,27 @@ private fun ProvidersOverviewContent(
         // Section 3: Tool Routing
         renderer.Section("Tool routing") {
             val webSearchSelected = state.toolRouting.webSearchProviderId.orEmpty()
+            val catalogs = state.providerCatalogs.associateBy { it.provider.id }
+            val selectedSearch = catalogs[webSearchSelected]
+            val candidates = state.webSearchProviders
             renderer.Choice(
                 fieldKey = ProvidersChoiceField.WebSearchProvider.name,
                 label = "Web search",
                 options = buildToolRoutingOptions(
-                    providers = state.webSearchProviders,
+                    providers = candidates,
                     selectedId = state.toolRouting.webSearchProviderId,
-                    formatLabel = { it.choiceLabel() },
+                    formatLabel = { "${it.choiceLabel()} (${catalogs.getValue(it.id).searchDescription()})" },
                 ),
                 selectedKey = webSearchSelected,
                 onSelect = { selected ->
                     viewModel.setWebSearchProvider(selected.takeIf(String::isNotEmpty))
                 },
                 enabled = true,
-                supportingText = if (state.webSearchProviders.isEmpty()) {
-                    "Enable Web search on a supported provider to use this tool."
-                } else {
-                    "Provider used by built-in web search tools."
+                supportingText = when {
+                    selectedSearch != null -> selectedSearch.searchDescription()
+                    webSearchSelected.isNotEmpty() -> "Provider '$webSearchSelected' is no longer available."
+                    candidates.isEmpty() -> "Enable Web search and refresh the model list in provider details before selecting a provider."
+                    else -> "Uses the selected provider's remote catalog, independently of the session model."
                 },
             )
 
@@ -346,6 +355,7 @@ private fun ProviderDetailContent(
     val testState = state.testStates[provider.id]
     val refreshState = state.catalogRefreshStates[provider.id]
     val llmEnabled = ProviderCapability.Llm in provider.capabilities
+    val searchEnabled = ProviderCapability.WebSearch in provider.capabilities
     val imageEnabled = ProviderCapability.Image in provider.capabilities
 
     UiColumn {
@@ -508,71 +518,100 @@ private fun ProviderDetailContent(
             }
         }
 
-        // 4. Models (visible only when LLM is enabled)
-        if (llmEnabled) {
+        // 4. The catalog is shared; extras, overrides and generation models are LLM-only.
+        if (llmEnabled || searchEnabled) {
             renderer.Section("Models") {
+                val baseRows = entry.baseCatalogRows
+                val activeExtraCount = baseRows.count { it.source == ModelCatalogRowSource.Configured }
                 ModelCatalogStatusContent(
                     status = entry.catalogStatus,
                     refreshState = refreshState,
                     gemini = gemini,
+                    connected = entry.canRefreshCatalog,
+                    activeExtraModelCount = activeExtraCount,
                     onRefresh = { viewModel.refreshProviderModels(provider.id) },
                 )
-                if (!gemini) {
-                    renderer.SectionHeader("Extra model IDs") {
-                        renderer.Action(
-                            label = "+ Add model ID",
-                            onClick = { viewModel.openAddExtraModel(provider.id) },
-                            enabled = !state.detailUpdating,
-                            autoFocus = false,
-                            role = UiActionRole.Normal,
-                        )
-                    }
-                    if (provider.extraModelIds.isEmpty()) {
-                        UiText(
-                            "No extra model IDs configured. Add exact model slugs not returned by /models.",
-                            UiTextRole.Supporting,
-                        )
-                    } else {
-                        for (modelId in provider.extraModelIds) {
-                            key(modelId.value) {
-                                renderer.Item(
-                                    label = modelId.value,
-                                    supportingText = "Appended to base catalog.",
-                                    enabled = !state.detailUpdating,
-                                ) {
-                                    renderer.Action(
-                                        label = "Remove",
-                                        onClick = { viewModel.removeExtraModelId(provider.id, modelId) },
-                                        enabled = !state.detailUpdating,
-                                        autoFocus = false,
-                                        role = UiActionRole.Destructive,
-                                    )
+                if (searchEnabled) {
+                    UiText("Web search: ${entry.searchDescription()}", UiTextRole.Supporting)
+                }
+                if (!llmEnabled) return@Section
+                renderer.SectionHeader("Extra model IDs") {
+                    renderer.Action(
+                        label = "+ Add model ID",
+                        onClick = { viewModel.openAddExtraModel(provider.id) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+                if (provider.extraModelIds.isEmpty()) {
+                    UiText(
+                        if (gemini) {
+                            "No extra model IDs configured. Add exact single-segment model slugs not listed by Google."
+                        } else {
+                            "No extra model IDs configured. Add exact model slugs not returned by /models."
+                        },
+                        UiTextRole.Supporting,
+                    )
+                } else {
+                    val remoteSlugs = entry.remoteModels.mapTo(hashSetOf()) { it.slug }
+                    val effectiveExtras = entry.effectiveExtraModelIds?.toSet()
+                    for (modelId in provider.extraModelIds) {
+                        key(modelId.value) {
+                            val supporting = when {
+                                !entry.isLlmCatalogConnected ->
+                                    "Inactive: provider catalog is not connected."
+                                modelId in remoteSlugs ->
+                                    "Suppressed by remote catalog row (remote metadata takes precedence)."
+                                effectiveExtras != null && modelId in effectiveExtras -> when (provider.protocol) {
+                                    ProviderProtocol.GeminiInteractions ->
+                                        "Active user-configured model (unverified): server default or a listed thinking level. Requests may fail or incur charges."
+                                    ProviderProtocol.DeepSeekResponses ->
+                                        "Active user-configured model (unverified): Default tier only; explicit reasoning effort required; requests may fail or incur charges."
+                                    else ->
+                                        "Active user-configured model (unverified): Medium or a listed effort, Default tier only. Requests may fail or incur charges."
                                 }
+                                gemini ->
+                                    "Suppressed: listed in Google's model catalog without candidate eligibility or occupied as a resource name."
+                                else ->
+                                    "Suppressed by provider catalog."
+                            }
+                            renderer.Item(
+                                label = modelId.value,
+                                supportingText = supporting,
+                                enabled = !state.detailUpdating,
+                            ) {
+                                renderer.Action(
+                                    label = "Remove",
+                                    onClick = { viewModel.removeExtraModelId(provider.id, modelId) },
+                                    enabled = !state.detailUpdating,
+                                    autoFocus = false,
+                                    role = UiActionRole.Destructive,
+                                )
                             }
                         }
                     }
                 }
                 val (projections, changedProjections, ruleMatchCounts) = remember(
-                    entry.baseModels,
+                    baseRows,
                     provider.modelOverrides,
                     provider.protocol,
                 ) {
-                    val builtInCatalog = provider.protocol.previewFallback()
                     val ruleMatchCounts = IntArray(provider.modelOverrides.size)
-                    val projections = ArrayList<EffectiveModelProjection>(entry.baseModels.size)
-                    val changedProjections = mutableListOf<EffectiveModelProjection>()
-                    for (base in entry.baseModels) {
+                    val projections = ArrayList<EffectiveModelEntry>(baseRows.size)
+                    val changedProjections = mutableListOf<EffectiveModelEntry>()
+                    for (row in baseRows) {
                         val projection = projectEffectiveModel(
-                            baseModel = base,
+                            baseModel = row.model,
                             rules = provider.modelOverrides,
-                            builtInCatalog = builtInCatalog,
                         )
-                        projections += projection
+                        val item = EffectiveModelEntry(row.source, projection)
+                        projections += item
                         for (ruleIndex in projection.matchedRuleIndices) {
                             ruleMatchCounts[ruleIndex]++
                         }
                         if (projection.hasOverrideChange) {
-                            changedProjections += projection
+                            changedProjections += item
                         }
                     }
                     Triple(projections, changedProjections, ruleMatchCounts)
@@ -603,7 +642,7 @@ private fun ProviderDetailContent(
                             renderer.Entry(
                                 label = rule.pattern,
                                 supportingText = rule.naturalSummary(),
-                                trailingText = "#${index + 1} ($matchedCount/${entry.baseModels.size})",
+                                trailingText = "#${index + 1} ($matchedCount/${baseRows.size})",
                                 trailingTone = UiBadgeTone.Neutral,
                                 enabled = !state.detailUpdating,
                                 autoFocus = false,
@@ -631,16 +670,23 @@ private fun ProviderDetailContent(
                     }
                 }
                 if (projections.isEmpty()) {
-                    UiText("No models in catalog.", UiTextRole.Supporting)
+                    UiText(
+                        if (!entry.isLlmCatalogConnected) {
+                            "Provider catalog is not connected."
+                        } else {
+                            "No effective models in catalog (remote catalog is empty and no active extra model IDs)."
+                        },
+                        UiTextRole.Supporting,
+                    )
                 } else if (visibleProjections.isEmpty()) {
                     UiText(
                         "No models changed by override rules. Choose Show all ${projections.size} to inspect every model.",
                         UiTextRole.Supporting,
                     )
                 } else {
-                    for (projection in visibleProjections) {
-                        key(projection.effective.slug.value) {
-                            EffectiveModelRow(projection)
+                    for (item in visibleProjections) {
+                        key(item.projection.effective.slug.value) {
+                            EffectiveModelRow(item)
                         }
                     }
                 }
@@ -666,10 +712,20 @@ private fun ProviderDetailContent(
     }
 }
 
+private data class EffectiveModelEntry(
+    val source: ModelCatalogRowSource,
+    val projection: EffectiveModelProjection,
+)
+
 @Composable
-private fun EffectiveModelRow(projection: EffectiveModelProjection) {
+private fun EffectiveModelRow(item: EffectiveModelEntry) {
+    val projection = item.projection
+    val sourceTag = when (item.source) {
+        ModelCatalogRowSource.Remote -> "remote"
+        ModelCatalogRowSource.Configured -> "user-configured, unverified"
+    }
     UiColumn {
-        UiText(projection.effective.settingsModelLabel())
+        UiText("${projection.effective.settingsModelLabel()} [$sourceTag]")
         UiText(projection.metricsSummary(), UiTextRole.Supporting)
         for (warning in projection.warnings) {
             UiText(warning.displayText(), UiTextRole.Error)
@@ -717,8 +773,10 @@ public actual fun ProvidersSettingsDialogHost(
             )
         }
         is ProvidersDialog.AddExtraModel -> key(viewModel, dialog.token) {
+            val protocol = state.providerCatalogs.firstOrNull { it.provider.id == dialog.providerId }?.provider?.protocol
             AddExtraModelModal(
                 dialog = dialog,
+                protocol = protocol,
                 renderer = renderer,
                 viewModel = viewModel,
                 frame = frame,
@@ -1051,11 +1109,19 @@ private fun EditImageModelModal(
 @Composable
 private fun AddExtraModelModal(
     dialog: ProvidersDialog.AddExtraModel,
+    protocol: ProviderProtocol?,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
     val dismiss = { if (!dialog.saving) viewModel.dismissDialog(dialog.token) }
+    val guidance = if (protocol == ProviderProtocol.GeminiInteractions) {
+        "Exact single-segment Gemini model slug (no 'models/', '/', whitespace, or '*'). " +
+            "Use server default or a listed thinking level. User-configured IDs are unverified and may fail or incur charges."
+    } else {
+        "Exact model slug to allow when not returned by /models (wildcards '*' are not allowed). " +
+            "User-configured IDs are unverified and may fail or incur charges."
+    }
 
     frame("Add extra model ID", dismiss) {
         UiColumn {
@@ -1066,10 +1132,7 @@ private fun AddExtraModelModal(
                 autoFocus = true,
                 onChange = { value -> viewModel.updateAddExtraModelDraft(dialog.token, value) },
             )
-            UiText(
-                "Exact model slug to append to this provider's base catalog. Wildcards (*) are not allowed.",
-                UiTextRole.Supporting,
-            )
+            UiText(guidance, UiTextRole.Supporting)
             dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
                 ProviderDialogActions(
@@ -1201,7 +1264,7 @@ private fun EditRuleModal(
                 field.error?.let { UiText(it, UiTextRole.Error) }
             }
 
-            // Live match & before -> after preview against baseModels
+            // Live match & before -> after preview against shared baseCatalogRows
             if (entry != null) {
                 RuleLivePreviewSection(
                     entry = entry,
@@ -1224,13 +1287,13 @@ private fun RuleLivePreviewSection(
     parsedDraft: ParsedRuleDraft,
 ) {
     val trimmedPattern = parsedDraft.trimmedPattern
-    val baseModels = entry.baseModels
+    val baseRows = entry.baseCatalogRows
     val matchedBase = if (trimmedPattern.isEmpty()) {
         emptyList()
     } else {
-        baseModels.filter { matchesModelPattern(trimmedPattern, it.slug.value) }
+        baseRows.filter { matchesModelPattern(trimmedPattern, it.model.slug.value) }
     }
-    UiText("Live preview (${matchedBase.size}/${baseModels.size} matched)", UiTextRole.Title)
+    UiText("Live preview (${matchedBase.size}/${baseRows.size} matched)", UiTextRole.Title)
     if (trimmedPattern.isEmpty()) {
         UiText("Enter a pattern to preview matching models.", UiTextRole.Supporting)
         return
@@ -1238,10 +1301,13 @@ private fun RuleLivePreviewSection(
     val draftRule = parsedDraft.rule
     val previousPattern = ruleIndex?.let { baseRules.getOrNull(it)?.pattern }
     val affected = if (draftRule != null && previousPattern != null && previousPattern != trimmedPattern) {
-        baseModels.filter { matchesModelPattern(trimmedPattern, it.slug.value) || matchesModelPattern(previousPattern, it.slug.value) }
+        baseRows.filter {
+            matchesModelPattern(trimmedPattern, it.model.slug.value) ||
+                matchesModelPattern(previousPattern, it.model.slug.value)
+        }
     } else matchedBase
     if (affected.isEmpty()) {
-        UiText("Matches 0 models in this provider's base catalog.", UiTextRole.Supporting)
+        UiText("Matches 0 models in this provider's effective base catalog.", UiTextRole.Supporting)
         return
     }
 
@@ -1253,23 +1319,23 @@ private fun RuleLivePreviewSection(
         baseRules + draftRule
     }
 
-    for (base in affected) {
+    for (row in affected) {
+        val base = row.model
+        val sourceSuffix = if (row.source == ModelCatalogRowSource.Configured) " [user-configured]" else ""
         key(base.slug.value) {
             if (previewRules == null) {
-                UiText(base.settingsModelLabel(), UiTextRole.Supporting)
+                UiText("${base.settingsModelLabel()}$sourceSuffix", UiTextRole.Supporting)
             } else {
                 val before = projectEffectiveModel(
                     baseModel = base,
                     rules = baseRules,
-                    builtInCatalog = entry.provider.protocol.previewFallback(),
                 )
                 val after = projectEffectiveModel(
                     baseModel = base,
                     rules = previewRules,
-                    builtInCatalog = entry.provider.protocol.previewFallback(),
                 )
                 val removed = if (matchesModelPattern(trimmedPattern, base.slug.value)) "" else " (no longer matched)"
-                UiText("${base.settingsModelLabel()}$removed: ${formatProjectionDiff(before, after)}")
+                UiText("${base.settingsModelLabel()}$sourceSuffix$removed: ${formatProjectionDiff(before, after)}")
                 for (warning in after.warnings) {
                     UiText(warning.displayText(), UiTextRole.Error)
                 }
@@ -1483,6 +1549,14 @@ private fun EditAcpClientModal(
     }
 }
 
+private fun ProviderCatalogEntry.searchDescription(): String {
+    if (ProviderCapability.WebSearch !in provider.capabilities) return "Web search is disabled for this provider."
+    if (!canRefreshCatalog) return "Provider credentials or catalog connection unavailable."
+    val model = webSearchModel ?: return catalogStatus.webSearchUnavailableReason()
+    val suffix = if (provider.protocol == ProviderProtocol.ChatGptOAuth) " (OAuth search access unverified)" else ""
+    return "Candidate: ${model.value}$suffix"
+}
+
 private fun buildToolRoutingOptions(
     providers: List<ProviderSummary>,
     selectedId: String?,
@@ -1493,7 +1567,7 @@ private fun buildToolRoutingOptions(
         add(UiChoiceOption(provider.id, formatLabel(provider)))
     }
     if (selectedId != null && providers.none { it.id == selectedId }) {
-        add(UiChoiceOption(selectedId, "Unavailable ($selectedId)"))
+        add(UiChoiceOption(selectedId, "Unavailable ($selectedId)", enabled = false))
     }
 }
 
@@ -1518,7 +1592,7 @@ private fun SettingsRenderer.GeminiStorageChoice(store: Boolean, enabled: Boolea
 
 private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
     if (health == ProviderHealth.RefreshFailed) return "Refresh failed"
-    if (ProviderCapability.Llm in capabilities && entry.catalogStatus.lastAttempt?.succeeded == false) {
+    if (entry.canRefreshCatalog && entry.catalogStatus.lastAttempt?.succeeded == false) {
         return "Refresh failed"
     }
     return protocol.displayLabel()
@@ -1526,7 +1600,7 @@ private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
 
 private fun ProviderSummary.overviewBadgeTone(entry: ProviderCatalogEntry): UiBadgeTone =
     if (health == ProviderHealth.RefreshFailed ||
-        (ProviderCapability.Llm in capabilities && entry.catalogStatus.lastAttempt?.succeeded == false)
+        (entry.canRefreshCatalog && entry.catalogStatus.lastAttempt?.succeeded == false)
     ) {
         UiBadgeTone.Error
     } else {
@@ -1557,10 +1631,6 @@ private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
     effectiveContextWindowPercent?.let { add("usable $it%") }
     autoCompactionTokenLimit?.let { add("auto-compact ${it.groupedDecimal()}") }
 }.joinToString("; ")
-
-// Gemini budgets and warnings must not borrow a window from a similar built-in slug.
-private fun ProviderProtocol.previewFallback(): List<ModelInfo> =
-    if (this == ProviderProtocol.GeminiInteractions) emptyList() else builtInModels()
 
 private fun ModelInfo.settingsModelLabel(): String =
     if (displayName.isBlank() || displayName == slug.value) slug.value else "$displayName (${slug.value})"

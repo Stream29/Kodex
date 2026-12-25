@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessJson
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
@@ -163,12 +162,20 @@ class FrontendHttpModelGoldenTest {
         assertJsonEquals(activeWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), activeReceipt))
         assertEquals(activeReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), activeWire))
 
-        val query = SubagentsQuery(includeCompleted = false, idleLimit = 10)
-        val queryWire = """{"includeCompleted":false,"idleLimit":10}"""
+        val query = SubagentsQuery()
+        val queryWire = """{"includeCompleted":false,"completedLimit":20}"""
         assertJsonEquals(queryWire, BusinessJson.encode(SubagentsQuery.serializer(), query))
         assertEquals(query, BusinessJson.decode(SubagentsQuery.serializer(), queryWire))
+
+        val completedQuery = SubagentsQuery(includeCompleted = true, completedLimit = 0)
+        val completedQueryWire = """{"includeCompleted":true,"completedLimit":0}"""
+        assertJsonEquals(completedQueryWire, BusinessJson.encode(SubagentsQuery.serializer(), completedQuery))
+        assertEquals(completedQuery, BusinessJson.decode(SubagentsQuery.serializer(), completedQueryWire))
         assertFailsWith<SerializationException> {
             BusinessJson.decode(SubagentsQuery.serializer(), """{"includeArchived":false}""")
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(SubagentsQuery.serializer(), """{"includeCompleted":false,"idleLimit":10}""")
         }
 
         val summary = SubagentSummary(
@@ -184,16 +191,6 @@ class FrontendHttpModelGoldenTest {
             createdAt = archivedAt,
             hasPendingAsk = false,
         )
-        assertEquals(TaskSessionStatus.Error, summary.status)
-        val waiting = AgentStateValue.AwaitPending(
-            listOf(PendingAwait("wait", arguments = AwaitEventArguments("event", 5), timeoutAt = archivedAt)),
-        )
-        val running = summary.copy(state = AgentStateValue.Running(waiting))
-        assertEquals(TaskSessionStatus.AwaitingReply, running.copy(hasPendingAsk = true).status)
-        assertEquals(TaskSessionStatus.Running, running.status)
-        assertEquals(TaskSessionStatus.Running, summary.copy(state = waiting).status)
-        assertEquals(TaskSessionStatus.AwaitingReply, summary.copy(state = waiting, hasPendingAsk = true).status)
-        assertEquals(TaskSessionStatus.Idle, summary.copy(state = AgentStateValue.Completed.Success).status)
 
         val summarySer = SubagentSummary.serializer()
         val summaryWire = BusinessJson.encode(summarySer, summary)
@@ -205,27 +202,32 @@ class FrontendHttpModelGoldenTest {
                 JsonObject(summaryNode + ("status" to JsonPrimitive("Error"))).toString(),
             )
         }
-        val rootParent = summary.copy(agentId = AgentId(7), parentAgentId = null, state = AgentStateValue.Completed.Success)
 
         val rootSnapshot = SubagentsSnapshot(
             children = listOf(summary),
-            parent = null,
-            hiddenIdleCount = 0,
-            selected = null,
-            selectedSessionLifecycle = SessionLifecycle.Archived(archivedAt),
+            hiddenCompletedCount = 3,
+            selectedCwd = AgentCwd("env-1", "/repo"),
         )
         val snapSer = SubagentsSnapshot.serializer()
         assertEquals(rootSnapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, rootSnapshot)))
 
-        val childSnapshot = SubagentsSnapshot(
-            children = emptyList(),
-            parent = rootParent,
-            selected = summary,
-            selectedSessionLifecycle = null,
-        )
-        assertEquals(childSnapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, childSnapshot)))
-        assertFailsWith<IllegalArgumentException> {
-            childSnapshot.copy(selectedSessionLifecycle = SessionLifecycle.Active)
+        val emptySnapshot = SubagentsSnapshot(children = emptyList())
+        val emptyWire = """{"children":[],"hiddenCompletedCount":0,"selectedCwd":null}"""
+        assertJsonEquals(emptyWire, BusinessJson.encode(snapSer, emptySnapshot))
+        assertEquals(emptySnapshot, BusinessJson.decode(snapSer, emptyWire))
+
+        val snapshotNode = Json.parseToJsonElement(BusinessJson.encode(snapSer, rootSnapshot)).jsonObject
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                snapSer,
+                JsonObject(snapshotNode + ("hiddenIdleCount" to JsonPrimitive(0))).toString(),
+            )
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                snapSer,
+                JsonObject(snapshotNode + ("selectedSessionLifecycle" to JsonNull)).toString(),
+            )
         }
     }
 

@@ -20,27 +20,45 @@ public actual fun ModelCatalogStatusContent(
     status: ModelCatalogStatus,
     refreshState: ProviderModelRefreshState?,
     gemini: Boolean,
+    connected: Boolean,
+    activeExtraModelCount: Int,
     onRefresh: () -> Unit,
 ) {
-    val isRefreshing = refreshState is ProviderModelRefreshState.Refreshing || status.refreshing
+    val isRefreshing = connected && (refreshState is ProviderModelRefreshState.Refreshing || status.refreshing)
+    val zone = TimeZone.currentSystemDefault()
 
     UiColumn {
         UiText("Model catalog", UiTextRole.Title)
-        UiText(status.sourceLine(gemini))
-        val zone = TimeZone.currentSystemDefault()
+        UiText(status.statusLine(gemini = gemini, connected = connected, isRefreshing = isRefreshing))
+        if (connected && activeExtraModelCount > 0) {
+            val extraNoun = if (activeExtraModelCount == 1) "model" else "models"
+            UiText(
+                "User-configured extra models: $activeExtraModelCount active $extraNoun " +
+                    "(unverified; excluded from remote catalog count).",
+                UiTextRole.Supporting,
+            )
+        }
         if (gemini) {
             UiText("Refresh checks Google's model list, not permission to run a model.", UiTextRole.Supporting)
+        } else if (connected && status.source == ModelCatalogSource.Remote && status.modelCount == 0) {
+            UiText("An empty remote list does not imply your account lacks permission to run models.", UiTextRole.Supporting)
+        }
+        if (connected && (gemini || status.lastSucceededAt != null || status.nextAutoRefreshAt != null)) {
             val last = status.lastSucceededAt?.let { formatPopupTimestamp(it, zone) } ?: "never"
             val next = status.nextAutoRefreshAt?.let { formatPopupTimestamp(it, zone) }
-                ?: if (status.refreshing) "in progress" else "not scheduled"
+                ?: if (isRefreshing) "in progress" else "not scheduled"
             UiText("Last success: $last; next automatic refresh: $next", UiTextRole.Supporting)
         }
-        if (!isRefreshing || gemini) {
+        if (connected) {
             val failedAttempt = status.lastAttempt?.takeUnless { it.succeeded }
             if (failedAttempt != null) {
                 val activeCatalog = when (status.source) {
-                    ModelCatalogSource.Remote -> "using last successful catalog"
-                    ModelCatalogSource.BuiltIn -> "using built-in fallback"
+                    ModelCatalogSource.Remote -> if (status.modelCount == 0) {
+                        "keeping last successful remote catalog (empty)"
+                    } else {
+                        "keeping last successful remote catalog"
+                    }
+                    ModelCatalogSource.BuiltIn -> "no remote catalog loaded"
                 }
                 UiText(
                     "Last check failed (${failedAttempt.reasonLabel()}) at " +
@@ -48,6 +66,8 @@ public actual fun ModelCatalogStatusContent(
                     UiTextRole.Error,
                 )
             }
+        }
+        if (!isRefreshing) {
             when (refreshState) {
                 is ProviderModelRefreshState.Cooldown -> {
                     val until = refreshState.retryAfterAt
@@ -69,19 +89,37 @@ public actual fun ModelCatalogStatusContent(
         UiActions {
             UiAction(
                 label = if (isRefreshing) "Refreshing…" else "Refresh model list",
-                enabled = !isRefreshing,
+                enabled = connected && !isRefreshing,
                 onClick = onRefresh,
             )
         }
     }
 }
 
-private fun ModelCatalogStatus.sourceLine(gemini: Boolean): String {
+private fun ModelCatalogStatus.statusLine(
+    gemini: Boolean,
+    connected: Boolean,
+    isRefreshing: Boolean,
+): String {
+    if (!connected) {
+        return "Remote catalog: Not connected (missing credentials or no active catalog store)"
+    }
     val noun = if (gemini) "candidate" else "model"
-    val countLabel = if (modelCount == 1) "1 $noun" else "$modelCount ${noun}s"
     return when (source) {
-        ModelCatalogSource.Remote -> "Source: Remote ($countLabel)"
-        ModelCatalogSource.BuiltIn -> "Source: Built-in fallback ($countLabel)"
+        ModelCatalogSource.Remote -> {
+            val countLabel = if (modelCount == 1) "1 $noun" else "$modelCount ${noun}s"
+            val suffix = if (isRefreshing) " — refreshing…" else ""
+            if (modelCount == 0) {
+                "Remote catalog: Loaded (0 ${noun}s — empty remote list)$suffix"
+            } else {
+                "Remote catalog: Loaded ($countLabel)$suffix"
+            }
+        }
+        ModelCatalogSource.BuiltIn -> when {
+            isRefreshing -> "Remote catalog: Refreshing… (0 remote ${noun}s loaded yet)"
+            lastAttempt?.succeeded == false -> "Remote catalog: Initial refresh failed (0 remote ${noun}s)"
+            else -> "Remote catalog: Not yet fetched (0 remote ${noun}s)"
+        }
     }
 }
 

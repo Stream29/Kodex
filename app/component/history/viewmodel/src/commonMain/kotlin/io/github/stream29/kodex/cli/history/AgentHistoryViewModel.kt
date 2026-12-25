@@ -668,8 +668,6 @@ internal class AgentHistoryViewModelImpl(
             context = itemContext(generation),
             workPositionRange = note.workPositionRange,
             onStructureChanged = { structureChanges.trySend(Unit) },
-            recoverySource = agentState,
-            recoveryScope = scope,
             childFactory = {
                 val range = checkNotNull(note.workPositionRange)
                 val result = projection.readAt(AgentHistoryQuery.Group(head, range)) as AgentHistoryResult.Group
@@ -677,7 +675,7 @@ internal class AgentHistoryViewModelImpl(
             },
         )
         if (preExpanded != null) {
-            vm.expandImmediately(materializeWorkItems(preExpanded.items, generation), notifyStructure = false)
+            vm.expandImmediately(materializeWorkItems(preExpanded.items, generation))
         }
         return vm
     }
@@ -716,7 +714,7 @@ internal class AgentHistoryViewModelImpl(
         for (child in current.children) {
             val note = child as? ProgressNoteHistoryItemViewModelImpl ?: continue
             val preExpanded = byKey[note.rowKey] ?: continue
-            note.expandImmediately(materializeWorkItems(preExpanded.items, generation), notifyStructure = false)
+            note.expandImmediately(materializeWorkItems(preExpanded.items, generation))
         }
     }
 
@@ -749,8 +747,6 @@ internal class AgentHistoryViewModelImpl(
                     groupElapsed = item.elapsed,
                     context = itemContext(generation),
                     onStructureChanged = { structureChanges.trySend(Unit) },
-                    recoverySource = agentState,
-                    recoveryScope = scope,
                     childFactory = {
                         val result = projection.readAt(AgentHistoryQuery.Group(head, item.positionRange))
                         materializeGroupChildren(result as AgentHistoryResult.Group)
@@ -793,7 +789,6 @@ internal class AgentHistoryViewModelImpl(
                         } else {
                             item.expandImmediately(
                                 materializeGroupChildren(expanded.group, expanded.expandedProgressNotes),
-                                notifyStructure = false,
                             )
                         }
                     }
@@ -801,7 +796,6 @@ internal class AgentHistoryViewModelImpl(
                     expandedNotesByKey[row.rowKey]?.let { expanded ->
                         item.expandImmediately(
                             materializeWorkItems(expanded.items, result.head.revertClock.value),
-                            notifyStructure = false,
                         )
                     }
                 }

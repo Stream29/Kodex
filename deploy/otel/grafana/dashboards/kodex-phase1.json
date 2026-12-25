@@ -3,7 +3,7 @@
   "title": "Kodex | Phase 1 observability",
   "description": "Private backend telemetry. A gap is no data, not a zero or success. HTTP completion totals use kodex_http_server_completions_total; attempt, logical call, and final turn are distinct populations.",
   "schemaVersion": 41,
-  "version": 2,
+  "version": 3,
   "editable": false,
   "timezone": "browser",
   "tags": ["kodex", "observability", "phase-1"],
@@ -23,7 +23,7 @@
         ],
         "includeAll": false,
         "multi": false,
-        "allowCustomValue": true
+        "allowCustomValue": false
       }
     ]
   },
@@ -227,11 +227,35 @@
       ]
     },
     {
+      "id": 25,
+      "title": "Logical model calls / s",
+      "description": "JVM OpenAiClient Responses and compaction operations, excluding ACP subprocesses. Retries belong to the physical attempts panel.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 35, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (operation, outcome) (rate(kodex_model_calls_total{job=\"kodex-otel\",deployment_environment_name=\"$environment\"}[5m]))", "legendFormat": "{{operation}} {{outcome}}", "range": true}
+      ]
+    },
+    {
+      "id": 26,
+      "title": "Final turn outcomes / s",
+      "description": "Terminal outcomes reported by the JVM turn executor. A recovered upstream failure does not count as a failed turn.",
+      "type": "timeseries",
+      "gridPos": {"x": 8, "y": 35, "w": 8, "h": 7},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"unit": "ops"}},
+      "targets": [
+        {"refId": "A", "expr": "sum by (outcome) (rate(kodex_turns_total{job=\"kodex-otel\",deployment_environment_name=\"$environment\"}[5m]))", "legendFormat": "{{outcome}}", "range": true}
+      ]
+    },
+    {
       "id": 5,
       "title": "Logical model call and final turn failure rates",
       "description": "Logical calls cover JVM OpenAiClient Responses/compaction (not ACP subprocesses). Final turns cover JVM-observed turn execution outcomes. A successful retry does not mark the final outcome as failed.",
       "type": "timeseries",
-      "gridPos": {"x": 0, "y": 35, "w": 24, "h": 7},
+      "gridPos": {"x": 16, "y": 35, "w": 8, "h": 7},
       "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
       "fieldConfig": {"defaults": {"unit": "percentunit"}},
       "targets": [

@@ -27,7 +27,7 @@ public expect fun SessionGroupsContent(
     onCollapse: (() -> Unit)? = null,
 )
 
-/** Shared rendering and row-menu lifecycle for Sessions, Tasks, and Subagents. */
+/** Shared rendering and row-menu lifecycle for Sessions and Tasks. */
 @Composable
 public expect fun SessionCatalogPanel(
     title: String,
@@ -37,15 +37,12 @@ public expect fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onResume: (suspend (AgentId) -> Unit)? = null,
-    showArchivedLabel: String = "Show archived",
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)? = null,
     showScheduled: Boolean = false,
     onShowScheduled: ((Boolean) -> Unit)? = null,
     onRename: (suspend (AgentId) -> Unit)? = null,
     onDelete: (suspend (AgentId) -> Unit)? = null,
     onCopyId: ((AgentId) -> Unit)? = null,
-    copyIdLabel: String = "Copy session ID",
     newSession: (suspend (String?, String?) -> Unit)? = null,
     onToggleGroup: (SessionGroupKey) -> Unit = {},
     onToggleEnvironment: (String) -> Unit = {},

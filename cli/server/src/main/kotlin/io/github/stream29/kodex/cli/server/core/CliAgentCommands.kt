@@ -11,8 +11,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
@@ -426,24 +427,47 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
         val modelInfo = when {
             entry == null -> null
-            gemini == null -> entry.resolveModel(model)
-            entry.chooseGemini(model, gemini.reasoningEffort) == null -> null
-            else -> exactModelOrNull(entry.baseModels, model, entry.provider.modelOverrides)
-        }
-        val effective = modelInfo?.effectiveContextWindow()
-        if (effective != null && effective > 0L) {
-            val used = snapshot.tokenMeta?.totalTokens
-            val remaining = used?.let {
-                modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
+            responses != null -> {
+                val eligible = entry.chooseResponses(
+                    model = responses.model,
+                    reasoningEffort = responses.reasoningEffort,
+                    serviceTier = responses.serviceTier,
+                ) != null
+                if (eligible) entry.exactCatalogRow(model, applyOverrides = true)?.model else null
             }
-            val percent = remaining?.let { ((it * 100L) / effective).toInt().coerceIn(0, 100) }
-            CliContextWindowSummary(
-                effectiveWindowTokens = effective,
-                usedTokens = used,
-                remainingTokens = remaining,
-                remainingPercent = percent,
-            )
-        } else null
+            gemini != null -> {
+                if (entry.chooseGemini(model, gemini.reasoningEffort) != null) {
+                    entry.exactCatalogRow(model, applyOverrides = true)?.model
+                } else null
+            }
+            else -> null
+        }
+        val effective = modelInfo?.effectiveContextWindow()?.takeIf { it > 0L }
+        val used = snapshot.tokenMeta?.totalTokens
+        when {
+            effective != null -> {
+                val remaining = used?.let {
+                    modelInfo.contextWindowTokenStatus(it, settings.autoCompactionTokenLimit).tokensUntilCompaction
+                }
+                val percent = remaining?.let { ((it * 100L) / effective).toInt().coerceIn(0, 100) }
+                CliContextWindowSummary(
+                    effectiveWindowTokens = effective,
+                    usedTokens = used,
+                    remainingTokens = remaining,
+                    remainingPercent = percent,
+                )
+            }
+            responses != null && used != null -> {
+                val remaining = modelInfo?.contextWindowTokenStatus(used, settings.autoCompactionTokenLimit)?.tokensUntilCompaction
+                CliContextWindowSummary(
+                    effectiveWindowTokens = null,
+                    usedTokens = used,
+                    remainingTokens = remaining,
+                    remainingPercent = null,
+                )
+            }
+            else -> null
+        }
     } else null
     return CliAgentStatusOutput(
         agentId = agentId,

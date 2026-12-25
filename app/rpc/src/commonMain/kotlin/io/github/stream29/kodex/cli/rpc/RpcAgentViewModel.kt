@@ -43,8 +43,9 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalo
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -481,9 +482,21 @@ internal class RpcAgentViewModel(
                 return@withLock applyExecutionIntent(intent, targetCwd, resume)
             }
         }
-        if (!resume && staged == null && configuration is AgentProviderConfig.Responses &&
-            configuration == current.runner.providerConfig
-        ) return@withLock RuntimeConfigurationResult.Applied
+        if (configuration is AgentProviderConfig.Responses) {
+            if (!resume && staged == null && configuration == current.runner.providerConfig) {
+                return@withLock RuntimeConfigurationResult.Applied
+            }
+            check(
+                providerCatalog.value.responsesProviderFor(configuration.providerId)
+                    ?.chooseResponses(
+                        model = configuration.model,
+                        reasoningEffort = configuration.reasoningEffort,
+                        serviceTier = configuration.serviceTier,
+                    ) != null,
+            ) {
+                "The selected provider, model, reasoning effort or service tier is unavailable. Refresh the catalog or choose another configuration."
+            }
+        }
         if (configuration is AgentProviderConfig.Acp) {
             check(
                 acpClients.value.orEmpty().hasOnlineAcpClient(
@@ -779,7 +792,12 @@ private fun computeExecutionUnavailable(
 ): ExecutionUnavailableReason? = when (runner) {
     is AgentProviderConfig.Responses -> {
         val providerId = runner.providerId
-        if (catalogs.responsesProviderFor(providerId) == null) {
+        if (catalogs.responsesProviderFor(providerId)?.chooseResponses(
+                model = runner.model,
+                reasoningEffort = runner.reasoningEffort,
+                serviceTier = runner.serviceTier,
+            ) == null
+        ) {
             ExecutionUnavailableReason.ProviderUnavailable(providerId)
         } else {
             null

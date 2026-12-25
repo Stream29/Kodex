@@ -127,6 +127,7 @@ import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -157,7 +158,15 @@ private val OpenAiRequestModeKey = AttributeKey<String>("OpenAiRequestMode")
 internal enum class ResponsesEndpoint { Responses, Models, Search }
 private val EndpointKey = AttributeKey<ResponsesEndpoint>("ResponsesEndpoint")
 private val ProtocolKey = AttributeKey<OpenAiResponsesProtocol>("ResponsesProtocol")
+private fun interface OpenAiBeforeSendCheck {
+    suspend fun check()
+}
+
 private val JsonHttpFailureKey = AttributeKey<OpenAiHttpStreamException>("OpenAiJsonHttpFailure")
+private val OpenAiBeforeSendKey = AttributeKey<OpenAiBeforeSendCheck>("OpenAiBeforeSend")
+
+private class OpenAiBeforeSendRejectedException(override val cause: Throwable) : RuntimeException(cause)
+
 internal const val MaxOpenAiErrorBodyBytes: Long = 1024 * 1024
 internal const val MaxOpenAiErrorJsonDepth: Int = 64
 private const val MaxOpenAiErrorPreviewChars: Int = 512
@@ -215,6 +224,14 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
         }
         try {
             val call = try {
+                request.attributes.getOrNull(OpenAiBeforeSendKey)?.let { check ->
+                    try {
+                        check.check()
+                    } catch (rejected: Throwable) {
+                        if (rejected is CancellationException) throw rejected
+                        throw OpenAiBeforeSendRejectedException(rejected)
+                    }
+                }
                 request.attributes.getOrNull(OpenAiResponseAttemptStartKey)?.invoke()
                 if (attempt != null) {
                     attempt.publish(client.attributes[CompactionListenersKey], checkNotNull(attemptToken))
@@ -223,7 +240,7 @@ private val OpenAiPolicyGuard = createClientPlugin("OpenAiPolicyGuard") {
                 proceed(request)
             } catch (cause: Exception) {
                 currentCoroutineContext().ensureActive()
-                if (cause is CancellationException) throw cause
+                if (cause is CancellationException || cause is OpenAiBeforeSendRejectedException) throw cause
                 val encodingFailure = cause.findResponseEncodingException()
                 if (encodingFailure != null) {
                     observe { responseEncodingFailure(encodingFailure, text) }
@@ -319,7 +336,7 @@ internal fun HttpClientConfig<*>.installOpenAiRetry(retry: OpenAiClientRetryConf
             }
         }
         retryOnExceptionIf { request, cause ->
-            if (request.attributes.contains(NoClientResponsesRetryKey)) {
+            if (cause is OpenAiBeforeSendRejectedException || request.attributes.contains(NoClientResponsesRetryKey)) {
                 false
             } else {
                 cause.isRetryableOpenAiException(retry)
@@ -421,10 +438,16 @@ public class OpenAiClient internal constructor(
                     parameter("client_version", config.clientVersion)
                 }
             }.execute { response ->
-                if (response.status.value in 200..299) {
-                    decodeModelCatalogSuccessBody(
-                        response.bodyAsText(), text, target.protocol,
-                    )
+                if (response.status == HttpStatusCode.OK) {
+                    if (response.headers[HttpHeaders.ContentRange] != null) {
+                        reportModelCatalogDecodeFailure("Unexpected Content-Range header on HTTP 200 /models response.")
+                    } else {
+                        decodeModelCatalogSuccessBody(
+                            response.bodyAsText(), text, target.protocol,
+                        )
+                    }
+                } else if (response.status.value in 200..299) {
+                    reportModelCatalogDecodeFailure("Expected HTTP 200 for /models response, got ${response.status.value}.")
                 } else {
                     val failure = response.request.attributes[JsonHttpFailureKey]
                     OpenAiModelCatalogFetchResult.HttpFailure(
@@ -523,6 +546,7 @@ public class OpenAiClient internal constructor(
         turnState: String?,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
         target: ProviderTarget,
+        beforeSend: (suspend () -> Unit)?,
     ): Flow<ResponsesStreamEvent> {
         val request = projectResponsesApiRequest(
             protocol = target.protocol,
@@ -554,6 +578,7 @@ public class OpenAiClient internal constructor(
             onResponseHeaders = onResponseHeaders,
             target = target,
             existingObservation = null,
+            beforeSend = beforeSend,
         )
         val wire = observed.map { it.event }
         return object : Flow<ResponsesStreamEvent> by wire, TransportResponseStream {
@@ -579,6 +604,7 @@ public class OpenAiClient internal constructor(
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit,
         target: ProviderTarget,
         existingObservation: ObservedOpenAiCall? = null,
+        beforeSend: (suspend () -> Unit)? = null,
     ): Flow<ObservedResponseEvent> = flow {
         val requestMode = if (request.previousResponseId.isNullOrBlank()) {
             OpenAiRequestModeWireName.Full
@@ -626,6 +652,7 @@ public class OpenAiClient internal constructor(
                 attributes.put(OpenAiRequestModeKey, requestMode)
                 applyCodexResponsesHeaders(request, turnState) { name, value -> headers[name] = value }
                 applyResponsesCompression(prepared, zstdAvailable)
+                if (beforeSend != null) attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { beforeSend() })
                 protocol = attributes.getOrNull(ProtocolKey) ?: OpenAiResponsesProtocol.Unknown
                 text = diagnosticText()
                 attributes.put(OpenAiResponseAttemptStartKey) {
@@ -668,8 +695,10 @@ public class OpenAiClient internal constructor(
                 .catch { cause ->
                     currentCoroutineContext().ensureActive()
                     if (cause is CancellationException) throw cause
+                    if (cause is OpenAiBeforeSendRejectedException) throw cause.cause
                     val root = cause.openAiRootCause()
                     if (root is CancellationException) throw root
+                    if (root is OpenAiBeforeSendRejectedException) throw root.cause
                     if (cause !is Exception) throw cause
                     if (cause is OpenAiModerationBlockedException) throw cause
                     if (root is OpenAiModerationBlockedException) throw root
@@ -721,6 +750,7 @@ public class OpenAiClient internal constructor(
         request: ResponsesApiRequest,
         target: ProviderTarget,
         purpose: RemoteCompactionPurpose,
+        beforeSend: (suspend () -> Unit)?,
     ): RemoteCompactionV2Response {
         val protocol = target.protocol
         require(protocol != OpenAiResponsesProtocol.DeepSeekResponses) { "DeepSeek does not support remote compaction." }
@@ -755,6 +785,7 @@ public class OpenAiClient internal constructor(
                         headers[HeaderCodexBetaFeatures] = RemoteCompactionV2Feature
                         applyCodexResponsesHeaders(wireRequest) { name, value -> headers[name] = value }
                         applyResponsesCompression(prepared, zstdAvailable)
+                        if (beforeSend != null) attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { beforeSend() })
                     }.collectRemoteCompactionV2Response(text = diagnosticText)
                 } catch (failure: Throwable) {
                     try {
@@ -762,6 +793,10 @@ public class OpenAiClient internal constructor(
                     } catch (cancelled: CancellationException) {
                         attemptFailure = cancelled
                         throw cancelled
+                    }
+                    if (failure is OpenAiBeforeSendRejectedException) {
+                        attemptFailure = failure.cause
+                        throw failure.cause
                     }
                     val resolved = attempt.resolve(failure)
                     attemptFailure = resolved
@@ -812,6 +847,10 @@ public class OpenAiClient internal constructor(
         target: ProviderTarget,
     ): OpenAiResponseResult<SearchResponse> {
         val protocol = target.protocol
+        require(protocol != OpenAiResponsesProtocol.DeepSeekResponses || request.reasoning != null) {
+            "DeepSeek search requires an explicit reasoning effort."
+        }
+        val reasoning = request.reasoning?.let(protocol::wireReasoning)
         return httpClient.preparePost(endpoint(target, "alpha", "search")) {
             authenticate(target, endpoint = ResponsesEndpoint.Search)
             accept(ContentType.Application.Json)
@@ -819,8 +858,33 @@ public class OpenAiClient internal constructor(
             if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) {
                 headers[HttpHeaders.OpenAiSearchVersion] = config.clientVersion
             }
-            setBody(request.copy(reasoning = protocol.wireReasoning(request.reasoning)))
-        }.execute { response -> response.openAiResponseResult(SearchResponse.serializer()) }
+            setBody(request.copy(reasoning = reasoning))
+        }.execute { response ->
+            val result = response.openAiResponseResult(SearchResponse.serializer())
+            if (result !is OpenAiResult.Failure || result.error.diagnostic != null) return@execute result
+            // A 2xx JSON error bypasses the HTTP failure interceptor. Preserve its headers and
+            // protect every selected field before it can enter an exception or a CLI diagnostic.
+            val text = OpenAiDiagnosticText(target.bearerToken)
+            val error = result.error
+            val diagnostic = OpenAiFailureDiagnostic(
+                termination = OpenAiFailureTermination.ResponseFailed,
+                httpStatus = response.status.value,
+                requestId = if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) response.headers.providerRequestId(protocol)
+                    else response.headers.firstNonBlank("x-request-id"),
+                oaiRequestId = response.headers.firstNonBlank("x-oai-request-id"),
+                cfRay = response.headers.firstNonBlank("cf-ray"),
+            ).cleanWith(text)
+            OpenAiResult.Failure(error.copy(
+                diagnostic = diagnostic,
+                error = error.error?.let {
+                    OpenAiError(it.message?.let(text::clean), it.code?.let(text::clean), it.type?.let(text::clean))
+                },
+                code = error.code?.let(text::clean),
+                type = error.type?.let(text::clean),
+                message = error.message?.let(text::clean),
+                detail = error.detail?.let(text::clean),
+            ))
+        }
     }
 
     override fun close() {
@@ -1828,11 +1892,12 @@ private suspend fun HttpResponse.httpFailure(
         val tooDeep = !tooLarge && !body.hasSafeJsonDepth()
         limited = tooLarge || tooDeep
         if (tooDeep) attempt?.endErrorBody("depth_limit")
+        val previewBody = body.takeUnless { operation == ResponsesEndpoint.Search }
         if (tooLarge) {
             content.cancel()
-            httpBodyIssue("HTTP error body exceeded $MaxOpenAiErrorBodyBytes bytes", body, text, truncated = true)
+            httpBodyIssue("HTTP error body exceeded $MaxOpenAiErrorBodyBytes bytes", previewBody, text, truncated = true)
         } else if (tooDeep) {
-            httpBodyIssue("HTTP error body exceeded JSON depth $MaxOpenAiErrorJsonDepth", body, text)
+            httpBodyIssue("HTTP error body exceeded JSON depth $MaxOpenAiErrorJsonDepth", previewBody, text)
         } else {
             body.httpFailureDiagnostic(text, protocol, operation, status.value)
         }
@@ -1885,16 +1950,18 @@ internal fun String.httpFailureDiagnostic(
             errorMessage = quotaMarker,
         )
     }
+    val previewBody = takeUnless { operation == ResponsesEndpoint.Search }
     return try {
         val payload = OpenAiJsonCodec.parseToJsonElement(this) as? JsonObject
-            ?: return httpBodyIssue("HTTP error body was not a JSON error object", this, text)
+            ?: return httpBodyIssue("HTTP error body was not a JSON error object", previewBody, text)
         val error = (payload["error"] as? JsonObject) ?: (payload["detail"] as? JsonObject) ?: payload
         fun field(name: String): String? =
             (error[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
                 ?: (payload[name] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
         val code = field("code")
         val type = field("type")
-        val message = field("message") ?: field("detail") ?: field("error")
+        val detail = field("detail")
+        val message = field("message") ?: detail ?: field("error")
         val param = field("param")
         if (code == null && type == null && message == null && param == null &&
             error.keys.none { it in setOf("code", "type", "message", "detail", "param") }
@@ -1909,7 +1976,7 @@ internal fun String.httpFailureDiagnostic(
             error === payload["error"] && (error["message"] as? JsonPrimitive)?.isString == true &&
             message != null && DeepSeekContextLimit.containsMatchIn(message)
         ) OpenAiFailureReason.ContextLengthExceeded else structured
-        OpenAiFailureDiagnostic(
+        val diagnostic = OpenAiFailureDiagnostic(
             OpenAiFailureTermination.HttpError,
             reason = reason.withExactQuotaMessage(message),
             errorCode = code,
@@ -1917,8 +1984,12 @@ internal fun String.httpFailureDiagnostic(
             errorMessage = message,
             errorParam = param,
         ).cleanWith(text)
+        if (operation == ResponsesEndpoint.Search && detail != null && detail != message) {
+            // Sanitize separately: an authorization value on the last line must not swallow the detail.
+            diagnostic.copy(errorMessage = "${diagnostic.errorMessage}; detail=${text.clean(detail)}")
+        } else diagnostic
     } catch (failure: SerializationException) {
-        httpBodyIssue("Could not decode HTTP error body: ${text.rawCauseSummary(failure)}", this, text)
+        httpBodyIssue("Could not decode HTTP error body: ${text.rawCauseSummary(failure)}", previewBody, text)
     }
 }
 
@@ -2030,9 +2101,8 @@ internal fun decodeModelCatalogSuccessBody(
     return try {
         val element = OpenAiJsonCodec.parseToJsonElement(rawBody)
         val obj = element as? JsonObject ?: return reportModelCatalogDecodeFailure("Expected a JSON object.")
-        val decoded = decodeModelsResponseOrNull(obj, protocol)
+        decodeModelsResponseOrNull(obj, protocol)
             ?: return reportModelCatalogDecodeFailure("Expected a 'models' or 'data' array.")
-        OpenAiModelCatalogFetchResult.Success(decoded)
     } catch (failure: IllegalArgumentException) {
         reportModelCatalogDecodeFailure(text.summary(failure))
     }
@@ -2054,18 +2124,111 @@ internal fun modelCatalogTransportFailure(
         detail = text.summary(failure),
     )
 
-private fun decodeModelsResponseOrNull(obj: JsonObject, protocol: OpenAiResponsesProtocol): ModelsResponse? {
-    if ("error" in obj) return null
+private fun hasIncompletePaginationIndicator(obj: JsonObject): Boolean {
+    val hasMore = obj["has_more"]
+    if (hasMore != null && hasMore !is JsonNull) {
+        val primitive = hasMore as? JsonPrimitive ?: return true
+        if (primitive.isString || primitive.content != "false") return true
+    }
+    for (key in listOf("next_page_token", "nextPageToken", "next_cursor", "nextCursor")) {
+        val token = obj[key]
+        if (token != null && token !is JsonNull) {
+            val primitive = token as? JsonPrimitive ?: return true
+            if (!primitive.isString || primitive.content.isNotEmpty()) return true
+        }
+    }
+    return false
+}
+
+private val SelectedResponsesModelKeysBase: Set<String> = setOf(
+    "slug",
+    "display_name",
+    "default_reasoning_level",
+    "supported_reasoning_levels",
+    "service_tiers",
+    "context_window",
+    "max_context_window",
+    "auto_compact_token_limit",
+    "effective_context_window_percent",
+    "max_output_tokens",
+    "input_modalities",
+)
+
+private fun validateInputModalitiesField(row: JsonObject): Boolean {
+    val field = row["input_modalities"] ?: return true
+    if (field is JsonNull) return true
+    val arr = field as? JsonArray ?: return false
+    return arr.all { it is JsonPrimitive && it.isString }
+}
+
+private fun validateSupportedInApiField(row: JsonObject): Boolean {
+    val field = row["supported_in_api"] ?: return true
+    if (field is JsonNull) return true
+    val prim = field as? JsonPrimitive ?: return false
+    return !prim.isString && (prim.content == "true" || prim.content == "false")
+}
+
+private fun decodeResponsesModelRowOrNull(
+    row: JsonObject,
+    protocol: OpenAiResponsesProtocol,
+    fromDataList: Boolean,
+): ModelInfo? {
+    val idKey = if (fromDataList) "id" else "slug"
+    val id = (row[idKey] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+    if (id.isBlank() || id != id.trim()) return null
+    if (!validateInputModalitiesField(row)) return null
+    if ("supported_reasoning_levels" in row && row["supported_reasoning_levels"] !is JsonArray) return null
+    val includeSupportedInApi = protocol == OpenAiResponsesProtocol.CodexApi
+    if (includeSupportedInApi && !validateSupportedInApiField(row)) return null
+
+    val displayField = row["display_name"]
+    val explicitDisplay = if (displayField != null && displayField !is JsonNull) {
+        val prim = displayField as? JsonPrimitive ?: return null
+        if (!prim.isString) return null
+        prim.content.takeIf(String::isNotBlank)
+    } else null
+
+    val projected = buildMap<String, JsonElement>(SelectedResponsesModelKeysBase.size + 1) {
+        for (key in SelectedResponsesModelKeysBase) {
+            row[key]?.let { put(key, it) }
+        }
+        if (includeSupportedInApi) {
+            row["supported_in_api"]?.let { put("supported_in_api", it) }
+        }
+        put("slug", JsonPrimitive(id))
+        if (fromDataList && explicitDisplay == null) {
+            put("display_name", JsonPrimitive(id))
+        }
+    }
+    val model = try {
+        OpenAiJsonCodec.decodeFromJsonElement(ModelInfo.serializer(), JsonObject(projected))
+    } catch (_: Exception) {
+        return null
+    }
+    return model.copy(
+        defaultReasoningLevel = model.defaultReasoningLevel?.let(protocol::normalizeEffort),
+        supportedReasoningLevels = model.supportedReasoningLevels.map {
+            it.copy(effort = protocol.normalizeEffort(it.effort))
+        }.distinctBy { it.effort },
+        supportedInApi = if (includeSupportedInApi) model.supportedInApi else null,
+    )
+}
+
+private fun decodeModelsResponseOrNull(
+    obj: JsonObject,
+    protocol: OpenAiResponsesProtocol,
+): OpenAiModelCatalogFetchResult.Success? {
+    if ("error" in obj || hasIncompletePaginationIndicator(obj)) return null
+    val enrichable = mutableSetOf<OpenAiModelId>()
+    val seen = mutableSetOf<OpenAiModelId>()
+    val models = mutableListOf<ModelInfo>()
     if (protocol == OpenAiResponsesProtocol.DeepSeekResponses) {
         val data = obj["data"] as? JsonArray ?: return null
-        val seen = mutableSetOf<OpenAiModelId>()
-        val models = mutableListOf<ModelInfo>()
         for (item in data) {
             val row = item as? JsonObject ?: return null
             val id = (row["id"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
             if (id.isBlank() || id != id.trim()) return null
             val slug = OpenAiModelId(id)
-            if (!seen.add(slug)) continue
             val effort = row["effort"]?.let { it as? JsonObject ?: return null }
             val levels = effort?.get("supported_levels")?.let { it as? JsonArray ?: return null }
             fun decodeEffort(value: JsonElement): ReasoningEffort {
@@ -2080,46 +2243,39 @@ private fun decodeModelsResponseOrNull(obj: JsonObject, protocol: OpenAiResponse
                 require(value is JsonPrimitive && value.isString) { "Invalid model name." }
                 value.content.takeIf(String::isNotBlank)
             }
-            models += ModelInfo(
+            val decoded = ModelInfo(
                 slug = slug,
                 displayName = name ?: id,
                 contextWindow = limit("context_window"),
+                maxContextWindow = limit("max_context_window"),
                 maxOutputTokens = limit("max_output_tokens"),
                 defaultReasoningLevel = effort?.get("default_level")?.let(::decodeEffort),
                 supportedReasoningLevels = levels.orEmpty().map(::decodeEffort).distinct().map {
                     ReasoningEffortPreset(it, it.wireName)
                 },
             )
-        }
-        return ModelsResponse(models)
-    }
-    if (obj["models"] is JsonArray) {
-        val response = OpenAiJsonCodec.decodeFromJsonElement(ModelsResponse.serializer(), obj)
-        return ModelsResponse(response.models.map { model ->
-            model.copy(
-                defaultReasoningLevel = model.defaultReasoningLevel?.let(protocol::normalizeEffort),
-                supportedReasoningLevels = model.supportedReasoningLevels.map {
-                    it.copy(effort = protocol.normalizeEffort(it.effort))
-                }.distinctBy { it.effort },
-            )
-        })
-    }
-    val dataArray = obj["data"] as? JsonArray ?: return null
-    val seen = linkedSetOf<OpenAiModelId>()
-    val models = buildList {
-        for (item in dataArray) {
-            val itemObj = item as? JsonObject ?: continue
-            val idPrimitive = itemObj["id"] as? JsonPrimitive ?: continue
-            if (!idPrimitive.isString) continue
-            val id = idPrimitive.content
-            if (id.isBlank()) continue
-            val slug = OpenAiModelId(id)
             if (seen.add(slug)) {
-                add(ModelInfo(slug = slug, displayName = id))
+                models += decoded
+                if (levels == null) enrichable += slug
             }
         }
+        return OpenAiModelCatalogFetchResult.Success(ModelsResponse(models), enrichableEffortModelIds = enrichable)
     }
-    return ModelsResponse(models = models)
+    val fromDataList = "models" !in obj
+    val dataArray = obj[if (fromDataList) "data" else "models"] as? JsonArray ?: return null
+    for (item in dataArray) {
+        val row = item as? JsonObject ?: return null
+        val decoded = decodeResponsesModelRowOrNull(row, protocol, fromDataList) ?: return null
+        if (seen.add(decoded.slug)) {
+            models += decoded
+            if ("supported_reasoning_levels" !in row) enrichable += decoded.slug
+        }
+    }
+    return OpenAiModelCatalogFetchResult.Success(
+        ModelsResponse(models),
+        rawModelCount = if (fromDataList) models.size else dataArray.size,
+        enrichableEffortModelIds = enrichable,
+    )
 }
 
 internal fun parseRetryAfterHeader(rawHeader: String?): OpenAiRetryAfter? {

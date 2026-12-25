@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
+import io.github.stream29.kodex.agentsession.contract.PreparedSessionTitleTarget
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResult
@@ -73,6 +74,7 @@ public class SessionTitleGenerationConfig(
     public val readControls: suspend (AgentId) -> ControlsSnapshot,
     public val settings: () -> SessionTitleSettings,
     public val generator: SessionTitleGenerator,
+    public val resolveTarget: (suspend () -> PreparedSessionTitleTarget?)? = null,
     public val sanitizeFailure: (Throwable) -> Throwable = { it },
 )
 
@@ -82,6 +84,7 @@ public data class PreparedSessionTitle(
     public val epoch: RevertClock,
     public val userText: String,
     public val settings: SessionTitleSettings,
+    public val target: PreparedSessionTitleTarget? = null,
 )
 
 /** Concrete session lifecycle, creation, subagent spawning, rename, fork, and title-generation service. */
@@ -146,18 +149,19 @@ public class SessionOperations(
             if (!invocations.isLive(it.agentId, it.invocationId)) return invalidSource
             readCreationSource(repository, it.agentId) ?: return invalidSource
         }
-        val settings = when (val resolved = creation.resolve(
+        val resolved = when (val decision = creation.resolve(
             inherited, request.cwd, request.providerConfig, conditions, isRoot = true,
         )) {
-            is AgentCreation.Ready -> resolved.settings
-            is AgentCreation.Rejected -> return SessionSpawnResult.Rejected(resolved.reason)
+            is AgentCreation.Ready -> decision
+            is AgentCreation.Rejected -> return SessionSpawnResult.Rejected(decision.reason)
         }
+        val settings = resolved.settings
         request.source?.let {
             if (!invocations.isLive(it.agentId, it.invocationId) ||
                 readCreationSource(repository, it.agentId)?.creationFacts() != inherited?.creationFacts()
             ) return invalidSource
         }
-        creation.allocationRejection(settings)?.let { return SessionSpawnResult.Rejected(it) }
+        creation.allocationRejection(resolved)?.let { return SessionSpawnResult.Rejected(it) }
         checkAdmission()
         return withContext(NonCancellable) {
             val root = repository.create(settings.cwd, settings.runner.providerConfig, name)
@@ -190,12 +194,13 @@ public class SessionOperations(
         if (parent.subagentCreationMode == SubagentCreationMode.Reject) {
             return reject(SubagentSpawnRejection.CreationRejected)
         }
-        val settings = when (val decision = creation.resolve(
+        val decision = when (val resolved = creation.resolve(
             parent, request.cwd, request.providerConfig, conditions,
         )) {
-            is AgentCreation.Ready -> decision.settings
-            is AgentCreation.Rejected -> return reject(decision.reason.toSubagentRejection())
+            is AgentCreation.Ready -> resolved
+            is AgentCreation.Rejected -> return reject(resolved.reason.toSubagentRejection())
         }
+        val settings = decision.settings
         if (!invocations.isLive(parentId, invocation)) return reject(SubagentSpawnRejection.InvalidSource)
         val current = readCreationSource(repository, parentId) ?: return reject(SubagentSpawnRejection.InvalidSource)
         if (current.subagentCreationMode == SubagentCreationMode.Reject) {
@@ -203,7 +208,7 @@ public class SessionOperations(
         }
         if (current.cwd != parent.cwd) return reject(SubagentSpawnRejection.InvalidDirectory)
         if (current.creationFacts() != parent.creationFacts()) return reject(SubagentSpawnRejection.InvalidConfiguration)
-        creation.allocationRejection(settings)?.let { return reject(it.toSubagentRejection()) }
+        creation.allocationRejection(decision)?.let { return reject(it.toSubagentRejection()) }
         checkAdmission()
         // The repository writes the child, parent anchor and first-input obligation in one transaction,
         // or inserts nothing and reports null when the parent source is missing under the tree lock.
@@ -400,15 +405,20 @@ public class SessionOperations(
         var stage = "precheck"
         val stepResult = try {
             withTimeoutOrNull(SessionTitleGenerationTimeout) {
-                if (config.settings().providerId == null) return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                val liveSettings = config.settings()
+                if (liveSettings.providerId == null) return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                if (prepared.target != null && liveSettings.providerId != prepared.target.providerId) {
+                    return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                }
                 if (repository.readUnnamedRootRevertClock(prepared.agentId) != prepared.epoch) {
                     return@withTimeoutOrNull TitleGenerationStepResult.Skipped
                 }
                 stage = "generate"
                 val result = config.generator.generateTitle(
                     userText = prepared.userText,
-                    model = prepared.settings.model,
-                    reasoningEffort = prepared.settings.reasoningEffort,
+                    model = prepared.target?.model ?: prepared.settings.model,
+                    reasoningEffort = prepared.target?.reasoningEffort ?: prepared.settings.reasoningEffort,
+                    expectedTarget = prepared.target,
                 )
                 TitleGenerationStepResult.Completed(result)
             }
@@ -506,7 +516,19 @@ public class SessionOperations(
             }
         if (hasPendingText) return EligibilityProbeResult.NotEligible
         if (!repository.isUnnamedRootEligibleForAutoTitle(agentId, epoch)) return EligibilityProbeResult.NotEligible
-        return EligibilityProbeResult.Ready(PreparedSessionTitle(agentId, epoch, text, currentSettings))
+        val resolvedTarget = if (config.resolveTarget != null) {
+            config.resolveTarget.invoke() ?: return EligibilityProbeResult.NotEligible
+        } else null
+        val preparedSettings = if (resolvedTarget != null) {
+            currentSettings.copy(
+                providerId = resolvedTarget.providerId,
+                model = resolvedTarget.model,
+                reasoningEffort = resolvedTarget.reasoningEffort,
+            )
+        } else {
+            currentSettings
+        }
+        return EligibilityProbeResult.Ready(PreparedSessionTitle(agentId, epoch, text, preparedSettings, resolvedTarget))
     }
 
     private suspend fun fork(agentId: AgentId, boundary: Long?, epoch: RevertClock?): AgentId {

@@ -74,7 +74,7 @@ import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRow
 import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
 import io.github.stream29.kodex.cli.history.formatHistoryFormRowForTerminal
 import io.github.stream29.kodex.cli.settings.MinimumSidebarWidthColumns
-import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.flow.StateFlow
@@ -107,7 +107,7 @@ public actual class SessionSidebarResizeHandle public actual constructor() {
 @Composable
 public actual fun SessionSidebar(
     side: SessionSidebarSide,
-    content: SidebarContent,
+    content: ToolWindowId?,
     selectedAgent: AgentViewModel?,
     columns: Int,
     rows: Int,
@@ -140,17 +140,16 @@ public actual fun SessionSidebar(
             return@SessionSidebarFrame
         }
         SessionSidebarContent(
-            side = side,
-            content = content,
-            selectedAgent = selectedAgent,
-            columns = contentColumns,
-            rows = rows,
-            onToggleExpanded = onToggleExpanded,
-            onOpenShellSessionMenu = onOpenShellSessionMenu,
-            onOpenShellSessionOutput = onOpenShellSessionOutput,
-            onShellSessionHoverChanged = onShellSessionHoverChanged,
-            onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
-            onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
+            side, content, selectedAgent,
+            MosaicSessionSidebarRenderer(
+                contentColumns, rows,
+                onOpenShellSessionMenu = onOpenShellSessionMenu,
+                onOpenShellSessionOutput = onOpenShellSessionOutput,
+                onShellSessionHoverChanged = onShellSessionHoverChanged,
+                onHistoryIndexHoverChanged = onHistoryIndexHoverChanged,
+                onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
+            ),
+            onToggleExpanded,
         )
     }
 }
@@ -207,34 +206,6 @@ public actual fun SessionSidebarFrame(
             )
         }
     }
-}
-
-@Composable
-private fun SessionSidebarContent(
-    side: SessionSidebarSide,
-    content: SidebarContent,
-    selectedAgent: AgentViewModel?,
-    columns: Int,
-    rows: Int,
-    onToggleExpanded: () -> Unit,
-    onOpenShellSessionMenu: (ShellSessionMenuRequest) -> Unit,
-    onOpenShellSessionOutput: (ShellSessionMenuRequest) -> Unit,
-    onShellSessionHoverChanged: (ShellSessionInteractionRequest, Boolean) -> Unit,
-    onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit,
-    onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit,
-) {
-    SessionSidebarContent(
-        side, content, selectedAgent,
-        MosaicSessionSidebarRenderer(
-            columns, rows,
-            onOpenShellSessionMenu = onOpenShellSessionMenu,
-            onOpenShellSessionOutput = onOpenShellSessionOutput,
-            onShellSessionHoverChanged = onShellSessionHoverChanged,
-            onHistoryIndexHoverChanged = onHistoryIndexHoverChanged, onOpenHistoryIndexMenu = onOpenHistoryIndexMenu,
-            showNoAgent = selectedAgent == null && content != SidebarContent.None,
-        ),
-        onToggleExpanded,
-    )
 }
 
 @Composable
@@ -672,20 +643,21 @@ private class MosaicSessionSidebarRenderer(
     private val onHistoryIndexHoverChanged: (HistoryIndexInteractionRequest, Boolean) -> Unit = { _, _ -> },
     private val onOpenHistoryIndexMenu: (HistoryIndexMenuRequest) -> Unit = {},
     private val popupScope: BoxScope? = null,
-    private val showNoAgent: Boolean = false,
 ) : SessionSidebarRenderer {
     override val canShowHover: Boolean get() = columns > 0 && rows > 0
     @Composable override fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit) {
         Column(Modifier.width(columns).height(rows)) {
             header()
             if (rows > 1) Box(Modifier.width(columns).height(rows - 1)) {
-                if (showNoAgent) EllipsizedText("No Agent selected", color = TuiTheme.colorScheme.onSurfaceVariant)
-                else body()
+                body()
             }
         }
     }
-    @Composable override fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit) {
+    @Composable override fun Header(side: SessionSidebarSide, label: String, onToggleExpanded: () -> Unit) {
         SessionSidebarHeader(label, columns, onToggleExpanded)
+    }
+    @Composable override fun NoAgent() {
+        EllipsizedText("No Agent selected", color = TuiTheme.colorScheme.onSurfaceVariant)
     }
     @Composable override fun Shells(entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit) {
         LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) {

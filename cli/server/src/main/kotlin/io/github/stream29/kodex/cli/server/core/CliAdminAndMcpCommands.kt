@@ -395,13 +395,26 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     command(CliCommandId.ProviderAddGeminiInteractions) { args ->
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val store = args.option("--store")?.let { it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.") }
+        val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
+        try {
+            validateGeminiExtraModelIds(extraModelIds)
+        } catch (invalid: IllegalArgumentException) {
+            cliUsage(invalid.message ?: "Invalid Gemini --extra-model list.")
+        }
         val secret = checkNotNull(args.readFile()).trim().takeIf { it.isNotEmpty() }
             ?: cliUsage("API key must not be blank.")
-        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(
+        val request = try {
             UpsertApiKeyProviderRequest(
-                label = label, protocol = ProviderProtocol.GeminiInteractions, apiKey = secret, geminiStore = store,
-            ),
-        ))
+                label = label,
+                protocol = ProviderProtocol.GeminiInteractions,
+                apiKey = secret,
+                extraModelIds = extraModelIds,
+                geminiStore = store,
+            )
+        } catch (invalid: IllegalArgumentException) {
+            cliUsage(invalid.message ?: "Invalid provider configuration.")
+        }
+        cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(request))
     }
 
     command(CliCommandId.ProviderUpdate) { args ->

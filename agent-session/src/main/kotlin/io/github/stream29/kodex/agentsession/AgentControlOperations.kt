@@ -152,7 +152,6 @@ public class AgentControlOperations(
                         ?: throw AgentNotFound()
                     val summary = checkNotNull(neighbors.selected)
                     val selected = summary.toSubagentSummary(active, online)
-                    // Pass raw summary.hasPendingAsk from the same cut; never pass selected.hasPendingAsk (redacted for subagents).
                     val core = storage.readCore(
                         head,
                         selected.updatedAt,
@@ -225,7 +224,8 @@ public class AgentControlOperations(
         access.record(agentId)
         val problem = progressNoteProblem(message)
         if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
-        val epoch = access.storage(agentId).currentHead().revertClock
+        access.checkAdmission()
+        val epoch = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
         return acceptNonInteractive(agentId, TurnControl.ProgressNote(commandId, epoch, message))
     }
 
@@ -437,7 +437,12 @@ public class AgentControlOperations(
                 -> StopResult.NoActiveWork
 
                 is AgentState.AwaitPending -> {
-                    val pendingIndex = storage.stoppablePendingSnapshotIndexAt(head, frontier, hasPendingAsk = false)
+                    val pendingIndex = if (head.headIndex > 0L) {
+                        val pendingCommit = storage.getEffectivePendingCommitAt(head.headIndex, head.revertClock)
+                        stoppablePendingSnapshotIndexAt(pendingCommit, frontier.stateCommit)
+                    } else {
+                        null
+                    }
                     if (pendingIndex == null) StopResult.NoActiveWork else StopResult.TargetChanged
                 }
 
@@ -578,20 +583,25 @@ private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: In
     getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotLlmSettings), limit, head.revertClock)
         .ifEmpty { notInitialized() }
 
-private suspend fun KodexAgentStorage.stoppablePendingSnapshotIndexAt(
-    head: TimelineHead,
-    frontier: AgentStateAndPending,
-    hasPendingAsk: Boolean,
+/**
+ * Callers must exclude pending AskUser snapshots before using this helper.
+ *
+ * @param pendingCommit Effective pending snapshot commit, or `null` when none exists at the cut.
+ * @param stateCommit Independent selected state-bearing commit, or `null` when none exists.
+ * @return The stop fence index, or `null` when the pending snapshot is absent, empty, contains a
+ * non-await record, or is covered by a later/equal execution completion.
+ */
+private fun stoppablePendingSnapshotIndexAt(
+    pendingCommit: IndexedAgentCommit?,
+    stateCommit: IndexedAgentCommit?,
 ): Long? {
-    if (head.headIndex <= 0L || hasPendingAsk || frontier.state !is AgentState.AwaitPending) return null
-    val pendingCommit = getEffectivePendingCommitAt(head.headIndex, head.revertClock) ?: return null
-    val stateCommit = frontier.stateCommit
+    if (pendingCommit == null) return null
     return stoppableParkedAwaitSnapshotIndex(
         pendingSnapshotIndex = pendingCommit.commitIndex,
         pendingItems = (pendingCommit.commit as? Snapshot.PendingTools)?.items.orEmpty(),
         stateCommitIndex = stateCommit?.commitIndex,
         stateIsExecutionCompletion = stateCommit?.commit?.isExecutionCompletion() == true,
-        hasPendingAsk = hasPendingAsk,
+        hasPendingAsk = false,
     )
 }
 
@@ -620,7 +630,15 @@ private suspend fun KodexAgentStorage.readCore(
         frontier.state is AgentState.AwaitPending -> hasPendingAskUserAt(head)
         else -> false
     }
-    val pendingSnapshotIndex = stoppablePendingSnapshotIndexAt(head, frontier, hasPendingAsk)
+    val pendingSnapshotIndex = if (
+        index > 0L &&
+        !hasPendingAsk &&
+        frontier.state is AgentState.AwaitPending
+    ) {
+        stoppablePendingSnapshotIndexAt(frontier.pendingCommit, frontier.stateCommit)
+    } else {
+        null
+    }
     val checkpoint = latest(setOf(CommitType.CompactionPoint))
     val latestMeta = getLastCommitsIn(
         (checkpoint?.commitIndex ?: 1L)..index,
@@ -714,7 +732,7 @@ public fun StoredAgentSummary.toSubagentSummary(
     updatedAt = updatedAt,
     online = cwd.environmentId in onlineEnvironments,
     createdAt = createdAt,
-    hasPendingAsk = identity.parentAgentId == null && hasPendingAsk,
+    hasPendingAsk = hasPendingAsk,
 )
 
 public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {

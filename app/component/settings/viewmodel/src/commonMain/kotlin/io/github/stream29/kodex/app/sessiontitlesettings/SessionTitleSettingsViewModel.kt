@@ -1,14 +1,16 @@
 package io.github.stream29.kodex.app.sessiontitlesettings
 
-import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.settings.SettingsModelOptions
+import io.github.stream29.kodex.app.settings.configuredModelHint
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.app.settings.emptyModelOptionsMessage
 import io.github.stream29.kodex.app.settings.llmCatalogs
-import io.github.stream29.kodex.app.settings.requireEffortChoice
-import io.github.stream29.kodex.app.settings.selectableModels
+import io.github.stream29.kodex.app.settings.selectableModel
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,21 +50,42 @@ private class DefaultSessionTitleSettingsViewModel(
     private fun project(): SessionTitleSettingsState {
         val settings = dependencies.settings.value
         val entries = dependencies.providerCatalogs.value.llmCatalogs().filter { it.provider.protocol.responsesProtocol != null }
-        val staged = pending?.takeIf { (baseline, choice) ->
-            baseline == settings && entries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() }
-        }?.second
-        if (staged == null) pending = null
+        val staged = pending?.let { (baseline, choice) ->
+            if (baseline != settings) return@let null
+            val entry = entries.firstOrNull { it.provider.id == choice.providerId } ?: return@let null
+            val stagedModel = choice.model
+            val candidate = stagedModel?.let { entry.selectableModel(it) }
+            when {
+                stagedModel == null -> choice.copy(reasoningEffort = null, serviceTier = null)
+                candidate != null -> choice.copy(
+                    reasoningEffort = choice.reasoningEffort?.takeIf { it in candidate.efforts },
+                    serviceTier = null,
+                )
+                choice.providerId == settings.providerId -> null
+                else -> choice.copy(model = null, reasoningEffort = null, serviceTier = null)
+            }
+        }
+        pending = staged?.let { settings to it }
         val id = staged?.providerId ?: settings.providerId
         val entry = entries.firstOrNull { it.provider.id == id }
+        val displayedModel = if (staged != null) staged.model else settings.model
+        val options = SettingsModelOptions(entry, displayedModel)
         return SessionTitleSettingsState(
             providerId = settings.providerId,
             providerOptions = entries.map { it.provider },
             selectedProviderUnavailable = id != null && entry == null,
             effectiveModel = settings.model,
-            modelOptions = entry?.selectableModels().orEmpty(),
+            modelOptions = options.models,
             reasoningEffort = settings.reasoningEffort,
-            reasoningOptions = entry?.availableReasoningEfforts(staged?.model ?: settings.model).orEmpty(),
+            reasoningOptions = options.current?.efforts.orEmpty(),
             pendingResponses = staged,
+            autoBindFirstResponses = settings.autoBindFirstResponses,
+            modelLabels = options.labels,
+            configuredModelIds = options.configuredModelIds,
+            catalogDiagnostic = if (entry != null && options.models.isEmpty()) entry.emptyModelOptionsMessage() else null,
+            configuredModelHint = if (entry != null && displayedModel != null && displayedModel in options.configuredModelIds) {
+                entry.provider.protocol.configuredModelHint()
+            } else null,
         )
     }
 
@@ -71,8 +94,16 @@ private class DefaultSessionTitleSettingsViewModel(
         val id = providerId?.trim()?.takeIf(String::isNotEmpty)
         val current = dependencies.settings.value
         write {
-            if (id == null) save(current, current.copy(providerId = null))
-            else choose(current, id)
+            if (id == null) {
+                save(current, current.copy(providerId = null, autoBindFirstResponses = false))
+            } else if (id == current.providerId) {
+                if (pending != null) {
+                    pending = null
+                    mutable.value = project()
+                }
+            } else {
+                choose(current, id)
+            }
         }
     }
 
@@ -90,7 +121,9 @@ private class DefaultSessionTitleSettingsViewModel(
             return
         }
         val id = staged?.providerId ?: current.providerId ?: return
-        write { choose(current, id, model ?: staged?.model ?: current.model, effort) }
+        val targetModel = model ?: if (staged != null) staged.model else current.model
+        if (targetModel == null) return
+        write { choose(current, id, targetModel, effort) }
     }
 
     private fun choose(current: SessionTitleSettings, id: String, model: OpenAiModelId? = null, effort: ReasoningEffort? = null) {
@@ -99,13 +132,31 @@ private class DefaultSessionTitleSettingsViewModel(
         } ?: return
         val old = AgentProviderSelection.Responses(current.providerId, current.model, current.reasoningEffort)
         val choice = target.chooseResponses(old, model, effort, forTitle = true)
-        if (choice == null) {
-            require(effort == null) { "Choose a supported title reasoning effort." }
-            pending = current to target.requireEffortChoice(model)
+        if (choice != null) {
+            save(
+                current,
+                SessionTitleSettings(
+                    providerId = id,
+                    model = choice.model,
+                    reasoningEffort = choice.reasoningEffort,
+                    autoBindFirstResponses = false,
+                ),
+            )
+            return
+        }
+        if (model == null) {
+            require(effort == null) { "Choose a title model first." }
+            pending = current to PendingResponsesChoice(providerId = id, model = null)
             mutable.value = project()
             return
         }
-        save(current, SessionTitleSettings(id, choice.model, choice.reasoningEffort))
+        val efforts = target.availableReasoningEfforts(model)
+        require(efforts.isNotEmpty()) {
+            "Model ${model.value} is not eligible for this protocol or has no supported reasoning options. Choose another model or provider."
+        }
+        require(effort == null) { "Choose a supported title reasoning effort." }
+        pending = current to PendingResponsesChoice(providerId = id, model = model)
+        mutable.value = project()
     }
 
     private fun save(current: SessionTitleSettings, requested: SessionTitleSettings) {

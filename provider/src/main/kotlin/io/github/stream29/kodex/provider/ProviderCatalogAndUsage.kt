@@ -46,11 +46,11 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
             manager.publishCatalogsLocked()
             val current = manager.catalogManager.storeOrNull(providerId)
             // Publish the latest snapshot, but never graft another attempt's status onto this receipt.
-            if (result != null && current === expectedStore) return@withLock result
+            if (result != null) return@withLock result
             val replaced = current != null && expectedStore != null && current !== expectedStore
             ModelCatalogRefreshResult(
                 outcome = if (replaced) ModelCatalogRefreshOutcome.Superseded else ModelCatalogRefreshOutcome.Unavailable,
-                status = catalogsFlow.value.firstOrNull { it.provider.id == providerId }?.catalogStatus
+                status = expectedStore?.status?.value
                     ?: ModelCatalogStatus(ModelCatalogSource.BuiltIn, modelCount = 0),
             )
         }

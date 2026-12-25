@@ -575,6 +575,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
+        beforeSend: (suspend () -> Unit)?,
     ): Flow<ResponsesStreamEvent> {
         val effectiveProtocol = target.protocol.takeUnless { it == OpenAiResponsesProtocol.Unknown } ?: protocol
         require(effectiveProtocol != OpenAiResponsesProtocol.DeepSeekResponses ||
@@ -611,6 +612,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             protocol = effectiveProtocol,
             selectWireRequest = selectWireRequest,
             onDispatch = onDispatch,
+            beforeSend = beforeSend,
         )
         val wire = observed.map { it.event }
         return object : Flow<ResponsesStreamEvent> by wire, TransportResponseStream {
@@ -626,6 +628,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         protocol: OpenAiResponsesProtocol,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
+        beforeSend: (suspend () -> Unit)?,
     ): Flow<ObservedResponseEvent> = flow {
         check(!closed && !client.isClosed()) { "OpenAiResponsesTurnSession is closed." }
         check(inFlight.compareAndSet(false, true)) {
@@ -661,6 +664,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                             target = target,
                             telemetry = telemetry,
                             onDispatch = onDispatch,
+                            beforeSend = beforeSend,
                         ),
                     )
                     return@flow
@@ -684,6 +688,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                 selectWireRequest = selectWireRequest,
                 onDispatch = onDispatch,
                 telemetry = telemetry,
+                beforeSend = beforeSend,
             )
             when (wsResult) {
                 is WsAttemptOutcome.Stream -> emitAll(wsResult.flow)
@@ -702,6 +707,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                             target = target,
                             telemetry = telemetry,
                             onDispatch = onDispatch,
+                            beforeSend = beforeSend,
                         ),
                     )
                 }
@@ -734,6 +740,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         target: ProviderTarget,
         telemetry: ObservedOpenAiCall?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
+        beforeSend: (suspend () -> Unit)?,
     ): Flow<ObservedResponseEvent> {
         val requestMode = if (fullRequest.previousResponseId.isNullOrBlank()) {
             OpenAiResponsesRequestMode.Full
@@ -755,6 +762,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             onResponseHeaders = onResponseHeaders,
             target = target,
             existingObservation = telemetry,
+            beforeSend = beforeSend,
         )
     }
 
@@ -769,6 +777,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)?,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit,
         telemetry: ObservedOpenAiCall?,
+        beforeSend: (suspend () -> Unit)?,
     ): WsAttemptOutcome {
         val existingConnection = takeReusableConnection(connectionKey)
         val connectionReused = existingConnection != null
@@ -794,6 +803,7 @@ internal class OpenAiResponsesTurnSessionImpl(
                     fullRequest = fullRequest,
                     turnState = turnState,
                     telemetry = telemetry,
+                    beforeSend = beforeSend,
                 )
             ) {
                 is ConnectResult.Connected -> connectOutcome
@@ -900,6 +910,15 @@ internal class OpenAiResponsesTurnSessionImpl(
         val requestFrames = connection.attachRequestFrames() ?: return sendRejected(
             connection.failureCause ?: IOException("WebSocket connection was no longer open before sending response.create."),
         )
+        if (beforeSend != null) {
+            try {
+                beforeSend()
+            } catch (rejected: Throwable) {
+                connection.detachRequestFrames(requestFrames)
+                telemetry?.endAttempt(rejected, diagnosticText)
+                throw rejected
+            }
+        }
         val observation = ResponseAttemptObservation()
         observation.requestSentAt = client.clock.markNow().also { telemetry?.submitting(it) }
         val accepted = runCatching { connection.webSocket.send(wireText) }.getOrDefault(false)
@@ -949,6 +968,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         fullRequest: ResponsesApiRequest,
         turnState: String?,
         telemetry: ObservedOpenAiCall?,
+        beforeSend: (suspend () -> Unit)?,
     ): ConnectResult {
         currentCoroutineContext().ensureActive()
         check(!closed && !client.isClosed()) { "OpenAiResponsesTurnSession is closed." }
@@ -968,6 +988,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             connectionKey = connectionKey,
             diagnosticText = diagnosticText,
             timeoutMillis = minOf(DefaultWebSocketHandshakeTimeoutMillis, client.clientConfig.requestTimeoutMillis),
+            beforeSend = beforeSend,
         )
         telemetry?.handshakeFinished()
         return when (outcome) {
@@ -1073,6 +1094,7 @@ internal class OpenAiResponsesTurnSessionImpl(
         connectionKey: WebSocketConnectionKey,
         diagnosticText: OpenAiDiagnosticText,
         timeoutMillis: Long,
+        beforeSend: (suspend () -> Unit)?,
     ): HandshakeOutcome {
         val startedAt = client.clock.markNow()
         val totalBudget = timeoutMillis.milliseconds
@@ -1208,6 +1230,7 @@ internal class OpenAiResponsesTurnSessionImpl(
             }
         }
 
+        beforeSend?.invoke()
         val ws = webSocketFactory.newWebSocket(request, listener)
         fun abortHandshake(cause: CancellationException? = null) {
             first.cancel(cause)

@@ -12,6 +12,8 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlin.time.Duration
 
 /** Text shared by the rendered status and its precomputed terminal row count. */
+public const val AwaitingParentReplyLabel: String = "Awaiting parent reply"
+
 /** Geometry and widgets only; the common composition owns control admission and commands. */
 public interface AgentStatusRenderer {
     @Composable public fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit)
@@ -36,6 +38,7 @@ public expect fun AgentRuntimeStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    awaitingParentReply: Boolean,
     environment: EnvironmentDescriptor? = viewModel.environment.value,
     coreSync: AgentCoreSyncState? = null,
 ): Unit

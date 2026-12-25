@@ -357,7 +357,7 @@ internal data class CliAgentStatusOutput(
 
 @Serializable
 internal data class CliContextWindowSummary(
-    @SerialName("effective_window_tokens") val effectiveWindowTokens: Long,
+    @SerialName("effective_window_tokens") val effectiveWindowTokens: Long? = null,
     @SerialName("used_tokens") val usedTokens: Long? = null,
     @SerialName("remaining_tokens") val remainingTokens: Long? = null,
     @SerialName("remaining_percent") val remainingPercent: Int? = null,

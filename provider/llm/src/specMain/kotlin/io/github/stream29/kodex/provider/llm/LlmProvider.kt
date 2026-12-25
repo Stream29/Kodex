@@ -28,7 +28,7 @@ public interface LlmProvider {
     public suspend fun retire(agentId: AgentId)
 
     public fun isIsolatedUnavailable(settings: KodexAgentSettings): Boolean =
-        settings.runner is AgentRunnerSettings.Gemini
+        settings.runner is AgentRunnerSettings.Gemini || settings.runner is AgentRunnerSettings.Responses
 }
 
 public class ModelResponse(public val finish: RequestFinish, public val batch: LocalToolBatch?)
@@ -67,6 +67,7 @@ public interface LlmTurn : AutoCloseable {
         settled: List<AgentCommit.CompletedTool>,
         resume: Boolean,
         commandId: String,
+        revalidateTarget: (suspend () -> Unit)? = null,
     ): SwitchLlmResult
 
     public fun reset()

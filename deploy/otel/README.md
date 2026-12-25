@@ -1,6 +1,6 @@
 # Kodex Phase 1 observability
 
-This stack is for isolated verification. It does not install or change the backend, Postgres, Redis, production listeners, or the daily report. Do not launch it against production without separate authorization. Put it on a host other than the app host so the probe can still report an application-host failure.
+Production uses the existing macOS Docker Desktop engine (`desktop-linux`), not a second host. The backend stays under `launchd`; PostgreSQL and Redis stay under Homebrew. This stack does not manage them or replace log monitoring. A same-host probe cannot detect loss of the whole host. Production is a separate, authorized operation; never point the isolated stack at production.
 
 ## Versions and limits
 
@@ -14,59 +14,105 @@ This stack is for isolated verification. It does not install or change the backe
 
 Tempo's time retention does not enforce a byte cap. Place the entire `/var/tempo` mount on a dedicated **quota-backed** directory or filesystem (see below). When the cap is reached, retention may fall short of 7 days or writes may fail; do not use an unbounded shared directory. Prometheus's size cap is not a filesystem quota: reserve additional space for its active head, WAL and compaction, and monitor the backing filesystem. Neither service ever writes telemetry to the application's databases.
 
-## Launch the isolated stack
+## Phase D: isolated Docker Desktop rehearsal
 
-1. Use Docker Engine **28 or later** with Compose v2+ on a private node. Use the dedicated Compose bridge only for this stack; do not attach unrelated containers, enable direct routing, or add any wildcard/public port publishes. Host ports are fixed to `127.0.0.1`: OTLP gRPC `4317`, OTLP HTTP `4318`, Prometheus `19090`, Tempo `13200` and Grafana `13000`. Collector internal metrics `8888`, application scrape `9464`, probe scrape `9115`, and Tempo's ingest listener are bridge-only. Do not put any of these behind a public reverse proxy. Only OTLP is exposed to application senders, through a private tunnel.
-2. Reserve quota-backed storage and give Tempo UID/GID `10001:10001` write access. For an **isolated Linux node with rootful Docker**, one option is a loop-mounted ext4 image. The following commands create a new filesystem; choose unused, telemetry-only paths. They are not needed if a quota-backed directory already exists.
+Use Engine **28 or later** and Compose v2+. Before starting, check the capacity gate below, the coordinator's build checks and the candidate JAR digest. Work in a clean Bash shell (no production credentials, JVM options, proxy settings or `.env`). Set `D` to a new private absolute directory outside Git, `JAVA_HOME` to the isolated JDK and `JAR` to the absolute path of the candidate with embedded web assets. Supply these isolated fixtures first:
 
-   ```sh
-   # Run only on the authorized observability node; these paths must be new.
-   (
-     set -eu
-     sudo install -d -m 0700 /srv/kodex-otel
-     sudo mkdir -m 0700 /srv/kodex-otel/tempo
-     sudo test ! -e /srv/kodex-otel/tempo.img
-     sudo fallocate -l 4G /srv/kodex-otel/tempo.img
-     sudo mkfs.ext4 -q /srv/kodex-otel/tempo.img
-     sudo mount -o loop,nodev,nosuid,noexec /srv/kodex-otel/tempo.img /srv/kodex-otel/tempo
-     sudo mountpoint -q /srv/kodex-otel/tempo
-     sudo install -d -o 10001 -g 10001 -m 0700 /srv/kodex-otel/tempo/data
-   )
-   ```
+- Dedicated empty PostgreSQL `127.0.0.1:25432` (database `kodex`, roles `kodex_app` and `kodex_sql_ro` initialized per the backend bootstrap) and Redis `127.0.0.1:26379`. Both JVMs share only these data stores. Put the respective single-line passwords in `$D/pg-password`, `$D/pg-ro-password`, `$D/redis-password`. Verify ownership of the listeners, not just their ports.
+- `$D/tempo` on a separate hard-quota mount, writable by UID 10001. Verify the mount before launch. `$D/secrets/` must contain `otlp.crt` (chain, IP SAN `127.0.0.1`, trusted by the isolated JDK), `otlp.key`, `otlp-token` (random single-line token) and `grafana-password` (different random secret). Ensure the first three are readable by UID 10001 and the password by UID 472; Compose file secrets are bind mounts. Never print tokens or alter global trust stores.
+- `$D/backend.crt` and `$D/backend.key` for both isolated JVMs (IP SAN `127.0.0.1`), `$D/backend-ca.pem` for the probe and curl. Verify Desktop can reach the host loopback listener; if it cannot, stop rather than exposing an isolated backend publicly.
+- Reserve the ports below. Stop if any port, project, network or volume already exists. Use a fresh project per independent run and no notification receivers.
 
-   The `data` directory exists only within the mounted filesystem; Compose must fail if the mount is missing. Mount before each launch or arrange mount ordering through the node's existing service manager. If using Docker user namespaces, apply the host-mapped ownership instead.
-3. Create a private secret directory (`.secrets/` beside Compose by default). Install `otlp.crt` (server certificate and any intermediate chain), `otlp.key`, `otlp-token` (a random single-line bearer token, e.g. `openssl rand -hex 32`), and `grafana-password` (a different random password). The certificate's SAN must match the endpoint host name/IP the JVM uses. The directories must not be shared. On rootful Linux give `10001` read access to the Collector files and `472` read access to the Grafana password. Compose file secrets are read-only bind mounts; do not rely on Compose `uid`/`mode` overrides for file-backed secrets. Grafana reads the admin password on first initialization, not on change to an existing database.
-4. From this directory, set the nonsecret values in `.env` or the environment. The probe origin must route **from the probe container on the other host** to the isolated application's health endpoint; `127.0.0.1` inside the probe is not the app host. Use HTTPS with a trusted CA where appropriate and no credentials or origin path. Then check and launch:
+From `deploy/otel/`, configure the same two Compose files as production, with a temporary probe trust mount and `isolated` topology:
 
-   ```sh
-   export KODEX_TEMPO_DATA_DIR=/srv/kodex-otel/tempo/data
-   export KODEX_PROBE_BASE_URL=https://isolated-app.private.example
-   docker compose config --quiet
-   docker compose up -d
-   docker compose ps
-   curl -fsS http://127.0.0.1:19090/-/ready
-   curl -fsS http://127.0.0.1:13200/ready
-   curl -fsS http://127.0.0.1:13000/api/health
-   ```
+```bash
+set -eu
+umask 077
+: "${D:?}" "${JAVA_HOME:?}" "${JAR:?}"
+test -x "$JAVA_HOME/bin/java" && test -r "$JAR" || exit 1
+P="kodex-otel-d-$(date +%s)-$$"
+export KODEX_EXPECTED_JVMS_FILE="$D/expected.yml" KODEX_TEMPO_DATA_DIR="$D/tempo"
+export KODEX_OTEL_SECRET_DIR="$D/secrets" KODEX_PROBE_BASE_URL=https://127.0.0.1:28443
+export KODEX_OTEL_GRPC_PORT=24317 KODEX_OTEL_HTTP_PORT=24318
+export KODEX_PROMETHEUS_PORT=29090 KODEX_TEMPO_PORT=23200 KODEX_GRAFANA_PORT=23000
+sed -e 's/name: production/name: isolated/' -e 's/vector(1)/vector(2)/' \
+  alerts/kodex-expected-jvms.yml.example > "$D/expected.yml"
+chmod 644 "$D/expected.yml" "$D/backend-ca.pem"
+cat > "$D/probe.yml" <<'YAML'
+services:
+  probe:
+    environment:
+      SSL_CERT_FILE: /opt/backend-ca.pem
+    volumes:
+      - ${D}/backend-ca.pem:/opt/backend-ca.pem:ro
+YAML
+export D
+: > "$D/empty.env"
+dc() {
+  [[ "$P" == kodex-otel-d-* ]] || return 1
+  docker --context desktop-linux compose --env-file "$D/empty.env" -p "$P" \
+    -f docker-compose.yml -f docker-compose.prod.yml -f "$D/probe.yml" "$@"
+}
+dc config --quiet
+dc ps -a
+docker --context desktop-linux network ls --filter "name=$P"
+docker --context desktop-linux volume ls --filter "name=$P"
+lsof -nP -iTCP -sTCP:LISTEN | grep -E ':(24317|24318|29090|23200|23000|28443|28444) ' && exit 1
+```
 
-   In Prometheus **Status → Targets**, expect `kodex-otel`, `kodex-collector`, `kodex-probe` and `prometheus` up. Check the two endpoint metrics separately. For a full-stack outage, run the same `python3 scripts/probe-kodex.py --base-url …` from a second private node if needed; its default scrape bind is `127.0.0.1:9115`. Prometheus and Grafana cannot notify on their own simultaneous disappearance.
-5. From the app host, use a private SSH tunnel with explicit local and destination loopback bindings; use an authorized reachable SSH host alias. Set the app environment only on the authorized isolated process, place the OTLP token in the existing service secret mechanism, and trust the private CA using the JVM's JSSE truststore. Do not disable TLS verification.
+Check the rules and start only after confirming no conflicts. Use a temporary, non-repository `promtool test rules` suite under `$D` referencing `/etc/prometheus/alerts/kodex-alerts.yml` and `/etc/prometheus/kodex-expected-jvms.yml`, with `evaluation_interval: 15s`. Include empty input, one missed scrape, a full 60s hole, four repeats of a frozen heartbeat, UUID overlap, a missing latest pair, and equal-time ties with equal and conflicting counts.
 
-   ```sh
-   ssh -NT -o ExitOnForwardFailure=yes -L 127.0.0.1:4318:127.0.0.1:4318 otel-private
-   ```
+```bash
+chmod 644 "$D/cases.yml"  # Synthetic data only; readable by the Prometheus image user.
+dc run --rm --no-deps --entrypoint /bin/promtool prometheus check config /etc/prometheus/prometheus.yml
+dc run --rm --no-deps --entrypoint /bin/promtool -v "$D/cases.yml:/tmp/cases.yml:ro" \
+  prometheus test rules /tmp/cases.yml
+dc up -d collector prometheus tempo grafana probe
+dc ps
+curl -fsS --retry 12 --retry-connrefused http://127.0.0.1:29090/-/ready
+curl -fsS --retry 12 --retry-connrefused http://127.0.0.1:23200/ready
+curl -fsS --retry 12 --retry-connrefused http://127.0.0.1:23000/api/health
+```
 
-   ```sh
-   export KODEX_OTEL_ENABLED=true
-   export KODEX_OTEL_EXPORTER_OTLP_ENDPOINT=https://127.0.0.1:4318
-   export KODEX_DEPLOYMENT_ENVIRONMENT=isolated
-   # Inject KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN from the same protected token.
-   # Alternative: KODEX_OTEL_EXPORTER_OTLP_HEADERS='authorization=Bearer%20...'
-   ```
+Run both isolated JVMs, with secrets scoped to their subshells. Check the first startup log for schema initialization before starting the second. Do not send test traffic until baseline collection. The probe sends two background GETs to the first JVM per cycle; account for actual completions separately.
 
-   Supply the OTLP base endpoint, not `/v1/traces` or `/v1/metrics`; the JVM exporter appends the paths. The deployed Collector rejects unauthenticated OTLP and requires TLS even on loopback. The JVM's `http://127.0.0.1:4318` allowance is for a separate plaintext development/mock receiver only. From an operator workstation use a separate authenticated SSH forward for Grafana, then sign in to `http://127.0.0.1:13000/`. Tempo and Prometheus have no public authentication layer; leave them loopback-only.
+```bash
+jvm() {
+  local port=$1
+  export HOME="$D/home-$port" KODEX_DEPLOYMENT_ENVIRONMENT=isolated
+  mkdir -p "$HOME"
+  cd "$HOME"
+  export KODEX_PG_PASSWORD="$(cat "$D/pg-password")" KODEX_PG_RO_PASSWORD="$(cat "$D/pg-ro-password")"
+  export KODEX_REDIS_PASSWORD="$(cat "$D/redis-password")"
+  export KODEX_OTEL_ENABLED="$2" KODEX_OTEL_ROOT_SAMPLE_RATIO="$3"
+  if [ "$2" = true ]; then
+    export KODEX_OTEL_EXPORTER_OTLP_ENDPOINT=https://127.0.0.1:24318
+    export KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN="$(cat "$D/secrets/otlp-token")"
+  fi
+  exec "$JAVA_HOME/bin/java" -Duser.home="$HOME" -jar "$JAR" serve \
+    --host 127.0.0.1 --port "$port" --tls-cert "$D/backend.crt" --tls-key "$D/backend.key" \
+    --pg-host 127.0.0.1 --pg-port 25432 --pg-database kodex --pg-user kodex_app --pg-ro-user kodex_sql_ro \
+    --redis-uri redis://127.0.0.1:26379 --turn-key-prefix "$P:turn"
+}
+jvm 28443 true 0 >"$D/a.log" 2>&1 & A=$!
+curl -fsS --cacert "$D/backend-ca.pem" --retry 10 --retry-connrefused https://127.0.0.1:28443/readyz
+jvm 28444 true 0 >"$D/b.log" 2>&1 & B=$!
+curl -fsS --cacert "$D/backend-ca.pem" --retry 10 --retry-connrefused https://127.0.0.1:28444/readyz
+query() { curl -fsSG http://127.0.0.1:29090/api/v1/query --data-urlencode "query=$1"; }
+query 'kodex:expected_jvms{deployment_environment_name="isolated"}'
+query 'kodex_http_server_completions_total{job="kodex-otel",deployment_environment_name="isolated"}'
+query '{__name__=~"kodex_agents_running|kodex_agents_observed_at_seconds|kodex_telemetry_heartbeat_seconds",deployment_environment_name="isolated"}'
+query 'kodex_probe_up{job="kodex-probe"}'
+query '{__name__=~"kodex:http_server_completions:rate(1m|5m)_(total|by_class)|kodex:agents_running:current|kodex:agents_observed_at_seconds:current",deployment_environment_name="isolated"}'
+```
+
+Repeat the queries after scraping and window warm-up. Require two UUIDs, six cumulative series each (idle classes at zero), two fresh pairs and heartbeats, both probe endpoints up and all four targets healthy. Verify unauthenticated OTLP is rejected and authenticated exports reach both pipelines. Open `http://127.0.0.1:23000/d/kodex-phase1?var-environment=isolated`. Compare raw deltas, not extrapolated rates, for every class. Repeat with `true 1` for traces and `false 0` for the off baseline and rollback, stopping the identified test PIDs between runs. Record UUIDs, timestamps, load, resource usage and alert transitions before cleanup.
 
 ## Metric and resource contract
+
+`request_class` follows the matched method and handler, including auth failures. `terminal_report` is the independent POST; `file_transfer` includes binary business reads/writes and independent transfers; `probe` includes readiness 503; `static` covers GET/HEAD hits including 304/406 but not 404; `business` includes business 404 and SSE; `other` includes unmatched calls, CLI 426 and WebSocket handshakes. SSE counts at termination, WebSocket at session entry or rejection, never per frame. Only the six cumulative completion series feed total QPS.
+
+Every 15s, test source heartbeat age `[0,60s)` and six-class presence over the last 60s by environment and UUID. A window needs the same `N` fresh identities including the left baseline, all 5 or 21 readiness ticks, two or more raw points per class and an advancing source heartbeat inside that window. Rate each counter before summing. A missed scrape can pass; a stale cache cannot sustain coverage. Agent reads run every 10s with a 5s deadline. Failed reads preserve the previous value and time. Only the newest fresh, paired sample counts; tied counts must agree.
 
 All histogram units are seconds; Prometheus exposes classic `_bucket`, `_sum` and `_count` series for the bases below. Counter units in braces are OTLP annotations, not Prometheus name suffixes. Roll up physical attempts separately from logical calls and final turns.
 
@@ -102,12 +148,12 @@ A fresh 503 is `kodex_probe_up=0`, with status and TTFB; a fresh network failure
 3. In **Kodex → Kodex | Phase 1 observability**, zoom to the mock request, select a marker in **Provider failed attempt latency and trace exemplars**, and follow the `trace_id` link into **Kodex Tempo**. Confirm it opens the same failed attempt, not just a nearby trace. The two Provider rate panels also request exemplars. If no marker shows up, verify Prometheus Targets, the OTLP histogram exemplar and its OpenMetrics negotiation, then query Prometheus directly:
 
    ```sh
-   curl -fsSG http://127.0.0.1:19090/api/v1/query_exemplars \
-     --data-urlencode 'query=kodex_provider_attempt_duration_seconds_bucket{http_status_code="400"}' \
+   curl -fsSG http://127.0.0.1:29090/api/v1/query_exemplars \
+     --data-urlencode 'query=kodex_provider_attempt_duration_seconds_bucket{deployment_environment_name="isolated",http_status_code="400"}' \
      --data-urlencode "start=$(($(date +%s)-900))" \
      --data-urlencode "end=$(date +%s)"
-   curl -fsSG http://127.0.0.1:13200/api/search \
-     --data-urlencode 'q={ resource.service.name = "kodex-cloud-backend" && status = error }'
+   curl -fsSG http://127.0.0.1:23200/api/search \
+     --data-urlencode 'q={ resource.service.name = "kodex-cloud-backend" && resource.deployment.environment.name = "isolated" && status = error }'
    ```
 
    Exemplars are bounded, sparse and require a sampled context; if the trace has expired or export failed, use the retained local diagnostic rather than guessing.
@@ -120,29 +166,30 @@ A fresh 503 is `kodex_probe_up=0`, with status and TTFB; a fresh network failure
    | SSE disconnect | >5% of at least 10 SSE terminations per route in 10m are `error`/`timeout`, sustained 5m. | The rate falls to ≤5% or volume falls below 10. Unknown and cancelled are separate. |
    | Telemetry loss | Make the isolated Tempo sink slow/unavailable while sending spans until queue/refusal/final-send failures rise. A positive 5m rate for a minute fires. | Restore the sink and wait for the 5m loss slope to reach zero. Use the separate Collector scrape rule if the Collector itself is missing. |
    | Probe unavailable | Return 503 from `/readyz` for at least 45s while `/healthz` remains 200. Unreachable app with a live probe is another valid trigger. | Return a fresh HTTP 2xx from the affected endpoint. |
-   | Probe missing | `docker compose stop probe` for at least 45s; do not mistake missing endpoint samples for fresh failures. | `docker compose start probe`; confirm the scrape and both endpoint samples return, regardless of HTTP status. |
+   | Probe missing | `dc stop probe` for at least 45s; do not mistake missing endpoint samples for fresh failures. | `dc start probe`; confirm the scrape and both endpoint samples return, regardless of HTTP status. |
    | Collector scrape missing | Stop only the isolated Collector until either scrape has been absent or failing for 1m. | Restart it and confirm both scrapes are `up=1`. |
    | Instances missing | Fewer than `kodex:expected_jvms` fresh (`0 ≤ now - heartbeat < 60s`) six-class-complete UUIDs for 1m (or `kodex:expected_jvms` absent). Overlap (`> N`) and window warm-up do not trigger this alert. Grafana sets `noDataState: Alerting`. | Restore all `N` instances with fresh heartbeats and all six `request_class` series. |
    | Agent snapshot missing | No valid, fresh, paired, non-conflicting `kodex_agents_running` snapshot for 1m (or `kodex:expected_jvms` absent). Grafana sets `noDataState: Alerting`. | Restore a fresh paired snapshot whose `observed_at` is within `[0, 60s)`. |
 
    Allow one or two additional evaluation intervals for scrape and scheduler lag. For counters, let Prometheus scrape a baseline before generating the burst, and generate comfortably more than the minimum to account for scrape alignment. For loss, inspect the source in `kodex:telemetry_loss_per_second:rate5m` and queue pressure (`otelcol_exporter_queue_size` / `otelcol_exporter_queue_capacity`). Do not add rates across boundaries. If telemetry cannot be sent at all, the SDK drop metric cannot report that outage until a path returns; consult the local diagnostic and independent probe.
 
-## Capacity gate: Xiaoxin or a dedicated node
+## Capacity gate: host and Docker Desktop
 
 - Run the same isolated peak waveform with OTel off and on. Record completed turns/second, entry and turn p95, SSE first-frame and connection behavior, app CPU/RSS, and independent probe availability/TTFB. Confirm an absent Collector does not change readiness, completion, SSE delivery, or bounded shutdown.
 - Record accepted spans and metric points per second at sustained peak and bursts; correlate CPU, RSS, queue depth and failed sends per service. Query `prometheus_tsdb_head_series{job="prometheus"}`, series growth, and scrape sample counts/limits. Break down the largest cohorts by version, process and histogram dimensions.
 - Measure Tempo block/WAL growth and Prometheus TSDB head/WAL/block growth on disk under representative traffic **and** an Explore query. Project 7d/30d with peak and compaction headroom; test the isolated hard cap and recovery, not on a shared disk. Record host uptime, restarts, network loss, tunnel recovery, disk contention and the effect on the user's development work.
-- Prefer Xiaoxin only if measured headroom, availability and the agreed app-overhead thresholds hold together at peak without competing with shared work. Otherwise put the stack on a dedicated always-on private node. Use the measurements to confirm retention, sampling and alert thresholds before any production decision.
+- For CPU, memory and disk, use the smaller of host and engine limits after subtracting measured peaks and agreed reserves. Defaults total 3.25 CPUs and 2368 MiB for the five containers, excluding Docker overhead, test JVMs, databases and disk caches. Missing measurements or insufficient budget block rollout. Reconfirm limits, retention, sampling and alert thresholds; do not relocate existing services.
 
 ## Roll back without changing app behavior
 
-1. Set **`KODEX_OTEL_ENABLED=false`** (or unset it) in the **authorized** app service environment. Use the existing graceful restart mechanism only for affected instances; settings are read at process startup. Leave the app routing, Postgres/Redis wiring, `/healthz`, `/readyz`, local logs and daily report collector/job unchanged. Roll one isolated instance at a time if others are still serving verification work.
-2. Confirm business traffic, SSE, both health checks, existing structured logs and the scheduled daily report still work. Verify the restarted app stops sending new OTLP; earlier points/spans can remain until retention. Empty dashboards after disabling export are expected, not evidence of zero failures. Remove the app's OTLP credentials/tunnel only after confirming the app is on the disabled configuration.
-3. If no longer needed, stop the isolated telemetry services with `docker compose down` (preserves stored data). Keep the independent probe running if it is still the active health monitor; `down` stops it too. Do not use `down -v`, delete the Tempo data, unmount shared storage, or change production without separate authorization. For a disposable isolated validation project you own, remove its volumes and temporary files after confirming nothing uses them.
+1. In D, verify the two test PIDs against ports and JAR, then `kill -TERM "$A" "$B"` and wait for exit. Restart the same artifact with `jvm 28443 false 0` and `jvm 28444 false 0` in the background as above. Never use these PIDs after a restart without rechecking them.
+2. Verify business requests, SSE, health, readiness and logs, and no new exports. Earlier samples can remain until retention. Stop the identified test JVMs. After saving redacted evidence, check `dc ps -a` and the project labels; only for the newly created disposable `kodex-otel-d-*` project, run `dc down --volumes`. Release its test fixtures separately. Never use `down` in production.
 
 ## Production override (same Docker engine)
 
-For production deployments sharing the existing Docker engine, layer `docker-compose.prod.yml` onto `docker-compose.yml` with the Phase A-verified Docker context and explicit project name `-p kodex-otel-prod`. This stack manages only `collector`, `prometheus`, `tempo`, `grafana`, and `probe` with CPU, memory, and log limits (`local`, `max-size: 10m`, `max-file: 3`), a dedicated bridge network, and loopback-only query ports (access remotely via an authorized tunnel). When `probe` shares the backend host, it cannot detect whole-host loss; container `127.0.0.1` is not the host, so point `KODEX_PROBE_BASE_URL` at a reachable private host/gateway name (e.g. `host.docker.internal`) with valid TLS verification (if a private CA is required, mount it read-only and set `SSL_CERT_FILE`).
+Use a clean production deployment environment, never the D shell. The only services are `collector prometheus tempo grafana probe`, with CPU, memory and log limits (`local`, 3 × 10 MiB per service), dedicated `kodex-otel-prod_telemetry` bridge and project volumes `prometheus-data` and `grafana-data`. Verify the project, network, volumes, dedicated quota-backed Tempo directory and ports are unused; stop on conflicts. Do not attach other workloads or enable direct routing. Publish only on `127.0.0.1`: OTLP gRPC `4317`, OTLP HTTP `4318`, Prometheus `19090`, Tempo `13200`, Grafana `13000`. Collector `8888`/`9464`, probe `9115` and Tempo ingest stay bridge-only. Access `http://127.0.0.1:13000/d/kodex-phase1?var-environment=production` remotely only via an authorized tunnel.
+
+The `launchd` backend (`~/kodex-cloud/start-backend.sh`, HTTPS 8443) connects directly to loopback OTLP/HTTP; no SSH hop is needed. Use `https://127.0.0.1:4318` **only** with the matching IP SAN, or a verified DNS SAN resolving exclusively to loopback. Confirm the complete chain against the target JVM's existing trust anchors. If it needs a new private CA, stop for separately approved OTLP-only trust and recovery; never bypass verification or replace global trust. For `KODEX_PROBE_BASE_URL` use `https://<backend-certificate-DNS-name>:8443` without a path or credentials. `--desktop-host` connects to `host.docker.internal:8443` while verifying the configured name and sending that Host/SNI. Confirm the probe trusts the backend chain; if authorized, mount a probe-only CA bundle as in D. This checks one backend, not host availability.
 
 Required production setup before starting (after Phase D passes and Phase E authorization is granted):
 
@@ -150,7 +197,7 @@ Required production setup before starting (after Phase D passes and Phase E auth
 2. Export `KODEX_TEMPO_DATA_DIR`, `KODEX_PROBE_BASE_URL`, `KODEX_OTEL_SECRET_DIR`, and any Phase D-adjusted `KODEX_OTEL_*_CPUS` / `KODEX_OTEL_*_MEM_LIMIT` / `KODEX_PROMETHEUS_RETENTION_*` values. Check config before starting:
 
    ```sh
-   docker --context <CONTEXT> compose -p kodex-otel-prod \
+   docker --context desktop-linux compose -p kodex-otel-prod \
      -f docker-compose.yml -f docker-compose.prod.yml config --quiet
    ```
 
@@ -162,4 +209,4 @@ Required production setup before starting (after Phase D passes and Phase E auth
    - `KODEX_OTEL_ROOT_SAMPLE_RATIO=<approved-ratio>`
 4. **Expected Prometheus names** (`UnderscoreEscapingWithSuffixes`, to be confirmed against Phase D real samples): `kodex_http_server_completions_total`, `kodex_agents_running`, `kodex_agents_observed_at_seconds`, and `kodex_telemetry_heartbeat_seconds`. All coverage and window-validity rules run in the `kodex-coverage` group of `alerts/kodex-alerts.yml`; both `KodexInstancesMissing` and `KodexAgentSnapshotMissing` are separated from Collector/drop alerts, handle empty vectors explicitly, and use `noDataState: Alerting` in Grafana (only Grafana dispatches notifications to approved recipients).
 5. **Executor coverage note**: `kodex_provider_attempts_total`, `kodex_provider_attempt_duration_seconds`, and `kodex_model_calls_total` cover JVM `OpenAiClient` HTTP / WS v2 Responses and compaction calls; external ACP subprocess executions are not covered by provider attempt metrics.
-6. **Rollback**: restore the backend's disabled OTel config and restart only the affected backend service using its normal service manager; stop only the five services in `-p kodex-otel-prod` without `-v` and never touch or rebuild unrelated containers.
+6. **Rollback**: save the previous configuration and other containers' IDs, start times and restart counts before switching. If export was switched, restore the previous disabled configuration and restart only the authorized `launchd` backend on the same artifact. Verify readiness, requests, SSE, logs and no new exports. If not switched, do not restart it. Stop only newly started services by name with the same context, project and files. Preserve data and recheck unrelated containers.

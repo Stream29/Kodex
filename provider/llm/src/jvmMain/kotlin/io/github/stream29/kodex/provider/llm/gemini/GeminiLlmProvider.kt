@@ -146,6 +146,7 @@ internal class GeminiLlmProvider(
         runPreemptable: suspend (suspend () -> Any?) -> Any?,
     ): RequestFinish {
         var attempted = false
+        var sentAnyRequest = false
         val recoveryWindow = GeminiRecoveryWindow(recovery, host)
         val storage = host.storage
         var prepared: Binding? = null
@@ -257,8 +258,8 @@ internal class GeminiLlmProvider(
                         listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "DispatchPending"))),
                         replayThrough = replayThrough,
                     )
-                    attempted = true
                     var exposedText = false
+                    var sentThisAttempt = false
                     try {
                         return preemptable {
                             host.withStreamingOutput {
@@ -268,6 +269,17 @@ internal class GeminiLlmProvider(
                                     input = input, previousInteractionId = previous, store = binding.target.store,
                                     systemInstruction = context.system, tools = tools, generationConfig = context.generation,
                                     stream = true,
+                                    beforeSend = {
+                                        currentCoroutineContext().ensureActive()
+                                        host.requireActiveTurn()
+                                        if (isPreempted() || host.hasValidPreemptingControl()) {
+                                            throw PreemptedCancellation()
+                                        }
+                                        recovery.revalidate(settings, binding)
+                                        sentThisAttempt = true
+                                        sentAnyRequest = true
+                                        attempted = true
+                                    },
                                 ) { delta ->
                                     if (!exposedText) emit(AgentStreamEvent.MessageStarted())
                                     exposedText = true
@@ -375,6 +387,27 @@ internal class GeminiLlmProvider(
                                 if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
                             }
                         }
+                    } catch (failure: ProviderUnavailableException) {
+                        if (!sentThisAttempt) {
+                            currentCoroutineContext().ensureActive()
+                            host.commit(
+                                frontier,
+                                listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected"))),
+                                replayThrough = replayThrough,
+                            )
+                        }
+                        throw failure
+                    } catch (cancelled: PreemptedCancellation) {
+                        if (!sentThisAttempt) {
+                            currentCoroutineContext().ensureActive()
+                            host.requireActiveTurn()
+                            host.commit(
+                                frontier,
+                                listOf(StableResponsesObservation(receipt(logicalId, startedAt, mark, "Rejected"))),
+                                replayThrough = replayThrough,
+                            )
+                        }
+                        throw cancelled
                     } catch (failure: GeminiInteractionsException) {
                         if (failure.kind == GeminiInteractionsErrorKind.PREVIOUS_INTERACTION_REJECTED &&
                             previous != null && !exposedText
@@ -439,7 +472,7 @@ internal class GeminiLlmProvider(
             if (actual != frozen) throw MainTrackFrontierMismatchException(frozen.turnClock, frozen.mainTrackIndex, actual)
             val pending = evidence?.unconfirmed.orEmpty()
             if (pending.isEmpty()) throw failure
-            val action = if (attempted) "Recovery attempted; no further request sent." else "No retry sent this time."
+            val action = if (sentAnyRequest) "Recovery attempted; no further request sent." else "No retry sent this time."
             throw ProviderUnavailableException(
                 failure.providerId,
                 "Gemini request(s) ${pending.joinToString()}: remote outcome unknown. $action " +
@@ -468,8 +501,11 @@ internal class GeminiLlmProvider(
         val current = resolveTarget(config.providerId)?.takeIf {
             it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
         } ?: unavailable("provider or catalog unavailable")
+        // Qualified configured extra IDs are usable immediately without waiting for initial refresh;
+        // an unsatisfied binding (e.g. explicit thinking level with a configured null-only model) still joins once.
+        recovery.tryBindingOrNull(settings, current)?.let { return it }
         val await = current.awaitInitial
-        val target = if (await != null && current.baseModels.orEmpty().none { it.slug == config.model }) {
+        val target = if (await != null) {
             await()?.takeIf {
                 it.catalogIdentity === current.catalogIdentity && it.providerId == current.providerId &&
                     it.apiKey == current.apiKey && it.store == current.store

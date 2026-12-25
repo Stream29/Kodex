@@ -33,6 +33,7 @@ internal suspend fun LlmProtocol.reconfigure(
     settled: List<AgentCommit.CompletedTool>,
     resume: Boolean,
     commandId: String,
+    revalidateTarget: (suspend () -> Unit)? = null,
 ): SwitchLlmResult {
     val storage = host.storage
     val epoch = frontier.revertClock
@@ -57,6 +58,7 @@ internal suspend fun LlmProtocol.reconfigure(
         val acp = target.runner is AgentRunnerSettings.Acp
         val rows = if (acp) emptyList() else storage.modelWindowAt(upper, epoch)
         val frozen = FrozenSwitchWindow(storage, frontier, upper, through, rows, cursor, settled, prefixSource)
+        revalidateTarget?.invoke()
         val codec = replay.prepare(source, target, frozen)
         val plan = codec.switchCommits(
             source, target, if (acp) emptyList() else rows.map { it.commit } + settled, through, active, resume,
@@ -74,6 +76,7 @@ internal suspend fun LlmProtocol.reconfigure(
         }
 
         suspend fun beforeWrite() {
+            revalidateTarget?.invoke()
             codec.revalidate()
             host.requireActiveTurn()
             val actual = host.currentFrontier()

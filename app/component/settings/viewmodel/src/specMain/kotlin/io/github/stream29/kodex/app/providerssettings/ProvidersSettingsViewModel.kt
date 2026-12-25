@@ -418,7 +418,9 @@ public data class ProvidersSettingsState(
         get() = providerCatalogs.map { it.provider }
 
     public val webSearchProviders: List<ProviderSummary>
-        get() = providers.filter { ProviderCapability.WebSearch in it.capabilities }
+        get() = providerCatalogs.mapNotNull { entry ->
+            entry.provider.takeIf { ProviderCapability.WebSearch in it.capabilities && entry.webSearchModel != null }
+        }
 
     public val imageProviders: List<ProviderSummary>
         get() = providers.filter { ProviderCapability.Image in it.capabilities }

@@ -47,6 +47,7 @@ import io.github.stream29.kodex.cli.agent.isCancelling
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
+import io.github.stream29.kodex.cli.app.AwaitingParentReplyLabel
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
@@ -61,6 +62,7 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun ComposeBuiltInSessionConfigBody(
+    awaitingParentReply: Boolean,
     agent: AgentViewModel,
     environments: StateFlow<List<EnvironmentDescriptor>>?,
     onBrowseWorkingDirectory: () -> Unit,
@@ -120,6 +122,7 @@ internal fun ComposeBuiltInSessionConfigBody(
                 turnState = turnState,
                 agentState = agentState,
                 awaitingReply = awaitingReply,
+                awaitingParentReply = awaitingParentReply,
                 canStopParked = canStopParked,
                 runner = settings.runner,
                 coreReady = coreReady,
@@ -243,6 +246,7 @@ private fun SessionExecutionRuntimeField(
     turnState: TurnState,
     agentState: AgentStateSnapshot,
     awaitingReply: Boolean,
+    awaitingParentReply: Boolean,
     canStopParked: Boolean,
     runner: AgentRunnerSettings,
     coreReady: Boolean,
@@ -270,6 +274,9 @@ private fun SessionExecutionRuntimeField(
                 }
                 if (awaitingReply) {
                     SessionStatusBadge("Awaiting reply", colors.primaryContainer, colors.onPrimaryContainer)
+                }
+                if (awaitingParentReply) {
+                    SessionStatusBadge(AwaitingParentReplyLabel, colors.primaryContainer, colors.onPrimaryContainer)
                 }
                 when (sessionExecutionPositionBadge(agentState.value, active)) {
                     "Error" ->

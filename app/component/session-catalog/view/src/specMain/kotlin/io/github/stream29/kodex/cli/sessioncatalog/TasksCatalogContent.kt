@@ -2,37 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-
-/**
- * Projects task rows by status and environment using the Tasks initial Idle limit.
- * Defaults to [TasksCatalogState.isEnvironmentExpanded] for each environment group's expansion state.
- *
- * @param selected The selected agent, or null when no row is selected.
- */
-public expect fun tasksCatalogRows(
-    state: TasksCatalogState,
-    selected: AgentId?,
-    environments: List<EnvironmentDescriptor> = emptyList(),
-    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean = state::isEnvironmentExpanded,
-): List<SessionGroupRow>
-
-/**
- * Projects rows using the caller's Show less reset value [initialIdleLimit].
- * Show more uses the response's [TasksCatalogState.hiddenIdleCount] and can appear alongside Show less.
- *
- * @param selected The selected agent, or null when no row is selected.
- */
-public expect fun taskSessionGroupRows(
-    state: TasksCatalogState,
-    selected: AgentId?,
-    environments: List<EnvironmentDescriptor>,
-    initialIdleLimit: Int,
-    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
-): List<SessionGroupRow>
 
 /** Flat Tasks groups with the same menu, exact row identity and filter semantics as Sessions. */
 @Composable

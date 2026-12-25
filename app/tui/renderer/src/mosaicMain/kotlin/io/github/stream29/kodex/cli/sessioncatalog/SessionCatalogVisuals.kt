@@ -30,9 +30,8 @@ internal fun CatalogPresentation.sessionBrowserLabel(
     errorColor: Color = Color.Unspecified,
 ): AnnotatedString {
     val badges = buildList {
-        if (summary.hasPendingAsk == true) add("[Awaiting reply]")
+        if (summary.pendingReply == PendingReply.User) add("[Awaiting reply]")
         if (summary.hasError == true) add("[Error]")
-        completionLabel?.let { add("[$it]") }
         if (summary.archived) add("[Archived]")
         if (summary.hasSchedule) add("[Scheduled]")
     }
@@ -52,17 +51,19 @@ internal fun CatalogPresentation.sessionBrowserLabel(
         if (errorColor == Color.Unspecified || badges.isEmpty()) {
             append(ellipsized)
         } else {
+            val badgeStart = runningPrefix.length.coerceAtMost(ellipsized.length)
             val badgeEnd = minOf(ellipsized.length, runningPrefix.length + badgePrefix.length)
-            var cursor = 0
-            for (token in listOf("[Error]", "[Failed]")) {
-                val index = ellipsized.indexOf(token, startIndex = cursor)
-                if (index >= 0 && index + token.length <= badgeEnd) {
-                    if (index > cursor) append(ellipsized.substring(cursor, index))
-                    withStyle(SpanStyle(color = errorColor)) { append(token) }
-                    cursor = index + token.length
+            val errorToken = "[Error]"
+            val index = ellipsized.indexOf(errorToken)
+            if (index >= badgeStart && index + errorToken.length <= badgeEnd) {
+                if (index > 0) append(ellipsized.substring(0, index))
+                withStyle(SpanStyle(color = errorColor)) { append(errorToken) }
+                if (index + errorToken.length < ellipsized.length) {
+                    append(ellipsized.substring(index + errorToken.length))
                 }
+            } else {
+                append(ellipsized)
             }
-            if (cursor < ellipsized.length) append(ellipsized.substring(cursor))
         }
         if (visibleOffline.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleOffline) }
         if (visibleTime.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleTime) }

@@ -3,6 +3,8 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.PendingReply
+import io.github.stream29.kodex.app.sessioncatalog.contract.pendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenus
@@ -56,7 +58,6 @@ import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
@@ -106,15 +107,10 @@ public actual fun SessionTreeCliScreen(
     val selectedAgent = frame.selectedAgent
     // Unsupported selections stay in settings but take up no space in the terminal.
     val activeLeft = supportedTuiWindow(ToolWindowSide.Left, sidebarConfiguration.activeLeft)
-    val activeRight = supportedTuiWindow(ToolWindowSide.Right, sidebarConfiguration.activeRight)
-    // Existing right-hand renderers still consume their body kind, not preference state.
-    val rightContent = when (activeRight) {
-        ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
-        ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        else -> SidebarContent.None
-    }
-    val subagentsSelected = activeRight == ToolWindowId.Subagents
-    val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
+    val rightBody = sidebarConfiguration.activeRight.sharedSidebarTool
+    val subagentsSelected = sidebarConfiguration.activeRight == ToolWindowId.Subagents
+    val activeRight = if (subagentsSelected) ToolWindowId.Subagents else rightBody
+    val overlays = rememberApplicationOverlays(selectedAgent, rightBody, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
     TerminalTitleEffect(navigation.tabs)
 
@@ -178,7 +174,7 @@ public actual fun SessionTreeCliScreen(
     fun canResize(side: SessionSidebarSide, renderedWindow: ToolWindowId?): Boolean {
         val currentSettings = sidebarSettings.state.value
         val currentLeft = supportedTuiWindow(ToolWindowSide.Left, currentSettings.activeLeft)
-        val currentRight = supportedTuiWindow(ToolWindowSide.Right, currentSettings.activeRight)
+        val currentRight = currentSettings.activeRight
         val selectedWindow = when (side) {
             SessionSidebarSide.Left -> currentLeft
             SessionSidebarSide.Right -> currentRight
@@ -187,7 +183,9 @@ public actual fun SessionTreeCliScreen(
         val liveColumns = resolveSessionSidebarColumns(
             columns = columns,
             leftColumns = if (currentLeft != null) leftSidebarResizeColumns ?: currentSettings.leftWidth else 0,
-            rightColumns = if (currentRight != null) rightSidebarResizeColumns ?: currentSettings.rightWidth else 0,
+            rightColumns = if (currentRight == ToolWindowId.Subagents || currentRight.sharedSidebarTool != null) {
+                rightSidebarResizeColumns ?: currentSettings.rightWidth
+            } else 0,
         )
         val (width, opposite) = when (side) {
             SessionSidebarSide.Left -> liveColumns.left to liveColumns.right
@@ -305,10 +303,8 @@ public actual fun SessionTreeCliScreen(
                 )
             } else null
             val subagentsRenderer = if (rightPanelVisible && subagentsSelected) {
-                rememberMosaicSessionGroupsRenderer(
+                rememberMosaicSubagentsRenderer(
                     columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
-                    modifier = Modifier,
-                    collapseOnEscape = false,
                     onOpenInteractiveOverlay = { cancelSidebarResizes() },
                 )
             } else null
@@ -463,7 +459,8 @@ public actual fun SessionTreeCliScreen(
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
-                                        val hasParent = readSummary(selected.agentId)?.role is AgentTabRole.Subagent
+                                        val summary = readSummary(selected.agentId)
+                                        val hasParent = summary?.role is AgentTabRole.Subagent
                                         Column(Modifier.width(contentColumns).height(contentRows)) {
                                         if (hasParent && contentRows > 0) {
                                             AgentParentNavigation(viewModel, pageTarget, onOperationFailure) { label, onReturn ->
@@ -472,6 +469,7 @@ public actual fun SessionTreeCliScreen(
                                         }
                                         AgentRuntimeScreen(
                                             viewModel = agent,
+                                            awaitingParentReply = summary?.pendingReply == PendingReply.Parent,
                                             historyViewState = historyRenderStateFor(historyRenderStates, agent.history),
                                             columns = contentColumns,
                                             rows = (contentRows - if (hasParent) 1 else 0).coerceAtLeast(0),
@@ -507,7 +505,7 @@ public actual fun SessionTreeCliScreen(
                         if (rightSidebarColumns > 0) {
                             SessionSidebar(
                                 side = SessionSidebarSide.Right,
-                                content = rightContent,
+                                content = rightBody,
                                 selectedAgent = selectedAgent,
                                 columns = rightSidebarColumns,
                                 rows = contentRows,

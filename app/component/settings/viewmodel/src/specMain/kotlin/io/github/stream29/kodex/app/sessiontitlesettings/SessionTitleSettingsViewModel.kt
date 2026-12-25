@@ -25,7 +25,8 @@ public interface SessionTitleSettingsDependencies {
 
 /**
  * Title generation controls: provider, model, and reasoning effort.
- * Saved values are display-only if withdrawn. [pendingResponses] is never persisted without an effort.
+ * Saved values are display-only if withdrawn. [pendingResponses] is never persisted without
+ * a complete valid provider, model, and effort.
  */
 public data class SessionTitleSettingsState(
     public val providerId: String? = null,
@@ -37,6 +38,11 @@ public data class SessionTitleSettingsState(
     public val closed: Boolean = false,
     public val reasoningOptions: List<ReasoningEffort> = emptyList(),
     public val pendingResponses: PendingResponsesChoice? = null,
+    public val autoBindFirstResponses: Boolean = false,
+    public val modelLabels: Map<OpenAiModelId, String> = emptyMap(),
+    public val configuredModelIds: Set<OpenAiModelId> = emptySet(),
+    public val catalogDiagnostic: String? = null,
+    public val configuredModelHint: String? = null,
 )
 
 /**

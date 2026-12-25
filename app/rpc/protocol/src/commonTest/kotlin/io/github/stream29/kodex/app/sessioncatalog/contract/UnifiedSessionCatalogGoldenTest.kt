@@ -122,7 +122,10 @@ class UnifiedSessionCatalogGoldenTest {
         assertEquals(null, baseSummary.copy(running = null, awaitingEvent = false).displayRunning)
         assertEquals(null, baseSummary.displayRunning)
 
-        assertEquals(TaskSessionStatus.AwaitingReply, baseSummary.copy(hasPendingAsk = true).taskStatus())
+        val pending = baseSummary.copy(hasPendingAsk = true)
+        assertEquals(null, pending.taskStatus())
+        val root = pending.copy(rootAgentId = pending.agentId, parentAgentId = Known(null))
+        assertEquals(TaskSessionStatus.AwaitingReply, root.taskStatus())
         assertEquals(null, baseSummary.copy(running = true).taskStatus())
         assertEquals(TaskSessionStatus.Running, baseSummary.copy(hasPendingAsk = false, running = true).taskStatus())
         assertEquals(TaskSessionStatus.Running, baseSummary.copy(hasPendingAsk = false, awaitingEvent = true).taskStatus())

@@ -48,6 +48,9 @@ public interface AgentSummaryStore {
      */
     public fun deleteRoot(id: AgentId): Set<AgentId>
 
+    /** True only for a registered catalog that still holds every requested ID with a non-missing summary. */
+    public fun holdsCatalogSummaries(owner: Any, ids: Collection<AgentId>): Boolean
+
     /** @throws Throwable if notification fails without a normally returning handler. */
     public fun releaseCatalog(owner: Any): Unit
 
@@ -87,17 +90,21 @@ public interface SummaryRead : AutoCloseable {
 public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSummary = AgentSummary(
     agentId, rootAgentId, Known(parentAgentId), Known(name), Known(cwd),
     lifecycle = if (parentAgentId != null || lifecycle != null) Known(lifecycle) else null,
-    running = running, durablePosition = state.durablePosition, hasPendingAsk = parentAgentId == null && hasPendingAsk,
+    running = running, durablePosition = state.durablePosition, hasPendingAsk = hasPendingAsk,
     runnerKind = providerConfig.runnerKind(), clientConfigId = Known((providerConfig as? AgentProviderConfig.Acp)?.clientConfigId),
     updatedAt = Known(updatedAt), createdAt = Known(createdAt), online = online,
 )
 
-/** @throws Throwable if notification fails without a normally returning handler. */
-public fun SummaryRead.subagents(owner: Any, snapshot: SubagentsSnapshot): Set<AgentId> = commit(buildList {
-    snapshot.parent?.let { add(it.summary()) }
-    snapshot.selected?.let { add(it.summary(snapshot.selectedSessionLifecycle)) }
-    snapshot.children.forEach { add(it.summary()) }
-}, owner)
+/**
+ * The caller filters children by the requested parent. An empty page releases old catalog IDs.
+ * @throws Throwable if notification fails without a normally returning handler.
+ */
+public fun SummaryRead.subagents(owner: Any, snapshot: SubagentsSnapshot): Set<AgentId> = commit(
+    snapshot.children.filter { it.parentAgentId != null && it.agentId != it.parentAgentId }
+        .distinctBy { it.agentId }
+        .map { it.summary() },
+    owner,
+)
 
 /** Publishing operations throw the aggregate observer failure after notifying all observers. */
 public expect fun createAgentSummaryStore(): AgentSummaryStore

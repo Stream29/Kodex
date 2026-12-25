@@ -26,8 +26,6 @@ import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
 internal class ModelHistoryProjection(
     private val agentId: AgentId? = null,
     private val revertClock: Long = 0L,
-    private val includeEncryptedReasoning: Boolean = true,
-    private val includeNativeCompaction: Boolean = true,
 ) {
     fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> = buildList {
         for (commit in commits) appendCommit(commit)
@@ -45,9 +43,7 @@ internal class ModelHistoryProjection(
         when (commit) {
             is CompactionPoint.Native -> {
                 for (item in commit.retainedItems) addAll(item.toCompactionRetainedResponseHistoryItems())
-                if (includeNativeCompaction) {
-                    add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
-                }
+                add(ResponseItem.Compaction(id = commit.id, encryptedContent = commit.encryptedContent))
             }
             is CompactionPoint.Handoff -> {
                 val resolvedAgentId = agentId
@@ -65,7 +61,7 @@ internal class ModelHistoryProjection(
             }
             is StableReasoning -> {
                 // Filter out reasoning items without encrypted content (e.g., ACP thoughts or cross-provider reasoning).
-                if (includeEncryptedReasoning && !commit.item.encryptedContent.isNullOrBlank()) {
+                if (!commit.item.encryptedContent.isNullOrBlank()) {
                     add(commit.item)
                 }
             }

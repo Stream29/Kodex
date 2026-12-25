@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.provider.llm.responses
 
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
@@ -14,7 +13,6 @@ internal val OpenAiResponsesProtocol.policy: ResponsesPolicy
 
 internal interface ResponsesPolicy {
     val nativeCompaction: Boolean
-    fun model(target: ProviderExecutionTarget, catalog: List<ModelInfo>, config: AgentProviderConfig.Responses): ModelInfo
     fun supports(runner: AgentRunnerSettings.Responses, tools: List<ToolSpec>): Boolean
     fun project(commits: List<AgentCommit>, model: OpenAiModelId, agentId: AgentId?, epoch: Long): List<ResponseItem.HistoryItem>
     fun estimateSuffix(prepared: List<AgentCommit>, agentId: AgentId?, epoch: Long): Long

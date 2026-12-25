@@ -109,6 +109,7 @@ internal class RpcSessionBinding private constructor(
     }
     val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
 
+    internal val isActive: Boolean get() = owner.isActive
     fun ensureActive(): Unit = owner.ensureActive()
     internal val coreSync = core.sync
     internal val recoveryEpoch = core.recoveryEpoch

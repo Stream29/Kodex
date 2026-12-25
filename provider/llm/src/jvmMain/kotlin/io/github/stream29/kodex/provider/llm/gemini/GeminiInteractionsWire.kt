@@ -98,6 +98,7 @@ internal class GeminiInteractionsClient(
         tools: List<JsonObject> = emptyList(),
         generationConfig: JsonObject = JsonObject(emptyMap()),
         stream: Boolean = false,
+        beforeSend: (suspend () -> Unit)? = null,
         onTextDelta: suspend (String) -> Unit = {},
     ): GeminiInteractionsResponse {
         require(store || previousInteractionId == null) { "Gemini store=false cannot use a previous interaction" }
@@ -129,6 +130,7 @@ internal class GeminiInteractionsClient(
                     var opened: HttpResponse<InputStream>? = null
                     val result = try {
                         withTimeoutOrNull(remainingIdle) {
+                            beforeSend?.invoke()
                             readTransport {
                                 val res = http.send(request, HttpResponse.BodyHandlers.ofInputStream())
                                 opened = res
@@ -151,6 +153,7 @@ internal class GeminiInteractionsClient(
                     remainingIdle -= (timeSource.markNow() - sentAt)
                     result
                 } else {
+                    beforeSend?.invoke()
                     readTransport {
                         http.send(request, HttpResponse.BodyHandlers.ofInputStream())
                     }

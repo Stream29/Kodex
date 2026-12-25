@@ -52,6 +52,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.GeminiDefaultModel
+import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -68,8 +69,12 @@ import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.OpenAiErrorResponse
+import io.github.stream29.kodex.openai.OpenAiResponseResultException
 import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.escapeOpenAiDiagnosticText
 import io.github.stream29.kodex.provider.ImagePayloadInputRejected
 import io.github.stream29.kodex.provider.ImagePayloadProviderFailed
 import io.github.stream29.kodex.provider.ProviderManager
@@ -300,9 +305,20 @@ internal class CloudCliBackend(
                 }
                 change.hasProviderOptions -> {
                     val entry = change.providerId?.let { id -> getProviderCatalogs().firstOrNull { it.provider.id == id } }
+                    val isGeminiTarget = entry != null && entry.provider.protocol == ProviderProtocol.GeminiInteractions
+                    if (entry != null && isGeminiTarget && change.model == null &&
+                        (old as? AgentProviderConfig.Gemini)?.providerId != change.providerId &&
+                        entry.remoteModels.none { it.slug == GeminiDefaultModel }
+                    ) {
+                        // Configured Hydrogen never satisfies an implicit Gemini default recommendation.
+                        throw CliOperationRejected(
+                            "Unsupported",
+                            "Gemini provider '${entry.provider.id}' has no remote default model '${GeminiDefaultModel.value}'. Specify --model explicitly.",
+                        )
+                    }
                     executionAdmission.providerChange(
                         previous.runner, change.providerId, change.model, change.reasoningEffort, change.serviceTier,
-                        GeminiDefaultModel.takeIf { entry?.provider?.protocol == ProviderProtocol.GeminiInteractions },
+                        GeminiDefaultModel.takeIf { isGeminiTarget },
                     )
                 }
                 else -> null
@@ -439,24 +455,45 @@ internal class CloudCliBackend(
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
         globalOutcome {
             if (agentId == null) admission.run {
-                val route = providers.execution.resolveWebSearchClient { throw globalRejection(BusinessErrorCode.UNAVAILABLE, it) }
-                    ?: throw globalRejection(
-                        BusinessErrorCode.UNAVAILABLE,
-                        "No Web Search provider is configured in Settings > Providers > Tool routing.",
-                    )
-                client.searchForCli(commands, sessionId = "global", route = route)
-            } else try {
-                sessions.withPersistedAgent(agentId) { record ->
-                    val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE) ?: throw AgentNotFound()
-                    val route = providers.execution.resolveWebSearchClient { throw AgentProviderUnavailable(it) }
-                        ?: throw AgentProviderUnavailable("No Web Search provider is configured.")
-                    val id = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
-                    client.searchForCli(commands, id, route)
-                }
-            } catch (failure: AgentProviderUnavailable) {
-                rejectBusiness(BusinessErrorCode.PROVIDER_UNAVAILABLE, failure.message, failure)
+                search(commands, "global", BusinessErrorCode.UNAVAILABLE)
+            } else sessions.withPersistedAgent(agentId) { record ->
+                val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE) ?: throw AgentNotFound()
+                val id = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
+                search(commands, id, BusinessErrorCode.PROVIDER_UNAVAILABLE)
             }
         }
+
+    private suspend fun search(commands: SearchCommands, sessionId: String, code: BusinessErrorCode): SearchResponse {
+        val route = providers.execution.resolveWebSearchClient { rejectBusiness(code, it) }
+            ?: rejectBusiness(code, "No Web Search provider is configured in Settings > Providers > Tool routing.")
+        return try {
+            client.searchForCli(commands, sessionId, route)
+        } catch (failure: OpenAiResponseResultException) {
+            val message = "Web search was requested, but processing and billing are uncertain."
+            throw BusinessRejected(
+                code = code,
+                effect = BusinessEffect.Unknown,
+                message = message,
+                details = "$message ${failure.error.searchDiagnostic()}",
+            )
+        }
+    }
+
+    private fun OpenAiErrorResponse.searchDiagnostic(): String = buildList {
+        val facts = diagnostic
+        facts?.httpStatus?.let { add("HTTP $it") }
+        fun field(name: String, vararg values: String?) {
+            values.filterNotNull().distinct().forEach { add("$name=${escapeOpenAiDiagnosticText(it)}") }
+        }
+        field("requestId", facts?.requestId)
+        field("oaiRequestId", facts?.oaiRequestId)
+        field("cfRay", facts?.cfRay)
+        field("code", error?.code, code, facts?.errorCode)
+        field("type", error?.type, type, facts?.errorType)
+        field("param", facts?.errorParam)
+        field("message", error?.message, message, facts?.errorMessage)
+        field("detail", detail)
+    }.joinToString("; ")
 
     override suspend fun generateImage(
         agentId: AgentId?,

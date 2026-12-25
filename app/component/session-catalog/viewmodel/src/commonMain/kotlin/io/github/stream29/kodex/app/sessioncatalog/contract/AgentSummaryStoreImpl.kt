@@ -241,6 +241,11 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
         removed
     }
 
+    override fun holdsCatalogSummaries(owner: Any, ids: Collection<AgentId>): Boolean = synchronized(lock) {
+        val held = catalogs[owner] ?: return@synchronized false
+        ids.all { it in held && slots[it]?.missing == false }
+    }
+
     override fun releaseCatalog(owner: Any) = synchronized(lock) {
         catalogs.remove(owner)
         publish()

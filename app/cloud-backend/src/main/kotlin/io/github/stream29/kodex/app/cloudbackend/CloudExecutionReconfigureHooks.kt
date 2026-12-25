@@ -6,6 +6,9 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.AcpClientBinding
 import io.github.stream29.kodex.agentsession.resolveAcpClientBinding
+import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -16,6 +19,15 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
+import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.availableReasoningEfforts
+import io.github.stream29.kodex.openai.availableServiceTiers
+import io.github.stream29.kodex.openai.compactionThreshold
+import io.github.stream29.kodex.openai.effectiveContextWindow
+import io.github.stream29.kodex.openai.isResponsesEligible
+import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.RejectedControl
@@ -27,6 +39,20 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
 private val reconfigureLogger = KotlinLogging.logger {}
+
+private data class ResponsesCatalogBasis(
+    val target: ProviderExecutionTarget,
+    val rowSource: ModelCatalogRowSource,
+    val effectiveWindow: Long?,
+    val threshold: Long?,
+)
+
+private data class GeminiCatalogBasis(
+    val target: GeminiExecutionTarget,
+    val rowSource: ModelCatalogRowSource,
+    val effectiveWindow: Long?,
+    val threshold: Long?,
+)
 
 internal fun cloudExecutionAdmission(
     bridge: CloudEnvironmentRuntimeBridge,
@@ -45,7 +71,107 @@ internal fun cloudExecutionAdmission(
         }
     },
     guardDirectory = bridge::guardDirectory,
+    captureCatalogBasis = providers::captureCatalogBasis,
 )
+
+private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSettings): (suspend () -> Unit)? =
+    when (val runner = settings.runner) {
+        is AgentRunnerSettings.Responses -> {
+            val config = runner.providerConfig
+            suspend fun resolve(): ResponsesCatalogBasis {
+                val resolved = execution.resolveLlmExecutionTarget(config.providerId)?.takeIf {
+                    it.providerId == config.providerId &&
+                        it.catalogIdentity != null &&
+                        it.protocol != OpenAiResponsesProtocol.Unknown
+                } ?: throw ProviderUnavailableException(config.providerId)
+                val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
+                    config.providerId,
+                    "Model '${config.model.value}' is unavailable for provider '${config.providerId}'.",
+                )
+                val effort = resolved.protocol.normalizeEffort(config.reasoningEffort)
+                if (!row.model.isResponsesEligible(resolved.protocol, row.source) ||
+                    effort !is ReasoningEffort.Known ||
+                    effort !in row.model.availableReasoningEfforts(resolved.protocol, row.source) ||
+                    config.serviceTier !in row.model.availableServiceTiers(resolved.protocol, row.source)
+                ) {
+                    throw ProviderUnavailableException(
+                        config.providerId,
+                        "The selected model, reasoning effort, or service tier is unavailable for provider '${config.providerId}'.",
+                    )
+                }
+                return ResponsesCatalogBasis(
+                    target = resolved,
+                    rowSource = row.source,
+                    effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+                    threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+                )
+            }
+            val expected = resolve()
+            suspend {
+                val actual = resolve()
+                if (actual.target.providerId != expected.target.providerId ||
+                    actual.target.catalogIdentity !== expected.target.catalogIdentity ||
+                    actual.rowSource != expected.rowSource ||
+                    actual.target.protocol != expected.target.protocol ||
+                    actual.target.target != expected.target.target ||
+                    actual.target.compactionMode != expected.target.compactionMode ||
+                    actual.effectiveWindow != expected.effectiveWindow ||
+                    actual.threshold != expected.threshold
+                ) {
+                    throw ProviderUnavailableException(
+                        config.providerId,
+                        "Responses binding changed. Refresh the catalog or select another model.",
+                    )
+                }
+            }
+        }
+        is AgentRunnerSettings.Gemini -> {
+            val config = runner.providerConfig
+            suspend fun resolve(): GeminiCatalogBasis {
+                val resolved = execution.resolveGeminiExecutionTarget(config.providerId)?.takeIf {
+                    it.providerId == config.providerId &&
+                        it.apiKey.isNotBlank() &&
+                        it.catalogIdentity != null
+                } ?: throw ProviderUnavailableException(config.providerId)
+                val row = resolved.catalogRow(config.model) ?: throw ProviderUnavailableException(
+                    config.providerId,
+                    "Gemini model unavailable. Refresh the catalog or select another model.",
+                )
+                if (config.reasoningEffort != null &&
+                    row.model.availableReasoningEfforts().none { it == config.reasoningEffort }
+                ) {
+                    throw ProviderUnavailableException(
+                        config.providerId,
+                        "Unsupported Gemini thinking level for this model.",
+                    )
+                }
+                return GeminiCatalogBasis(
+                    target = resolved,
+                    rowSource = row.source,
+                    effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+                    threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+                )
+            }
+            val expected = resolve()
+            suspend {
+                val actual = resolve()
+                if (actual.target.providerId != expected.target.providerId ||
+                    actual.target.catalogIdentity !== expected.target.catalogIdentity ||
+                    actual.target.apiKey != expected.target.apiKey ||
+                    actual.target.store != expected.target.store ||
+                    actual.rowSource != expected.rowSource ||
+                    actual.effectiveWindow != expected.effectiveWindow ||
+                    actual.threshold != expected.threshold
+                ) {
+                    throw ProviderUnavailableException(
+                        config.providerId,
+                        "Gemini binding changed. Refresh the catalog or select another model.",
+                    )
+                }
+            }
+        }
+        is AgentRunnerSettings.Acp -> null
+    }
 
 private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
     previous: AgentCwd,

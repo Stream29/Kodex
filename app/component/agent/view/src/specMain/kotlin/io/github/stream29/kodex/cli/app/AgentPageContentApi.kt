@@ -32,6 +32,8 @@ public data class AgentPageMeasureInputs(
     public val providerSelectionRequired: Boolean = false,
     public val timelineCommandInProgress: Boolean = false,
     public val canStopParked: Boolean = false,
+    /** Read-only status text; does not allocate a user input panel. */
+    public val awaitingParentReply: Boolean = false,
 ) {
     init {
         require(pendingToolPanelCount >= 0)
@@ -68,4 +70,5 @@ public expect fun AgentPageContent(
     renderer: AgentPageRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    awaitingParentReply: Boolean,
 ): Unit

@@ -42,7 +42,15 @@ public sealed interface OpenAiRetryAfter {
 
 /** Structured `/models` transport outcome that preserves HTTP status and separates decode failures. */
 public sealed interface OpenAiModelCatalogFetchResult {
-    public data class Success(public val response: ModelsResponse) : OpenAiModelCatalogFetchResult
+    public data class Success(
+        public val response: ModelsResponse,
+        /** Validated upstream names observed in the complete response but excluded from [response] (Google only). */
+        public val filteredOutIds: Set<OpenAiModelId> = emptySet(),
+        /** Raw row count reported by `/models` (for `models[]` format) or deduplicated count (for `data[]` / Google). */
+        public val rawModelCount: Int = response.models.size,
+        /** First rows whose effort list was omitted (Google: thinking not explicitly disabled). Process-local. */
+        public val enrichableEffortModelIds: Set<OpenAiModelId> = emptySet(),
+    ) : OpenAiModelCatalogFetchResult
     public data class HttpFailure(
         public val statusCode: Int,
         public val retryAfter: OpenAiRetryAfter? = null,
@@ -187,6 +195,7 @@ public interface OpenAiResponsesTurnSession : AutoCloseable {
         protocol: OpenAiResponsesProtocol = OpenAiResponsesProtocol.Unknown,
         selectWireRequest: ((OpenAiResponsesWebSocketContext) -> OpenAiResponsesWireSelection)? = null,
         onDispatch: suspend (OpenAiResponsesDispatch) -> Unit = {},
+        beforeSend: (suspend () -> Unit)? = null,
     ): Flow<ResponsesStreamEvent>
 
     /** Idempotently releases any active or in-flight WebSocket connection owned by this Turn. */
@@ -320,6 +329,7 @@ public interface OpenAiClient : AutoCloseable {
         turnState: String? = null,
         onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
         target: ProviderTarget,
+        beforeSend: (suspend () -> Unit)? = null,
     ): Flow<ResponsesStreamEvent>
 
     /**
@@ -343,6 +353,7 @@ public interface OpenAiClient : AutoCloseable {
         request: ResponsesApiRequest,
         target: ProviderTarget,
         purpose: RemoteCompactionPurpose,
+        beforeSend: (suspend () -> Unit)? = null,
     ): RemoteCompactionV2Response
 
     /**

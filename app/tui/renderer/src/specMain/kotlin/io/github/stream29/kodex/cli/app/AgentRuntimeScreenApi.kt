@@ -19,6 +19,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 @Composable
 public expect fun AgentRuntimeScreen(
     viewModel: AgentViewModel,
+    awaitingParentReply: Boolean,
     columns: Int,
     rows: Int,
     newLineKey: NewLineKey,

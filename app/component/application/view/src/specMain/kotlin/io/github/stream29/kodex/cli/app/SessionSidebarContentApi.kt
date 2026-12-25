@@ -5,14 +5,24 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputPhase
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
-import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
 /** Placement only; character/pixel sizes remain renderer-local. */
 public enum class SessionSidebarSide { Left, Right }
+
+/**
+ * @receiver The selected tool, or null when collapsed.
+ * @return The tool itself, or null when there is no shared body, including independently rendered tools.
+ */
+public inline val ToolWindowId?.sharedSidebarTool: ToolWindowId?
+    get() = when (this) {
+        ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions -> this
+        else -> null
+    }
 
 /** Captures a terminal and its renderer-owned placement. */
 public interface SidebarShellInteraction {
@@ -92,17 +102,23 @@ public interface SidebarShellRenderer {
 
 public interface SessionSidebarRenderer : SidebarShellRenderer {
     @Composable public fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit)
-    @Composable public fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit)
+    @Composable public fun Header(side: SessionSidebarSide, label: String, onToggleExpanded: () -> Unit)
+    @Composable public fun NoAgent()
     @Composable public fun Shells(
         entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit,
     )
-    @Composable public fun ShellStatus(message: String, failed: Boolean = false, onRetry: (() -> Unit)? = null) {}
+    /** @param onRetry Null when the observed source offers no retry for this status. */
+    @Composable public fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?)
     @Composable public fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide)
 }
 
+/**
+ * @param content Null or a tool without a shared body skips the entire frame.
+ * @param selectedAgent Null shows the renderer's selection prompt inside a shared frame.
+ */
 @Composable
 public expect fun SessionSidebarContent(
-    side: SessionSidebarSide, content: SidebarContent, selectedAgent: AgentViewModel?,
+    side: SessionSidebarSide, content: ToolWindowId?, selectedAgent: AgentViewModel?,
     renderer: SessionSidebarRenderer, onToggleExpanded: () -> Unit,
 )
 

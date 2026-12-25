@@ -76,8 +76,21 @@ private class DefaultNewSessionViewModel(
         }
     }.stateIn(local, SharingStarted.Eagerly, onlineClients.value)
 
-    override val submissionBlock = combine(settings, clients, environments, providerCatalog, ::submissionBlock)
-        .stateIn(local, SharingStarted.Eagerly, submissionBlock(settings.value, clients.value, environments.value, providerCatalog.value))
+    override val submissionBlock = combine(
+        settings,
+        clients,
+        environments,
+        providerCatalog,
+        draft.hasMatchingPendingFirstSubmit,
+    ) { currentSettings, currentClients, currentEnvironments, currentCatalog, hasMatchingPending ->
+        if (hasMatchingPending) null
+        else submissionBlock(currentSettings, currentClients, currentEnvironments, currentCatalog)
+    }.stateIn(
+        local,
+        SharingStarted.Eagerly,
+        if (draft.hasMatchingPendingFirstSubmit.value) null
+        else submissionBlock(settings.value, clients.value, environments.value, providerCatalog.value),
+    )
 
     private val runner = combine(settings, menuClients, probe, providerCatalog, ::projectRunner)
         .stateIn(local, SharingStarted.Eagerly, projectRunner(settings.value, menuClients.value, null, providerCatalog.value))
@@ -296,11 +309,20 @@ private class DefaultNewSessionViewModel(
         catalog: List<ProviderCatalogEntry>,
     ): RuntimeRunnerConfiguration = when (val provider = settings.providerConfig) {
         null -> RuntimeRunnerConfiguration.Unselected(settings.cwd?.environmentId.orEmpty())
-        is AgentProviderSelection.Responses -> RuntimeRunnerConfiguration.Responses(
-            provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
-            unavailableReason = provider.providerId?.takeIf { catalog.responsesProviderFor(it) == null }
-                ?.let { ExecutionUnavailableReason.ProviderUnavailable(it) },
-        )
+        is AgentProviderSelection.Responses -> {
+            val entry = catalog.responsesProviderFor(provider.providerId)
+            val valid = entry?.chooseResponses(
+                model = provider.model,
+                reasoningEffort = provider.reasoningEffort,
+                serviceTier = provider.serviceTier,
+            ) != null
+            RuntimeRunnerConfiguration.Responses(
+                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
+                unavailableReason = if (valid) null else ExecutionUnavailableReason.ProviderUnavailable(
+                    provider.providerId ?: entry?.provider?.id ?: "automatic",
+                ),
+            )
+        }
         is AgentProviderConfig.Gemini -> RuntimeRunnerConfiguration.Gemini(
             provider.providerId, provider.model, reasoningEffort = provider.reasoningEffort,
             unavailableReason = if (catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null)
@@ -338,8 +360,19 @@ private fun submissionBlock(
     val provider = settings.providerConfig ?: return SelectProviderToSend
     val cwd = settings.cwd
     if (cwd == null) return "Select an online workspace to send."
-    if (provider is AgentProviderSelection.Responses && catalog.responsesProviderFor(provider.providerId) == null) {
-        return "No matching Responses provider is available. $SelectProviderToSend"
+    if (provider is AgentProviderSelection.Responses) {
+        val entry = catalog.responsesProviderFor(provider.providerId)
+        if (entry == null) {
+            return "No matching Responses provider is available. $SelectProviderToSend"
+        }
+        if (entry.chooseResponses(
+                model = provider.model,
+                reasoningEffort = provider.reasoningEffort,
+                serviceTier = provider.serviceTier,
+            ) == null
+        ) {
+            return "The selected Responses model, reasoning effort or service tier is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"
+        }
     }
     if (provider is AgentProviderConfig.Gemini && catalog.llmProviderFor(provider.providerId)?.chooseGemini(provider.model, provider.reasoningEffort) == null) {
         return "The selected Gemini provider, model or reasoning effort is unavailable. Refresh the catalog or change the selection. $SelectProviderToSend"

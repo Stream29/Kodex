@@ -46,12 +46,12 @@ import java.nio.file.Path
 import kotlin.time.Duration as KotlinDuration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -206,9 +206,9 @@ internal class CloudTelemetry private constructor(
                             else "Active agents telemetry sample returned negative count ($count)"
                         }
                     }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
+                } catch (failure: Exception) {
+                    // A cancelled store operation can fail independently of the sampler's owner.
+                    currentCoroutineContext().ensureActive()
                     if (shouldWarnSampleFailure()) {
                         telemetryLogger.warn { "Active agents telemetry sample failed (${failure.javaClass.simpleName})" }
                     }

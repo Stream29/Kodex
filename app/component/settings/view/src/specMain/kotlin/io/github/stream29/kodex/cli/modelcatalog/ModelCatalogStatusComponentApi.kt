@@ -10,5 +10,7 @@ public expect fun ModelCatalogStatusContent(
     status: ModelCatalogStatus,
     refreshState: ProviderModelRefreshState?,
     gemini: Boolean = false,
+    connected: Boolean = true,
+    activeExtraModelCount: Int = 0,
     onRefresh: () -> Unit,
 ): Unit

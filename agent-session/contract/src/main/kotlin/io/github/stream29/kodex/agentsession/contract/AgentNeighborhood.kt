@@ -10,7 +10,8 @@ import kotlin.time.Instant
 public data class AgentNeighborhood(
     public val children: List<StoredAgentSummary>,
     public val parent: StoredAgentSummary?,
-    public val hiddenIdleCount: Int = 0,
+    public val hiddenCompletedCount: Int = 0,
+    public val selectedCwd: AgentCwd? = null,
     public val selected: StoredAgentSummary? = null,
     /** Lifecycle state of the selected Agent when it is a root Session, or `null` for subagents. */
     public val selectedSessionLifecycle: SessionLifecycle? = null,
@@ -32,7 +33,7 @@ public data class StoredAgentSummary(
     public val state: AgentState,
     /**
      * Whether a pending `Snapshot.AskUser` entry exists at this summary's evaluated cut,
-     * unredacted for both root Agents and subagents (presentation layers redact subagents separately).
+     * unredacted for both root Agents and subagents.
      */
     public val hasPendingAsk: Boolean = false,
 ) {

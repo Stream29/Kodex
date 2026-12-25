@@ -3,37 +3,24 @@ package io.github.stream29.kodex.rpc.models
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
 @Serializable
 public data class SubagentsQuery(
-    public val includeCompleted: Boolean = true,
-    /** Null uses the server's default Idle page size (20). */
-    public val idleLimit: Int? = null,
+    public val includeCompleted: Boolean = false,
+    public val completedLimit: Int = 20,
 )
 
-/** Direct children of the selected Agent, plus its immediate parent when it has one. */
+/** Direct children of the selected Agent and its current cwd. */
 @Serializable
 public data class SubagentsSnapshot(
     public val children: List<SubagentSummary>,
-    public val parent: SubagentSummary?,
-    public val hiddenIdleCount: Int = 0,
-    /** Metadata for the selected Agent when requested without its children. */
-    public val selected: SubagentSummary? = null,
-    /** Lifecycle state of the selected Agent when it is a root Session, or `null` for subagents. */
-    public val selectedSessionLifecycle: SessionLifecycle? = null,
-) {
-    init {
-        require(selectedSessionLifecycle == null || (parent == null && selected?.parentAgentId == null)) {
-            "selectedSessionLifecycle is only populated when the selected Agent is a root Session."
-        }
-    }
-}
+    public val hiddenCompletedCount: Int = 0,
+    public val selectedCwd: AgentCwd? = null,
+)
 
-/** The selected Agent, its parent and its children share the same execution model. */
+/** Identity, execution location, lifecycle facts and workspace of an Agent. */
 @Serializable
 public data class SubagentSummary(
     public val agentId: AgentId,
@@ -51,13 +38,4 @@ public data class SubagentSummary(
     public val running: Boolean get() = state is AgentStateValue.Running
     public val awaitingEvent: Boolean get() = state.awaitingEvent
     public val hasError: Boolean get() = state.hasError
-
-    /** First matching status bucket in priority order, derived strictly from independent activity facts. */
-    public val status: TaskSessionStatus
-        get() = TaskSessionStatus.fromFacts(
-            hasPendingAsk = hasPendingAsk,
-            running = running,
-            awaitingEvent = awaitingEvent,
-            hasError = hasError,
-        )
 }

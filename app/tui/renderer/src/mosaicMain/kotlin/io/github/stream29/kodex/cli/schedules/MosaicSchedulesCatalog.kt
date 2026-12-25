@@ -154,7 +154,7 @@ private class SchedulesRenderer(
                                         onOpen = { actions.openSession(session.rootAgentId) },
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
-                                        if (summary.hasPendingAsk == true) ScheduleMetadata("Awaiting reply")
+                                        if (summary.pendingReply == PendingReply.User) ScheduleMetadata("Awaiting reply")
                                         if (summary.hasError == true) {
                                             EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }

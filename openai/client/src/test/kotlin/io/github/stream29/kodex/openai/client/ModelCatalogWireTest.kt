@@ -16,10 +16,6 @@ val modelCatalogWireTest by testSuite {
               "data": [
                 {"id": "gpt-6.2-sol", "object": "model", "owned_by": "openai"},
                 {"id": "gpt-6.2-sol", "object": "model"},
-                {"id": "   ", "object": "model"},
-                {"id": 123},
-                {"object": "model"},
-                "not-an-object",
                 {"id": "custom/relay-model", "object": "model"}
               ]
             }
@@ -44,7 +40,16 @@ val modelCatalogWireTest by testSuite {
             """{"data":null}""",
             """{"data":"not-an-array"}""",
             """{"models":null}""",
+            """{"models":null,"data":[{"id":"gpt-6.2-sol"}]}""",
             """{"models":"not-an-array"}""",
+            """{"data":[{"id":"gpt-6.2-sol"},{"id":"   "}]}""",
+            """{"data":[{"id":" gpt-6.2-sol "}]}""",
+            """{"data":[{"id":123}]}""",
+            """{"data":[{"object":"model"}]}""",
+            """{"data":["not-an-object"]}""",
+            """{"data":[{"id":"gpt-6.2-sol"}],"has_more":true}""",
+            """{"data":[{"id":"gpt-6.2-sol"}],"next_page_token":"tok"}""",
+            """{"error":{"message":"boom"},"data":[{"id":"gpt-6.2-sol"}]}""",
             "[]",
             "<html>error</html>",
         )) {

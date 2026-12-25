@@ -61,15 +61,12 @@ public actual fun SessionCatalogPanel(
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
-    onResume: (suspend (AgentId) -> Unit)?,
-    showArchivedLabel: String,
     onSetArchived: (suspend (AgentId, Boolean) -> Unit)?,
     showScheduled: Boolean,
     onShowScheduled: ((Boolean) -> Unit)?,
     onRename: (suspend (AgentId) -> Unit)?,
     onDelete: (suspend (AgentId) -> Unit)?,
     onCopyId: ((AgentId) -> Unit)?,
-    copyIdLabel: String,
     newSession: (suspend (String?, String?) -> Unit)?,
     onToggleGroup: (SessionGroupKey) -> Unit,
     onToggleEnvironment: (String) -> Unit,
@@ -89,7 +86,7 @@ public actual fun SessionCatalogPanel(
         scope.launch { reportCommandFailure(latestFailure) { command() } }
     }
     renderer.Panel(
-        rows, title, showArchived, showArchivedLabel, showScheduled, onShowArchived, onShowScheduled,
+        rows, title, showArchived, showScheduled, onShowArchived, onShowScheduled,
         newSession?.let { action -> { runCommand { action(null, null) } } },
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onLimit,
@@ -132,12 +129,8 @@ public actual fun SessionCatalogPanel(
                 onDelete = onDelete?.let { action -> { if (reader.canDelete(row.agentId)) consume(action) } },
                 deleteEnabled = reader.canDelete(row.agentId),
                 onCopyId = onCopyId?.let { ::copyId },
-                copyIdLabel = copyIdLabel,
                 onSetArchived = onSetArchived?.let { action ->
                     { id, archived -> if (id == row.agentId) consume { action(it, archived) } }
-                },
-                onResume = onResume?.let { action ->
-                    { id -> if (id == row.agentId) consume(action) }
                 },
             )
         }

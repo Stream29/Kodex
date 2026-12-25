@@ -52,7 +52,7 @@ private fun sessionMenuLines(
     val status = buildList {
         add("Scheduled")
         if (summary.displayRunning == true) add("Running")
-        if (summary.hasPendingAsk == true) add("Awaiting reply")
+        if (summary.pendingReply == PendingReply.User) add("Awaiting reply")
         if (summary.awaitingEvent == true) add("Awaiting event")
         if (summary.hasError == true) add("Error")
         if (offline) add("Offline")

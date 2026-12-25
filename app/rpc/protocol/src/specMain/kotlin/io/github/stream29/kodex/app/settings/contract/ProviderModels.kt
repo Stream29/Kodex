@@ -2,7 +2,11 @@
 
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.openai.CatalogModelRow
+import io.github.stream29.kodex.openai.ExtraModelMetadata
+import io.github.stream29.kodex.openai.ModelCatalogFailureReason
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -13,9 +17,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
-import io.github.stream29.kodex.openai.applyModelOverrides
-import io.github.stream29.kodex.openai.exactModelOrNull
-import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.openai.enumerateCatalogModels
+import io.github.stream29.kodex.openai.exactCatalogModelOrNull
 import io.github.stream29.kodex.openai.validateExtraModelIds
 import io.github.stream29.kodex.openai.validateModelOverrideRules
 import kotlinx.serialization.EncodeDefault
@@ -63,8 +66,6 @@ public const val GeminiStorageDisclosure: String =
         "Turning storage off uses local history instead of a remote interaction ID."
 
 public val GeminiDefaultModel: OpenAiModelId = OpenAiModelId("gemini-4-hydrogen")
-
-public expect fun ProviderProtocol.builtInModels(): List<ModelInfo>
 
 /** Capabilities that may be enabled on a provider within its protocol upper bound. */
 @Serializable
@@ -161,16 +162,46 @@ public data class ProviderSummary(
 }
 
 /**
- * Per-provider isolated model catalog snapshot carrying base models on the wire.
+ * Per-provider snapshot. [baseModels] contains only remote members, enriched but not overridden.
  * Gemini base rows are selectable candidates, not proof of tool support.
- * Effective published models are derived via [ProviderCatalogEntry.models].
+ * [effectiveExtraModelIds] is non-null only when this provider has a live LLM catalog connection
+ * and lists configured extra IDs not suppressed by remote rows (or filtered-out Google names).
+ * Effective published models are derived via [ProviderCatalogEntry.models] and [ProviderCatalogEntry.catalogRows].
+ * Search-only connections expose the remote row count in [catalogStatus] but no [baseModels].
  */
 @Serializable
 public data class ProviderCatalogEntry(
     public val provider: ProviderSummary,
     public val baseModels: List<ModelInfo>,
     public val catalogStatus: ModelCatalogStatus,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val effectiveExtraModelIds: List<OpenAiModelId>? = null,
+    /** Candidate from the current remote catalog, not proof of search access. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val webSearchModel: OpenAiModelId? = null,
+    /** Online fields used for active extra IDs only. The keys never establish membership. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
 )
+
+/** Explains the absence of a search candidate without treating a failed refresh as an empty list. */
+public fun ModelCatalogStatus.webSearchUnavailableReason(): String {
+    val attempt = lastAttempt
+    return when {
+        attempt?.failureReason == ModelCatalogFailureReason.AuthUnavailable -> "Provider credentials are unavailable."
+        source == ModelCatalogSource.Remote && modelCount == 0 -> "The remote model list is empty."
+        source == ModelCatalogSource.Remote -> "No compatible Web search model in the remote catalog."
+        refreshing -> "Loading the remote model list."
+        attempt != null && !attempt.succeeded -> {
+            val reason = attempt.httpStatus?.let { "HTTP $it" } ?: attempt.failureReason?.name ?: "unknown error"
+            "Initial model list refresh failed ($reason)."
+        }
+        else -> "The remote model list has not been fetched."
+    }
+}
 
 /** Only an automatic selection (null) may use the first LLM provider. */
 public fun List<ProviderCatalogEntry>.llmProviderFor(providerId: String?): ProviderCatalogEntry? =
@@ -181,21 +212,75 @@ public fun List<ProviderCatalogEntry>.responsesProviderFor(providerId: String?):
         ProviderCapability.Llm in it.provider.capabilities && it.provider.protocol.responsesProtocol != null
 }
 
-/** Effective published models derived by applying [ProviderSummary.modelOverrides] to [ProviderCatalogEntry.baseModels]. */
-public val ProviderCatalogEntry.models: List<ModelInfo>
-    get() = baseModels.map { applyModelOverrides(provider.modelOverrides, it) }
+/** True when this snapshot represents a connected LLM provider with an active catalog store. */
+public val ProviderCatalogEntry.isLlmCatalogConnected: Boolean
+    get() = effectiveExtraModelIds != null && ProviderCapability.Llm in provider.capabilities
 
-/** Resolves [model] against [ProviderCatalogEntry.baseModels] and applies [ProviderSummary.modelOverrides] to the requested slug. */
+/** Search-only providers can explicitly load their catalog without becoming LLM providers. */
+public val ProviderCatalogEntry.canRefreshCatalog: Boolean
+    get() = if (ProviderCapability.Llm in provider.capabilities) isLlmCatalogConnected
+    else ProviderCapability.WebSearch in provider.capabilities && provider.health == ProviderHealth.Active &&
+        (!provider.protocol.isApiKey || (provider.apiKeyMasked != null && provider.baseUrl != null))
+
+/** Pure remote models eligible for this connected LLM snapshot (empty until a complete remote fetch succeeds). */
+public val ProviderCatalogEntry.remoteModels: List<ModelInfo>
+    get() = if (isLlmCatalogConnected && catalogStatus.source == ModelCatalogSource.Remote) baseModels else emptyList()
+
+/** Effective base catalog rows paired with provenance (remote first, then effective extra IDs), without overrides. */
+public val ProviderCatalogEntry.baseCatalogRows: List<CatalogModelRow>
+    get() = if (!isLlmCatalogConnected) emptyList()
+    else enumerateCatalogModels(remoteModels, effectiveExtraModelIds, provider.protocol.responsesProtocol, extraModelMetadata)
+
+/** Effective published catalog rows paired with provenance and [ProviderSummary.modelOverrides] applied once. */
+public val ProviderCatalogEntry.catalogRows: List<CatalogModelRow>
+    get() = if (!isLlmCatalogConnected) emptyList()
+    else enumerateCatalogModels(
+        remoteModels, effectiveExtraModelIds, provider.protocol.responsesProtocol, extraModelMetadata, provider.modelOverrides,
+    )
+
+/** Effective published models derived from [catalogRows] with [ProviderSummary.modelOverrides] applied once. */
+public val ProviderCatalogEntry.models: List<ModelInfo>
+    get() = catalogRows.map { it.model }
+
+/** Exact effective row lookup (remote first, then effective extra IDs), optionally applying [ProviderSummary.modelOverrides]. */
+public fun ProviderCatalogEntry.exactCatalogRow(
+    model: OpenAiModelId,
+    applyOverrides: Boolean = false,
+): CatalogModelRow? {
+    if (!isLlmCatalogConnected) return null
+    val rules = if (applyOverrides) provider.modelOverrides else emptyList()
+    return exactCatalogModelOrNull(
+        remoteModels, effectiveExtraModelIds, model, provider.protocol.responsesProtocol, extraModelMetadata, rules,
+    )
+}
+
+/** Resolves [model] strictly against exact effective rows (never fabricating 272k or prefix matches for admission). */
 public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
-    if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        exactModelOrNull(baseModels, model, provider.modelOverrides) ?: ModelInfo(model, model.value)
-    } else resolveModelInfo(baseModels, model, provider.modelOverrides)
+    exactCatalogRow(model, applyOverrides = true)?.model ?: ModelInfo(model, model.value)
+
+/** Returns the exact effective model with overrides applied, or `null` if [model] is not eligible in this snapshot. */
+public fun ProviderCatalogEntry.effectiveModelOrNull(model: OpenAiModelId): ModelInfo? =
+    exactCatalogRow(model, applyOverrides = true)?.model
 
 public expect fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known>
 public expect fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier>
 
-/** Exact Gemini metadata supplements, not a membership filter for remote candidates. */
-public expect val geminiInteractionModels: Map<OpenAiModelId, ModelInfo>
+/** One exact base row and its protocol capabilities. Gemini always permits server-default thinking. */
+public class ProviderModelPickerRow internal constructor(
+    internal val provider: ProviderSummary,
+    public val row: CatalogModelRow,
+    public val efforts: List<ReasoningEffort.Known>,
+    public val tiers: List<ServiceTier>,
+) {
+    public val selectable: Boolean
+        get() = provider.protocol == ProviderProtocol.GeminiInteractions || (efforts.isNotEmpty() && tiers.isNotEmpty())
+}
+
+/** Preserves [baseCatalogRows] order, including unselectable rows needed for runtime labels. */
+public expect fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPickerRow>
+
+/** Runtime hint: the exact new-session Responses choice's effort, or Gemini's remote metadata default. */
+public expect val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
 
 public expect fun ProviderCatalogEntry.chooseGemini(
     model: OpenAiModelId? = null,

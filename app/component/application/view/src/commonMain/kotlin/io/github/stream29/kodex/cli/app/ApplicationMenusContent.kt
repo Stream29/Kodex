@@ -96,7 +96,7 @@ public actual fun ApplicationMenusContent(
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
         onResume = { request ->
             tabCommand(request) { tab ->
-                if (tab.summary()?.role is AgentTabRole.Subagent && tab.summary()?.durablePosition?.completion != null && tab.summary()?.running == false) {
+                if (tab.summary().canResumeFromTab(tab.agent.value?.turnState?.value)) {
                     viewModel.resumeAgent(tab)
                 }
             }

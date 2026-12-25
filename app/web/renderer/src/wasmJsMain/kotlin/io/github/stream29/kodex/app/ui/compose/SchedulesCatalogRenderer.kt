@@ -206,7 +206,7 @@ private fun ScheduleSessionRow(
         semantics = {
             stateDescription = listOfNotNull(
                 "Running".takeIf { summary.displayRunning == true },
-                "Awaiting reply".takeIf { summary.hasPendingAsk == true },
+                "Awaiting reply".takeIf { summary.pendingReply == PendingReply.User },
                 "Error".takeIf { summary.hasError == true },
                 "Offline".takeIf { offline },
             ).joinToString("; ")
@@ -219,7 +219,7 @@ private fun ScheduleSessionRow(
         val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
         SidebarSessionTitle(summary.displayTitle(), summary.displayRunning == true, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
         SidebarSessionStatus(
-            awaitingReply = summary.hasPendingAsk == true,
+            awaitingReply = summary.pendingReply == PendingReply.User,
             archived = false,
             error = summary.hasError == true,
             offline = offline,

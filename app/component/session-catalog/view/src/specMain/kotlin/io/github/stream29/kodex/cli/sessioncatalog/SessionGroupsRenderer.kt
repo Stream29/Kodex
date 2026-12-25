@@ -3,8 +3,6 @@ package io.github.stream29.kodex.cli.sessioncatalog
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.app.session.contract.AgentTabRole
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -19,7 +17,6 @@ public interface SessionCatalogMenuOrigin {
 public sealed interface SessionGroupRow {
     public data object Loading : SessionGroupRow
     public data object Empty : SessionGroupRow
-    public data class Notice(public val message: String) : SessionGroupRow
     public data class Failed(public val message: String) : SessionGroupRow
     public data object Retry : SessionGroupRow
     public data class TaskHeader(
@@ -87,7 +84,6 @@ public sealed interface SessionGroupRow {
         public val environmentId: String = "",
         public val taskStatus: TaskSessionStatus? = null,
         public val environmentStatus: EnvironmentStatus? = null,
-        public val disambiguationSuffix: String = "",
         public val environmentLabel: String? = null,
     ) : SessionGroupRow {
         public val key: SessionGroupKey
@@ -104,7 +100,7 @@ public sealed interface SessionGroupRow {
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
     }
 
-    /** Idle pagination for Tasks and Subagents. Null [hiddenCount] denotes Show less. */
+    /** Idle pagination for Tasks. Null [hiddenCount] denotes Show less. */
     public data class IdleLimit(public val hiddenCount: Int?) : SessionGroupRow
 }
 
@@ -119,17 +115,10 @@ public inline val EnvironmentStatus?.catalogWarningLabel: String?
         EnvironmentStatus.Online, null -> null
     }
 
-/** Leaf projection. A root never exposes completion, even when the same ID is open in a tab. */
+/** Root session displayed in Sessions or Tasks. */
 public class CatalogPresentation(public val row: SessionGroupRow.Entry, public val summary: AgentSummary) {
     public val agentId: AgentId get() = row.agentId
-    public val isChild: Boolean get() = summary.role is AgentTabRole.Subagent
-    public val title: String get() = summary.displayTitle() + row.disambiguationSuffix
-    public val completion: AgentStateValue.Completed? get() = summary.durablePosition?.completion.takeIf { isChild }
-    public val completionLabel: String? get() = when (completion) {
-        AgentStateValue.Completed.Success -> "Completed"
-        is AgentStateValue.Completed.Failure -> "Failed"
-        null -> null
-    }
+    public val title: String get() = summary.displayTitle()
     public val offline: Boolean get() = row.environmentStatus?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
 }
 
@@ -147,8 +136,6 @@ public expect fun sessionCatalogMenuActions(
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
     onCopyId: (() -> Unit)?,
-    copyIdLabel: String,
-    onResume: ((AgentId) -> Unit)? = null,
     onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
 ): List<SessionCatalogMenuAction>
 
@@ -165,7 +152,6 @@ public interface SessionGroupsRenderer {
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
-        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -192,9 +178,7 @@ public interface SessionGroupsRenderer {
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
         onCopyId: (() -> Unit)?,
-        copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onResume: ((AgentId) -> Unit)?,
     )
 
 }

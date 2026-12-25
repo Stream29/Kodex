@@ -111,6 +111,11 @@ internal val RawControlsSnapshot.commands: List<TurnControl>
         for (entry in entries) add((entry as? QueuedControlEntry.Valid)?.control ?: break)
     }
 
+internal enum class ExactAckOutcome {
+    ConfirmedRemoved,
+    NotFound,
+}
+
 internal class ControlsMirror(
     private val store: TurnStore,
     private val agentId: AgentId,
@@ -138,22 +143,37 @@ internal class ControlsMirror(
 
     fun observeVersion(): Flow<Long> = snapshots.mapNotNull { it?.version }.distinctUntilChanged()
 
-    suspend fun ackControl(rawToken: String, expectedVersion: Long? = null, expectedIndex: Int? = null): Boolean {
+    suspend fun ackControl(
+        rawToken: String,
+        expectedVersion: Long? = null,
+        expectedIndex: Int? = null,
+        refreshOnSuccess: Boolean = true,
+    ): Boolean {
         val acked = store.ackControl(agentId, leaseId, rawToken, expectedVersion, expectedIndex)
-        refresh()
+        if (!acked || refreshOnSuccess) refresh()
         return acked
     }
 
-    suspend fun ackExact(entry: QueuedControlEntry.Valid, version: Long, verifyRetry: suspend () -> Unit) {
+    suspend fun isolateCorrupted(entry: QueuedControlEntry.Corrupted, version: Long, index: Int): Boolean {
+        turnOwnerLogger.warn { "Isolating malformed control: ${entry.errorMessage}" }
+        return ackControl(entry.rawToken, version, index)
+    }
+
+    suspend fun ackExact(
+        entry: QueuedControlEntry.Valid,
+        version: Long,
+        refreshOnSuccess: Boolean = true,
+        verifyRetry: suspend () -> Unit,
+    ): ExactAckOutcome {
         var expectedVersion = version
         var index = entry.index
         repeat(8) {
-            if (ackControl(entry.rawToken, expectedVersion, index)) return
-            val latest = current() // ackControl refreshed Q even on a CAS miss.
+            if (ackControl(entry.rawToken, expectedVersion, index, refreshOnSuccess)) return ExactAckOutcome.ConfirmedRemoved
+            val latest = current() // A CAS miss always refreshes the mirror.
             val match = latest.entries.firstOrNull {
                 it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken &&
                     it.control == entry.control
-            } ?: return
+            } ?: return ExactAckOutcome.NotFound
             verifyRetry()
             expectedVersion = latest.version
             index = match.index
@@ -1253,18 +1273,15 @@ internal class TurnOwner(
             while (true) {
                 val current = ownedFrontier()
                 val snapshot = controls.refresh()
-                val candidate = snapshot.entries.firstNotNullOfOrNull { raw ->
-                    val valid = raw as? QueuedControlEntry.Valid ?: return@firstNotNullOfOrNull null
-                    val note = valid.control as? TurnControl.ProgressNote ?: return@firstNotNullOfOrNull null
-                    valid to note
-                } ?: return
-                val (entry, note) = candidate
-                if (note.targetEpoch != current.revertClock) {
-                    controls.ackExact(entry, snapshot.version) {}
-                    continue
+                val selected = selectRunnable(snapshot, current.revertClock, ControlSelectionMode.Ready) ?: return
+                when (val entry = selected.entry) {
+                    is QueuedControlEntry.Corrupted -> controls.isolateCorrupted(entry, snapshot.version, selected.index)
+                    is QueuedControlEntry.Valid -> {
+                        val note = entry.control as? TurnControl.ProgressNote ?: return
+                        if (note.targetEpoch == current.revertClock) persistProgressNoteLocked(note, current)
+                        controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
+                    }
                 }
-                persistProgressNoteLocked(note, current)
-                controls.ackExact(entry, snapshot.version) {}
             }
         }
     }

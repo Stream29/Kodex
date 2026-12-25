@@ -10,27 +10,42 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
+import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.availableReasoningEfforts
-import io.github.stream29.kodex.openai.availableServiceTiers
-import io.github.stream29.kodex.openai.exactModelOrNull
-import io.github.stream29.kodex.openai.normalizeEffort
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection as Rejection
 
+public data class CreationCatalogHandle(
+    public val entry: ProviderCatalogEntry,
+    public val catalogIdentity: Any,
+)
+
 public sealed interface AgentCreation {
     public data class Ready(
         public val settings: KodexAgentSettings,
         public val directory: DirectoryQuery,
-    ) : AgentCreation
+    ) : AgentCreation {
+        internal var catalogIdentity: Any? = null
+            private set
+        internal var rowSource: ModelCatalogRowSource? = null
+            private set
+
+        internal fun withCatalogProvenance(
+            catalogIdentity: Any?,
+            rowSource: ModelCatalogRowSource?,
+        ): Ready = copy().also {
+            it.catalogIdentity = catalogIdentity
+            it.rowSource = rowSource
+        }
+    }
 
     public data class Rejected(public val reason: Rejection) : AgentCreation
 }
@@ -66,35 +81,21 @@ public fun resolveAgentCreation(
             config
         }
         is AgentProviderConfig.Gemini -> {
-            val entry = catalog?.takeIf { it.provider.id == config.providerId }
+            val entry = catalog?.takeIf { it.provider.id == config.providerId && it.isLlmCatalogConnected }
                 ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
             entry.chooseGemini(config.model, config.reasoningEffort) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
         }
         is AgentProviderSelection.Responses -> {
-            val entry = catalog?.takeIf { config.providerId == null || it.provider.id == config.providerId }
+            val entry = catalog?.takeIf { (config.providerId == null || it.provider.id == config.providerId) && it.isLlmCatalogConnected }
                 ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            val protocol = entry.provider.protocol.responsesProtocol
-                ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
-            if (entry.provider.protocol == ProviderProtocol.DeepSeekResponses) {
-                entry.chooseResponses(
-                    model = config.model, reasoningEffort = config.reasoningEffort, serviceTier = config.serviceTier,
-                )?.bind(entry.provider.id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
-            } else {
-                val effort = protocol.normalizeEffort(config.reasoningEffort)
-                val models = entry.baseModels
-                val model = exactModelOrNull(models, config.model)
-                if (config.model.value.isBlank() ||
-                    effort !is ReasoningEffort.Known ||
-                    (model == null && requestedProvider != null && models.isNotEmpty()) ||
-                    (model != null && (
-                        effort !in model.availableReasoningEfforts(protocol) ||
-                            config.serviceTier !in model.availableServiceTiers(protocol)
-                        ))
-                ) {
-                    return AgentCreation.Rejected(Rejection.InvalidConfiguration)
-                }
-                config.copy(reasoningEffort = effort).bind(entry.provider.id)
+            if (entry.provider.protocol.responsesProtocol == null || config.model.value.isBlank()) {
+                return AgentCreation.Rejected(Rejection.InvalidConfiguration)
             }
+            entry.chooseResponses(
+                model = config.model,
+                reasoningEffort = config.reasoningEffort,
+                serviceTier = config.serviceTier,
+            )?.bind(entry.provider.id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
         }
     }
     val directoryPath = if (
@@ -153,18 +154,42 @@ public fun isAbsoluteOrHome(path: String): Boolean =
 public class AgentCreationResolver(
     private val defaults: () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
     private val resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
+    private val resolveCatalogWithIdentity: (suspend (String?, Boolean) -> CreationCatalogHandle?)? = null,
+    private val revalidateCatalog: (suspend (String, Any) -> ProviderCatalogEntry?)? = null,
     private val acpClientLookup: AcpClientConfigLookup? = null,
     private val environments: suspend () -> List<EnvironmentDescriptor> = { emptyList() },
     private val cwdValidator: CwdValidatorPort = CwdValidatorPort { _, query ->
         DirectoryValidationResult.Directory(query.path)
     },
 ) {
-    internal suspend fun allocationRejection(settings: KodexAgentSettings): Rejection? {
-        val config = settings.runner.providerConfig as? AgentProviderConfig.Gemini ?: return null
-        val entry = resolveCatalog(config.providerId)?.takeIf { it.provider.id == config.providerId }
+    internal suspend fun allocationRejection(decision: AgentCreation.Ready): Rejection? {
+        val config = decision.settings.runner.providerConfig
+        val providerId = when (config) {
+            is AgentProviderConfig.Responses -> config.providerId
+            is AgentProviderConfig.Gemini -> config.providerId
+            is AgentProviderConfig.Acp -> return null
+        }
+        val entry = if (revalidateCatalog != null) {
+            val identity = decision.catalogIdentity ?: return Rejection.ProviderUnavailable
+            revalidateCatalog.invoke(providerId, identity)
+        } else {
+            resolveCatalog(providerId)
+        }?.takeIf { it.provider.id == providerId && it.isLlmCatalogConnected }
             ?: return Rejection.ProviderUnavailable
-        return if (entry.chooseGemini(config.model, config.reasoningEffort) == config) null
-        else Rejection.InvalidConfiguration
+        val valid = when (config) {
+            is AgentProviderConfig.Gemini ->
+                entry.chooseGemini(config.model, config.reasoningEffort) == config &&
+                    (decision.rowSource == null || entry.exactCatalogRow(config.model)?.source == decision.rowSource)
+            is AgentProviderConfig.Responses ->
+                entry.chooseResponses(
+                    model = config.model,
+                    reasoningEffort = config.reasoningEffort,
+                    serviceTier = config.serviceTier,
+                )?.bind(entry.provider.id) == config &&
+                    (decision.rowSource == null || entry.exactCatalogRow(config.model)?.source == decision.rowSource)
+            is AgentProviderConfig.Acp -> true
+        }
+        return if (valid) null else Rejection.InvalidConfiguration
     }
 
     public suspend fun resolve(
@@ -186,19 +211,43 @@ public class AgentCreationResolver(
         } else null
         val config = selectProvider(source, defaults, provider)
         val acp = (config as? AgentProviderConfig.Acp)?.let { acpClientLookup?.getClientConfig(it.clientConfigId) }
-        val catalog = when (config) {
-            is AgentProviderConfig.Acp -> null
-            is AgentProviderConfig.Gemini -> resolveCatalog(config.providerId)
-            is AgentProviderSelection.Responses ->
-                if (config.providerId?.isBlank() == true) null else resolveCatalog(config.providerId)
+        val catalogHandle: CreationCatalogHandle?
+        val catalog: ProviderCatalogEntry? = when (config) {
+            is AgentProviderConfig.Acp -> {
+                catalogHandle = null
+                null
+            }
+            is AgentProviderConfig.Gemini -> {
+                catalogHandle = resolveCatalogWithIdentity?.invoke(config.providerId, false)
+                catalogHandle?.entry ?: if (resolveCatalogWithIdentity == null) resolveCatalog(config.providerId) else null
+            }
+            is AgentProviderSelection.Responses -> {
+                if (config.providerId?.isBlank() == true) {
+                    catalogHandle = null
+                    null
+                } else {
+                    catalogHandle = resolveCatalogWithIdentity?.invoke(config.providerId, config.providerId == null)
+                    catalogHandle?.entry ?: if (resolveCatalogWithIdentity == null) resolveCatalog(config.providerId) else null
+                }
+            }
         }
         val decision = resolveAgentCreation(
             source, defaults, cwd, provider, fallbackEnvironment, acp, catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
+        val resolvedRowSource = when (val bound = decision.settings.runner.providerConfig) {
+            is AgentProviderConfig.Responses -> catalog?.exactCatalogRow(bound.model)?.source
+            is AgentProviderConfig.Gemini -> catalog?.exactCatalogRow(bound.model)?.source
+            is AgentProviderConfig.Acp -> null
+        }
         val target = decision.settings.cwd
         return when (val result = cwdValidator.validate(target.environmentId, decision.directory)) {
-            is DirectoryValidationResult.Directory -> decision.copy(settings = decision.settings.copy(cwd = target.copy(path = result.path)))
+            is DirectoryValidationResult.Directory -> decision.copy(
+                settings = decision.settings.copy(cwd = target.copy(path = result.path)),
+            ).withCatalogProvenance(
+                catalogIdentity = catalogHandle?.catalogIdentity,
+                rowSource = resolvedRowSource,
+            )
             is DirectoryValidationResult.Failure -> AgentCreation.Rejected(result.reason.toSpawnRejection())
             null -> AgentCreation.Rejected(Rejection.EnvironmentOffline)
         }

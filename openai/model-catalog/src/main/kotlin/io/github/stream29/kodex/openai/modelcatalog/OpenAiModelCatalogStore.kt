@@ -38,12 +38,8 @@ public interface OpenAiModelCatalogStore : AutoCloseable {
     public suspend fun refresh(): ModelCatalogRefreshResult
 
     /**
-     * Google requires an exact current slug; a missing slug throws [NoSuchElementException].
-     * Responses resolves [model] against the latest snapshot using the longest matching
-     * slug prefix. If no direct match exists, a single provider namespace
-     * segment may be stripped before matching. The result retains the
-     * requested slug, even when a more general entry supplied its metadata.
-     * An unknown slug still receives conservative fallback metadata.
+     * Resolves the exact current remote or configured LLM member, without user overrides.
+     * @throws NoSuchElementException if the slug is not an active LLM member.
      */
     public fun resolve(model: OpenAiModelId): ModelInfo
 

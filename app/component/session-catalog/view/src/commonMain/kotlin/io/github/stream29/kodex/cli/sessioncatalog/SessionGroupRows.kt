@@ -21,12 +21,10 @@ public actual fun sessionCatalogMenuActions(
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
     onCopyId: (() -> Unit)?,
-    copyIdLabel: String,
-    onResume: ((AgentId) -> Unit)?,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
 ): List<SessionCatalogMenuAction> = buildList {
     val id = row.agentId
-    onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, it)) }
+    onCopyId?.let { add(SessionCatalogMenuAction("Copy session ID", it)) }
     if (row.summary.role == io.github.stream29.kodex.app.session.contract.AgentTabRole.Root) {
         onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
         onSetArchived?.let { archiveAction ->
@@ -42,8 +40,6 @@ public actual fun sessionCatalogMenuActions(
             val enabled = deleteEnabled && row.summary.isIdleForDeletion
             add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
         }
-    } else if (row.completion != null && onResume != null) {
-        add(SessionCatalogMenuAction("Resume", { if (row.summary.running == false) onResume(id) }, enabled = row.summary.running == false))
     }
 }
 
@@ -53,21 +49,18 @@ public actual fun sessionCatalogMenuInformationLines(
     updatedAt: String?,
 ): List<String> = buildList {
     add(row.title)
-    add(if (row.isChild) "Agent #${row.agentId.value}" else "Session #${row.agentId.value}")
+    add("Session #${row.agentId.value}")
     val status = buildList {
-        if (!row.isChild) {
-            when (row.summary.lifecycle?.value) {
-                SessionLifecycle.Active -> add("Active")
-                SessionLifecycle.Scheduled -> add("Scheduled")
-                is SessionLifecycle.Archived -> add("Archived")
-                null -> Unit
-            }
-        } else if (row.completion == null) add("Open")
-        row.completionLabel?.let { add(it) }
+        when (row.summary.lifecycle?.value) {
+            SessionLifecycle.Active -> add("Active")
+            SessionLifecycle.Scheduled -> add("Scheduled")
+            is SessionLifecycle.Archived -> add("Archived")
+            null -> Unit
+        }
         if (row.summary.displayRunning == true) add("Running")
-        if (row.summary.hasPendingAsk == true) add("Awaiting reply")
+        if (row.summary.pendingReply == PendingReply.User) add("Awaiting reply")
         if (row.summary.awaitingEvent == true) add("Awaiting event")
-        if (row.summary.hasError == true && row.completion == null) add("Error")
+        if (row.summary.hasError == true) add("Error")
         if (row.offline) add("Offline")
     }
     if (status.isNotEmpty()) add("Status: ${status.joinToString(", ")}")
@@ -145,15 +138,13 @@ internal fun SessionGroupsState.rows(
     }
 }
 
-public actual fun taskSessionGroupRows(
+internal fun tasksCatalogRows(
     state: TasksCatalogState,
     selected: AgentId?,
     environments: List<EnvironmentDescriptor>,
-    initialIdleLimit: Int,
-    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
 ): List<SessionGroupRow> {
     val canShowMore = state.hiddenIdleCount > 0
-    val canShowLess = state.idleLimit > initialIdleLimit
+    val canShowLess = state.idleLimit > InitialTasksIdleLimit
     val taskGroups = state.groups?.filter {
         it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (canShowMore || canShowLess))
     } ?: return state.failure?.rows() ?: listOf(SessionGroupRow.Loading)
@@ -169,7 +160,7 @@ public actual fun taskSessionGroupRows(
                 val envLabel = environmentLabel(descriptor)
                 val envStatus = descriptor?.status
                 val envKey = TaskEnvironmentKey(status = group.status, environmentId = envId)
-                val expanded = isEnvironmentExpanded.invoke(envKey)
+                val expanded = state.isEnvironmentExpanded(envKey)
                 add(
                     SessionGroupRow.TaskEnvironmentHeader(
                         status = group.status,

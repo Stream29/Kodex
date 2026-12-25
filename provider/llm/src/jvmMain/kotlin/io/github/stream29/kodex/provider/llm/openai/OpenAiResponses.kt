@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.provider.llm.openai
 
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
@@ -9,9 +8,6 @@ import io.github.stream29.kodex.provider.llm.responses.ModelHistoryProjection
 
 internal object OpenAiResponses : ResponsesPolicy {
     override val nativeCompaction = true
-
-    override fun model(target: ProviderExecutionTarget, catalog: List<ModelInfo>, config: AgentProviderConfig.Responses) =
-        resolveModelInfo(catalog, config.model, target.modelOverrides)
 
     override fun supports(runner: AgentRunnerSettings.Responses, tools: List<ToolSpec>) = true
 

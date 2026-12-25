@@ -23,6 +23,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 @Composable
 public actual fun AgentRuntimeScreen(
     viewModel: AgentViewModel,
+    awaitingParentReply: Boolean,
     columns: Int,
     rows: Int,
     newLineKey: NewLineKey,
@@ -53,6 +54,7 @@ public actual fun AgentRuntimeScreen(
         ),
         onBrowseWorkingDirectory = onBrowseWorkingDirectory,
         onOpenSettings = onOpenSettings,
+        awaitingParentReply = awaitingParentReply,
     )
 }
 
@@ -111,8 +113,10 @@ private class MosaicAgentPageRenderer(
                 }
             },
         )
-        val actionWidths = agentStatusActionWidths(inputs.turnState, inputs.idleControls, inputs.canStopParked)
-        CompositionLocalProvider(LocalStatusMetricsActionWidths provides actionWidths) {
+        val followingWidths = statusMetricsFollowingWidths(
+            columns, inputs.awaitingParentReply, inputs.turnState, inputs.idleControls, inputs.canStopParked,
+        )
+        CompositionLocalProvider(LocalStatusMetricsFollowingWidths provides followingWidths) {
             Column(Modifier.width(columns).height(rows)) { content(slots) }
         }
     }
@@ -254,6 +258,7 @@ internal fun measureAgentPage(
         runtimeState = runtimeState,
         executionUnavailable = executionUnavailable,
         canStopParked = inputs.canStopParked,
+        awaitingParentReply = inputs.awaitingParentReply,
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerFailureRows - providerSelectionRows)

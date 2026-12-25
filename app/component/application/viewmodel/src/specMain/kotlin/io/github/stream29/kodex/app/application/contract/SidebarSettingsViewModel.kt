@@ -54,11 +54,11 @@ public data class SidebarLocalSeed(
  * directly, with local focus/scroll/hover/drag and popup geometry in the renderer.
  * A collapsed/unmounted sidebar does not close its borrowed Agent or process children.
  *
- * None renders an empty body; TerminalSessions borrows the Agent's raw registry and
- * displays only ongoing processes sorted by session id, without deleting retained
- * completed entries. HistoryIndex borrows that Agent's existing child and acquires
- * independent read handles for each side. No selected Agent yields an empty body,
- * not another registry/loader. Arrows, splitters, popup anchors and terminal-width
+ * A null selection collapses that side. TerminalSessions borrows the Agent's registry
+ * and groups running and recent sessions, newest first within each group.
+ * HistoryIndex borrows that Agent's existing child and acquires independent read
+ * handles for each side. Both tools prompt for a selection when no Agent is selected.
+ * Arrows, splitters, popup anchors and terminal-width
  * clamping are view-only concerns; they do not become persistent/spec geometry.
  */
 public interface SidebarSettingsViewModel {
@@ -72,8 +72,9 @@ public interface SidebarSettingsViewModel {
      * Emits the latest user-committed local sidebar snapshot (panels and logical requested widths)
      * whenever the user explicitly toggles, selects, or collapses a sidebar or commits a width resize.
      *
-     * Remains `null` until the first explicit user mutation, and never emits for [initializeViewport]
-     * or [restoreLocalState] alone.
+     * Remains `null` until the first user commit. [initializeViewport] and unconditional restores never
+     * update it. After a user commit, [restoreLocalState] with `onlyIfUntouched = true` refreshes the
+     * snapshot from current selections and persistable widths, which may notify existing collectors.
      */
     public val localPersistenceState: StateFlow<SidebarLocalSeed?>
         get() = emptySidebarLocalPersistenceState

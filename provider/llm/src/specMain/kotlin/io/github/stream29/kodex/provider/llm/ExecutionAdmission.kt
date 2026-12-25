@@ -25,6 +25,8 @@ public class AdmittedTarget(
     public val unchanged: Boolean,
     /** Release exactly once in finally after preflight or the fenced commit attempt. */
     public val releaseGuard: (() -> Unit)?,
+    /** Revalidates the catalog basis captured at initial target resolution. */
+    public val revalidateCatalog: (suspend () -> Unit)? = null,
 )
 
 /** Read-only admission. Resolve again when the owner consumes the intent. */
@@ -33,6 +35,7 @@ public expect class ExecutionAdmission(
     resolveGemini: suspend (AgentProviderConfig.Gemini) -> AgentProviderConfig.Gemini?,
     acpDefaultModel: suspend (clientId: String, environmentId: String) -> String?,
     guardDirectory: suspend (previous: AgentCwd, target: AgentCwd) -> Pair<AgentCwd, () -> Unit>,
+    captureCatalogBasis: (suspend (KodexAgentSettings) -> (suspend () -> Unit)?)? = null,
 ) {
     public fun canDrain(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean
     public fun isUnchangedForSampling(previous: KodexAgentSettings, intent: ExecutionConfigurationIntent): Boolean

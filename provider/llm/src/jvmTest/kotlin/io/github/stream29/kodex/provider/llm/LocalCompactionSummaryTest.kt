@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.provider.llm
 
-import io.github.stream29.kodex.provider.llm.deepseek.DeepSeekResponses
+import io.github.stream29.kodex.provider.llm.responses.ModelHistoryProjection
 import io.github.stream29.kodex.provider.llm.deepseek.projectDeepSeekHistory
 import io.github.stream29.kodex.provider.llm.responses.estimateResponsesSuffixTokens
 
@@ -9,6 +9,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -17,6 +18,7 @@ import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 private fun List<ResponseItem>.wirePayload() = joinToString("\n") {
@@ -24,7 +26,7 @@ private fun List<ResponseItem>.wirePayload() = joinToString("\n") {
 }
 
 val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("readPlaintextCommitsForHandoff consumes only the active model window at the captured generation") {
+    test("active message window starts at the latest checkpoint and requires the captured generation") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(101))
         val host = TestTurnOwner(storage).also { it.acquire() }
         val obsolete = StableUserMessage(listOf(ContentItem.InputText("preceded the plaintext summary")))
@@ -35,9 +37,9 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         host.commit(host.currentFrontier(), listOf(native, Resume()))
         val atIndex = host.commit(host.currentFrontier(), listOf(Continuation.Invalid(), after, StableRetry(1, "excluded")))
         val frontier = host.currentFrontier()
-        assertEquals(listOf(native, after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
+        assertEquals(listOf(native, after), storage.activeMessageWindowAt(atIndex, frontier.revertClock))
         storage.revertTo(frontier.revertClock, frontier.turnClock, atIndex, resume = false)
-        assertFailsWith<RevertClockMismatchException> { readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock) }
+        assertFailsWith<RevertClockMismatchException> { storage.activeMessageWindowAt(atIndex, frontier.revertClock) }
     }
 
     test("active window starting with Handoff does not backtrack into older Pruned checkpoints") {
@@ -65,10 +67,13 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         val atIndex = host.commit(host.currentFrontier(), listOf(followup, trailingProgress))
         val frontier = host.currentFrontier()
 
-        val activeCommits = readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock)
+        val activeCommits = storage.activeMessageWindowAt(atIndex, frontier.revertClock)
         assertEquals(listOf(currentHandoff, followup, trailingProgress), activeCommits)
 
-        val projected = projectPlaintextHistoryForCompaction(activeCommits, storage.agentId, frontier.revertClock.value)
+        val rendered = activeCommits.withoutStructuredProgress().renderHandoffs(agentId, frontier.revertClock.value)
+        assertEquals(listOf(retainedUser), assertIs<CompactionPoint.Summary>(rendered.first()).retainedItems)
+        assertEquals(followup, rendered.last())
+        val projected = ModelHistoryProjection().project(rendered)
         val serialized = projected.wirePayload()
         assertTrue("Retained handoff user context" in serialized)
         assertTrue("current window question" in serialized)
@@ -92,16 +97,16 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         val repaired = CompactionPoint.Repaired(listOf(nestedProgress, keptUser, nestedHandoff))
 
         for (checkpoint in listOf<AgentCommit>(pruned, repaired)) {
-            val projected = projectPlaintextHistoryForCompaction(listOf(checkpoint), agentId, 3L)
-            assertTrue(projected.none { it is ResponseItem.Reasoning })
+            val rendered = listOf(checkpoint).withoutStructuredProgress().renderHandoffs(agentId, 3L)
+            val projected = ModelHistoryProjection().project(rendered)
+            assertEquals(if (checkpoint == pruned) listOf(encryptedReasoning.item) else emptyList(),
+                projected.filterIsInstance<ResponseItem.Reasoning>())
             val serialized = projected.wirePayload()
             assertTrue("kept active user message" in serialized)
-            for (excluded in listOf("nested progress note", "secret-reasoning")) {
-                assertFalse(excluded in serialized, "Unexpected leak of '$excluded' in $serialized")
-            }
+            assertFalse("nested progress note" in serialized)
 
             val deepSeekInput = projectDeepSeekHistory(
-                listOf(checkpoint).withoutStructuredProgress().renderHandoffs(agentId, 3L),
+                rendered,
                 OpenAiModelId("deepseek-v4-pro"),
             )
             val deepSeekSerialized = deepSeekInput.wirePayload()
@@ -116,7 +121,7 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
         }
     }
 
-    test("projectPlaintextHistoryForCompaction keeps ACP tools and summary compactions while stripping encrypted blobs and progress notes") {
+    test("Responses preserves valid encrypted history while deterministic summaries expose only readable content") {
         val retainedUser = StableUserMessage(listOf(ContentItem.InputText("Retained requirement")))
         val summaryCompaction = CompactionPoint.Summary(summary = "Completed S1 migration", retainedItems = listOf(retainedUser))
         val acpToolCall = StableAcpToolCall(
@@ -130,14 +135,19 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             summaryCompaction,
             CompactionPoint.Native(encryptedContent = "encrypted-compaction-blob", retainedItems = listOf(nativeRetained)),
             StableReasoning(ResponseItem.Reasoning(encryptedContent = "encrypted-reasoning-blob")),
+            StableReasoning(ResponseItem.Reasoning(encryptedContent = "  ")),
             Continuation.Invalid("private-cursor-invalidation"),
             Completed.Failure("private-observation"),
             acpToolCall,
             progressNote,
             AssistantMessage.Final(listOf(ContentItem.OutputText("All checks lined up."))),
         )
-        val projected = projectPlaintextHistoryForCompaction(commits)
-        assertTrue(projected.none { it is ResponseItem.Compaction || it is ResponseItem.Reasoning })
+        val projected = ModelHistoryProjection().project(commits.withoutStructuredProgress())
+        val native = projected.filterIsInstance<ResponseItem.Compaction>().single()
+        assertEquals("encrypted-compaction-blob", native.encryptedContent)
+        val beforeNative = assertIs<ResponseItem.Message>(projected[projected.indexOf(native) - 1])
+        assertEquals(nativeRetained.content, beforeNative.content)
+        assertEquals("encrypted-reasoning-blob", projected.filterIsInstance<ResponseItem.Reasoning>().single().encryptedContent)
         val messages = projected.filterIsInstance<ResponseItem.Message>()
         val rendered = messages.joinToString("\n") { msg ->
             msg.content.joinToString("\n") { part ->
@@ -156,11 +166,18 @@ val localCompactionSummaryTest by testSuite(compartment = { TestCompartment.Conc
             assertTrue(expected in rendered, "Missing expected fragment: $expected")
         }
         val serialized = projected.wirePayload()
+        val plaintext = buildDeterministicPlaintextSummary(commits)
+        for (marker in listOf("Completed S1 migration", "Read build.gradle.kts", "Loaded project modules", "All checks lined up.")) {
+            assertTrue(marker in plaintext)
+        }
+        assertFalse("encrypted-compaction-blob" in plaintext)
+        assertFalse("encrypted-reasoning-blob" in plaintext)
         for (secret in listOf(
-            "encrypted-compaction-blob", "encrypted-reasoning-blob", "secret-acp-id", "Verify core test suite",
+            "secret-acp-id", "Verify core test suite", "secret_raw", "secret_out",
             "never-leak-input", "never-leak-output", "private-cursor-invalidation", "private-observation",
         )) {
             assertFalse(secret in serialized, "Unexpected leak of $secret in $serialized")
+            assertFalse(secret in plaintext)
         }
         assertTrue(messages.any { message ->
             message.role == MessageRole.User && message.content.any {

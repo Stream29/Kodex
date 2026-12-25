@@ -13,6 +13,7 @@ import io.github.stream29.kodex.utils.sqlite.SqliteRecoveryPolicy
 import io.github.stream29.kodex.utils.sqlite.SqliteSchema
 import io.github.stream29.kodex.utils.sqlite.SqliteStorageFullException
 import io.github.stream29.kodex.utils.sqlite.openSqliteDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -47,6 +48,7 @@ private const val NamespaceMatch = "scope_kind = ? AND scope_id = ? AND namespac
 private const val KeyMatch = "$NamespaceMatch AND entry_key = ?"
 internal const val ReadNamespace = "SELECT entry_key, value_text FROM client_local_kv WHERE $NamespaceMatch"
 internal const val ReadValue = "SELECT value_text FROM client_local_kv WHERE $KeyMatch"
+private const val ReadValueBytes = "SELECT CAST(value_text AS BLOB) FROM client_local_kv WHERE $KeyMatch"
 private const val ExpectedValueMatch = "($ReadValue) IS ?"
 internal const val DeleteValue = "DELETE FROM client_local_kv WHERE $KeyMatch"
 private const val DeleteNamespace = "DELETE FROM client_local_kv WHERE $NamespaceMatch"
@@ -142,26 +144,44 @@ public actual fun openClientLocalStore(location: ClientLocalStoreLocation): Clie
 internal fun ClientLocalStoreSnapshot.readAt(namespace: String, key: String): ClientLocalStoreReadResult =
     ClientLocalStoreReadResult(values.getValue(namespace).getValue(key), durability)
 
+private fun invalidValueResult(): Nothing =
+    throw LocalStorageIOException.InvalidResult("Invalid local SQLite value result.")
+
+private inline fun <R, T : Any> singleValue(rows: List<R>, column: (R) -> T?): T? {
+    if (rows.isEmpty()) return null
+    return column(rows.singleOrNull() ?: invalidValueResult()) ?: invalidValueResult()
+}
+
+// A platform decoder may consume a leading BOM. Keep the entire prefix out of the decoder.
+internal fun ByteArray.decodeComparisonText(): String? {
+    if (size > MaxValueBytes) throw LocalStorageIOException.InvalidResult("Oversized local value.")
+    var offset = 0
+    while (offset + 3 <= size && this[offset] == 0xEF.toByte() &&
+        this[offset + 1] == 0xBB.toByte() && this[offset + 2] == 0xBF.toByte()
+    ) offset += 3
+    return try {
+        val text = "\uFEFF".repeat(offset / 3) + decodeToString(startIndex = offset, throwOnInvalidSequence = true)
+        text.takeIf { it.encodeToByteArray(throwOnInvalidSequence = true).contentEquals(this) }
+    } catch (_: CharacterCodingException) {
+        null
+    }
+}
+
 internal fun <R> mapSnapshot(
     addresses: List<Pair<String, String>>,
     results: List<List<R>>,
     durability: SqliteDurability,
     readText: (R) -> String?,
 ): ClientLocalStoreSnapshot {
-    fun invalid(): Nothing = throw LocalStorageIOException.InvalidResult("Invalid local SQLite value result.")
-    if (results.size != addresses.size) invalid()
+    if (results.size != addresses.size) invalidValueResult()
     val values = mutableMapOf<String, MutableMap<String, String?>>()
     for ((index, address) in addresses.withIndex()) {
-        val rows = results[index]
-        val value = if (rows.isEmpty()) null else {
-            val row = rows.singleOrNull() ?: invalid()
-            val text = readText(row) ?: invalid()
+        val value = singleValue(results[index], readText)?.also { text ->
             try {
                 validateConditionalValues(null, text)
             } catch (_: LocalStorageValidationException) {
-                invalid()
+                invalidValueResult()
             }
-            text
         }
         values.getOrPut(address.first) { mutableMapOf() }[address.second] = value
     }
@@ -183,6 +203,31 @@ internal class SqliteClientLocalStore(
     ): ClientLocalStoreReadResult {
         val read = getSnapshotWithDurability(scope, mapOf(namespace to setOf(key)))
         return read.readAt(namespace, key)
+    }
+
+    override suspend fun readForComparison(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreReadResult? = runSqlite {
+        val query = SqlStatement.Query(ReadValueBytes, bindings(scope, namespace, key))
+        currentCoroutineContext().ensureActive()
+        val batch = database.exec(listOf(query), transactional = false)
+        currentCoroutineContext().ensureActive()
+        val bytes = singleValue(batch.results.singleOrNull() ?: invalidValueResult()) { row ->
+            if (row.columnCount != 1) invalidValueResult()
+            try {
+                row.getBlobOrNull(0)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: IllegalStateException) {
+                invalidValueResult()
+            } catch (_: ClassCastException) {
+                invalidValueResult()
+            }
+        }
+        val value = if (bytes == null) null else bytes.decodeComparisonText() ?: return@runSqlite null
+        ClientLocalStoreReadResult(value, batch.durability.toLocalStoreDurability())
     }
 
     override suspend fun getSnapshotWithDurability(

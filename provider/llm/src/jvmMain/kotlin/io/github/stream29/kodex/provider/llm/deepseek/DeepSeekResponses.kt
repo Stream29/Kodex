@@ -1,11 +1,9 @@
 package io.github.stream29.kodex.provider.llm.deepseek
 
-import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.provider.llm.responses.ResponsesPolicy
-import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.provider.llm.ReplayProjectionFailure
 import io.github.stream29.kodex.provider.llm.renderHandoffs
 import io.github.stream29.kodex.provider.llm.responses.withoutHandoffs
@@ -13,16 +11,6 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 
 internal object DeepSeekResponses : ResponsesPolicy {
     override val nativeCompaction = false
-
-    override fun model(target: ProviderExecutionTarget, catalog: List<ModelInfo>, config: AgentProviderConfig.Responses) = with(target) {
-        val exact = exactModelOrNull(catalog, config.model, modelOverrides)
-        if (exact == null || config.reasoningEffort !in exact.availableReasoningEfforts(protocol) ||
-            config.serviceTier !in exact.availableServiceTiers(protocol)
-        ) {
-            throw ProviderUnavailableException(providerId, "The selected model, reasoning effort or service tier is unavailable.")
-        }
-        exact
-    }
 
     override fun supports(
         runner: AgentRunnerSettings.Responses,

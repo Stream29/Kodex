@@ -35,6 +35,10 @@ public data class NewSessionSettingsState(
     public val serviceTierOptions: List<ServiceTier> = emptyList(),
     public val pendingResponses: PendingResponsesChoice? = null,
     public val pendingEnvironment: PendingDefaultEnvironment? = null,
+    public val configuredModelIds: Set<OpenAiModelId> = emptySet(),
+    public val catalogDiagnostic: String? = null,
+    public val unavailableModelHint: String? = null,
+    public val configuredModelHint: String? = null,
 ) {
     public val effectiveEnvironmentId: String?
         get() = if (pendingEnvironment == null) settings.defaultEnvironmentId else pendingEnvironment.environmentId
@@ -47,11 +51,17 @@ public data class NewSessionSettingsState(
     }
 }
 
-/** A choice without a default effort is local until the user chooses an advertised effort. */
+/**
+ * A staged Responses choice held locally until the user completes a valid provider, model,
+ * reasoning effort, and service tier tuple (e.g. when no remote default exists or a model has
+ * no default reasoning effort).
+ */
 public data class PendingResponsesChoice(
     public val providerId: String,
-    public val model: OpenAiModelId,
+    public val model: OpenAiModelId? = null,
     public val automatic: Boolean = false,
+    public val reasoningEffort: ReasoningEffort? = null,
+    public val serviceTier: ServiceTier? = null,
 )
 
 /** A frontend-only environment edit awaiting a Provider choice. Null ID means Automatic. */

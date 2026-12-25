@@ -144,6 +144,7 @@ internal class ScriptedProvider(
             frontier: MainTrackFrontier, source: KodexAgentSettings, target: KodexAgentSettings,
             prefixSource: AgentContextPrefixSource, frozenPending: List<PendingRecord>,
             settled: List<AgentCommit.CompletedTool>, resume: Boolean, commandId: String,
+            revalidateTarget: (suspend () -> Unit)?,
         ): SwitchLlmResult {
             // Safepoint traces only change the Responses model and park without resuming.
             val runner = source.runner as? AgentRunnerSettings.Responses

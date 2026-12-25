@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.settings
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.app.runtimeconfiguration.modelPickerBaseLabels
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -50,33 +49,57 @@ private class DefaultNewSessionSettingsViewModel(
         val llmEntries = dependencies.providerCatalogs.value.llmCatalogs()
         val responses = value.providerConfig as? AgentProviderSelection.Responses
         val gemini = value.providerConfig as? AgentProviderConfig.Gemini
-        val staged = draft?.takeIf { choice ->
-            llmEntries.any { it.provider.id == choice.providerId && choice.model in it.selectableModels() } &&
-                (!choice.automatic || llmEntries.responsesProviderFor(null)?.provider?.id == choice.providerId)
+        val validPendingGeminiId = pendingGeminiId?.takeIf { id ->
+            llmEntries.any { it.provider.id == id && it.provider.protocol == ProviderProtocol.GeminiInteractions }
         }
-        val selectedId = pendingGeminiId ?: staged?.providerId ?: responses?.providerId ?: gemini?.providerId
+        val staged = draft?.let { choice ->
+            val entry = llmEntries.firstOrNull {
+                it.provider.id == choice.providerId && it.provider.protocol.responsesProtocol != null
+            } ?: return@let null
+            if (choice.automatic && llmEntries.responsesProviderFor(null)?.provider?.id != choice.providerId) {
+                return@let null
+            }
+            val stagedModel = choice.model
+            val candidate = stagedModel?.let { entry.selectableModel(it) }
+            val sameAsSaved = responses != null &&
+                (if (choice.automatic) responses.providerId == null else responses.providerId == choice.providerId)
+            if (stagedModel == null) {
+                choice.copy(reasoningEffort = null, serviceTier = null)
+            } else if (candidate != null) {
+                val nextEffort = choice.reasoningEffort?.takeIf { it in candidate.efforts }
+                val nextTier = choice.serviceTier?.takeIf { it in candidate.tiers }
+                if (sameAsSaved && stagedModel == responses.model && nextEffort == null && nextTier == null) {
+                    null
+                } else {
+                    choice.copy(reasoningEffort = nextEffort, serviceTier = nextTier)
+                }
+            } else {
+                if (sameAsSaved) null else choice.copy(model = null, reasoningEffort = null, serviceTier = null)
+            }
+        }
+        val selectedId = validPendingGeminiId ?: staged?.providerId ?: responses?.providerId ?: gemini?.providerId
         val selectedEntry = when {
             selectedId != null -> llmEntries.firstOrNull { it.provider.id == selectedId }
             responses != null -> llmEntries.responsesProviderFor(null)
             else -> null
         }
-        val selectingGemini = pendingGeminiId != null || (gemini != null && staged == null)
-        val model = if (pendingGeminiId == null) staged?.model ?: responses?.model ?: gemini?.model else null
-        val modelOptions = if (selectingGemini) {
-            selectedEntry?.baseModels.orEmpty().mapNotNull { selectedEntry?.chooseGemini(it.slug)?.model }.distinct()
-        } else selectedEntry?.selectableModels().orEmpty()
-        val rows = selectedEntry?.baseModels.orEmpty().associateBy { it.slug }
+        val model = when {
+            validPendingGeminiId != null -> null
+            staged != null -> staged.model
+            else -> responses?.model ?: gemini?.model
+        }
+        val options = SettingsModelOptions(selectedEntry, model)
         return NewSessionSettingsState(
-            revision = if (draft != staged) revision + 1 else revision,
+            revision = if (draft != staged || pendingGeminiId != validPendingGeminiId) revision + 1 else revision,
             settings = value,
             providerOptions = llmEntries.map { it.provider },
-            modelOptions = modelOptions,
-            pendingGeminiId = pendingGeminiId,
-            modelLabels = modelPickerBaseLabels(modelOptions.map { rows.getValue(it) }),
-            defaultEffort = model?.let { rows[it]?.defaultReasoningLevel },
+            modelOptions = options.models,
+            pendingGeminiId = validPendingGeminiId,
+            modelLabels = options.labels,
+            defaultEffort = options.defaultEffort,
             pendingResponses = staged,
-            reasoningOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableReasoningEfforts(it) }.orEmpty(),
-            serviceTierOptions = model?.takeIf { it in modelOptions }?.let { selectedEntry?.availableServiceTiers(it) }.orEmpty(),
+            reasoningOptions = options.current?.efforts.orEmpty(),
+            serviceTierOptions = options.current?.tiers.orEmpty(),
             selectedProviderUnavailable = selectedId != null && selectedEntry == null,
             environments = dependencies.environments?.value.orEmpty(),
             acpClients = acpProvidersForEnvironment(
@@ -85,6 +108,16 @@ private class DefaultNewSessionSettingsViewModel(
                 dependencies.environments?.value.orEmpty(),
             ),
             pendingEnvironment = pending,
+            configuredModelIds = options.configuredModelIds,
+            catalogDiagnostic = if (selectedEntry != null && options.models.isEmpty()) {
+                selectedEntry.emptyModelOptionsMessage()
+            } else null,
+            unavailableModelHint = if (selectedEntry != null && model != null && options.current == null) {
+                selectedEntry.unavailableModelMessage(model)
+            } else null,
+            configuredModelHint = if (selectedEntry != null && model != null && model in options.configuredModelIds) {
+                selectedEntry.provider.protocol.configuredModelHint()
+            } else null,
         )
     }
 
@@ -175,6 +208,13 @@ private class DefaultNewSessionSettingsViewModel(
                 }
                 return@edit
             }
+            val savedResponses = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
+            val matchesSaved = savedResponses != null &&
+                (if (id == null) savedResponses.providerId == null else savedResponses.providerId == target.provider.id)
+            if (matchesSaved && snapshot.pendingEnvironment == null) {
+                setPending(snapshot, null)
+                return@edit
+            }
             choose(snapshot, target, automatic = id == null)
         }
     }
@@ -190,13 +230,39 @@ private class DefaultNewSessionSettingsViewModel(
         val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
         val old = current?.let { if (it.providerId == null && automatic) it.copy(providerId = target.provider.id) else it }
         val choice = target.chooseResponses(old, model, effort, tier)
-        if (choice == null) {
-            require(effort == null && tier == null) { "Choose a supported model, reasoning effort and service tier." }
-            val pending = target.requireEffortChoice(model, automatic)
+        if (choice != null) {
+            saveProvider(snapshot, if (automatic) choice.copy(providerId = null) else choice)
+            return
+        }
+        if (model == null) {
+            require(effort == null && tier == null) { "Choose a model first." }
+            val pending = PendingResponsesChoice(
+                providerId = target.provider.id,
+                model = null,
+                automatic = automatic,
+            )
             mutableState.value = project(snapshot.revision + 1, snapshot.settings, snapshot.pendingEnvironment, pending)
             return
         }
-        saveProvider(snapshot, if (automatic) choice.copy(providerId = null) else choice)
+        val efforts = target.availableReasoningEfforts(model)
+        val tiers = target.availableServiceTiers(model)
+        require(efforts.isNotEmpty() && tiers.isNotEmpty()) {
+            "Model ${model.value} is not eligible for this protocol or has no supported reasoning options. Choose another model or provider."
+        }
+        if (effort != null) {
+            require(effort in efforts) { "Choose a supported reasoning effort for ${model.value}." }
+        }
+        if (tier != null) {
+            require(tier in tiers) { "Choose a supported service tier for ${model.value}." }
+        }
+        val pending = PendingResponsesChoice(
+            providerId = target.provider.id,
+            model = model,
+            automatic = automatic,
+            reasoningEffort = effort,
+            serviceTier = tier,
+        )
+        mutableState.value = project(snapshot.revision + 1, snapshot.settings, snapshot.pendingEnvironment, pending)
     }
 
     private fun editModelSettings(
@@ -225,8 +291,20 @@ private class DefaultNewSessionSettingsViewModel(
         if (current == null && staged == null) return@edit
         val id = staged?.providerId ?: current?.providerId
         val entries = dependencies.providerCatalogs.value.llmCatalogs()
-        val entry = entries.responsesProviderFor(id)
-        if (entry != null) choose(snapshot, entry, staged?.automatic ?: (id == null), model ?: staged?.model ?: current?.model, effort, tier)
+        val entry = entries.responsesProviderFor(id) ?: return@edit
+        val targetModel = model ?: if (staged != null) staged.model else current?.model
+        if (targetModel == null) return@edit
+        val sameStagedModel = staged != null && (model == null || model == staged.model)
+        val targetEffort = effort ?: staged?.reasoningEffort?.takeIf { sameStagedModel }
+        val targetTier = tier ?: staged?.serviceTier?.takeIf { sameStagedModel }
+        choose(
+            snapshot = snapshot,
+            target = entry,
+            automatic = staged?.automatic ?: (id == null),
+            model = targetModel,
+            effort = targetEffort,
+            tier = targetTier,
+        )
     }
 
     override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = editModelSettings(expectedRevision, model = model)

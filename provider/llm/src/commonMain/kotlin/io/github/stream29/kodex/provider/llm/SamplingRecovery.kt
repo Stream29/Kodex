@@ -78,13 +78,39 @@ internal suspend fun KodexAgentStorage.samplingEvidenceAt(
 
     var retries = 0
     val pending = mutableMapOf<String, ResponsesRequestDiagnostics>()
+    val unconfirmedIds = mutableSetOf<String>()
     for (row in getCommitsIn((boundary + 1)..head, samplingEvidence, clock)) {
         when (val commit = row.commit) {
-            is StableRetry -> if (commit.recoveryScope == null) retries++
+            is StableRetry -> if (commit.recoveryScope == null) {
+                retries++
+                // Any logical request still pending across a retry had an unclosed prior attempt.
+                unconfirmedIds.addAll(pending.keys)
+            }
             is StableResponsesObservation -> commit.diagnostics.responses?.let {
+                val id = it.logicalRequestId
                 when (it.outcome.removePrefix("Gemini:")) {
-                    "Success", "Rejected" -> pending.remove(it.logicalRequestId)
-                    else -> pending[it.logicalRequestId] = it
+                    "Success" -> {
+                        pending.remove(id)
+                        unconfirmedIds.remove(id)
+                    }
+                    "Rejected" -> {
+                        if (id !in unconfirmedIds) {
+                            pending.remove(id)
+                        }
+                    }
+                    "OutcomeUnconfirmed" -> {
+                        unconfirmedIds.add(id)
+                        pending[id] = it
+                    }
+                    else -> {
+                        val previous = pending[id]
+                        if (previous != null) {
+                            unconfirmedIds.add(id)
+                        }
+                        if (previous?.outcome?.removePrefix("Gemini:") != "OutcomeUnconfirmed") {
+                            pending[id] = it
+                        }
+                    }
                 }
             }
             else -> Unit

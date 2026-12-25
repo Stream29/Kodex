@@ -40,6 +40,8 @@ import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.PendingReply
+import io.github.stream29.kodex.app.sessioncatalog.contract.pendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
@@ -54,7 +56,6 @@ import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
-import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -155,13 +156,9 @@ private fun GraphicalApplication(
     }
     val leftExpanded = configuration.activeLeft != null
     val rightTool = configuration.activeRight
-    val rightContent = when (rightTool) {
-        ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
-        ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
-        else -> SidebarContent.None
-    }
+    val rightBody = rightTool.sharedSidebarTool
     val rightExpanded = rightTool != null
-    val overlays = rememberApplicationOverlays(frame.selectedAgent, SidebarContent.None, rightContent, frame.popup)
+    val overlays = rememberApplicationOverlays(frame.selectedAgent, rightBody, frame.popup)
     val applicationMenuRenderer = rememberComposeApplicationMenuRenderer()
     val historyStates = remember { mutableListOf<Pair<AgentHistoryViewModel, ComposeHistoryViewState>>() }
     retainApplicationHistoryWidgetStates(
@@ -655,7 +652,7 @@ private fun GraphicalApplication(
                                 val catalog = viewModel.subagentsSidebar
                                 if (catalog != null) {
                                     SubagentsSidebarContent(
-                                        catalog, rememberComposeSessionGroupsRenderer(), onOperationFailure,
+                                        catalog, ComposeSubagentsSidebar, onOperationFailure,
                                         onCopyId = copyId,
                                         onCollapse = onCollapse,
                                     )
@@ -670,7 +667,7 @@ private fun GraphicalApplication(
                             } else if (rightTool == ToolWindowId.SessionConfig) {
                                 rightRenderer.Frame(
                                     rightSide,
-                                    { rightRenderer.Header(rightSide, SidebarContent.None, "Session Config", onCollapse) },
+                                    { rightRenderer.Header(rightSide, "Session Config", onCollapse) },
                                 ) {
                                     val selectedBuiltIn = frame.navigation.selectedTab
                                     val selectedAgent = frame.selectedAgent
@@ -678,9 +675,11 @@ private fun GraphicalApplication(
                                         selectedBuiltIn != null && selectedAgent != null -> {
                                             key(GraphicalRootOwnerKey(selectedBuiltIn), GraphicalRootOwnerKey(selectedAgent)) {
                                                 val pageTarget = rememberAgentPageActionTarget(selectedBuiltIn, selectedAgent)
-                                                val canRenameSession = readSummary(selectedBuiltIn.agentId)?.role == AgentTabRole.Root
+                                                val summary = readSummary(selectedBuiltIn.agentId)
+                                                val canRenameSession = summary?.role == AgentTabRole.Root
                                                 ComposeBuiltInSessionConfigBody(
                                                     agent = selectedAgent,
+                                                    awaitingParentReply = summary?.pendingReply == PendingReply.Parent,
                                                     environments = viewModel.sessionCatalog?.environments,
                                                     onBrowseWorkingDirectory = {
                                                         if (selectedAgent.coreSync.value == AgentCoreSyncState.Ready) {
@@ -722,16 +721,8 @@ private fun GraphicalApplication(
                                         }
                                     }
                                 }
-                            } else if (frame.selectedAgent == null) {
-                                val label = if (rightContent == SidebarContent.HistoryIndex) "History Index" else "Terminal sessions"
-                                rightRenderer.Frame(rightSide, { rightRenderer.Header(rightSide, rightContent, label, onCollapse) }) {
-                                    Text(
-                                        "Select a session to use this tool window.", Modifier.padding(12.dp),
-                                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
                             } else {
-                                SessionSidebarContent(rightSide, rightContent, frame.selectedAgent, rightRenderer, onCollapse)
+                                SessionSidebarContent(rightSide, rightBody, frame.selectedAgent, rightRenderer, onCollapse)
                             }
                         }
                     }
@@ -855,6 +846,7 @@ private fun GraphicalApplication(
                                                         }
                                                     },
                                                     { openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) } },
+                                                    awaitingParentReply = false,
                                                 )
                                             }
                                         }
@@ -1024,7 +1016,7 @@ private fun GraphicalApplication(
             }
             ApplicationSidebarOverlaysContent(
                 overlays, frame.selectedAgent, rightRenderer, rememberComposeHistoryIndexRenderer(),
-                isSideVisible = { side -> side == rightSide && rightContent != SidebarContent.None && rightMounted },
+                isSideVisible = { side -> side == rightSide && rightBody != null && rightMounted },
                 onShellOutputFallback = { focusRail(ToolWindowSide.Right) },
                 application = viewModel,
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },

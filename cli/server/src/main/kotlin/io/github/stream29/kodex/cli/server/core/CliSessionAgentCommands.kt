@@ -31,7 +31,7 @@ import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.*
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.ktor.http.HttpStatusCode
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
@@ -167,7 +167,8 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
         val limit = args.option("--limit")?.let {
             it.toUIntOrNull() ?: cliUsage("Invalid --limit value.")
         } ?: UInt.MAX_VALUE
-        cliJson(StdoutSlice.serializer(), backend.readEnvironmentTerminalOutput(ref, offset, limit))
+        val slice = backend.readEnvironmentTerminalOutput(ref, offset, limit)
+        CliResult.Text(slice.renderedBytes().decodeToString())
     }
 
     command(CliCommandId.TerminalWrite) { args ->
@@ -497,6 +498,12 @@ private fun selectSpawnProvider(
             providerId?.let { "Provider '$it' is unavailable or has LLM disabled." }
                 ?: "No matching LLM provider is available.",
         )
+        if (!entry.isLlmCatalogConnected) {
+            throw CliOperationRejected(
+                "provider_unavailable",
+                "Provider '${entry.provider.id}' has no connected LLM catalog.",
+            )
+        }
         if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
             if (spawn.serviceTier != null) {
                 throw CliOperationRejected(
@@ -524,7 +531,10 @@ private fun selectSpawnProvider(
             }
             val effort = (spawn.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
             entry.chooseResponses(old, spawn.model, effort, spawn.serviceTier)
-                ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
+                ?: throw CliOperationRejected(
+                    "invalid_configuration",
+                    "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",
+                )
         }
     }
 }

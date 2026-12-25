@@ -17,11 +17,8 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
-import io.github.stream29.kodex.openai.ModelInfo
-import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.provider.llm.acp.AcpLlmProvider
 import io.github.stream29.kodex.provider.llm.acp.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.provider.llm.gemini.GeminiLlmProvider
@@ -38,19 +35,17 @@ public actual fun createLlmProvider(
     client: OpenAiClient,
     providerResolver: suspend (String) -> ProviderExecutionTarget?,
     geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
-    modelResolver: (String, OpenAiModelId) -> ModelInfo,
     admission: ExecutionAdmission,
     clock: Clock,
 ): Pair<LlmProvider, AcpBridgeRegistry> {
     val registry = DefaultAcpBridgeRegistry(scope, configService, environments, storageForAgent, injectKodexSystemPrompt)
-    return BackendLlmProvider(client, providerResolver, geminiProviderResolver, modelResolver, registry, admission, clock) to registry
+    return BackendLlmProvider(client, providerResolver, geminiProviderResolver, registry, admission, clock) to registry
 }
 
 private class BackendLlmProvider(
     private val client: OpenAiClient,
     private val providerResolver: suspend (String) -> ProviderExecutionTarget?,
     private val geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
-    private val modelResolver: (String, OpenAiModelId) -> ModelInfo,
     private val registry: DefaultAcpBridgeRegistry,
     override val admission: ExecutionAdmission,
     private val clock: Clock,
@@ -66,9 +61,7 @@ private class BackendLlmProvider(
         remote: RemoteToolWrites,
     ): LlmTurn = object : LlmTurn {
         private val responses = lazy {
-            ResponsesLlmProvider(client, specs, providerResolver, { config, sessionLimit ->
-                modelResolver(config.providerId, config.model).compactionThreshold(sessionLimit)
-            }, clock)
+            ResponsesLlmProvider(client, specs, providerResolver, clock)
         }
         private val gemini by lazy { GeminiLlmProvider(geminiProviderResolver, specs, clock) }
         private val acp by lazy { AcpLlmProvider(agentId, registry, readAcpHistoryBound) }
@@ -114,10 +107,11 @@ private class BackendLlmProvider(
             settled: List<AgentCommit.CompletedTool>,
             resume: Boolean,
             commandId: String,
+            revalidateTarget: (suspend () -> Unit)?,
         ): SwitchLlmResult {
             val result = protocol(target).reconfigure(
                 ModelRequest(writes, control, remote), frontier, source, target, prefixSource,
-                frozenPending, settled, resume, commandId,
+                frozenPending, settled, resume, commandId, revalidateTarget,
             )
             if (result is SwitchLlmResult.Applied && result.commitIndex > frontier.mainTrackIndex) reset()
             return result

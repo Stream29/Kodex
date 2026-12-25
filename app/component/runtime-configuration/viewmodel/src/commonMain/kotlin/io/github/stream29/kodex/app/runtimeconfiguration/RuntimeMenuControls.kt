@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
 
@@ -43,10 +44,17 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     }
     val activeId = gemini?.providerId ?: responses?.providerId
     val activeProvider = providers.firstOrNull { it.providerId == activeId }
+    val unavailableProvider = (responses?.unavailableReason ?: gemini?.unavailableReason)?.let { reason ->
+        providers.firstOrNull { it.providerId == reason.providerId }
+    }
     val showProvider = providers.size > 1
     val triggerLabel = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> {
-            val prefix = responsesPrefix(activeProvider?.label, showProvider, runner.unavailableReason)
+            val prefix = responsesPrefix(
+                activeProvider?.label ?: unavailableProvider?.label,
+                showProvider,
+                runner.unavailableReason,
+            )
             val suffix = responsesSuffix(runner.reasoning, runner.tier)
             val saved = state.providerOptions.firstOrNull { it.providerId == activeId }
                 ?.models?.firstOrNull { it.model == runner.model }
@@ -71,7 +79,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
             val row = provider?.models?.firstOrNull { it.model == runner.model }
             val effort = runner.reasoningEffort
             val prefix = when {
-                runner.unavailableReason != null -> "${runner.providerId} (unavailable) / "
+                runner.unavailableReason != null -> "${provider?.label ?: runner.providerId} (unavailable) / "
                 provider != null && showProvider -> "${provider.label} / "
                 else -> ""
             }
@@ -88,7 +96,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     }
     val roots = buildList {
         providers.forEach { provider ->
-            val labels = allocateLabels(provider.baseLabels(), ::runtimeMenuText)
+            val labels = allocateLabels(provider.menuBaseLabels(), ::runtimeMenuText)
             if (provider.protocol == ProviderProtocol.GeminiInteractions) add(buildGeminiRoot(provider, gemini, labels))
             else add(buildResponsesRoot(provider, responses, labels))
         }
@@ -127,21 +135,28 @@ private fun buildGeminiRoot(
 ): RuntimeMenuOption.Branch {
     val active = runner?.takeIf { it.providerId == provider.providerId }
     val label = provider.label.ifBlank { provider.protocol.displayLabel() }
+    val emptySuffix = provider.emptyReason ?: "no candidates"
     return RuntimeMenuOption.Branch(
         key = provider.providerId,
-        label = if (provider.models.isEmpty()) "$label (no candidates; refresh or reselect)" else label,
+        label = if (provider.models.isEmpty()) "$label ($emptySuffix)" else label,
         selected = active != null,
         initialChildKey = active?.model?.takeIf { model -> provider.models.any { it.model == model } }
-            ?: provider.defaultModel ?: provider.models.firstOrNull()?.model ?: provider.providerId,
+            ?: provider.defaultModel?.takeIf { model -> provider.models.any { it.model == model } }
+            ?: provider.models.firstOrNull()?.model ?: provider.providerId,
         enabled = provider.models.isNotEmpty(),
+        description = if (provider.models.isEmpty()) {
+            "Refresh the model catalog in Providers or add extra model IDs."
+        } else null,
         children = {
             provider.models.map { row ->
                 val current = active?.takeIf { it.model == row.model }
+                val configuredNote = configuredModelNote(provider.protocol, row.source)
                 RuntimeMenuOption.Branch(
                     key = row.model,
                     label = labels.getValue(row.model.value),
                     selected = current != null,
                     initialChildKey = current?.reasoningEffort?.takeIf { it in row.efforts } ?: "default",
+                    description = configuredNote,
                     children = {
                         (listOf<ReasoningEffort?>(null) + row.efforts).map { effort ->
                             RuntimeMenuOption.Leaf(
@@ -149,6 +164,7 @@ private fun buildGeminiRoot(
                                 label = effort?.wireName ?: row.defaultLabel(),
                                 selected = current != null && current.reasoningEffort == effort,
                                 selection = RuntimeMenuSelection.GeminiModel(provider.providerId, row.model, effort),
+                                description = configuredNote,
                             )
                         }
                     },
@@ -187,7 +203,11 @@ private fun responsesPrefix(
     showProviderPrefix: Boolean,
     unavailableReason: ExecutionUnavailableReason.ProviderUnavailable?,
 ): String = when {
-    unavailableReason != null -> "${unavailableReason.providerId} (unavailable) / "
+    unavailableReason != null -> {
+        val name = providerLabel?.takeIf(String::isNotBlank)
+            ?: if (unavailableReason.providerId == "automatic") "Automatic" else unavailableReason.providerId
+        "$name (unavailable) / "
+    }
     showProviderPrefix && !providerLabel.isNullOrBlank() -> "$providerLabel / "
     else -> ""
 }
@@ -197,6 +217,27 @@ private fun responsesSuffix(reasoning: ReasoningEffort, tier: ServiceTier): Stri
 
 private fun RuntimeConfigurationProviderOption.baseLabels(): Map<String, String> =
     models.associate { it.model.value to it.label }
+
+private fun RuntimeConfigurationProviderOption.menuBaseLabels(): Map<String, String> =
+    models.associate { row ->
+        row.model.value to if (row.source == ModelCatalogRowSource.Configured) {
+            "${row.label} (configured)"
+        } else {
+            row.label
+        }
+    }
+
+private fun configuredModelNote(protocol: ProviderProtocol, source: ModelCatalogRowSource): String? {
+    if (source != ModelCatalogRowSource.Configured) return null
+    return when (protocol) {
+        ProviderProtocol.GeminiInteractions ->
+            "User-configured model (unverified): server default or a listed thinking level. Requests may fail or incur charges."
+        ProviderProtocol.DeepSeekResponses ->
+            "User-configured model (unverified): Default tier only; select reasoning effort explicitly; requests may fail or incur charges."
+        ProviderProtocol.ChatGptOAuth, ProviderProtocol.CodexApi ->
+            "User-configured model (unverified): Medium or a listed effort, Default tier only. Requests may fail or incur charges."
+    }
+}
 
 private fun modelTrigger(
     provider: RuntimeConfigurationProviderOption?,
@@ -232,32 +273,39 @@ private fun buildResponsesRoot(
     val current = responses?.takeIf { it.providerId == provider.providerId }
     val models = provider.models
     val first = models.firstOrNull()
+    val emptySuffix = provider.emptyReason ?: "no models"
     return RuntimeMenuOption.Branch(
         key = provider.providerId,
-        label = if (first == null) "${provider.label} (no models)" else provider.label,
+        label = if (first == null) "${provider.label} ($emptySuffix)" else provider.label,
         selected = current != null,
         initialChildKey = current?.model?.takeIf { model -> models.any { it.model == model } }
             ?: provider.defaultModel?.takeIf { model -> models.any { it.model == model } }
             ?: first?.model ?: provider.providerId,
-        children = { buildModelBranches(provider.providerId, models, labels, current) },
+        children = { buildModelBranches(provider.providerId, provider.protocol, models, labels, current) },
         enabled = first != null,
+        description = if (first == null) {
+            "Refresh the model catalog in Providers or add extra model IDs."
+        } else null,
     )
 }
 
 private fun buildModelBranches(
     providerId: String,
+    protocol: ProviderProtocol,
     modelOptions: List<RuntimeConfigurationModelOption>,
     labels: Map<String, String>,
     current: RuntimeRunnerConfiguration.Responses?,
 ): List<RuntimeMenuOption> = modelOptions.map { option ->
     val model = option.model
     val currentModel = current?.takeIf { it.model == model }
+    val configuredNote = configuredModelNote(protocol, option.source)
     RuntimeMenuOption.Branch(
         key = model,
         label = labels.getValue(model.value),
         selected = currentModel != null,
         initialChildKey = currentModel?.reasoning?.takeIf { it in option.efforts }
             ?: option.defaultEffort?.takeIf { it in option.efforts } ?: option.efforts.first(),
+        description = configuredNote,
         children = {
             option.efforts.map { effort ->
                 val currentEffort = currentModel?.takeIf { it.reasoning == effort }
@@ -266,6 +314,7 @@ private fun buildModelBranches(
                     label = effort.wireName,
                     selected = currentEffort != null,
                     initialChildKey = currentEffort?.tier?.takeIf { it in option.tiers } ?: option.tiers.first(),
+                    description = configuredNote,
                     children = {
                         option.tiers.map { tier ->
                             RuntimeMenuOption.Leaf(
@@ -278,6 +327,7 @@ private fun buildModelBranches(
                                     effort = effort,
                                     tier = tier,
                                 ),
+                                description = configuredNote,
                             )
                         }
                     },

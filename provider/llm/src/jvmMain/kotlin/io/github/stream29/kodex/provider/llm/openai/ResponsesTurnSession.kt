@@ -21,6 +21,13 @@ import kotlinx.serialization.descriptors.elementNames
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
+/** Process-local catalog identity compared strictly by reference without retaining secrets in logs. */
+internal class CatalogIdentityKey(private val identity: Any) {
+    override fun equals(other: Any?): Boolean = other is CatalogIdentityKey && identity === other.identity
+    override fun hashCode(): Int = System.identityHashCode(identity)
+    override fun toString(): String = "CatalogIdentityKey@${System.identityHashCode(identity)}"
+}
+
 /**
  * Non-secret Turn execution scope identity used to fence WebSocket v2 connection
  * and continuation reuse. Never stores bearer tokens, API keys, turn states, or
@@ -38,6 +45,7 @@ internal data class ResponsesTurnScopeIdentity(
     val credentialDigest: String = "",
     val turnId: String = "",
     val model: String = "",
+    val catalogIdentity: CatalogIdentityKey? = null,
 )
 
 /**
@@ -99,16 +107,29 @@ internal class ResponsesTurnSession(
      */
     fun beginRequest(scopeIdentity: ResponsesTurnScopeIdentity): Long {
         val toReset: OpenAiResponsesTurnSession?
+        val toClose: OpenAiResponsesTurnSession?
         val token: Long
         synchronized(lock) {
             check(!closed) { "ResponsesTurnSession is closed." }
-            val scopeChanged = lastScopeIdentity != null && lastScopeIdentity != scopeIdentity
-            if (scopeChanged) {
+            val previous = lastScopeIdentity
+            val catalogChanged = previous != null && previous.catalogIdentity != scopeIdentity.catalogIdentity
+            val scopeChanged = previous != null && previous != scopeIdentity
+            if (catalogChanged) {
                 baseline = null
                 pendingCandidate = null
                 confirmedTurnState = null
+                healedEncryptedCompactionInTurn = false
+                toClose = transportSession
+                transportSession = null
+                toReset = null
+            } else if (scopeChanged) {
+                baseline = null
+                pendingCandidate = null
+                confirmedTurnState = null
+                toClose = null
                 toReset = transportSession
             } else {
+                toClose = null
                 toReset = null
             }
             lastScopeIdentity = scopeIdentity
@@ -116,6 +137,7 @@ internal class ResponsesTurnSession(
             activeRequestToken = token
             pendingCandidate = null
         }
+        toClose?.close()
         toReset?.resetConnection()
         return token
     }

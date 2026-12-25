@@ -464,6 +464,7 @@ val turnRunnerSafepointStateMachineTest by testSuite {
                     settled: List<AgentCommit.CompletedTool>,
                     resume: Boolean,
                     commandId: String,
+                    revalidateTarget: (suspend () -> Unit)?,
                 ): SwitchLlmResult = error("Unexpected reconfigure.")
 
                 override fun reset() = Unit

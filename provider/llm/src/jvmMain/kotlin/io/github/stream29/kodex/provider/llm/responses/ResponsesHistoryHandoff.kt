@@ -44,6 +44,7 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
     automatic: Boolean,
     writes: Int,
     capacity: Long?,
+    beforeCommit: suspend (Boolean) -> Unit = {},
 ): Long? {
     val epoch = frontier.revertClock
     val agent = requireNotNull(storage.agentId) { "Handoff requires current agent identity." }
@@ -73,7 +74,11 @@ internal suspend fun ModelRequest.replaceResponsesWindow(
             unavailable()
         }
         val batch = listOfNotNull(selected, next, Resume().takeIf { automatic })
+        val writeRequiresImage = rows.containsImageRowInput() ||
+            slots.containsImageSlotInput() ||
+            batch.containsImageCommitInput()
         requireActiveTurn()
+        beforeCommit(writeRequiresImage)
         try {
             return commit(frontier, batch, replayThrough = head)
         } catch (failure: MainTrackFrontierMismatchException) {

@@ -20,18 +20,42 @@ internal class GeminiRecovery(
     suspend fun binding(settings: KodexAgentSettings): Binding =
         binding(settings, resolveTarget((settings.runner as AgentRunnerSettings.Gemini).providerConfig.providerId))
 
+    fun tryBindingOrNull(settings: KodexAgentSettings, resolved: GeminiExecutionTarget?): Binding? {
+        val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig
+        val target = resolved?.takeIf {
+            it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
+        } ?: return null
+        val row = target.catalogRow(config.model) ?: return null
+        if (config.reasoningEffort != null && row.model.availableReasoningEfforts().none { it == config.reasoningEffort }) {
+            return null
+        }
+        return Binding(
+            config = config,
+            target = target,
+            rowSource = row.source,
+            effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+            threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+        )
+    }
+
     fun binding(settings: KodexAgentSettings, resolved: GeminiExecutionTarget?): Binding {
         val config = (settings.runner as AgentRunnerSettings.Gemini).providerConfig
         val target = resolved?.takeIf {
             it.providerId == config.providerId && it.apiKey.isNotBlank() && it.catalogIdentity != null
         }
             ?: throw ProviderUnavailableException(config.providerId)
-        val model = exactModelOrNull(target.baseModels.orEmpty(), config.model, target.modelOverrides)
+        val row = target.catalogRow(config.model)
             ?: throw ProviderUnavailableException(config.providerId, "Gemini model unavailable. Refresh the catalog or select another model.")
-        if (config.reasoningEffort != null && model.availableReasoningEfforts().none { it == config.reasoningEffort }) {
+        if (config.reasoningEffort != null && row.model.availableReasoningEfforts().none { it == config.reasoningEffort }) {
             throw ProviderUnavailableException(config.providerId, "Unsupported Gemini thinking level for this model.")
         }
-        return Binding(config, target, model.effectiveContextWindow(), model.compactionThreshold(settings.autoCompactionTokenLimit))
+        return Binding(
+            config = config,
+            target = target,
+            rowSource = row.source,
+            effectiveWindow = row.model.effectiveContextWindow()?.takeIf { it > 0L },
+            threshold = row.model.compactionThreshold(settings.autoCompactionTokenLimit),
+        )
     }
 
     suspend fun revalidate(settings: KodexAgentSettings, expected: Binding) {
@@ -118,13 +142,19 @@ internal class GeminiRecovery(
 internal class Binding(
     val config: AgentProviderConfig.Gemini,
     val target: GeminiExecutionTarget,
+    val rowSource: ModelCatalogRowSource,
     val effectiveWindow: Long?,
     val threshold: Long?,
 ) {
     fun requireSame(actual: Binding) {
-        if (actual.config != config || actual.target.catalogIdentity !== target.catalogIdentity ||
-            actual.target.apiKey != target.apiKey || actual.target.store != target.store ||
-            actual.effectiveWindow != effectiveWindow || actual.threshold != threshold
+        if (actual.config != config ||
+            actual.target.providerId != target.providerId ||
+            actual.target.catalogIdentity !== target.catalogIdentity ||
+            actual.target.apiKey != target.apiKey ||
+            actual.target.store != target.store ||
+            actual.rowSource != rowSource ||
+            actual.effectiveWindow != effectiveWindow ||
+            actual.threshold != threshold
         ) throw ProviderUnavailableException(config.providerId, "Gemini binding changed. Refresh the catalog or select another model.")
     }
 }
@@ -411,7 +441,7 @@ internal class GeminiRecoveryWindow(
     private val recovery: GeminiRecovery,
     private val host: ModelRequest,
 ) {
-    private val fallback = LocalCompactionFallback(::writeRecovery)
+    private val fallback = LocalCompactionFallback()
     private lateinit var prepared: Binding
     private lateinit var settings: KodexAgentSettings
     private lateinit var context: RequestContext
@@ -456,9 +486,9 @@ internal class GeminiRecoveryWindow(
             through = frontier.mainTrackIndex
         }
         return fallback.recoverForced(
-            host, frontier, settings, canAutoCompact = true,
+            host, frontier,
             primaryCompact = { primary(CompactionTrigger.Auto) }, onPrimaryFailure = ::primaryFailure,
-            onRetainedItemsFailure = { throw it },
+            writeRecovery = ::writeRecovery,
         )
     }
 

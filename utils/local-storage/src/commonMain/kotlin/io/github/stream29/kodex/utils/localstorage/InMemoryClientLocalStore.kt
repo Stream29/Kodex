@@ -24,6 +24,22 @@ internal class InMemoryClientLocalStore : ConditionalClientLocalStore {
         durability = ClientLocalStoreDurability.InMemory,
     )
 
+    override suspend fun readForComparison(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreReadResult? {
+        val read = getWithDurability(scope, namespace, key)
+        currentCoroutineContext().ensureActive()
+        val text = read.value ?: return read
+        val bytes = try {
+            text.encodeToByteArray(throwOnInvalidSequence = true)
+        } catch (_: CharacterCodingException) {
+            return null
+        }
+        return read.takeIf { bytes.decodeComparisonText() == text }
+    }
+
     override suspend fun getSnapshotWithDurability(
         scope: LocalStorageScope,
         keysByNamespace: Map<String, Set<String>>,

@@ -16,7 +16,7 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val geminiLlmProviderCompactionFallbackTest by testSuite {
-    test("rejected windows descend from pruned to handoff without duplicating unanswered input") {
+    suspend fun replayRejectedWindows(drift: Boolean) {
         val settings = testGeminiSettings()
         val storage = InMemoryKodexAgentStorage(settings, agentId = AgentId(602))
         storage.appendTestCommits(testUserMessage("previous input"))
@@ -26,8 +26,10 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
         storage.appendTestCommits(unanswered)
         val owner = TestTurnOwner(storage)
         val frontier = owner.acquire()
-        storage.appendProgressNoteIfAt(frontier.revertClock, frontier.turnClock, "progress", "control:note",
-            Instant.parse("2026-12-20T02:00:00Z"))
+        val stamp = Instant.parse("2026-12-20T02:00:00Z")
+        suspend fun note(message: String, source: String) =
+            storage.appendProgressNoteIfAt(frontier.revertClock, frontier.turnClock, message, source, stamp)
+        note("progress", "control:note")
         val window = recoveryWindow(owner, settings)
         suspend fun input(): List<JsonObject> {
             val head = storage.currentHead()
@@ -37,7 +39,12 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
             val before = input()
             window.rejected(before)
             assertFailsWith<IllegalStateException> { window.checkRetry(before) }
-            assertTrue(window.forced(storage.currentMainTrackFrontier(), settings))
+            val captured = storage.currentMainTrackFrontier()
+            val extra = if (drift && stage == 2) {
+                val index = note("next", "control:next")
+                storage.getFirstCommitsIn(index..index).single()
+            } else null
+            assertTrue(window.forced(captured, settings))
             val after = input()
             window.checkRetry(after)
             assertTrue(after.sumOf { it.toString().length } < before.sumOf { it.toString().length })
@@ -47,13 +54,25 @@ val geminiLlmProviderCompactionFallbackTest by testSuite {
                 assertIs<CompactionPoint.Handoff>(items.last())
                 assertEquals(1, items.count { it == unanswered })
             } else {
-                val retained = assertIs<CompactionPoint.Handoff>(point).retainedItems
-                assertEquals(1, retained.count { it == unanswered })
-                assertTrue(retained.any { it is IndexEvent.NoSteer.ProgressNote && it.message == "progress" })
+                val handoff = assertIs<CompactionPoint.Handoff>(point)
+                if (extra != null) {
+                    assertEquals(extra.commitIndex, handoff.throughCommitIndex)
+                    assertEquals(extra.partIndex, handoff.throughPartIndex)
+                }
+                assertEquals(listOfNotNull<CompactionRetainedItem>(
+                    unanswered,
+                    IndexEvent.NoSteer.ProgressNote("progress"),
+                    extra?.let { IndexEvent.NoSteer.ProgressNote("next") },
+                ), handoff.retainedItems)
             }
         }
         window.rejected(input())
         assertFalse(window.forced(storage.currentMainTrackFrontier(), settings))
+    }
+
+    test("rejected windows descend from pruned to handoff without duplicating unanswered input") {
+        replayRejectedWindows(drift = false)
+        replayRejectedWindows(drift = true)
     }
 
     test("an opaque checkpoint keeps its readable retained input") {

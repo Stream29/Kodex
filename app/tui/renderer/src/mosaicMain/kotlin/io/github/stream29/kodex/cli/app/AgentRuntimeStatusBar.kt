@@ -7,7 +7,6 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
@@ -15,7 +14,6 @@ import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationSta
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationButtonWidths
 import io.github.stream29.kodex.cli.runtimeconfiguration.withExecutionUnavailable
 import io.github.stream29.kodex.cli.agent.AgentIdleControl
-import io.github.stream29.kodex.cli.agent.idleControls
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.components.SessionButtonBackground
 import io.github.stream29.kodex.cli.components.SessionButtonForeground
@@ -36,7 +34,7 @@ import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLab
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
-internal val LocalStatusMetricsActionWidths = compositionLocalOf<List<Int>> { emptyList() }
+internal val LocalStatusMetricsFollowingWidths = compositionLocalOf<List<Int>> { emptyList() }
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
@@ -56,7 +54,7 @@ internal class MosaicAgentStatusRenderer(
     @Composable
     override fun Metrics(metrics: AgentStatusMetrics) {
         val label = terminalStatusMetricsLabel(
-            metrics, statusBarWidth(columns), LocalStatusMetricsActionWidths.current, buttonWidth(SettingsLabel),
+            metrics, statusBarWidth(columns), LocalStatusMetricsFollowingWidths.current, buttonWidth(SettingsLabel),
         )
         if (label.isNotEmpty()) MosaicText(label)
     }
@@ -105,23 +103,31 @@ internal class MosaicAgentStatusRenderer(
     override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
 }
 
-internal fun agentStatusActionWidths(
+internal fun statusMetricsFollowingWidths(
+    columns: Int,
+    awaitingParentReply: Boolean,
     turnState: TurnState,
     idleControls: List<AgentIdleControl>,
-    canStopParked: Boolean = false,
-): List<Int> =
-    if (turnState is TurnState.Active || canStopParked) listOf(buttonWidth("Stop")) else idleControls.map { buttonWidth(it.label()) }
+    canStopParked: Boolean,
+): List<Int> = buildList {
+    if (awaitingParentReply) {
+        val rendered = statusBarSingleLineText(AwaitingParentReplyLabel, statusBarWidth(columns))
+        if (rendered.isNotEmpty()) add(rendered.terminalCellWidth())
+    }
+    if (turnState is TurnState.Active || canStopParked) add(buttonWidth("Stop"))
+    else idleControls.forEach { add(buttonWidth(it.label())) }
+}
 
-/** Preserve space for the actions and Settings before selecting the longest fitting metrics label. */
+/** Reserve the reply label, actions and Settings before choosing the metrics format. */
 internal fun terminalStatusMetricsLabel(
     metrics: AgentStatusMetrics,
     width: Int,
-    actionWidths: List<Int>,
+    followingWidths: List<Int>,
     settingsWidth: Int,
 ): String {
     // One cell separates the metric from each neighboring control. Below this budget,
     // retain a one-cell fallback and let the Agent footer wrap / the ACP footer scroll.
-    val budget = (width - settingsWidth - 1 - actionWidths.sumOf { it + 1 }).coerceAtLeast(1)
+    val budget = (width - settingsWidth - 1 - followingWidths.sumOf { it + 1 }).coerceAtLeast(1)
     var shortest = ""
     for (format in AgentStatusMetricsFormat.entries) {
         val label = metrics.label(format)
@@ -134,34 +140,7 @@ internal fun terminalStatusMetricsLabel(
 
 internal fun agentRuntimeStatusBarRows(
     columns: Int,
-    state: AgentStateSnapshot,
-    turnState: TurnState,
-    settings: KodexAgentSettings,
-    metrics: AgentStatusMetrics?,
-    environmentId: String = "",
-    environment: EnvironmentDescriptor? = null,
-    coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
-    runtimeState: RuntimeConfigurationState? = null,
-    executionUnavailable: ExecutionUnavailableReason? = null,
-    pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
-    canStopParked: Boolean = false,
-): Int = agentRuntimeStatusBarRows(
-    columns = columns,
-    turnState = turnState,
-    idleControls = if (turnState == TurnState.NotActive && !canStopParked) state.idleControls() else emptyList(),
-    settings = settings,
-    metrics = metrics,
-    environmentId = environmentId,
-    environment = environment,
-    coreSync = coreSync,
-    runtimeState = runtimeState,
-    executionUnavailable = executionUnavailable,
-    pendingWorkspace = pendingWorkspace,
-    canStopParked = canStopParked,
-)
-
-internal fun agentRuntimeStatusBarRows(
-    columns: Int,
+    awaitingParentReply: Boolean,
     turnState: TurnState,
     idleControls: List<AgentIdleControl>,
     settings: KodexAgentSettings,
@@ -183,15 +162,15 @@ internal fun agentRuntimeStatusBarRows(
     } else {
         runtimeConfigurationButtonWidths(settings)
     }
-    val actionWidths = agentStatusActionWidths(turnState, idleControls, canStopParked)
+    val followingWidths = statusMetricsFollowingWidths(columns, awaitingParentReply, turnState, idleControls, canStopParked)
     val widths = buildList {
         if (coreSync == AgentCoreSyncState.Ready) {
             metrics?.let {
-                val label = terminalStatusMetricsLabel(it, width, actionWidths, settingsWidth)
+                val label = terminalStatusMetricsLabel(it, width, followingWidths, settingsWidth)
                 if (label.isNotEmpty()) add(label.terminalCellWidth())
             }
         }
-        addAll(actionWidths)
+        addAll(followingWidths)
         addAll(configurationWidths)
         add(
             buttonWidth(

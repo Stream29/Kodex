@@ -24,7 +24,6 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -33,7 +32,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -227,7 +225,8 @@ public actual class RpcGlobalSettings private constructor(
     }
 
     internal val requestedSidebarWidths = widths.asStateFlow()
-    public actual val sidebarWidths: StateFlow<Pair<Int, Int>> = WholeColumnWidths(requestedSidebarWidths)
+    public actual val sidebarWidths: StateFlow<Pair<Int, Int>> =
+        requestedSidebarWidths.projectState { it.left.roundToInt() to it.right.roundToInt() }
     private val mutableOperationFailure = MutableStateFlow<SettingsOperationFailure?>(null)
     internal val operationFailure: StateFlow<SettingsOperationFailure?> = mutableOperationFailure.asStateFlow()
     private var failureEpoch = 0L
@@ -359,19 +358,6 @@ public actual class RpcGlobalSettings private constructor(
                 throw error
             }
         }
-    }
-}
-
-// A live projection keeps the existing integer API synchronous, without a second writable state
-// or a coroutine's worth of lag between the two views of the same local request.
-@OptIn(ExperimentalForInheritanceCoroutinesApi::class)
-private class WholeColumnWidths(private val source: StateFlow<SidebarWidthRequests>) : StateFlow<Pair<Int, Int>> {
-    private fun SidebarWidthRequests.project() = left.roundToInt() to right.roundToInt()
-    override val value get() = source.value.project()
-    override val replayCache get() = listOf(value)
-    override suspend fun collect(collector: FlowCollector<Pair<Int, Int>>): Nothing {
-        source.map { it.project() }.distinctUntilChanged().collect(collector)
-        error("Sidebar width state cannot complete")
     }
 }
 

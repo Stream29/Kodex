@@ -1441,12 +1441,16 @@ internal class AcpLlmProvider(
             retirePendingTools(
                 "Tool call did not complete before ACP cancellation timed out.",
             )
+            // Only buffered reasoning precedes the timeout drain; flush clears part.
+            val flushReasoningFirst = part == Part.Reasoning
+            if (!flushReasoningFirst) drainNotes()
             flush(
                 finalMessage = false,
                 discardBlankMessage = part == Part.Message && text.isBlank(),
                 patchSettings = observedConfigPatch(),
                 duringNormalPhase = false,
             )
+            if (flushReasoningFirst) drainNotes()
             // Authoritatively check whether an ordinary preempting control remains to drain under L.
             return if (host.hasValidPreemptingControl()) {
                 PromptExecutionOutcome(RequestFinish.Continue, disconnectedUnexpectedly = false)
@@ -1476,9 +1480,8 @@ internal class AcpLlmProvider(
             if (part == Part.Reasoning) {
                 flush(finalMessage = false, duringNormalPhase = false, deferReasoningSeal = true)
             }
-            outputWriteMutex.withLock {
-                host.drainDeferredProgressNotes()
-            }
+            // Observe notes after tool retirement and any buffered reasoning.
+            drainNotes()
             var hasFinalText = part == Part.Message && text.isNotBlank()
             val pending = pendingAlert
             val segmentAlert = when {
@@ -1534,6 +1537,8 @@ internal class AcpLlmProvider(
             } else null
             val retryCommit = recoveryDecision?.toRetryCommit(recoveryScope)
             val meta = promptMetadata(result, usage, measureAgyResponse = isAgy && isCompleteFinal)
+            // Reacquire the lock to collect new notes before the final answer batch.
+            drainNotes()
             flush(
                 finalMessage = isCompleteFinal,
                 discardBlankMessage = !isCompleteFinal && part == Part.Message && !hasFinalText,
@@ -2145,13 +2150,14 @@ internal class AcpLlmProvider(
                 }
                 if (interruptedBy == null) settle() else interruptedBy.suppressCleanup { settle() }
             }
-            suspend fun drainNotes() {
-                outputWriteMutex.withLock {
-                    host.drainDeferredProgressNotes()
-                }
-            }
-            if (interruptedBy == null) drainNotes() else interruptedBy.suppressCleanup { drainNotes() }
+            if (interruptedBy != null) interruptedBy.suppressCleanup { drainNotes() }
             return retiredCount
+        }
+
+        private suspend fun drainNotes() {
+            outputWriteMutex.withLock {
+                host.drainDeferredProgressNotes()
+            }
         }
 
         private fun observedConfigPatch(): SettingsPatch? {

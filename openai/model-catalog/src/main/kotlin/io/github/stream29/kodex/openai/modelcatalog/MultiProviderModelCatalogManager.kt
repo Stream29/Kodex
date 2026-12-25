@@ -1,15 +1,19 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
-import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.openai.ExtraModelMetadata
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.client.ModelsDevCatalogClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateGeminiExtraModelIds
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -31,19 +35,19 @@ import kotlin.time.TimeSource
 public data class ProviderCatalogConfig private constructor(
     public val providerId: String,
     public val target: ProviderTarget?,
-    public val extraModelIds: List<OpenAiModelId>,
     internal val google: GoogleConnection?,
+    internal val autoRefresh: Boolean = true,
+    internal val extraModelIds: List<OpenAiModelId> = emptyList(),
 ) {
     public constructor(
         providerId: String,
         target: ProviderTarget,
+        autoRefresh: Boolean = true,
         extraModelIds: List<OpenAiModelId> = emptyList(),
-    ) : this(providerId, target, extraModelIds, null)
+    ) : this(providerId, target, null, autoRefresh, extraModelIds.toList())
 
     internal data class GoogleConnection(
         val apiKey: String,
-        val compatible: Map<OpenAiModelId, ModelInfo>,
-        val fallback: List<ModelInfo>,
     ) {
         override fun toString(): String = "GoogleConnection(****)"
     }
@@ -52,30 +56,37 @@ public data class ProviderCatalogConfig private constructor(
         public fun gemini(
             providerId: String,
             apiKey: String,
-            compatible: Map<OpenAiModelId, ModelInfo>,
-            fallback: List<ModelInfo>,
+            extraModelIds: List<OpenAiModelId> = emptyList(),
         ): ProviderCatalogConfig {
             require(apiKey.isNotBlank())
-            require(compatible.all { (id, row) -> row.slug == id })
-            require(fallback.all { compatible[it.slug] == it })
             return ProviderCatalogConfig(
-                providerId, null, emptyList(), GoogleConnection(apiKey, compatible.toMap(), fallback.toList()),
+                providerId, null, GoogleConnection(apiKey), extraModelIds = extraModelIds.toList(),
             )
         }
     }
 
     init {
         require(providerId.isNotBlank()) { "ProviderCatalogConfig providerId must not be blank." }
+        if (google == null) validateExtraModelIds(extraModelIds) else validateGeminiExtraModelIds(extraModelIds)
     }
 }
 
 /**
  * Latest atomically combined catalog snapshot for one provider.
+ *
+ * [models] contains only the latest complete remote projection (empty until a complete fetch succeeds).
+ * [filteredOutModelIds] carries validated upstream names excluded from [models] (Google only).
+ * [rawRemoteModels] is the same successful fetch before catalog projection, or null before first success.
  */
 public data class ProviderCatalogSnapshot(
     public val providerId: String,
     public val models: List<ModelInfo>,
     public val status: ModelCatalogStatus,
+    public val filteredOutModelIds: Set<OpenAiModelId> = emptySet(),
+    public val rawRemoteModels: List<ModelInfo>? = null,
+    /** Ordered configured difference from remote and occupied names. Null for search-only stores. */
+    public val effectiveExtraModelIds: List<OpenAiModelId>? = null,
+    public val extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata> = emptyMap(),
 )
 
 /**
@@ -125,11 +136,17 @@ public class MultiProviderModelCatalogManager(
         val configFlow: MutableStateFlow<ProviderCatalogConfig>,
         val store: OpenAiModelCatalogStoreImpl,
         var observerJob: Job? = null,
-    )
+    ) {
+        fun update(config: ProviderCatalogConfig, effects: MutableList<() -> Unit>) {
+            if (configFlow.value == config) return
+            effects += store.syncManagedConfig { configFlow.value = config }
+        }
+    }
 
     private val scope: CoroutineScope =
         CoroutineScope(parentScope.coroutineContext + SupervisorJob(parentScope.coroutineContext[Job]))
     private val entriesLock = Any()
+    private val referenceClient = lazy { ModelsDevCatalogClient() }
     private val entries = linkedMapOf<String, ManagedEntry>()
     private val snapshotsFlow = MutableStateFlow<Map<String, ProviderCatalogSnapshot>>(emptyMap())
     private var closed = false
@@ -138,7 +155,10 @@ public class MultiProviderModelCatalogManager(
     public val snapshots: StateFlow<Map<String, ProviderCatalogSnapshot>> = snapshotsFlow.asStateFlow()
 
     init {
-        scope.coroutineContext[Job]?.invokeOnCompletion { close() }
+        scope.coroutineContext[Job]?.invokeOnCompletion {
+            close()
+            if (referenceClient.isInitialized()) referenceClient.value.close()
+        }
     }
 
     /**
@@ -148,6 +168,7 @@ public class MultiProviderModelCatalogManager(
      */
     public fun syncProviders(configs: List<ProviderCatalogConfig>) {
         val toClose = mutableListOf<ManagedEntry>()
+        val effects = mutableListOf<() -> Unit>()
         synchronized(entriesLock) {
             if (closed) return
             val desiredById = linkedMapOf<String, ProviderCatalogConfig>()
@@ -162,11 +183,11 @@ public class MultiProviderModelCatalogManager(
             for ((providerId, config) in desiredById) {
                 val existing = entries[providerId]
                 if (existing != null && existing.configFlow.value.sameConnection(config)) {
-                    existing.configFlow.value = config
+                    existing.update(config, effects)
                     reordered[providerId] = existing
                 } else {
                     existing?.let(toClose::add)
-                    reordered[providerId] = createManagedEntryLocked(config)
+                    reordered[providerId] = createManagedEntryLocked(config, effects)
                 }
             }
             entries.clear()
@@ -174,24 +195,27 @@ public class MultiProviderModelCatalogManager(
             rebuildSnapshotsLocked()
         }
         toClose.forEach(::closeEntry)
+        effects.forEach { it() }
     }
 
     /** Creates or updates the managed catalog for [config.providerId]. */
     public fun upsertProvider(config: ProviderCatalogConfig) {
+        val effects = mutableListOf<() -> Unit>()
         val replaced = synchronized(entriesLock) {
             if (closed) return
             val existing = entries[config.providerId]
             if (existing != null && existing.configFlow.value.sameConnection(config)) {
-                existing.configFlow.value = config
+                existing.update(config, effects)
                 publishEntrySnapshotLocked(config.providerId, existing)
-                return
+                return@synchronized null
             }
-            val created = createManagedEntryLocked(config)
+            val created = createManagedEntryLocked(config, effects)
             entries[config.providerId] = created
             publishEntrySnapshotLocked(config.providerId, created)
             existing
         }
         replaced?.let(::closeEntry)
+        effects.forEach { it() }
     }
 
     /** Removes and closes the managed catalog for [providerId], if present. */
@@ -211,6 +235,27 @@ public class MultiProviderModelCatalogManager(
     public fun storeOrNull(providerId: String): OpenAiModelCatalogStore? =
         synchronized(entriesLock) { entries[providerId]?.store }
 
+    /** Synchronously pairs the live store and its latest atomic snapshot under the short entries lock. */
+    public fun currentStoreAndSnapshot(providerId: String): Pair<OpenAiModelCatalogStore, ProviderCatalogSnapshot>? =
+        synchronized(entriesLock) {
+            val entry = entries[providerId] ?: return@synchronized null
+            entry.store to entry.store.snapshotFor(entry.configFlow.value)
+        }
+
+    /** Synchronously reads the latest atomic snapshot only if [expected] is still the active store for [providerId]. */
+    public fun currentSnapshot(providerId: String, expected: OpenAiModelCatalogStore): ProviderCatalogSnapshot? =
+        synchronized(entriesLock) {
+            val entry = entries[providerId]?.takeIf { it.store === expected } ?: return@synchronized null
+            entry.store.snapshotFor(entry.configFlow.value)
+        }
+
+    /** Returns the first complete remote model list captured on [expected], or `null` if not yet succeeded or retired. */
+    public fun firstRemoteCatalogOrNull(providerId: String, expected: OpenAiModelCatalogStore): List<ModelInfo>? =
+        synchronized(entriesLock) {
+            val entry = entries[providerId]?.takeIf { it.store === expected } ?: return@synchronized null
+            entry.store.firstRemoteCatalogIfCompleted()
+        }
+
     /** Returns the latest published models for [providerId], or empty if unknown. */
     public fun modelsFor(providerId: String): List<ModelInfo> =
         snapshotsFlow.value[providerId]?.models.orEmpty()
@@ -220,14 +265,12 @@ public class MultiProviderModelCatalogManager(
         snapshotsFlow.value[providerId]?.status
 
     /**
-     * Resolves [model] against [providerId]'s current catalog, falling back to
-     * [BuiltInModelCatalog] when [providerId] is not registered.
+     * Resolves [model] against [providerId]'s current catalog without fabricating built-in fallback rows.
+     * @throws NoSuchElementException if the provider has no live catalog or the model is not a member.
      */
     public fun resolve(providerId: String, model: OpenAiModelId): ModelInfo =
         synchronized(entriesLock) {
-            val models = snapshotsFlow.value[providerId]?.models ?: BuiltInModelCatalog
-            if (entries[providerId]?.configFlow?.value?.google != null) models.first { it.slug == model }
-            else resolveModelInfo(models, model)
+            entries[providerId]?.store?.resolve(model) ?: throw NoSuchElementException("No active catalog")
         }
 
     public suspend fun refresh(providerId: String): ModelCatalogRefreshResult? =
@@ -242,6 +285,10 @@ public class MultiProviderModelCatalogManager(
     public suspend fun awaitInitial(providerId: String, expected: OpenAiModelCatalogStore) {
         withCurrentStore(providerId, expected) { it.awaitInitial() }
     }
+
+    /** False if this search lost its store or the refresh it joined was superseded. */
+    public suspend fun awaitForSearch(providerId: String, expected: OpenAiModelCatalogStore): Boolean =
+        withCurrentStore(providerId, expected) { it.awaitForSearch() } == true
 
     private suspend fun <T> withCurrentStore(
         providerId: String,
@@ -273,7 +320,7 @@ public class MultiProviderModelCatalogManager(
         scope.cancel()
     }
 
-    private fun createManagedEntryLocked(config: ProviderCatalogConfig): ManagedEntry {
+    private fun createManagedEntryLocked(config: ProviderCatalogConfig, effects: MutableList<() -> Unit>): ManagedEntry {
         val configFlow = MutableStateFlow(config)
         val store = OpenAiModelCatalogStoreImpl(
             client = client,
@@ -285,9 +332,12 @@ public class MultiProviderModelCatalogManager(
             refreshBudget = refreshBudget,
             autoRefreshInterval = autoRefreshInterval,
             manualRefreshCooldown = manualRefreshCooldown,
+            sharedReference = referenceClient,
         )
         val entry = ManagedEntry(configFlow = configFlow, store = store)
-        entry.observerJob = scope.launch {
+        effects += store.syncManagedConfig {}
+        // Never re-enter entriesLock synchronously from an emission under stateLock.
+        entry.observerJob = scope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
             store.updates.collect {
                 synchronized(entriesLock) {
                     if (!closed && entries[config.providerId] === entry) {
@@ -296,6 +346,7 @@ public class MultiProviderModelCatalogManager(
                 }
             }
         }
+        effects += { entry.observerJob?.start() }
         return entry
     }
 

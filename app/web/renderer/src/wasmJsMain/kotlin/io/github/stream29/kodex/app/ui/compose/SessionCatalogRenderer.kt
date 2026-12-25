@@ -36,7 +36,6 @@ import io.github.stream29.kodex.app.ui.compose.EditorPopup as Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
@@ -62,9 +61,7 @@ internal fun CatalogContextMenu(
     onDelete: (() -> Unit)?,
     deleteEnabled: Boolean,
     onCopyId: (() -> Unit)?,
-    copyIdLabel: String,
     onSetArchived: ((AgentId, Boolean) -> Unit)?,
-    onResume: ((AgentId) -> Unit)? = null,
 ) {
     val entry = CatalogPresentation(row, readSummary(row.agentId) ?: return)
     val graphical = origin as ComposeCatalogOrigin
@@ -88,8 +85,6 @@ internal fun CatalogContextMenu(
             onDelete = onDelete,
             deleteEnabled = deleteEnabled,
             onCopyId = onCopyId,
-            copyIdLabel = copyIdLabel,
-            onResume = onResume,
             onSetArchived = onSetArchived,
         )
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) },
@@ -228,19 +223,17 @@ internal fun CatalogRow(
             testTag = "session-catalog-row-${entry.agentId}"
             stateDescription = buildList {
                 if (summary.displayRunning == true) add("Running")
-                if (summary.hasPendingAsk == true) add("Awaiting reply")
+                if (summary.pendingReply == PendingReply.User) add("Awaiting reply")
                 if (summary.hasError == true) add("Error")
                 if (entry.offline) add("Offline")
-                entry.completionLabel?.let(::add)
                 if (summary.archived) add("Archived")
                 if (summary.hasSchedule) add("Scheduled")
             }.joinToString("; ")
         },
     ) {
         SidebarSessionTitle(entry.title, summary.displayRunning == true, clock.sidebarRelativeTime(summary, rowKey))
-        SidebarCompletionLabel(entry.completionLabel, entry.completion)
         SidebarSessionStatus(
-            awaitingReply = summary.hasPendingAsk == true,
+            awaitingReply = summary.pendingReply == PendingReply.User,
             archived = summary.archived,
             scheduled = summary.hasSchedule,
             error = summary.hasError == true,
@@ -260,6 +253,7 @@ internal fun SidebarMenuRow(
     selected: Boolean = false,
     semantics: SemanticsPropertyReceiver.() -> Unit = {},
     leading: @Composable () -> Unit = {},
+    showHoverOptionsButton: Boolean = true,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val focus = remember(identity, fallback) { FocusRequester() }
@@ -328,22 +322,13 @@ internal fun SidebarMenuRow(
             Column(Modifier.fillMaxWidth(), content = content)
         }
         val label = "Open menu for $title"
-        if (hovered || focused) {
+        if (showHoverOptionsButton && (hovered || focused)) {
             ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = 26.dp)
         } else {
             SemanticRowMenuAction(label) {
                 if (!focusRow()) false else { showMenu(); true }
             }
         }
-    }
-}
-
-@Composable
-internal fun SidebarCompletionLabel(label: String?, completion: AgentStateValue.Completed?) {
-    if (label != null) {
-        val colors = MaterialTheme.colorScheme
-        Text(label, color = if (completion is AgentStateValue.Completed.Failure) colors.error else colors.onSurfaceVariant,
-            style = MaterialTheme.typography.bodySmall)
     }
 }
 

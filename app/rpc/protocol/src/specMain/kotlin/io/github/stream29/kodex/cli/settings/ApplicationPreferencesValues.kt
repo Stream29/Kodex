@@ -35,22 +35,6 @@ public const val DefaultSidebarWidthColumns: Int = 28
 /** Smallest sidebar width that retains the collapse control and one splitter column. */
 public const val MinimumSidebarWidthColumns: Int = 4
 
-/** Content that a session sidebar can display. */
-@Serializable
-public enum class SidebarContent {
-    /** Displays an empty sidebar body. */
-    @SerialName("none")
-    None,
-
-    /** Displays terminal sessions owned by the selected agent. */
-    @SerialName("terminal_sessions")
-    TerminalSessions,
-
-    /** Displays the selected agent's sparse index timeline. */
-    @SerialName("history_index")
-    HistoryIndex,
-}
-
 /** Key chord for inserting a newline, paired with the only non-conflicting [submitKey]. */
 @Serializable
 public enum class NewLineKey(

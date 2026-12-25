@@ -18,10 +18,13 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -112,6 +115,19 @@ internal class HistoryItemLoadContext(
     ): Job = scope.launch(start = start) { block() }
 
     fun isCurrent(): Boolean = isGenerationCurrent()
+
+    fun <S : Any> observeFailures(
+        state: StateFlow<S>,
+        failure: (S) -> HistoryReadFailure?,
+        retry: (S) -> Unit,
+    ): Job = scope.launch {
+        observeReadRecovery(
+            state.map { current -> current.takeIf { failure(it) != null } },
+            agentState.recoverySignal,
+            agentState.coreReady,
+            { agentState.isRetryableFailure(checkNotNull(failure(it)).cause) },
+        ) { retry(it) }
+    }
 
     fun reportFailure(descriptor: HistoryItemDescriptor, failure: Throwable): HistoryReadFailure {
         if (failure is CancellationException) throw failure

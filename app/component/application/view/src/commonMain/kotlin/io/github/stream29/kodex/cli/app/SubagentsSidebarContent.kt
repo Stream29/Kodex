@@ -1,28 +1,31 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
-import io.github.stream29.kodex.app.ui.formatCopiedAgentId
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.application.contract.InitialSubagentsIdleLimit
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.structuralEqualityPolicy
+import io.github.stream29.kodex.app.application.contract.SubagentRow
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
-import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
-import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogPanel
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
-import io.github.stream29.kodex.cli.sessioncatalog.taskSessionGroupRows
+import io.github.stream29.kodex.app.application.contract.pageControls
+import io.github.stream29.kodex.app.application.contract.projectSubagentRows
+import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.app.ui.formatCopiedAgentId
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import kotlinx.datetime.TimeZone
 
 @Composable
 public actual fun SubagentsSidebarContent(
     viewModel: SubagentsSidebarViewModel,
-    renderer: SessionGroupsRenderer,
+    renderer: SubagentsSidebarRenderer,
     onFailure: (Throwable) -> Unit,
     onCopyId: ((text: String) -> Unit)?,
     onCollapse: (() -> Unit)?,
@@ -32,84 +35,90 @@ public actual fun SubagentsSidebarContent(
         onDispose { viewModel.setVisible(false) }
     }
     val state by viewModel.state.collectAsState()
+    val target by viewModel.queryState.collectAsState()
     val environments by viewModel.environments.collectAsState(initial = emptyList())
-    val includeCompleted by viewModel.includeCompleted.collectAsState(initial = true)
-    val ready = state as? SubagentsSidebarState.Ready
     val reader = LocalAgentSummaryReader.current
-    val rows by remember(state, environments, reader) {
-        androidx.compose.runtime.derivedStateOf(androidx.compose.runtime.structuralEqualityPolicy<List<SessionGroupRow>>()) {
-            when (val shown = state) {
-                SubagentsSidebarState.Closed, SubagentsSidebarState.Loading ->
-                    listOf(SessionGroupRow.Notice("Loading subagents…"))
-                SubagentsSidebarState.Draft -> listOf(SessionGroupRow.Notice("Open a session to see its subagents."))
-                is SubagentsSidebarState.Failed -> shown.rows()
-                is SubagentsSidebarState.Ready -> {
-                    val entries = taskSessionGroupRows(
-                        TasksCatalogState(
-                            groups = TaskSessionStatus.entries.map { status ->
-                                TaskSessionGroup(status, shown.groups[status].orEmpty().mapNotNull { id ->
-                                    val summary = reader.readSummary(id) ?: return@mapNotNull null
-                                    SessionCatalogRow(id, summary.cwd?.value?.path, summary.environmentId.orEmpty(), null)
-                                })
-                            },
-                            idleLimit = shown.idleLimit,
-                            hiddenIdleCount = shown.hiddenIdleCount,
-                        ),
-                        selected = null,
-                        environments = environments,
-                        initialIdleLimit = InitialSubagentsIdleLimit,
-                        isEnvironmentExpanded = { it !in shown.collapsedEnvironments },
-                    )
-                    val display = entries.map { row ->
-                        if (row is SessionGroupRow.Entry) row.copy(disambiguationSuffix = shown.suffixes[row.agentId].orEmpty()) else row
-                    }
-                    shown.failure?.let { failure ->
-                        failure.rows() + display.filterNot { it == SessionGroupRow.Empty }
-                    } ?: display.map { if (it == SessionGroupRow.Empty) SessionGroupRow.Notice("No subagents") else it }
-                }
+    val ready = state as? SubagentsSidebarState.Ready
+    val rows by remember(ready, reader) {
+        derivedStateOf(structuralEqualityPolicy<List<SubagentRow>>()) {
+            if (ready == null) emptyList()
+            else projectSubagentRows(ready, target, environments, reader::readSummary)
+        }
+    }
+    val controls = ready?.pageControls(target)
+    val failure = state as? SubagentsSidebarState.Failed ?: ready?.failure
+    val notice = when {
+        state == SubagentsSidebarState.Draft -> "Open a session to see its subagents."
+        failure != null || rows.isNotEmpty() -> null
+        controls == null -> "Loading subagents…"
+        target.includeCompleted -> "No subagents"
+        else -> "No active subagents"
+    }
+    val scope = rememberCoroutineScope()
+    val reportFailure by rememberUpdatedState(onFailure)
+    fun runCommand(command: suspend () -> Unit) {
+        scope.launch {
+            try {
+                command()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                reportFailure(failure)
             }
         }
     }
-    val source = ready?.agentId
-    key(source) {
-        SessionCatalogPanel(
-            title = "Subagents",
-            rows = rows,
-            showArchived = includeCompleted,
-            onShowArchived = viewModel::setIncludeCompleted,
-            renderer = renderer,
-            onFailure = onFailure,
-            onOpen = { id ->
-                viewModel.currentReady(source)?.let { viewModel.activate(it, id) }
-            },
-            onResume = { id ->
-                viewModel.currentReady(source)?.let { viewModel.resume(it, id) }
-            },
-            showArchivedLabel = "Show completed",
-            onSetArchived = null,
-            onCopyId = onCopyId?.let { copy ->
-                { id -> copy(formatCopiedAgentId(id)) }
-            },
-            copyIdLabel = "Copy agent ID",
-            onToggleTaskEnvironment = viewModel::toggleEnvironment,
-            onIdleLimit = { if (it.hiddenCount == null) viewModel.showLessIdle() else viewModel.showMoreIdle() },
-            onRetry = viewModel::retry,
-            onCollapse = onCollapse,
-            current = { row ->
-                val status = row.taskStatus
-                val shown = viewModel.currentReady(source)
-                status != null &&
-                    shown != null &&
-                    row.agentId in shown.groups[status].orEmpty() &&
-                    reader.readSummary(row.agentId)?.let { it.environmentId.orEmpty() } == row.environmentId &&
-                    TaskEnvironmentKey(status, row.environmentId) !in shown.collapsedEnvironments
-            },
-        )
-    }
+
+    renderer.Sidebar(
+        title = "Subagents",
+        filterLabel = "Show completed",
+        includeCompleted = target.includeCompleted,
+        onIncludeCompleted = viewModel::setIncludeCompleted,
+        onCollapse = onCollapse,
+        notice = notice,
+        failure = failure?.message,
+        retry = failure?.let { SubagentSidebarAction("Retry", viewModel::retry) },
+        source = ready,
+        rows = rows,
+        onOpen = { id ->
+            if (ready != null) runCommand { viewModel.activate(ready, id) }
+        },
+        menu = resolve@{ (source, id) ->
+            if (source !== ready || !viewModel.current(source, id)) return@resolve null
+            val row = rows.firstOrNull { it.agentId == id } ?: return@resolve null
+            val agentLabel = formatCopiedAgentId(id)
+            SubagentMenu(
+                row = row,
+                fullTitle = with(row.title) { prefix + separator + protectedSuffix },
+                agentLabel = agentLabel,
+                details = row.menuDetails(),
+                copy = onCopyId?.let { copy ->
+                    SubagentSidebarAction("Copy agent ID") {
+                        if (viewModel.current(source, id)) copy(agentLabel)
+                    }
+                },
+                resume = if (row.canResume) {
+                    SubagentSidebarAction("Resume") { runCommand { viewModel.resume(source, id) } }
+                } else null,
+            )
+        },
+        showMore = controls?.showMoreCount?.let { count ->
+            SubagentSidebarAction("Show more ($count)", viewModel::showMoreCompleted)
+        },
+        showLess = if (controls?.showLess == true) {
+            SubagentSidebarAction("Show less", viewModel::showLessCompleted)
+        } else null,
+    )
 }
 
-private fun SubagentsSidebarViewModel.currentReady(source: AgentId?): SubagentsSidebarState.Ready? =
-    (state.value as? SubagentsSidebarState.Ready)?.takeIf { it.agentId == source }
-
-private fun SubagentsSidebarState.Failed.rows() =
-    listOf(SessionGroupRow.Failed(message), SessionGroupRow.Retry)
+private fun SubagentRow.menuDetails(): List<String> = buildList {
+    mainStatus?.let { add(it.name) }
+    if (awaitingEvent) add("Awaiting event")
+    if (pendingTools) add("Pending tools")
+    if (awaitingParentReply) add("Awaiting parent reply")
+    add("Environment: $environmentName")
+    environmentIssue?.let { add(it.name) }
+    directory?.let { add("Directory: $it") }
+    val zone = TimeZone.currentSystemDefault()
+    createdAt?.let { add("Created: ${formatPopupTimestamp(it, zone)}") }
+    updatedAt?.let { add("Updated: ${formatPopupTimestamp(it, zone)}") }
+}

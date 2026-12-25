@@ -8,6 +8,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.geminiInteractionModels
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -33,8 +34,8 @@ import kotlin.coroutines.resumeWithException
 private val logger = KotlinLogging.logger {}
 private val listModels = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1000".toHttpUrl()
 
-/** Dedicated to one catalog owner. The store bounds the entire enumeration, not individual pages. */
-public class GoogleModelCatalogClient : AutoCloseable {
+/** Each owner has its own pool. Cancelling a request only cancels that request's call. */
+internal class CatalogHttp : AutoCloseable {
     private val http = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
@@ -54,12 +55,60 @@ public class GoogleModelCatalogClient : AutoCloseable {
         http.dispatcher.executorService.shutdown()
     }
 
-    public suspend fun fetch(
-        apiKey: String,
-        compatible: Map<OpenAiModelId, ModelInfo>,
-    ): OpenAiModelCatalogFetchResult {
+    suspend fun <T> read(request: Request, consume: (Response) -> T): T = suspendCancellableCoroutine { continuation ->
+        val call = http.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        if (!continuation.isActive) return@suspendCancellableCoroutine
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                continuation.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val result = try {
+                    response.use(consume)
+                } catch (e: Exception) {
+                    continuation.resumeWithException(e)
+                    return
+                }
+                continuation.resume(result)
+            }
+        })
+    }
+}
+
+/** Cumulative decompressed bytes, per enumeration, before strict UTF-8 decoding. */
+internal class CatalogBody(private val context: CoroutineContext) {
+    private var remaining = 16 * 1024 * 1024
+
+    fun reader(response: Response): JsonReader {
+        context.ensureActive()
+        if (response.header("Content-Range") != null) throw InvalidPage("partial_response")
+        if (response.body.contentLength() > remaining) throw InvalidPage("byte_limit")
+        val input = object : FilterInputStream(response.body.byteStream()) {
+            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
+                context.ensureActive()
+                val count = super.read(bytes, off, minOf(len, remaining + 1))
+                if (count > remaining) throw InvalidPage("byte_limit")
+                if (count > 0) remaining -= count
+                return count
+            }
+        }
+        return JsonReader(InputStreamReader(input, Charsets.UTF_8.newDecoder())).apply {
+            strictness = Strictness.STRICT
+        }
+    }
+}
+
+/** Dedicated to one catalog owner. The store bounds the entire enumeration, not individual pages. */
+public class GoogleModelCatalogClient : AutoCloseable {
+    private val http = CatalogHttp()
+
+    override fun close(): Unit = http.close()
+
+    public suspend fun fetch(apiKey: String): OpenAiModelCatalogFetchResult {
         val context = currentCoroutineContext()
-        val listing = Listing(compatible, context)
+        val listing = Listing(context)
         try {
             do {
                 context.ensureActive()
@@ -68,10 +117,20 @@ public class GoogleModelCatalogClient : AutoCloseable {
                 }.build()
                 val request = Request.Builder().url(url).header("x-goog-api-key", apiKey).build()
                 context.ensureActive()
-                readPage(request, listing)?.let { return it }
+                http.read(request) {
+                    if (it.code != 200) {
+                        OpenAiModelCatalogFetchResult.HttpFailure(
+                            statusCode = it.code,
+                            retryAfter = if (it.code == 429) parseRetryAfterHeader(it.header("Retry-After")) else null,
+                        )
+                    } else {
+                        listing.consume(it)
+                        null
+                    }
+                }?.let { return it }
             } while (listing.next != null)
             context.ensureActive()
-            return OpenAiModelCatalogFetchResult.Success(ModelsResponse(listing.candidates()))
+            return listing.result()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -86,46 +145,11 @@ public class GoogleModelCatalogClient : AutoCloseable {
         }
     }
 
-    private suspend fun readPage(
-        request: Request,
-        listing: Listing,
-    ): OpenAiModelCatalogFetchResult.HttpFailure? = suspendCancellableCoroutine { continuation ->
-        val call = http.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                continuation.resumeWithException(e)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                val failure = try {
-                    response.use {
-                        if (it.code != 200) {
-                            OpenAiModelCatalogFetchResult.HttpFailure(
-                                statusCode = it.code,
-                                retryAfter = if (it.code == 429) parseRetryAfterHeader(it.header("Retry-After")) else null,
-                            )
-                        } else {
-                            listing.consume(it)
-                            null
-                        }
-                    }
-                } catch (e: Exception) {
-                    continuation.resumeWithException(e)
-                    return
-                }
-                continuation.resume(failure)
-            }
-        })
-    }
 }
 
 private class InvalidPage(val reason: String) : IOException()
 
-private class Listing(
-    private val supplements: Map<OpenAiModelId, ModelInfo>,
-    private val context: CoroutineContext,
-) {
+private class Listing(private val context: CoroutineContext) {
     private val tokens = hashSetOf<String>()
     private val explicitIds = hashMapOf<String, String>()
     private class Row(
@@ -139,23 +163,10 @@ private class Listing(
     private val rows = mutableListOf<Row>()
     var next: String? = null
         private set
-    private var remaining = 16 * 1024 * 1024 // Local cumulative limit before UTF-8 decoding.
+    private val body = CatalogBody(context)
 
     fun consume(response: Response) {
-        context.ensureActive()
-        if (response.header("Content-Range") != null) throw InvalidPage("partial_response")
-        if (response.body.contentLength() > remaining) throw InvalidPage("byte_limit")
-        val input = object : FilterInputStream(response.body.byteStream()) {
-            override fun read(bytes: ByteArray, off: Int, len: Int): Int {
-                context.ensureActive()
-                val count = super.read(bytes, off, minOf(len, remaining + 1))
-                if (count > remaining) throw InvalidPage("byte_limit")
-                if (count > 0) remaining -= count
-                return count
-            }
-        }
-        JsonReader(InputStreamReader(input, Charsets.UTF_8.newDecoder())).use { json ->
-            json.strictness = Strictness.STRICT
+        body.reader(response).use { json ->
             var modelsSeen = false
             next = null
             json.beginObject()
@@ -232,19 +243,24 @@ private class Listing(
         if (segment.isEmpty() || '/' in segment || base?.contains('/') == true) throw InvalidPage("invalid_resource")
         if (base != null) {
             val previous = explicitIds.putIfAbsent(segment, base)
-            if ((previous != null && previous != base) || (segment != base && OpenAiModelId(segment) in supplements)) {
+            if ((previous != null && previous != base) || (segment != base && OpenAiModelId(segment) in geminiInteractionModels)) {
                 throw InvalidPage("identity_conflict")
             }
         }
         rows.add(Row(segment, base, generates, displayName, thinkingDisabled))
     }
 
-    fun candidates(): List<ModelInfo> {
+    fun result(): OpenAiModelCatalogFetchResult.Success {
         val matches = linkedMapOf<OpenAiModelId, String?>()
         val excluded = hashSetOf<OpenAiModelId>()
         val noThinking = hashSetOf<OpenAiModelId>()
+        val allSeenNames = hashSetOf<OpenAiModelId>()
         for (row in rows) {
             context.ensureActive()
+            allSeenNames.add(OpenAiModelId(row.segment))
+            if (row.base != null) {
+                allSeenNames.add(OpenAiModelId(row.base))
+            }
             // A later explicit alias invalidates omitted rows, including their capability evidence.
             if (row.base == null && (explicitIds[row.segment] ?: row.segment) != row.segment) continue
             val id = OpenAiModelId(row.base ?: row.segment)
@@ -255,21 +271,17 @@ private class Listing(
                 null -> Unit
             }
         }
-        return matches.map { (id, label) ->
+        val candidates = matches.map { (id, label) ->
             context.ensureActive()
             if (id in excluded) throw InvalidPage("method_conflict")
-            val known = supplements[id]
-            val display = label ?: known?.displayName ?: id.value
-            when {
-                known == null -> ModelInfo(id, display)
-                id in noThinking -> known.copy(
-                    displayName = display,
-                    defaultReasoningLevel = null,
-                    supportedReasoningLevels = emptyList(),
-                )
-                else -> known.copy(displayName = display)
-            }
+            ModelInfo(id, label ?: geminiInteractionModels[id]?.displayName ?: id.value)
         }
+        val filteredOut = allSeenNames.filterTo(LinkedHashSet()) { it !in matches }
+        return OpenAiModelCatalogFetchResult.Success(
+            ModelsResponse(candidates),
+            filteredOutIds = filteredOut,
+            enrichableEffortModelIds = matches.keys - noThinking,
+        )
     }
 
     private fun JsonReader.generatesContent(): Boolean {

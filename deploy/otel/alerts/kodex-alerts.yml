@@ -116,11 +116,13 @@ groups:
   # Separated from Collector/drop alerts. Rules run sequentially so window eligibility
   # and current snapshot checks evaluate against fresh same-tick intermediate series.
   - name: kodex-coverage
+    # 15s ticks, including the baseline at the left edge: 5 ticks / 21 ticks.
+    interval: 15s
     rules:
       - record: kodex:instance_heartbeat_age_seconds
         expr: |
           time() - max by (deployment_environment_name, service_instance_id) (
-            kodex_telemetry_heartbeat_seconds{job="kodex-otel"}
+            last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_instance_id!=""}[60s])
           )
       - record: kodex:instance_heartbeat_fresh
         expr: |
@@ -147,45 +149,28 @@ groups:
           and on (deployment_environment_name, service_instance_id)
           (kodex:instance_class_count_present_60s == 6)
 
+      # Count source-fresh identities, not the Collector's 3m cache of retired UUIDs.
       - record: kodex:instances_seen_in_1m_count
         expr: |
           count by (deployment_environment_name) (
-            max by (deployment_environment_name, service_instance_id) (
-              present_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[1m])
-            )
-            or
-            max by (deployment_environment_name, service_instance_id) (
-              present_over_time(kodex_http_server_completions_total{job="kodex-otel"}[1m])
-            )
+            present_over_time(kodex:instance_heartbeat_fresh[75s])
           )
       - record: kodex:instances_seen_in_5m_count
         expr: |
           count by (deployment_environment_name) (
-            max by (deployment_environment_name, service_instance_id) (
-              present_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[5m])
-            )
-            or
-            max by (deployment_environment_name, service_instance_id) (
-              present_over_time(kodex_http_server_completions_total{job="kodex-otel"}[5m])
-            )
+            present_over_time(kodex:instance_heartbeat_fresh[315s])
           )
 
+      # Readiness tolerates a missed scrape via the 60s lookback above. Count
+      # evaluation ticks because min/max ignore holes, including long outages.
       - record: kodex:http_instance_eligible_1m
         expr: |
-          kodex:instance_ready
-          and on (deployment_environment_name, service_instance_id)
-          (
-            max_over_time(kodex:instance_heartbeat_age_seconds[1m]) < 60
-            and
-            min_over_time(kodex:instance_heartbeat_age_seconds[1m]) >= 0
-          )
-          and on (deployment_environment_name, service_instance_id)
-          (min_over_time(kodex:instance_class_count_present_60s[1m]) == 6)
+          (count_over_time(kodex:instance_ready[75s]) == 5)
           and on (deployment_environment_name, service_instance_id)
           (
             (
               max by (deployment_environment_name, service_instance_id) (
-                max_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[1m])
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[1m])
               )
               -
               min by (deployment_environment_name, service_instance_id) (
@@ -206,36 +191,15 @@ groups:
               )
             ) == 6
           )
-          and on (deployment_environment_name, service_instance_id)
-          (
-            count by (deployment_environment_name, service_instance_id) (
-              max by (deployment_environment_name, service_instance_id, request_class) (
-                present_over_time(
-                  kodex_http_server_completions_total{
-                    job="kodex-otel",
-                    request_class=~"terminal_report|file_transfer|probe|static|business|other"
-                  }[60s] offset 1m
-                )
-              )
-            ) == 6
-          )
 
       - record: kodex:http_instance_eligible_5m
         expr: |
-          kodex:instance_ready
-          and on (deployment_environment_name, service_instance_id)
-          (
-            max_over_time(kodex:instance_heartbeat_age_seconds[5m]) < 60
-            and
-            min_over_time(kodex:instance_heartbeat_age_seconds[5m]) >= 0
-          )
-          and on (deployment_environment_name, service_instance_id)
-          (min_over_time(kodex:instance_class_count_present_60s[5m]) == 6)
+          (count_over_time(kodex:instance_ready[315s]) == 21)
           and on (deployment_environment_name, service_instance_id)
           (
             (
               max by (deployment_environment_name, service_instance_id) (
-                max_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[5m])
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[5m])
               )
               -
               min by (deployment_environment_name, service_instance_id) (
@@ -253,19 +217,6 @@ groups:
                     request_class=~"terminal_report|file_transfer|probe|static|business|other"
                   }[5m]
                 ) >= 2
-              )
-            ) == 6
-          )
-          and on (deployment_environment_name, service_instance_id)
-          (
-            count by (deployment_environment_name, service_instance_id) (
-              max by (deployment_environment_name, service_instance_id, request_class) (
-                present_over_time(
-                  kodex_http_server_completions_total{
-                    job="kodex-otel",
-                    request_class=~"terminal_report|file_transfer|probe|static|business|other"
-                  }[60s] offset 5m
-                )
               )
             ) == 6
           )
@@ -332,55 +283,53 @@ groups:
         expr: |
           sum by (deployment_environment_name) (kodex:http_server_completions:rate5m_by_class)
 
-      - record: kodex:agent_snapshot_observed_at_valid
+      # Choose the newest source timestamp BEFORE pairing. An incomplete latest
+      # sample must not silently select an older JVM (or one side of a tie).
+      - record: kodex:agent_snapshot_observed_at_fresh
         expr: |
           max by (deployment_environment_name, service_instance_id) (
-            kodex_agents_observed_at_seconds{job="kodex-otel"}
-          )
-          and on (deployment_environment_name, service_instance_id)
-          (
-            (
-              (time() - max by (deployment_environment_name, service_instance_id) (kodex_agents_observed_at_seconds{job="kodex-otel"})) >= 0
-            )
+            (kodex_agents_observed_at_seconds{job="kodex-otel"} <= time())
             and
-            (
-              (time() - max by (deployment_environment_name, service_instance_id) (kodex_agents_observed_at_seconds{job="kodex-otel"})) < 60
-            )
+            (kodex_agents_observed_at_seconds{job="kodex-otel"} > time() - 60)
           )
           and on (deployment_environment_name, service_instance_id)
           kodex:instance_heartbeat_fresh
-          and on (deployment_environment_name, service_instance_id)
-          (
-            max by (deployment_environment_name, service_instance_id) (
-              timestamp(kodex_agents_observed_at_seconds{job="kodex-otel"})
-            )
-            == on (deployment_environment_name, service_instance_id)
-            max by (deployment_environment_name, service_instance_id) (
-              timestamp(kodex_agents_running{job="kodex-otel"})
-            )
-          )
       - record: kodex:agents_latest_observed_at_seconds
         expr: |
-          max by (deployment_environment_name) (kodex:agent_snapshot_observed_at_valid)
+          max by (deployment_environment_name) (kodex:agent_snapshot_observed_at_fresh)
+      - record: kodex:agent_snapshot_latest_by_instance
+        expr: |
+          kodex:agent_snapshot_observed_at_fresh
+          == on (deployment_environment_name) group_left()
+          kodex:agents_latest_observed_at_seconds
       - record: kodex:agent_snapshot_latest_running_by_instance
         expr: |
           max by (deployment_environment_name, service_instance_id) (
             kodex_agents_running{job="kodex-otel"}
+            and
+            (
+              timestamp(kodex_agents_running{job="kodex-otel"})
+              == timestamp(kodex_agents_observed_at_seconds{job="kodex-otel"})
+            )
           )
           and on (deployment_environment_name, service_instance_id)
-          (
-            kodex:agent_snapshot_observed_at_valid
-            == on (deployment_environment_name) group_left()
-            kodex:agents_latest_observed_at_seconds
-          )
+          kodex:agent_snapshot_latest_by_instance
       - record: kodex:agents_running:current
         expr: |
-          min by (deployment_environment_name) (kodex:agent_snapshot_latest_running_by_instance)
-          and on (deployment_environment_name)
           (
             min by (deployment_environment_name) (kodex:agent_snapshot_latest_running_by_instance)
             == on (deployment_environment_name)
             max by (deployment_environment_name) (kodex:agent_snapshot_latest_running_by_instance)
+          )
+          and on (deployment_environment_name)
+          (
+            count by (deployment_environment_name) (kodex:agent_snapshot_latest_running_by_instance)
+            == count by (deployment_environment_name) (kodex:agent_snapshot_latest_by_instance)
+          )
+          unless on (deployment_environment_name)
+          (
+            (kodex_agents_running{job="kodex-otel"} unless kodex_agents_observed_at_seconds{job="kodex-otel"})
+            and on (deployment_environment_name, service_instance_id) kodex:instance_heartbeat_fresh
           )
       - record: kodex:agents_observed_at_seconds:current
         expr: |

@@ -7,7 +7,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
 import io.github.stream29.kodex.cli.historyindex.*
-import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -17,13 +17,12 @@ import kotlin.time.Duration.Companion.milliseconds
 
 @Composable
 public actual fun rememberApplicationOverlays(
-    selectedAgent: AgentViewModel?, left: SidebarContent, right: SidebarContent, popup: ApplicationPopupState,
+    selectedAgent: AgentViewModel?, rightBody: ToolWindowId?, popup: ApplicationPopupState,
 ): ApplicationOverlayState {
     val scope = rememberCoroutineScope()
     val state = remember(scope) { ApplicationOverlayStateImpl(scope) }
     LaunchedEffect(ApplicationChildKey(selectedAgent)) { state.clearSidebar() }
-    LaunchedEffect(left) { state.clearSide(SessionSidebarSide.Left) }
-    LaunchedEffect(right) { state.clearSide(SessionSidebarSide.Right) }
+    LaunchedEffect(rightBody) { state.clearSide(SessionSidebarSide.Right) }
     LaunchedEffect(popup) { state.onPopupChanged(popup) }
     return state
 }

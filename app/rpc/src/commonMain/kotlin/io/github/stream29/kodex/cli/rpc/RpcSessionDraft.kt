@@ -3,15 +3,21 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.runtimeconfiguration.hasOnlineAcpClient
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.session.contract.NewSessionLocalOverrides
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.chooseGemini
+import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.cli.agent.createComposerDraft
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -55,7 +61,7 @@ private data class PendingFirstSubmit(
 
 internal class RpcSessionDraft constructor(
     private val initialWorkingDirectory: String,
-    views: RpcSessionViews,
+    private val views: RpcSessionViews,
     private val global: RpcGlobalSettings,
     ownerScope: CoroutineScope,
     initialEnvironmentId: String,
@@ -100,6 +106,14 @@ internal class RpcSessionDraft constructor(
     override val settings: StateFlow<NewSessionDraftSettings> =
         combine(global.settings.projectState { it.newSession }, location, ::project)
             .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
+    override val hasMatchingPendingFirstSubmit: StateFlow<Boolean> =
+        combine(
+            pendingFirstSubmit,
+            location,
+            global.settings.projectState { it.newSession },
+        ) { pending, currentLocation, defaults ->
+            pending != null && pending.matches(currentLocation, defaults)
+        }.stateIn(composerScope, SharingStarted.Eagerly, false)
 
     private fun project(defaults: KodexNewSessionSettings, loc: DraftLocation): NewSessionDraftSettings =
         NewSessionDraftSettings(
@@ -117,7 +131,7 @@ internal class RpcSessionDraft constructor(
                 environments.onlineIds() to defaults
             }.distinctUntilChanged().collectLatest { (online, defaults) ->
                 val current = reconcileEnvironment(online, defaults)
-                pendingFirstSubmit.update { it?.takeIf { pending -> pending.matches(location.value) } }
+                pendingFirstSubmit.update { it?.takeIf { pending -> pending.matches(location.value, defaults) } }
                 resolveHome(current)
             }
         }
@@ -345,6 +359,29 @@ internal class RpcSessionDraft constructor(
         pendingFirstSubmit.update { it?.takeUnless { pending -> pending.rootAgentId == rootAgentId } }
     }
 
+    private fun matchesDraftForFirstSubmit(intent: PendingFirstSubmit): Boolean =
+        intent.matches(location.value, global.settings.value.newSession) &&
+            composer.state.value.let { it.lifecycle == ComposerLifecycle.Open && it.revision == intent.draftRevision }
+
+    private fun isBoundRunnerValid(boundSettings: KodexAgentSettings): Boolean =
+        when (val runner = boundSettings.runner.providerConfig) {
+            is AgentProviderConfig.Responses ->
+                global.providerCatalogs.value.responsesProviderFor(runner.providerId)?.chooseResponses(
+                    model = runner.model,
+                    reasoningEffort = runner.reasoningEffort,
+                    serviceTier = runner.serviceTier,
+                ) != null
+            is AgentProviderConfig.Gemini ->
+                global.providerCatalogs.value.llmProviderFor(runner.providerId)
+                    ?.chooseGemini(runner.model, runner.reasoningEffort) != null
+            is AgentProviderConfig.Acp ->
+                global.acpClientsOrNull.value.orEmpty().hasOnlineAcpClient(
+                    global.environments.value,
+                    boundSettings.cwd.environmentId,
+                    runner.clientConfigId,
+                )
+        }
+
     override suspend fun <T> submit(
         expectedRevision: Long,
         canSubmit: (NewSessionDraftSettings) -> Boolean,
@@ -362,17 +399,15 @@ internal class RpcSessionDraft constructor(
             ) return null
             val capturedLocation = location.value
             val defaults = global.settings.value.newSession
-            val snapshot = project(defaults, capturedLocation)
-            if (!canSubmit(snapshot)) return null
-            val cwd = snapshot.cwd ?: return null
-            val provider = snapshot.providerConfig ?: return null
-            // Drop an obsolete target before leaving for G45. Closing that earlier tab while
-            // creation is in flight must not discard the receipt for a different root.
+            // Drop an obsolete target before deciding between new creation and retrying a known root.
             val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
-            val intent = if (previous != null) {
-                if (previous.draftRevision == captured.revision) previous
-                else previous.copy(commandId = Uuid.random().toString(), draftRevision = captured.revision)
-            } else {
+            val intent: PendingFirstSubmit
+            val persisted: T
+            if (previous == null) {
+                val snapshot = project(defaults, capturedLocation)
+                if (!canSubmit(snapshot)) return null
+                val cwd = snapshot.cwd ?: return null
+                val provider = snapshot.providerConfig ?: return null
                 // G45 has no client idempotency key. Propagate Unconfirmed; never replay creation.
                 val result = backend.spawnSession(SessionSpawnRequest(
                     cwd = cwd,
@@ -383,26 +418,46 @@ internal class RpcSessionDraft constructor(
                         }
                     },
                 ))
-                when (result) {
+                intent = when (result) {
                     is SessionSpawnResult.Created -> PendingFirstSubmit(
                         result.rootAgentId, result.initialRevertClock, Uuid.random().toString(),
                         captured.revision, cwd, provider, capturedLocation.revision,
                     )
                     is SessionSpawnResult.Rejected -> error("Could not create the session: ${result.reason}.")
                 }
+                checkOpen()
+                if (!pendingFirstSubmit.compareAndSet(null, intent)) return null
+                persisted = open(intent.rootAgentId)
+                checkOpen()
+                if (pendingFirstSubmit.value != intent) return null
+                if (!matchesDraftForFirstSubmit(intent)) return persisted
+            } else {
+                // Retry with a known creation receipt: never evaluate draft preferences,
+                // recalculate Automatic, or call G45 again.
+                intent = if (previous.draftRevision == captured.revision) {
+                    previous
+                } else {
+                    previous.copy(commandId = Uuid.random().toString(), draftRevision = captured.revision)
+                }
+                checkOpen()
+                if (!pendingFirstSubmit.compareAndSet(previous, intent)) return null
+                persisted = open(intent.rootAgentId)
+                checkOpen()
+                if (pendingFirstSubmit.value != intent) return null
+                if (!matchesDraftForFirstSubmit(intent)) return persisted
+                val boundSettings = views.readyBoundSettingsForFirstSubmit(intent.rootAgentId, intent.initialRevertClock)
+                checkOpen()
+                if (pendingFirstSubmit.value != intent) return null
+                if (!matchesDraftForFirstSubmit(intent)) return persisted
+                if (boundSettings == null || !isBoundRunnerValid(boundSettings)) return persisted
             }
-            checkOpen()
-            if (!pendingFirstSubmit.compareAndSet(previous, intent)) return null
-            val persisted = open(intent.rootAgentId)
-            checkOpen()
-            if (pendingFirstSubmit.value != intent) return null
             backend.admitFirstSubmit(intent.rootAgentId, TurnControlRequests.Submit(
                 intent.commandId, listOf(ContentItem.InputText(captured.text.trim())), intent.initialRevertClock,
             ))
             if (!pendingFirstSubmit.compareAndSet(intent, null)) return persisted
             val current = location.value
             if (!intent.matches(current) || !composer.clear(intent.draftRevision)) return persisted
-            if (provider !is AgentProviderConfig.Acp) {
+            if (intent.provider !is AgentProviderConfig.Acp) {
                 val next = current.next(current.environmentId, defaultPath(current.environmentId))
                     .copy(localOverrideModified = current.localOverrideModified || current.environmentEdited)
                 if (location.compareAndSet(current, next)) composerScope.launch { resolveHome(next) }

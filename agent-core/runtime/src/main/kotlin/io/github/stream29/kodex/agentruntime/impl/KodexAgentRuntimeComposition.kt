@@ -410,7 +410,8 @@ internal class TurnRunner(
                 val entry = selected.entry
                 when (entry) {
                     is QueuedControlEntry.Corrupted -> {
-                        logger.warn { "Isolating malformed control: ${entry.errorMessage}" }
+                        if (controls.isolateCorrupted(entry, snapshot.version, selected.index)) fastPathHandled = true
+                        continue
                     }
                     is QueuedControlEntry.Valid -> {
                         when (val command = entry.control) {
@@ -448,12 +449,33 @@ internal class TurnRunner(
                                 if (verified?.leaseId != leaseId) throw TurnOwnershipLost()
                                 if (verified.phase is TurnPhase.Cancelling) throw TurnStopRequested()
                                 if (rejection != null) {
-                                    publishRejection(command, rejection.code, rejection.failureMessage())
+                                    // A61 definitive catalog rejection: confirm exact ACK removal before best-effort TurnError.
+                                    val removed = try {
+                                        controls.ackControl(
+                                            entry.rawToken,
+                                            expectedVersion = snapshot.version,
+                                            expectedIndex = selected.index,
+                                        )
+                                    } catch (e: Exception) {
+                                        if (e is CancellationException || e is TurnInvalidException ||
+                                            e is TurnCancellingException || e is RecoverableTurnInterruptionException ||
+                                            e.isProviderWriteOwnershipLost()
+                                        ) throw e
+                                        throw RecoverableTurnInterruptionException(
+                                            "Could not confirm removal of rejected control ${command.commandId}; retaining for recovery.",
+                                            e,
+                                        )
+                                    }
+                                    if (removed) {
+                                        fastPathHandled = true
+                                        publishRejectionBestEffort(command, rejection.code, rejection.displayMessage())
+                                    }
+                                    continue
                                 }
                             }
                             is TurnControl.ProgressNote -> {
                                 if (command.targetEpoch != preFrontier.revertClock) {
-                                    controls.ackExact(entry, snapshot.version) {}
+                                    controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
                                     fastPathHandled = true
                                     continue
                                 }
@@ -470,7 +492,7 @@ internal class TurnRunner(
                                     },
                                 )
                                 store.publishHead(agentId, storage.currentHead())
-                                controls.ackExact(entry, snapshot.version) {}
+                                controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
                                 fastPathHandled = true
                                 continue
                             }
@@ -854,8 +876,10 @@ internal class TurnRunner(
                     }
                 }
                 host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
-                    llm.reconfigure(frontier, previous, target.settings, turnPrefix, frozenPending, settled,
-                        command.resume, command.commandId)
+                    llm.reconfigure(
+                        frontier, previous, target.settings, turnPrefix, frozenPending, settled,
+                        command.resume, command.commandId, target.revalidateCatalog,
+                    )
                 }
             } finally {
                 target.releaseGuard?.invoke()
@@ -866,6 +890,7 @@ internal class TurnRunner(
                 throw RejectedControl(
                     result.reason.name,
                     result.detail ?: "Execution switch rejected: ${result.reason}.",
+                    result.providerUnavailable,
                     unavailable = result.providerUnavailable != null && dependencies.llm.isIsolatedUnavailable(target.settings),
                 )
             }
@@ -1070,8 +1095,7 @@ internal class TurnRunner(
                 if (selected != null) {
                     val rawEntry = selected.entry
                     if (rawEntry is QueuedControlEntry.Corrupted) {
-                        logger.warn { "Isolating malformed control: ${rawEntry.errorMessage}" }
-                        controls.ackControl(rawEntry.rawToken, snapshot.version, selected.index)
+                        controls.isolateCorrupted(rawEntry, snapshot.version, selected.index)
                         noProgress = 0
                         lastNoProgressFact = null
                         continue
@@ -1085,7 +1109,7 @@ internal class TurnRunner(
                     if (command is TurnControl.ProgressNote && !validEpoch) {
                         noProgress = 0
                         lastNoProgressFact = null
-                        controls.ackExact(entry, snapshot.version) {}
+                        controls.ackExact(entry, snapshot.version, refreshOnSuccess = false) {}
                         continue
                     }
                     val receiptId = "control:${command.commandId}"
@@ -1419,9 +1443,7 @@ internal class TurnRunner(
                     } catch (rejection: RejectedControl) {
                         acknowledge = false
                         if (switchReceipt != null) throw rejection
-                        val detail = rejection.message?.takeIf { it.isNotBlank() }
-                        val message = rejection.cause?.let { listOfNotNull(detail, it.failureMessage()).joinToString(" ") }
-                            ?: detail ?: rejection.failureMessage()
+                        val message = rejection.displayMessage()
                         if (command is TurnControl.Steer || command is TurnControl.Resume && rejection.code != "PRECONDITION_FAILED") {
                             val confirmed = failActiveTurn(
                                 host, command.commandId, "turn", rejection.code, message,
@@ -1433,6 +1455,30 @@ internal class TurnRunner(
                             return
                         }
                         if (!rejection.unavailable) isolatedControls = false
+                        if (command is TurnControl.ReconfigureExecution && rejection.unavailable) {
+                            val ackOutcome = try {
+                                controls.ackExact(entry, snapshot.version) {
+                                    recoveryOperation {
+                                        check(storage.reconfigureReceipt(command, frontier.revertClock) == null) {
+                                            "Execution switch receipt appeared before ACK: ${command.commandId}."
+                                        }
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                if (e is CancellationException || e is TurnInvalidException ||
+                                    e is TurnCancellingException || e is RecoverableTurnInterruptionException ||
+                                    e.isProviderWriteOwnershipLost()
+                                ) throw e
+                                throw RecoverableTurnInterruptionException(
+                                    "Could not confirm removal of rejected control ${command.commandId}; retaining for recovery.",
+                                    e,
+                                )
+                            }
+                            if (ackOutcome == ExactAckOutcome.ConfirmedRemoved) {
+                                publishRejectionBestEffort(command, rejection.code, message)
+                            }
+                            continue
+                        }
                         report(command, rejection.code, message, rejection)
                         acknowledge = true
                         continue
@@ -1449,7 +1495,10 @@ internal class TurnRunner(
                         throw e
                     } finally {
                         if (acknowledge && !reverted) {
-                            controls.ackExact(entry, snapshot.version) {
+                            controls.ackExact(
+                                entry, snapshot.version,
+                                refreshOnSuccess = command !is TurnControl.ProgressNote,
+                            ) {
                                 if (command is TurnControl.ReconfigureExecution) recoveryOperation {
                                     check(storage.reconfigureReceipt(command, frontier.revertClock,
                                         switchReceipt?.change?.applied) == switchReceipt) {
@@ -1864,6 +1913,31 @@ internal class TurnRunner(
             }
             host.requireActiveTurn()
             publishRejection(command, code, message)
+        }
+
+        private fun RejectedControl.displayMessage(): String {
+            val detail = message?.takeIf { it.isNotBlank() }
+            val causeMessage = cause?.failureMessage()?.takeIf { it.isNotBlank() && it != detail }
+            return listOfNotNull(detail, causeMessage).joinToString(" ").ifBlank { failureMessage() }
+        }
+
+        private suspend fun publishRejectionBestEffort(command: TurnControl, code: String, message: String) {
+            val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
+                .getValue("type").jsonPrimitive.content
+            try {
+                store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: TurnInvalidException) {
+                throw e
+            } catch (e: TurnCancellingException) {
+                throw e
+            } catch (e: Exception) {
+                if (e.isProviderWriteOwnershipLost()) throw e
+                logger.warn(e) {
+                    "Failed to publish live turn error after acknowledging rejected control ${command.commandId} ($code) on agent $agentId."
+                }
+            }
         }
 
         private suspend fun publishRejection(command: TurnControl, code: String, message: String) {

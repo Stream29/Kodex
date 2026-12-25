@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.RawControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 
+internal enum class ControlSelectionMode { ToolPending, TerminalAwait, Ready }
+
 internal data class SelectedControlEntry(
     val entry: QueuedControlEntry,
     val index: Int,
@@ -30,6 +32,21 @@ internal fun selectRunnable(
     pending: List<PendingRecord>,
     snapshot: RawControlsSnapshot,
     revertClock: RevertClock,
+): SelectedControlEntry? = selectRunnable(
+    snapshot,
+    revertClock,
+    when {
+        phase is AgentState.ToolPending -> ControlSelectionMode.ToolPending
+        phase is AgentState.AwaitPending && pending.any { it is PendingSpawnTerminalAwait } ->
+            ControlSelectionMode.TerminalAwait
+        else -> ControlSelectionMode.Ready
+    },
+)
+
+internal fun selectRunnable(
+    snapshot: RawControlsSnapshot,
+    revertClock: RevertClock,
+    mode: ControlSelectionMode,
 ): SelectedControlEntry? {
     val entries = snapshot.entries
     if (entries.isEmpty()) return null
@@ -60,18 +77,7 @@ internal fun selectRunnable(
         }
     }
 
-    if (phase is AgentState.ToolPending) {
-        if (firstNonNoteIndex >= 0) {
-            val entry = entries[firstNonNoteIndex] as QueuedControlEntry.Valid
-            val control = entry.control
-            if (control is TurnControl.Revert && control.targetEpoch == revertClock) {
-                return SelectedControlEntry(entry, firstNonNoteIndex)
-            }
-        }
-        return null
-    }
-
-    if (phase is AgentState.AwaitPending && pending.any { it is PendingSpawnTerminalAwait }) {
+    if (mode == ControlSelectionMode.TerminalAwait) {
         return if (firstNonNoteIndex >= 0) {
             SelectedControlEntry(
                 entries[firstNonNoteIndex],
@@ -90,6 +96,7 @@ internal fun selectRunnable(
             return SelectedControlEntry(firstNonNote, firstNonNoteIndex)
         }
     }
+    if (mode == ControlSelectionMode.ToolPending) return null
     if (firstReadyNoteIndex >= 0) {
         return SelectedControlEntry(entries[firstReadyNoteIndex], firstReadyNoteIndex)
     }

@@ -5,7 +5,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /**
- * @property reasoning Reasoning controls, including an explicit default effort.
+ * @property reasoning Defaults to an explicit effort. Pass null to omit the key for standalone OAuth search.
  * @property commands Nullable because callers may use settings-only requests;
  * `null` means no command group is sent.
  * @property settings Nullable because hosted search settings are optional;
@@ -18,7 +18,7 @@ public data class SearchRequest(
     public val id: String,
     public val model: OpenAiModelId,
     @EncodeDefault(EncodeDefault.Mode.ALWAYS)
-    public val reasoning: Reasoning = Reasoning(),
+    public val reasoning: Reasoning? = Reasoning(),
     public val commands: SearchCommands? = null,
     public val settings: SearchSettings? = null,
     @SerialName("max_output_tokens")

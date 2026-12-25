@@ -25,7 +25,6 @@ public expect fun createLlmProvider(
     client: OpenAiClient,
     providerResolver: suspend (String) -> ProviderExecutionTarget?,
     geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
-    modelResolver: (String, OpenAiModelId) -> ModelInfo,
     admission: ExecutionAdmission,
     clock: Clock,
 ): Pair<LlmProvider, AcpBridgeRegistry>

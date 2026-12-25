@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,6 +32,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
@@ -71,7 +73,7 @@ internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = dr
 
 @Composable
 internal fun rememberComposeSessionGroupsRenderer(
-    endControlInset: Dp = 0.dp,
+    endControlInset: Dp,
 ): SessionGroupsRenderer {
     val scope = rememberCoroutineScope()
     val inset = rememberUpdatedState(endControlInset)
@@ -89,7 +91,6 @@ private class ComposeSessionGroupsRenderer(
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
-        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -117,13 +118,13 @@ private class ComposeSessionGroupsRenderer(
                     "$title options", if (onNewSession == null) fallback else remember { FocusRequester() },
                     restoration, onOpen = { groupHover.value = null },
                     filters = buildList {
-                        add(SidebarFilter(showArchivedLabel, showArchived, onShowArchived))
+                        add(SidebarFilter("Show archived", showArchived, onShowArchived))
                         onShowScheduled?.let { add(SidebarFilter("Show scheduled", showScheduled, it)) }
                     },
                 )
                 if (onCollapse != null) {
                     ToolWindowIconButton(
-                        "Collapse ${if (title == "Subagents") "right" else "left"} sidebar",
+                        "Collapse left sidebar",
                         ToolWindowIcon.Collapse, onCollapse,
                     )
                 }
@@ -140,7 +141,6 @@ private class ComposeSessionGroupsRenderer(
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice(if (title == "Tasks") "Loading tasks…" else "Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice(if (title == "Tasks") "No tasks" else "No persisted sessions")
-                        is SessionGroupRow.Notice -> CatalogListNotice(row.message)
                         is SessionGroupRow.Failed -> CatalogListNotice(row.message, failed = true)
                         SessionGroupRow.Retry -> CompactTextButton(onRetry, Modifier.padding(start = 8.dp)) { Text("Retry") }
                         is SessionGroupRow.TaskHeader -> TaskGroupHeading(row.title, row.count, endControlInset.value)
@@ -205,12 +205,10 @@ private class ComposeSessionGroupsRenderer(
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
         onCopyId: (() -> Unit)?,
-        copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onResume: ((AgentId) -> Unit)?,
     ) = CatalogContextMenu(
         row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled,
-        onCopyId, copyIdLabel, onSetArchived, onResume,
+        onCopyId, onSetArchived,
     )
 
 }
@@ -496,6 +494,7 @@ internal fun SidebarFilterOptions(
     fallback: FocusRequester,
     restoration: RowMenuFocusRestoration,
     filters: List<SidebarFilter>,
+    activeIndicator: Boolean = false,
     onOpen: () -> Unit = {},
 ) {
     if (filters.isEmpty()) return
@@ -507,15 +506,26 @@ internal fun SidebarFilterOptions(
             opening = null
         }
     }
-    ToolWindowIconButton(
-        description, ToolWindowIcon.Options,
-        onClick = {
-            onOpen()
-            try { fallback.requestFocus() } catch (_: IllegalStateException) { }
-            opening = Any()
-        },
-        modifier = Modifier.focusRequester(fallback).onGloballyPositioned { bounds = it.boundsInWindow() },
-    )
+    Box {
+        ToolWindowIconButton(
+            description, ToolWindowIcon.Options,
+            onClick = {
+                onOpen()
+                try { fallback.requestFocus() } catch (_: IllegalStateException) { }
+                opening = Any()
+            },
+            modifier = Modifier.focusRequester(fallback).onGloballyPositioned { bounds = it.boundsInWindow() },
+        )
+        if (activeIndicator && filters.any { it.checked }) {
+            Box(
+                Modifier.align(Alignment.TopEnd)
+                    .padding(top = 5.dp, end = 5.dp)
+                    .size(6.dp)
+                    .background(MaterialTheme.colorScheme.primary, CircleShape)
+                    .clearAndSetSemantics {},
+            )
+        }
+    }
     opening?.let { request ->
         fun isPlaced() = bounds?.let { it.width > 0 && it.height > 0 } == true
         fun dismiss() { if (opening === request) opening = null }
@@ -555,7 +565,6 @@ private fun SessionGroupRow.lazyKey(): String {
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
-        is SessionGroupRow.Notice -> "notice"
         is SessionGroupRow.Failed -> "failed"
         SessionGroupRow.Retry -> "retry"
         is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"

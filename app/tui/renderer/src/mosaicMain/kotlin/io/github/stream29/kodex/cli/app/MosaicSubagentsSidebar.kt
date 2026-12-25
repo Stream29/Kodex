@@ -8,13 +8,12 @@ import com.jakewharton.mosaic.ui.Column
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
 import io.github.stream29.kodex.cli.components.EllipsizedText
 import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.sessioncatalog.MosaicSessionGroupsRenderer
 
 @Composable
 public actual fun MosaicSubagentsSidebar(
     viewModel: SubagentsSidebarViewModel?,
     columns: Int,
-    renderer: MosaicSessionGroupsRenderer,
+    renderer: MosaicSubagentsRenderer,
     onCollapse: () -> Unit,
     reportFailure: (Throwable) -> Unit,
     onCopyId: ((text: String) -> Unit)?,

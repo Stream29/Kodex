@@ -4,18 +4,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.CatalogModelRow
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.ReasoningEffortPreset
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
-import io.github.stream29.kodex.openai.builtInCatalog
-import io.github.stream29.kodex.openai.exactModelOrNull
+import io.github.stream29.kodex.openai.isResponsesEligible
 import io.github.stream29.kodex.openai.normalizeEffort
 import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateGeminiExtraModelIds
 import io.github.stream29.kodex.openai.validateModelOverrideRules
 
 public actual fun ProviderProtocol.validateConfiguration(
@@ -37,77 +37,106 @@ public actual fun ProviderProtocol.validateConfiguration(
     }
     if (this == ProviderProtocol.GeminiInteractions) {
         require(strategy == ProviderCompactionStrategy.Disabled) { "Gemini Interactions does not support provider compaction." }
-        require(extraModelIds.isEmpty()) { "Additional Gemini models are not supported by this catalog." }
+        validateGeminiExtraModelIds(extraModelIds)
+    } else {
+        validateExtraModelIds(extraModelIds)
     }
     if (strategy is ProviderCompactionStrategy.LocalSummary) {
         require(strategy.summaryModel?.value?.isBlank() != true) { "Legacy summary model must not be blank." }
     }
-    validateExtraModelIds(extraModelIds)
     validateModelOverrideRules(modelOverrides)
-}
-
-public actual val geminiInteractionModels: Map<OpenAiModelId, ModelInfo> = run {
-    val common = listOf(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High)
-    val extended = common + ReasoningEffort.XHigh
-    fun row(
-        id: OpenAiModelId,
-        label: String,
-        efforts: List<ReasoningEffort.Known>,
-        default: ReasoningEffort.Known = ReasoningEffort.High,
-    ) = ModelInfo(
-        slug = id,
-        displayName = label,
-        defaultReasoningLevel = default,
-        supportedReasoningLevels = efforts.map { ReasoningEffortPreset(it, it.wireName) },
-        contextWindow = 1_048_576L,
-        maxContextWindow = 1_048_576L,
-        maxOutputTokens = 65_536L,
-    )
-    listOf(
-        row(GeminiDefaultModel, "Gemini 4 Hydrogen", extended),
-        row(OpenAiModelId("gemini-4-neon"), "Gemini 4 Neon", extended),
-        row(OpenAiModelId("gemini-helium"), "Gemini Helium", listOf(ReasoningEffort.Minimal) + extended),
-        row(OpenAiModelId("gemini-4-carbon"), "Gemini 4 Carbon", common, ReasoningEffort.Medium),
-        ModelInfo(
-            slug = OpenAiModelId("gemini-3.8-flash"),
-            displayName = "Gemini 3.8 Flash",
-            defaultReasoningLevel = ReasoningEffort.Medium,
-            supportedReasoningLevels = common.map { ReasoningEffortPreset(it, it.wireName) },
-        ),
-    ).associateBy { it.slug }
-}
-
-public actual fun ProviderProtocol.builtInModels(): List<ModelInfo> = when (this) {
-    ProviderProtocol.GeminiInteractions -> listOf(geminiInteractionModels.getValue(GeminiDefaultModel))
-    else -> checkNotNull(responsesProtocol).builtInCatalog
 }
 
 public actual fun ProviderCatalogEntry.chooseGemini(
     model: OpenAiModelId?,
     reasoningEffort: ReasoningEffort?,
 ): AgentProviderConfig.Gemini? {
-    val row = geminiRow(model ?: GeminiDefaultModel) ?: return null
-    if (reasoningEffort != null && row.availableReasoningEfforts().none { it == reasoningEffort }) return null
-    return AgentProviderConfig.Gemini(provider.id, row.slug, reasoningEffort)
+    if (provider.protocol != ProviderProtocol.GeminiInteractions || !isLlmCatalogConnected) return null
+    val row = if (model == null) {
+        // Automatic Gemini recommendation accepts remote Hydrogen only; configured Hydrogen never satisfies it.
+        remoteModels.firstOrNull { it.slug == GeminiDefaultModel }
+            ?.let { CatalogModelRow(it, ModelCatalogRowSource.Remote) }
+    } else {
+        exactCatalogRow(model)
+    } ?: return null
+    if (reasoningEffort != null && reasoningEffort !in row.model.availableReasoningEfforts()) return null
+    return AgentProviderConfig.Gemini(provider.id, row.model.slug, reasoningEffort)
 }
 
-private fun ProviderCatalogEntry.geminiRow(model: OpenAiModelId): ModelInfo? {
-    if (provider.protocol != ProviderProtocol.GeminiInteractions || ProviderCapability.Llm !in provider.capabilities) return null
-    // Only a live Gemini catalog publishes rows, including the initial Hydrogen fallback.
-    return exactModelOrNull(baseModels, model)
+public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> {
+    if (!isLlmCatalogConnected) return emptyList()
+    val row = exactCatalogRow(model) ?: return emptyList()
+    return if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+        row.model.availableReasoningEfforts()
+    } else {
+        provider.protocol.responsesProtocol?.let { protocol ->
+            if (!row.model.isResponsesEligible(protocol, row.source)) emptyList()
+            else row.model.availableReasoningEfforts(protocol, row.source)
+        }.orEmpty()
+    }
 }
 
-public actual fun ProviderCatalogEntry.availableReasoningEfforts(model: OpenAiModelId): List<ReasoningEffort.Known> =
-    if (provider.protocol == ProviderProtocol.GeminiInteractions) {
-        geminiRow(model)?.availableReasoningEfforts().orEmpty()
-    } else provider.protocol.responsesProtocol?.let { protocol ->
-        exactModelOrNull(baseModels, model)?.availableReasoningEfforts(protocol)
-    }.orEmpty()
+public actual fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier> {
+    if (!isLlmCatalogConnected) return emptyList()
+    val protocol = provider.protocol.responsesProtocol ?: return emptyList()
+    val row = exactCatalogRow(model) ?: return emptyList()
+    if (!row.model.isResponsesEligible(protocol, row.source)) return emptyList()
+    return row.model.availableServiceTiers(protocol, row.source)
+}
 
-public actual fun ProviderCatalogEntry.availableServiceTiers(model: OpenAiModelId): List<ServiceTier> =
-    provider.protocol.responsesProtocol?.let { protocol ->
-        exactModelOrNull(baseModels, model)?.availableServiceTiers(protocol)
-    }.orEmpty()
+public actual fun ProviderCatalogEntry.modelPickerRows(): List<ProviderModelPickerRow> =
+    baseCatalogRows.map { provider.pickerRow(it) }
+
+private fun ProviderSummary.pickerRow(row: CatalogModelRow): ProviderModelPickerRow {
+    if (protocol == ProviderProtocol.GeminiInteractions) {
+        return ProviderModelPickerRow(this, row, row.model.availableReasoningEfforts(), emptyList())
+    }
+    val responses = checkNotNull(protocol.responsesProtocol)
+    if (!row.model.isResponsesEligible(responses, row.source)) {
+        return ProviderModelPickerRow(this, row, emptyList(), emptyList())
+    }
+    return ProviderModelPickerRow(
+        this, row,
+        row.model.availableReasoningEfforts(responses, row.source),
+        row.model.availableServiceTiers(responses, row.source),
+    )
+}
+
+public actual val ProviderModelPickerRow.defaultEffort: ReasoningEffort?
+    get() = if (provider.protocol == ProviderProtocol.GeminiInteractions) {
+        if (row.source == ModelCatalogRowSource.Remote) row.model.defaultReasoningLevel else null
+    } else {
+        selectResponses(responsesDefaults(forTitle = false))?.reasoningEffort
+    }
+
+private fun responsesDefaults(forTitle: Boolean): AgentProviderSelection.Responses =
+    if (forTitle) SessionTitleSettings().let {
+        AgentProviderSelection.Responses(model = it.model, reasoningEffort = it.reasoningEffort)
+    } else KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+
+private fun ProviderModelPickerRow.selectResponses(
+    defaults: AgentProviderSelection.Responses,
+    previous: AgentProviderSelection.Responses? = null,
+    reasoningEffort: ReasoningEffort? = null,
+    serviceTier: ServiceTier? = null,
+): AgentProviderSelection.Responses? {
+    val protocol = provider.protocol.responsesProtocol ?: return null
+    val deepSeek = provider.protocol == ProviderProtocol.DeepSeekResponses
+    val tier = serviceTier ?: previous?.serviceTier ?: ServiceTier.Default
+    if (tier !in tiers) return null
+    val requested = reasoningEffort ?: previous?.reasoningEffort ?: when (row.source) {
+        ModelCatalogRowSource.Configured -> if (deepSeek) null else ReasoningEffort.Medium
+        ModelCatalogRowSource.Remote -> {
+            val productDefault = defaults.reasoningEffort.takeIf {
+                !deepSeek && row.model.slug == defaults.model && it in efforts
+            }
+            productDefault ?: row.model.defaultReasoningLevel ?: if (deepSeek) null else efforts.singleOrNull()
+        }
+    }
+    val effort = requested?.let(protocol::normalizeEffort)
+    if (effort !is ReasoningEffort.Known || effort !in efforts) return null
+    return AgentProviderSelection.Responses(provider.id, row.model.slug, effort, tier)
+}
 
 public actual fun ProviderCatalogEntry.chooseResponses(
     old: AgentProviderSelection.Responses?,
@@ -116,32 +145,23 @@ public actual fun ProviderCatalogEntry.chooseResponses(
     serviceTier: ServiceTier?,
     forTitle: Boolean,
 ): AgentProviderSelection.Responses? {
-    if (ProviderCapability.Llm !in provider.capabilities) return null
-    val protocol = provider.protocol.responsesProtocol ?: return null
-    val deepSeek = provider.protocol == ProviderProtocol.DeepSeekResponses
-    val defaults = if (forTitle) SessionTitleSettings().let {
-        AgentProviderSelection.Responses(model = it.model, reasoningEffort = it.reasoningEffort)
-    } else KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
-    val preferred = if (deepSeek) OpenAiModelId("deepseek-flash") else defaults.model
+    if (!isLlmCatalogConnected || provider.protocol.responsesProtocol == null) return null
+    val defaults = responsesDefaults(forTitle)
     val inherited = old?.takeIf { it.providerId == provider.id && (model == null || model == it.model) }
 
-    fun select(row: ModelInfo, previous: AgentProviderSelection.Responses?): AgentProviderSelection.Responses? {
-        val efforts = row.availableReasoningEfforts(protocol)
-        val tier = serviceTier ?: previous?.serviceTier ?: ServiceTier.Default
-        if (tier !in row.availableServiceTiers(protocol)) return null
-        val productDefault = defaults.reasoningEffort.takeIf { !deepSeek && row.slug == preferred && it in efforts }
-        val fallbackDefault = if (deepSeek) null else efforts.singleOrNull()
-        val effort = (reasoningEffort ?: previous?.reasoningEffort ?: productDefault ?: row.defaultReasoningLevel
-            ?: fallbackDefault)?.let(protocol::normalizeEffort) ?: return null
-        if (effort !is ReasoningEffort.Known || effort !in efforts) return null
-        return AgentProviderSelection.Responses(provider.id, row.slug, effort, tier)
-    }
+    fun select(row: CatalogModelRow) = provider.pickerRow(row)
+        .selectResponses(defaults, inherited, reasoningEffort, serviceTier)
 
-    if (model != null) return exactModelOrNull(baseModels, model)?.let { select(it, inherited) }
+    if (model != null) return exactCatalogRow(model)?.let(::select)
     if (inherited != null) {
-        exactModelOrNull(baseModels, inherited.model)?.let { select(it, inherited) }?.let { return it }
-        if (reasoningEffort != null || serviceTier != null) return null
+        // Same-provider inheritance validates the inherited model strictly and never falls back to another model.
+        return exactCatalogRow(inherited.model)?.let(::select)
     }
-    exactModelOrNull(baseModels, preferred)?.let { select(it, null) }?.let { return it }
-    return baseModels.firstNotNullOfOrNull { select(it, null) }
+    // Unresolved model recommendation picks from eligible remote rows only, never configured extra IDs.
+    val preferred = if (provider.protocol == ProviderProtocol.DeepSeekResponses) OpenAiModelId("deepseek-flash") else defaults.model
+    val remote = remoteModels
+    remote.firstOrNull { it.slug == preferred }
+        ?.let { select(CatalogModelRow(it, ModelCatalogRowSource.Remote)) }
+        ?.let { return it }
+    return remote.firstNotNullOfOrNull { select(CatalogModelRow(it, ModelCatalogRowSource.Remote)) }
 }

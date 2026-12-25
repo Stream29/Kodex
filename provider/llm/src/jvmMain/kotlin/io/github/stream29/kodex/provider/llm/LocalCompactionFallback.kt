@@ -1,17 +1,13 @@
 package io.github.stream29.kodex.provider.llm
 
+import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionPoint
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TurnErrorAlreadyCommittedException
-import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
@@ -26,6 +22,7 @@ internal enum class LocalCompactionFallbackStage {
 
 internal fun Throwable.isNonSwallowableCompactionControlFailure(): Boolean =
     this is CancellationException ||
+        this is ProviderUnavailableException ||
         isProviderWriteOwnershipLost() ||
         this is MainTrackFrontierMismatchException ||
         this is RevertClockMismatchException ||
@@ -41,12 +38,10 @@ internal suspend fun KodexAgentStorage.contentHeadAt(frontier: MainTrackFrontier
 }
 
 /**
- * Request-scoped two-stage local compaction fallback state machine shared by Responses and Gemini
- * providers, with lost-receipt frontier verification after primary compaction failures.
+ * Responses and Gemini share one primary attempt per request and verify lost receipts.
+ * Responses handles history handoff separately; only Gemini uses staged forced recovery.
  */
-internal class LocalCompactionFallback(
-    private val writeRecovery: (suspend (LocalCompactionFallbackStage) -> Boolean)? = null,
-) {
+internal class LocalCompactionFallback {
     var usingHistoryHandoff: Boolean = false
         private set
     var handoffWrites: Int = 0
@@ -83,105 +78,19 @@ internal class LocalCompactionFallback(
     suspend fun recoverForced(
         host: ModelRequest,
         frontier: MainTrackFrontier,
-        settings: KodexAgentSettings,
-        canAutoCompact: Boolean,
         primaryCompact: suspend () -> Long,
         onPrimaryFailure: (Exception) -> Unit,
-        canReplayPruned: (CompactionPoint.Pruned) -> Boolean = { true },
-        trailingCommits: List<AgentCommit> = listOf(Resume()),
-        onRetainedItemsFailure: (Exception) -> Unit,
-        afterCommit: suspend () -> Unit = {},
+        writeRecovery: suspend (LocalCompactionFallbackStage) -> Boolean,
     ): Boolean {
-        val shouldTryPrimary = canAutoCompact &&
-            !primaryCompactionAttempted &&
-            stage == LocalCompactionFallbackStage.None
-        primaryCompactionAttempted = true
-        if (shouldTryPrimary && tryPrimaryCompaction(
-                host = host,
-                frontier = frontier,
-                primaryCompact = primaryCompact,
-                onPrimaryFailure = onPrimaryFailure,
-                afterCommit = afterCommit,
-            )
-        ) {
-            return true
-        }
-        if (usingHistoryHandoff) return false
-        return commitLocalFallback(
-            host = host,
-            frontier = frontier,
-            settings = settings,
-            targetHead = null,
-            canReplayPruned = canReplayPruned,
-            trailingCommits = trailingCommits,
-            retryOnProgressDrift = true,
-            onRetainedItemsFailure = onRetainedItemsFailure,
-            afterCommit = afterCommit,
-        )
-    }
-
-    suspend fun commitLocalFallback(
-        host: ModelRequest,
-        frontier: MainTrackFrontier,
-        settings: KodexAgentSettings,
-        targetHead: Long? = null,
-        canReplayPruned: (CompactionPoint.Pruned) -> Boolean = { true },
-        trailingCommits: List<AgentCommit> = listOf(Resume()),
-        retryOnProgressDrift: Boolean = true,
-        onRetainedItemsFailure: (Exception) -> Unit,
-        afterCommit: suspend () -> Unit = {},
-    ): Boolean {
-        if (stage == LocalCompactionFallbackStage.PureHandoff) return false
+        if (tryPreCompaction(host, frontier, primaryCompact, onPrimaryFailure)) return true
+        if (usingHistoryHandoff || stage == LocalCompactionFallbackStage.PureHandoff) return false
         host.requireActiveTurn()
-        writeRecovery?.let { write ->
-            if (stage == LocalCompactionFallbackStage.None && write(LocalCompactionFallbackStage.PrunedWithHandoff)) {
-                stage = LocalCompactionFallbackStage.PrunedWithHandoff
-            } else {
-                if (!write(LocalCompactionFallbackStage.PureHandoff)) return false
-                stage = LocalCompactionFallbackStage.PureHandoff
-            }
-            afterCommit()
-            return true
-        }
-        val storage = host.storage
-        val fallbackHead = targetHead ?: storage.contentHeadAt(frontier)
-        val through = storage.getLastCommitsIn(
-            fallbackHead..fallbackHead,
-            limit = 1,
-            expectedRevertClock = frontier.revertClock,
-        ).lastOrNull()?.position ?: return false
-        val pruned = if (stage == LocalCompactionFallbackStage.None) {
-            val window = storage.modelWindowAt(fallbackHead, frontier.revertClock).map { it.commit }
-            LocalWindow(window).prune(through)?.takeIf(canReplayPruned)
+        if (stage == LocalCompactionFallbackStage.None && writeRecovery(LocalCompactionFallbackStage.PrunedWithHandoff)) {
+            stage = LocalCompactionFallbackStage.PrunedWithHandoff
         } else {
-            null
+            if (!writeRecovery(LocalCompactionFallbackStage.PureHandoff)) return false
+            stage = LocalCompactionFallbackStage.PureHandoff
         }
-        val nextStage: LocalCompactionFallbackStage
-        val checkpoint: CompactionPoint = if (pruned != null) {
-            nextStage = LocalCompactionFallbackStage.PrunedWithHandoff
-            pruned
-        } else {
-            nextStage = LocalCompactionFallbackStage.PureHandoff
-            val retained = try {
-                storage.buildCompactionRetainedItems(fallbackHead, frontier.revertClock)
-                    .essentialHandoffRetainedItems()
-            } catch (failure: Exception) {
-                if (failure.isNonSwallowableCompactionControlFailure()) throw failure
-                onRetainedItemsFailure(failure)
-                emptyList()
-            }
-            pureHandoffCheckpoint(through, retained)
-        }
-        val batch = listOf(checkpoint, settings.nextContextWindow()) + trailingCommits
-        if (checkpoint is CompactionPoint.Handoff && retryOnProgressDrift) {
-            storage.commitRetainedView(batch, fallbackHead, frontier.revertClock) { commits, head ->
-                host.commit(frontier, commits, replayThrough = head)
-            }
-        } else {
-            host.commit(frontier, batch, replayThrough = fallbackHead)
-        }
-        stage = nextStage
-        afterCommit()
         return true
     }
 

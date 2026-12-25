@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 private val emptyDraftLocalOverridesState: StateFlow<NewSessionLocalOverrides?> = MutableStateFlow(null)
+private val noMatchingPendingFirstSubmitState: StateFlow<Boolean> = MutableStateFlow(false)
 
 /** ACP client catalog and probe operations for the New Session provider. */
 public interface NewSessionAcpClientsPort {
@@ -51,6 +52,9 @@ public expect class DefaultNewSessionViewModelFactory(
 public interface NewSessionDraftPort : AutoCloseable {
     /** Forget a pending first submission to this root when its tab closes. Keep the editable draft. */
     public fun detachFirstSubmit(rootAgentId: AgentId): Unit = Unit
+    /** True when a retained first-submit creation receipt still matches the current draft target. */
+    public val hasMatchingPendingFirstSubmit: StateFlow<Boolean>
+        get() = noMatchingPendingFirstSubmitState
     public val localOverrides: StateFlow<NewSessionLocalOverrides?>
         get() = emptyDraftLocalOverridesState
     public fun restoreLocalOverrides(
@@ -87,9 +91,13 @@ public interface NewSessionDraftPort : AutoCloseable {
     }
     public suspend fun selectEnvironment(environmentId: String): Unit = Unit
     /**
-     * Evaluates [canSubmit] inside the submission lock against the synchronously captured
-     * [NewSessionDraftSettings] snapshot; returns `null` without consuming any pending first
+     * Creates a new root or retries a matching pending first submission inside the submission lock.
+     * When creating a new root, evaluates [canSubmit] against the synchronously captured
+     * [NewSessionDraftSettings] snapshot and returns `null` without consuming any pending first
      * submission or clearing the draft when [canSubmit] returns `false`.
+     * When a matching pending first submission already exists, bypasses draft-preference [canSubmit]
+     * and session creation, reopens the original root, and admits A57 only if that root's synced
+     * A67 state and actual bound runner pass validation at the original revert clock.
      */
     public suspend fun <T> submit(
         expectedRevision: Long,

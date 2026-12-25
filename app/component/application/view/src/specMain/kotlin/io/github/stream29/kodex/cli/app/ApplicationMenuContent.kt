@@ -89,7 +89,7 @@ public expect fun applicationTabMenuEntries(
     onSetArchived: (Boolean) -> Unit = {},
     onArchiveAndClose: () -> Unit = {},
     statusLabels: List<String> = emptyList(),
-    running: Boolean = false,
+    resumeEnabled: Boolean = false,
     closeOthersEnabled: Boolean = false,
     closeCompletedEnabled: Boolean = false,
     onCloseOthers: () -> Unit = {},

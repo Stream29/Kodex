@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import kotlinx.serialization.json.JsonObject
 import kotlin.test.*
-import kotlin.time.Instant
 
 val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("local checkpoints project creations without changing the repair decision or container metadata") {
@@ -204,7 +203,7 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
         assertFalse(canReplayGemini(nestedEncrypted))
     }
 
-    test("CompactionPoint.Handoff keeps backward-compatible JSON encoding and refreshes retained progress on progressDrift") {
+    test("CompactionPoint.Handoff keeps backward-compatible JSON encoding and round-trips retained items") {
         val legacyJson = """{"type":"CompactionPoint.Handoff","through_commit_index":27,"through_part_index":0}"""
         val decodedLegacy = assertIs<CompactionPoint.Handoff>(CommitType.CompactionPoint.decodePayloadJson(legacyJson))
         assertEquals(CompactionPoint.Handoff(27L, 0, emptyList()), decodedLegacy)
@@ -215,27 +214,5 @@ val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartmen
             CommitType.CompactionPoint.decodePayloadJson(withRetained.encodePayloadJson()),
         )
         assertEquals(withRetained, roundTripped)
-
-        val storage = InMemoryKodexAgentStorage(testResponsesSettings(), agentId = AgentId(77))
-        storage.appendTestCommits(testUserMessage("z".repeat(4096)))
-        val (_, turn) = storage.beginTurn()
-        val stamp = Instant.parse("2026-12-20T00:00:00Z")
-        val firstNoteIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "first", "control:first", stamp)
-        val firstNote = storage.getFirstCommitsIn(firstNoteIdx..firstNoteIdx).single()
-        val initialHandoff = CompactionPoint.Handoff(
-            throughCommitIndex = firstNote.commitIndex,
-            throughPartIndex = firstNote.partIndex,
-            retainedItems = listOf(firstNote.commit as IndexEvent.NoSteer.ProgressNote),
-        )
-        val driftedNoteIdx = storage.appendProgressNoteIfAt(turn.revertClock, turn.turnClock, "second", "control:second", stamp)
-        val driftedNote = storage.getFirstCommitsIn(driftedNoteIdx..driftedNoteIdx).single()
-        val committed = storage.commitRetainedView(listOf(initialHandoff, Resume()), firstNote.commitIndex, turn.revertClock) { batch, head ->
-            storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, batch, stamp, replayThrough = head)
-        }
-        val storedHandoff = assertIs<CompactionPoint.Handoff>(storage.modelWindowAt(committed, turn.revertClock).first().commit)
-        assertEquals(driftedNote.commitIndex, storedHandoff.throughCommitIndex)
-        assertEquals(driftedNote.partIndex, storedHandoff.throughPartIndex)
-        assertTrue(storedHandoff.retainedItems.none { it is StableUserMessage })
-        assertTrue(storedHandoff.retainedItems.any { it is IndexEvent.NoSteer.ProgressNote && it.message == "second" })
     }
 }

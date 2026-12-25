@@ -1,26 +1,51 @@
 package io.github.stream29.kodex.openai
 
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.Serializable
-
-/** Conservative fallback context window used for unrecognized models (272k tokens). */
-public const val FallbackContextWindow: Long = 272_000L
 
 /** Inclusive bounds for the usable fraction of a model's context window, in percent. */
 public const val MinEffectiveContextWindowPercent: Long = 1L
 public const val MaxEffectiveContextWindowPercent: Long = 100L
 
-/**
- * Bundled reference catalog mirrored from Codex's `models.json` and supplemented
- * with verified live metadata. Serves as fallback when a provider has not yet
- * completed a remote `/models` fetch, and as built-in metadata enrichment source.
- */
+/** Bundled reference data. Never grants membership, routing tiers or search access. */
 public expect val BuiltInModelCatalog: List<ModelInfo>
 
-/** Cold-start metadata, never merged into a successful DeepSeek catalog. */
+/** Protocol-local supplements, matched only by exact slug. */
 public expect val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
 
-/** Whether remote and extra models may inherit missing metadata from [BuiltInModelCatalog]. */
-public expect val OpenAiResponsesProtocol.enrichesCatalogWithBuiltIn: Boolean
+public expect val geminiInteractionModels: Map<OpenAiModelId, ModelInfo>
+
+/** Sparse online facts only, never the provider's own values, local defaults or overrides. */
+@Serializable
+public data class ExtraModelMetadata(
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val contextWindow: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val maxOutputTokens: Long? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    public val supportedReasoningLevels: List<ReasoningEffort> = emptyList(),
+)
+
+/** An unoverridden member row and exactly the online fields used to construct it. */
+public data class CatalogModelProjection(
+    public val model: ModelInfo,
+    public val contribution: ExtraModelMetadata?,
+)
+
+/** Decodes a reference effort in the specified protocol (null denotes Gemini), ignoring unsupported values. */
+public expect fun catalogReferenceEffort(protocol: OpenAiResponsesProtocol?, value: String): ReasoningEffort.Known?
+
+/**
+ * Fill gaps in an already admitted [model]. [protocol] is null for Gemini.
+ * [enrichableEffort] means the upstream omitted the list and did not disable thinking.
+ * An explicit list, even empty, is final. The reference never supplies membership.
+ */
+public expect fun projectCatalogModel(
+    model: ModelInfo,
+    protocol: OpenAiResponsesProtocol?,
+    enrichableEffort: Boolean,
+    reference: ExtraModelMetadata? = null,
+): CatalogModelProjection
 
 /** Resolve legacy aliases only at a known OpenAI protocol boundary. */
 public expect fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort
@@ -35,12 +60,84 @@ public expect fun ModelInfo.availableReasoningEfforts(protocol: OpenAiResponsesP
 
 public expect fun ModelInfo.availableServiceTiers(protocol: OpenAiResponsesProtocol): List<ServiceTier>
 
-/** Exact identity for capability checks. Prefix matching is reserved for budgets. */
+/** Exact identity for both capability and budget checks. */
 public expect fun exactModelOrNull(
     baseModels: List<ModelInfo>,
     model: OpenAiModelId,
     rules: List<ProviderModelOverrideRule> = emptyList(),
 ): ModelInfo?
+
+/** Provenance of an effective catalog row derived for one provider snapshot. */
+public enum class ModelCatalogRowSource {
+    Remote,
+    Configured,
+}
+
+/** One effective catalog row paired with the source that granted membership in this snapshot. */
+public data class CatalogModelRow(
+    public val model: ModelInfo,
+    public val source: ModelCatalogRowSource,
+)
+
+/** Configured OpenAI rows also permit Medium; configured DeepSeek rows permit all six encodable levels. */
+public expect fun ModelInfo.availableReasoningEfforts(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): List<ReasoningEffort.Known>
+
+/** Selectable service tiers taking row provenance into account (configured IDs expose Default tier only). */
+public expect fun ModelInfo.availableServiceTiers(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): List<ServiceTier>
+
+/** Whether this row is permitted for API execution on [protocol] (`supported_in_api == false` rejects Codex API remote rows only). */
+public expect fun ModelInfo.isApiSupported(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): Boolean
+
+/** Whether this row permits [modality] input (declared list must contain it; null/omitted or configured is compatible attempt). */
+public expect fun ModelInfo.supportsInputModality(
+    modality: String,
+    source: ModelCatalogRowSource,
+): Boolean
+
+public expect fun ModelInfo.supportsTextInput(source: ModelCatalogRowSource): Boolean
+
+public expect fun ModelInfo.supportsImageInput(source: ModelCatalogRowSource): Boolean
+
+/** Combined API + text (and optional image) capability eligibility for ordinary Responses and titles. */
+public expect fun ModelInfo.isResponsesEligible(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+    requireImage: Boolean = false,
+): Boolean
+
+/**
+ * Looks up an exact [model] across [remoteModels] first and then [effectiveExtraModelIds] (when non-null).
+ * Returns `null` when absent or when [effectiveExtraModelIds] is `null` and not in [remoteModels].
+ */
+public expect fun exactCatalogModelOrNull(
+    remoteModels: List<ModelInfo>,
+    effectiveExtraModelIds: List<OpenAiModelId>?,
+    model: OpenAiModelId,
+    protocol: OpenAiResponsesProtocol?,
+    extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata>,
+    rules: List<ProviderModelOverrideRule> = emptyList(),
+): CatalogModelRow?
+
+/**
+ * Enumerates effective catalog rows in order: deduplicated [remoteModels] first, followed by
+ * [effectiveExtraModelIds] not already present in [remoteModels].
+ */
+public expect fun enumerateCatalogModels(
+    remoteModels: List<ModelInfo>,
+    effectiveExtraModelIds: List<OpenAiModelId>?,
+    protocol: OpenAiResponsesProtocol?,
+    extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata>,
+    rules: List<ProviderModelOverrideRule> = emptyList(),
+): List<CatalogModelRow>
 
 /**
  * Provider-scoped metadata override rule matched against model slugs using a
@@ -145,22 +242,11 @@ public expect fun matchesModelPattern(pattern: String, modelId: String): Boolean
 /** Validates extra model IDs: rejects blank/untrimmed, duplicates, and wildcard `*`. */
 public expect fun validateExtraModelIds(extraModelIds: List<OpenAiModelId>)
 
+/** Validates Gemini Interactions extra model IDs: single-segment exact request IDs without whitespace or control chars. */
+public expect fun validateGeminiExtraModelIds(extraModelIds: List<OpenAiModelId>)
+
 /** Validates model override rules: rejects duplicate patterns (per-rule invariants are checked in `init`). */
 public expect fun validateModelOverrideRules(rules: List<ProviderModelOverrideRule>)
-
-/**
- * Constructs `BaseCatalog(p) = EnrichBuiltIn(RemoteOrFallback(p) ∪ extraModelIds)`.
- *
- * Overlays missing `contextWindow`, `maxContextWindow`, `defaultReasoningLevel`, and
- * `supportedReasoningLevels` from [BuiltInModelCatalog] when [enrichWithBuiltIn] is true,
- * without injecting account-specific `serviceTiers`. Appends [extraModelIds] not already
- * present in [models].
- */
-public expect fun enrichModelCatalog(
-    models: List<ModelInfo>,
-    extraModelIds: List<OpenAiModelId> = emptyList(),
-    enrichWithBuiltIn: Boolean = true,
-): List<ModelInfo>
 
 /**
  * Applies [rules] in order to [model]. Later matching rules override earlier rules per field.
@@ -172,17 +258,6 @@ public expect fun applyModelOverrides(
 ): ModelInfo
 
 /**
- * Resolves [model] against [baseModels] using exact match, longest slug prefix, or
- * single-namespace fallback (or 272k fallback when unknown), then applies [rules]
- * matched against the requested raw [model] slug.
- */
-public expect fun resolveModelInfo(
-    baseModels: List<ModelInfo>,
-    model: OpenAiModelId,
-    rules: List<ProviderModelOverrideRule> = emptyList(),
-): ModelInfo
-
-/**
  * Projects [baseModel] with [rules] applied, returning field-level provenance and
  * configuration warnings without mutating [baseModel].
  */
@@ -190,7 +265,6 @@ public expect fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long? = null,
-    builtInCatalog: List<ModelInfo> = BuiltInModelCatalog,
 ): EffectiveModelProjection
 
 /**

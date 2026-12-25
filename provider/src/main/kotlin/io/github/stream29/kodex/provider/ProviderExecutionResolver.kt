@@ -12,24 +12,21 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
+import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.app.settings.contract.llmProviderFor
+import io.github.stream29.kodex.app.settings.contract.maxCapabilities
+import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.app.settings.contract.resolveModel
-import io.github.stream29.kodex.openai.BuiltInModelCatalog
+import io.github.stream29.kodex.app.settings.contract.webSearchUnavailableReason
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
-import io.github.stream29.kodex.openai.ReasoningEffort
-import io.github.stream29.kodex.openai.availableReasoningEfforts
-import io.github.stream29.kodex.openai.builtInCatalog
-import io.github.stream29.kodex.openai.exactModelOrNull
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
-
-// Alpha Search support is verified independently of membership in the Responses catalog.
-private val DeepSeekSearchModels = listOf(OpenAiModelId("deepseek-flash"), OpenAiModelId("deepseek-v4-pro"))
 
 /** No preferred LLM for ACP or automatic Responses selection. */
 private val BackendSettings.preferredLlmProviderId: String?
@@ -39,14 +36,45 @@ private val BackendSettings.preferredLlmProviderId: String?
         is AgentProviderConfig.Acp -> null
     }
 
+/** Creation catalog paired with its process-local store identity for post-suspend revalidation. */
+public data class CreationCatalogResolution(
+    public val entry: ProviderCatalogEntry,
+    public val store: OpenAiModelCatalogStore,
+)
+
 public class ProviderExecutionResolver internal constructor(private val manager: ProviderManager) {
-    /** Resolves only the bound ID, even if another provider is available. */
+    /** Resolves only the bound ID, pairing the current record, live store, and latest atomic snapshot. */
     public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = manager.writes.withLock {
-        val record = manager.loadedRecords[providerId] ?: return@withLock null
+        llmTargetLocked(providerId)
+    }
+
+    private fun llmTargetLocked(
+        providerId: String,
+        expectedStore: OpenAiModelCatalogStore? = null,
+    ): ProviderExecutionTarget? {
+        val record = manager.loadedRecords[providerId] ?: return null
         val target = record.toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
-            ?: return@withLock null
-        val catalog = executionCatalog(record) ?: return@withLock null
-        target.copy(baseModels = catalog.baseModels)
+            ?: return null
+        val (store, snapshot) = manager.catalogManager.currentStoreAndSnapshot(providerId) ?: return null
+        if (expectedStore != null && store !== expectedStore) return null
+        val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
+        val status = entry.catalogStatus
+        val initialPending = status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
+        return target.copy(
+            baseModels = entry.remoteModels,
+            effectiveExtraModelIds = entry.effectiveExtraModelIds,
+            extraModelMetadata = entry.extraModelMetadata,
+            catalogIdentity = store,
+            awaitInitial = if (initialPending) {
+                suspend {
+                    manager.catalogManager.awaitInitial(providerId, store)
+                    manager.writes.withLock {
+                        manager.publishCatalogsLocked()
+                        llmTargetLocked(providerId, store)
+                    }
+                }
+            } else null,
+        )
     }
 
     public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = manager.writes.withLock {
@@ -59,48 +87,67 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     ): GeminiExecutionTarget? {
         val record = manager.loadedRecords[providerId] ?: return null
         if (record.protocol != ProviderProtocol.GeminiInteractions) return null
-        val entry = creationCatalog(providerId) ?: return null
-        val catalog = manager.catalogManager.storeOrNull(providerId) ?: return null
+        if (ProviderCapability.Llm !in record.capabilities) return null
+        val apiKey = record.apiKey?.takeIf(String::isNotBlank) ?: return null
+        val storeFlag = record.geminiStore ?: return null
+        val (catalog, snapshot) = manager.catalogManager.currentStoreAndSnapshot(providerId) ?: return null
         if (expectedStore != null && catalog !== expectedStore) return null
+        val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
         val status = entry.catalogStatus
         val initialPending = status.source == ModelCatalogSource.BuiltIn && status.lastAttempt == null
         return GeminiExecutionTarget(
             providerId = record.id,
-            apiKey = record.apiKey ?: return null,
-            store = record.geminiStore ?: return null,
-            baseModels = entry.baseModels,
+            apiKey = apiKey,
+            store = storeFlag,
+            baseModels = entry.remoteModels,
             modelOverrides = record.modelOverrides,
+            effectiveExtraModelIds = entry.effectiveExtraModelIds,
+            extraModelMetadata = entry.extraModelMetadata,
             catalogIdentity = catalog,
             awaitInitial = if (initialPending) {
                 suspend {
                     manager.catalogManager.awaitInitial(providerId, catalog)
-                    manager.writes.withLock { geminiTargetLocked(providerId, catalog) }
+                    manager.writes.withLock {
+                        manager.publishCatalogsLocked()
+                        geminiTargetLocked(providerId, catalog)
+                    }
                 }
             } else null,
         )
     }
 
     public suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? = manager.writes.withLock {
-        creationCatalog(providerId, responsesOnly = providerId == null)
+        creationCatalogResolutionLocked(providerId, responsesOnly = providerId == null)?.entry
     }
 
-    private fun creationCatalog(providerId: String?, responsesOnly: Boolean = false): ProviderCatalogEntry? {
-        fun StoredProvider.isUsable(): Boolean = if (protocol == ProviderProtocol.GeminiInteractions) {
-            !responsesOnly && ProviderCapability.Llm in capabilities && !apiKey.isNullOrBlank() && geminiStore != null
-        } else toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) != null
+    public suspend fun resolveCreationCatalogWithStore(
+        providerId: String?,
+        responsesOnly: Boolean = providerId == null,
+    ): CreationCatalogResolution? = manager.writes.withLock {
+        creationCatalogResolutionLocked(providerId, responsesOnly = responsesOnly)
+    }
+
+    public suspend fun revalidateCreationCatalog(
+        providerId: String,
+        expectedStore: OpenAiModelCatalogStore,
+    ): ProviderCatalogEntry? = manager.writes.withLock {
+        val record = manager.loadedRecords[providerId] ?: return@withLock null
+        if (!manager.isRecordLlmUsable(record)) return@withLock null
+        val snapshot = manager.catalogManager.currentSnapshot(providerId, expectedStore) ?: return@withLock null
+        manager.catalogEntry(record, snapshot, hasLiveStore = true)
+    }
+
+    private fun creationCatalogResolutionLocked(
+        providerId: String?,
+        responsesOnly: Boolean = false,
+    ): CreationCatalogResolution? {
+        fun StoredProvider.isUsable(): Boolean =
+            (!responsesOnly || protocol != ProviderProtocol.GeminiInteractions) && manager.isRecordLlmUsable(this)
         val record = (if (providerId != null) manager.loadedRecords[providerId]?.takeIf { it.isUsable() }
             else manager.loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null
-        if (record.protocol == ProviderProtocol.GeminiInteractions) {
-            manager.publishCatalogsLocked()
-            if (manager.catalogManager.storeOrNull(record.id) == null) return null
-            return manager.providerCatalogs.value.llmProviderFor(record.id)
-        }
-        return executionCatalog(record)
-    }
-
-    private fun executionCatalog(record: StoredProvider): ProviderCatalogEntry? {
-        val snapshot = manager.catalogManager.snapshots.value[record.id] ?: return null
-        return manager.catalogEntry(record, snapshot)
+        val (store, snapshot) = manager.catalogManager.currentStoreAndSnapshot(record.id) ?: return null
+        val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
+        return CreationCatalogResolution(entry = entry, store = store)
     }
 
     public suspend fun resolveResponses(
@@ -109,9 +156,15 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     ): AgentProviderConfig.Responses? = manager.writes.withLock {
         val old = previous?.toSelection()
             ?: manager.settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
-        val entry = creationCatalog(patch.providerId ?: old?.providerId, responsesOnly = true) ?: return@withLock null
+        val entry = creationCatalogResolutionLocked(patch.providerId ?: old?.providerId, responsesOnly = true)?.entry
+            ?: return@withLock null
+        val effectiveOld = if (previous == null && patch.providerId == null && old?.providerId == null) {
+            old?.copy(providerId = entry.provider.id)
+        } else {
+            old
+        }
         entry.chooseResponses(
-            old = old,
+            old = effectiveOld,
             model = patch.model ?: previous?.takeIf { it.providerId == entry.provider.id }?.model,
             reasoningEffort = patch.reasoningEffort,
             serviceTier = patch.serviceTier,
@@ -119,34 +172,48 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     }
 
     public suspend fun resolveGemini(config: AgentProviderConfig.Gemini): AgentProviderConfig.Gemini? = manager.writes.withLock {
-        creationCatalog(config.providerId)?.chooseGemini(config.model, config.reasoningEffort)
+        creationCatalogResolutionLocked(config.providerId)?.entry?.chooseGemini(config.model, config.reasoningEffort)
     }
 
     public suspend fun resolveDefaultExecutionLlmProviderId(): String? = manager.writes.withLock {
         val preferred = (manager.settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
-        creationCatalog(preferred, responsesOnly = true)?.provider?.id
+        creationCatalogResolutionLocked(preferred, responsesOnly = true)?.entry?.provider?.id
     }
 
-    public suspend fun resolveWebSearchClient(onIncompatible: (String) -> Nothing): WebSearchTarget? = manager.writes.withLock {
-        val id = manager.settingsStore.settings.value.toolRouting.webSearchProviderId ?: return@withLock null
-        val record = manager.loadedRecords[id] ?: return@withLock null
-        if (ProviderCapability.WebSearch !in record.capabilities) return@withLock null
-        val target = record.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) ?: return@withLock null
-        when (record.protocol) {
-            ProviderProtocol.ChatGptOAuth -> WebSearchTarget(target, DefaultWebSearchModel, ReasoningEffort.Medium)
-            ProviderProtocol.CodexApi, ProviderProtocol.GeminiInteractions -> null
-            ProviderProtocol.DeepSeekResponses -> {
-                val models = if (ProviderCapability.Llm in record.capabilities) {
-                    executionCatalog(record)?.baseModels.orEmpty()
-                } else target.protocol.builtInCatalog
-                DeepSeekSearchModels.firstNotNullOfOrNull { model ->
-                    val row = exactModelOrNull(models, model) ?: return@firstNotNullOfOrNull null
-                    val effort = row.defaultReasoningLevel
-                    if (effort is ReasoningEffort.Known && effort in row.availableReasoningEfforts(target.protocol)) {
-                        WebSearchTarget(target, model, effort)
-                    } else null
-                } ?: onIncompatible("Web Search provider '$id' has no compatible model with a valid default reasoning effort.")
+    public suspend fun resolveWebSearchClient(onIncompatible: (String) -> Nothing): WebSearchTarget? {
+        val context = currentCoroutineContext()
+        fun reject(id: String, reason: String): Nothing {
+            context.ensureActive()
+            onIncompatible("No search request was sent. Web Search provider '$id': $reason")
+        }
+        fun targetLocked(id: String): Pair<StoredProvider, ProviderTarget> {
+            val record = manager.loadedRecords[id] ?: reject(id, "Provider no longer exists.")
+            if (ProviderCapability.WebSearch !in record.capabilities ||
+                ProviderCapability.WebSearch !in record.protocol.maxCapabilities()
+            ) reject(id, "Web search is disabled or unsupported.")
+            val target = record.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
+                ?: reject(id, "Provider credentials are unavailable.")
+            return record to target
+        }
+        val (id, store) = manager.writes.withLock {
+            context.ensureActive()
+            val routed = manager.settingsStore.settings.value.toolRouting.webSearchProviderId ?: return null
+            targetLocked(routed)
+            routed to (manager.catalogManager.storeOrNull(routed) ?: reject(routed, "No active model catalog."))
+        }
+        val current = manager.catalogManager.awaitForSearch(id, store)
+        return manager.writes.withLock {
+            manager.publishCatalogsLocked()
+            if (!current || manager.settingsStore.settings.value.toolRouting.webSearchProviderId != id) {
+                reject(id, "The route, connection or catalog refresh changed while waiting.")
             }
+            val (record, target) = targetLocked(id)
+            val snapshot = manager.catalogManager.currentSnapshot(id, store)
+                ?: reject(id, "The model catalog was replaced or retired.")
+            val choice = snapshot.selectWebSearchModel(record.protocol, record.capabilities)
+                ?: reject(id, "${snapshot.status.webSearchUnavailableReason()} Check 'provider models refresh $id'.")
+            context.ensureActive()
+            WebSearchTarget(target, choice.model, choice.effort)
         }
     }
 
@@ -161,13 +228,19 @@ public class ProviderExecutionResolver internal constructor(private val manager:
     public suspend fun resolveSessionTitleTarget(): SessionTitleTarget? = manager.writes.withLock {
         val title = manager.settingsStore.settings.value.sessionTitle
         val id = title.providerId ?: return@withLock null
-        val entry = creationCatalog(id) ?: return@withLock null
-        val selection = entry.chooseResponses(
+        val resolved = creationCatalogResolutionLocked(id, responsesOnly = true) ?: return@withLock null
+        val selection = resolved.entry.chooseResponses(
             model = title.model, reasoningEffort = title.reasoningEffort, forTitle = true,
         ) ?: return@withLock null
+        val rowSource = resolved.entry.exactCatalogRow(selection.model)?.source ?: return@withLock null
         val target = manager.loadedRecords[id]?.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
             ?: return@withLock null
-        SessionTitleTarget(target, selection)
+        SessionTitleTarget(
+            target = target,
+            selection = selection,
+            catalogIdentity = resolved.store,
+            rowSource = rowSource,
+        )
     }
 
     /** @param providerId Exact provider ID, or null to select the preferred or first LLM provider. */
@@ -175,10 +248,10 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         val catalogs = manager.providerCatalogs.value
         if (providerId != null) {
             return catalogs.firstOrNull { it.provider.id == providerId }?.resolveModel(model)
-                ?: resolveModelInfo(emptyList(), model)
+                ?: ModelInfo(model, model.value)
         }
         val preferred = manager.settingsStore.settings.value.preferredLlmProviderId
         val entry = preferred?.let(catalogs::llmProviderFor) ?: catalogs.llmProviderFor(null)
-        return entry?.resolveModel(model) ?: resolveModelInfo(BuiltInModelCatalog, model)
+        return entry?.resolveModel(model) ?: ModelInfo(model, model.value)
     }
 }

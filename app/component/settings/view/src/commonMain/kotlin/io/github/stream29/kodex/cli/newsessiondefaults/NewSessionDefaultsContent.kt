@@ -33,15 +33,30 @@ public actual fun NewSessionDefaultsContent(
                     state.modelOptions.associate { it.value to (state.modelLabels[it] ?: it.value) },
                     renderer::choiceTriggerText,
                 )
-                val stagedLabel = staged?.let { labels[it.model.value] ?: state.modelLabels[it.model] ?: it.model.value }
+                val stagedLabel = staged?.model?.let { labels[it.value] ?: state.modelLabels[it] ?: it.value }
                 val stagingMessage = when {
-                    pendingGemini != null -> "Choose a model to apply the pending settings."
-                    state.pendingEnvironment != null && staged != null ->
+                    pendingGemini != null -> if (state.pendingEnvironment != null) {
+                        "Unapplied environment and provider change: choose a model to apply."
+                    } else {
+                        "Choose a model to apply the pending settings."
+                    }
+                    staged != null && staged.model == null -> if (state.pendingEnvironment != null) {
+                        "Unapplied environment and provider change: choose a model to apply."
+                    } else {
+                        "Unapplied provider change: choose a model to apply."
+                    }
+                    staged != null && staged.reasoningEffort == null -> if (state.pendingEnvironment != null) {
                         "Unapplied environment and model change ($stagedLabel): choose a reasoning effort to apply."
+                    } else {
+                        "Unapplied model change ($stagedLabel): choose a reasoning effort to apply."
+                    }
+                    staged != null && staged.serviceTier == null -> if (state.pendingEnvironment != null) {
+                        "Unapplied environment and model change ($stagedLabel): choose a service tier to apply."
+                    } else {
+                        "Unapplied model change ($stagedLabel): choose a service tier to apply."
+                    }
                     state.pendingEnvironment != null ->
                         "Unapplied environment change: select a compatible provider to apply."
-                    staged != null ->
-                        "Unapplied model change ($stagedLabel): choose a reasoning effort to apply."
                     else -> null
                 }
                 if (stagingMessage != null) {
@@ -88,9 +103,13 @@ public actual fun NewSessionDefaultsContent(
                     selectAcp = { viewModel.selectAcpClient(state.revision, it) },
                     selectAutomatic = { viewModel.updateProvider(state.revision, null) },
                 )
-                val selectedModel = if (pendingGemini == null) staged?.model ?: responses?.model ?: gemini?.model else null
+                val selectedModel = when {
+                    pendingGemini != null -> null
+                    staged != null -> staged.model
+                    else -> responses?.model ?: gemini?.model
+                }
                 val selectingGemini = pendingGemini != null || (gemini != null && staged == null)
-                if (selectedModel != null || pendingGemini != null) {
+                if (selectedModel != null || pendingGemini != null || staged != null) {
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Model.name,
                         label = "Model",
@@ -103,16 +122,22 @@ public actual fun NewSessionDefaultsContent(
                         },
                         enabled = state.active && state.modelOptions.isNotEmpty(),
                         supportingText = when {
-                            selectingGemini && state.modelOptions.isEmpty() ->
-                                "No candidates available. Refresh in Providers or choose another provider."
+                            state.modelOptions.isEmpty() ->
+                                state.catalogDiagnostic ?: if (selectingGemini) {
+                                    "No candidates available. Refresh in Providers or choose another provider."
+                                } else {
+                                    "No models available. Refresh in Providers or choose another provider."
+                                }
                             selectedModel != null && selectedModel !in state.modelOptions ->
-                                "Model unavailable. Refresh in Providers or choose another model."
+                                state.unavailableModelHint ?: "Model unavailable. Refresh in Providers or choose another model."
+                            selectedModel != null && selectedModel in state.configuredModelIds ->
+                                state.configuredModelHint
                             else -> null
                         },
                     )
                 }
-                if (pendingGemini == null && (responses != null || staged != null || gemini != null)) {
-                    val effort = if (staged == null) responses?.reasoningEffort ?: gemini?.reasoningEffort else null
+                if (pendingGemini == null && selectedModel != null && (responses != null || staged != null || gemini != null)) {
+                    val effort = if (staged != null) staged.reasoningEffort else responses?.reasoningEffort ?: gemini?.reasoningEffort
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.Reasoning.name,
                         label = "Reasoning",
@@ -131,27 +156,51 @@ public actual fun NewSessionDefaultsContent(
                             }
                         },
                         enabled = state.active && (state.reasoningOptions.isNotEmpty() ||
-                            (selectingGemini && effort != null && selectedModel != null && selectedModel in state.modelOptions)),
-                        supportingText = if (effort != null && effort !in state.reasoningOptions) {
-                            if (selectingGemini && selectedModel != null && selectedModel in state.modelOptions)
-                                "Reasoning effort unavailable. Choose Server default to clear it."
-                            else "Reasoning effort unavailable. Choose another effort or model."
-                        } else null,
+                            (selectingGemini && effort != null && selectedModel in state.modelOptions)),
+                        supportingText = when {
+                            staged != null && staged.reasoningEffort == null && state.reasoningOptions.isNotEmpty() ->
+                                "Choose a reasoning effort to complete this selection."
+                            effort != null && effort !in state.reasoningOptions ->
+                                if (selectingGemini && selectedModel in state.modelOptions) {
+                                    "Reasoning effort unavailable. Choose Server default to clear it."
+                                } else {
+                                    "Reasoning effort unavailable. Choose another effort or model."
+                                }
+                            else -> null
+                        },
                     )
                 }
-                if (!selectingGemini && (responses != null || staged != null)) {
+                if (!selectingGemini && selectedModel != null && (responses != null || staged != null)) {
+                    val stagedTier = staged?.serviceTier
+                    val selectedTierKey = when {
+                        stagedTier != null -> stagedTier.name
+                        staged != null && staged.reasoningEffort != null -> "Choose service tier"
+                        staged != null -> if (ServiceTier.Default in state.serviceTierOptions) {
+                            ServiceTier.Default.name
+                        } else {
+                            "Choose service tier"
+                        }
+                        else -> requireNotNull(responses).serviceTier.name
+                    }
                     renderer.Choice(
                         fieldKey = DefaultsChoiceField.ServiceTier.name,
                         label = "Service tier",
                         options = state.serviceTierOptions.map { UiChoiceOption(it.name, it.settingsLabel()) },
-                        selectedKey = (if (staged == null) requireNotNull(responses).serviceTier else ServiceTier.Default).name,
+                        selectedKey = selectedTierKey,
                         onSelect = { selected ->
                             state.serviceTierOptions.firstOrNull { it.name == selected }?.let {
                                 viewModel.updateServiceTier(state.revision, it)
                             }
                         },
-                        enabled = state.active && staged == null && state.serviceTierOptions.isNotEmpty(),
-                        supportingText = null,
+                        enabled = state.active && state.serviceTierOptions.isNotEmpty(),
+                        supportingText = when {
+                            staged != null && staged.reasoningEffort != null && staged.serviceTier == null ->
+                                "Choose a service tier to apply."
+                            staged == null && responses != null && selectedModel in state.modelOptions &&
+                                responses.serviceTier !in state.serviceTierOptions ->
+                                "Service tier unavailable. Choose another service tier or model."
+                            else -> null
+                        },
                     )
                 }
             }

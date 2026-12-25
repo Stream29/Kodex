@@ -20,7 +20,6 @@ import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.MaxPersistedEnvironmentFileExpandedPaths
 import io.github.stream29.kodex.app.application.contract.SidebarLocalSeed
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
-import io.github.stream29.kodex.app.application.contract.SubagentsSidebarManualFolds
 import io.github.stream29.kodex.app.application.contract.normalizeEnvironmentFileExpandedPath
 import io.github.stream29.kodex.app.application.contract.normalizeEnvironmentFilesRootKey
 import io.github.stream29.kodex.app.pathpicker.contract.DefaultMaxRecentDirectoriesPerEnvironment
@@ -100,7 +99,6 @@ internal const val CatalogFoldsStorageNamespace: String = "workspace.catalog-fol
 internal const val SessionCatalogFoldsStorageKey: String = "sessions"
 internal const val TasksCatalogFoldsStorageKey: String = "tasks"
 internal const val SchedulesCatalogFoldsStorageKey: String = "schedules"
-internal const val SubagentsCatalogFoldsStorageKey: String = "subagents"
 internal const val RecentDirsStorageNamespace: String = "workspace.recent-dirs"
 internal const val EnvFileFoldsStorageNamespace: String = "workspace.env-file-folds"
 
@@ -612,36 +610,6 @@ internal fun decodeSchedulesCatalogFoldsSnapshot(raw: String): VersionedSnapshot
         SchedulesCatalogManualFolds(collapsedSessions = collapsed)
     }
 
-internal fun encodeSubagentsFoldsSnapshot(folds: SubagentsSidebarManualFolds): String = buildJsonObject {
-    put("v", CatalogFoldsSnapshotVersion)
-    putJsonArray("collapsedEnvironments") {
-        for (key in folds.collapsedEnvironments) {
-            add(buildJsonObject {
-                put("status", key.status.name)
-                put("environmentId", key.environmentId)
-            })
-        }
-    }
-}.toString()
-
-internal fun decodeSubagentsFoldsSnapshot(raw: String): VersionedSnapshotDecodeResult<SubagentsSidebarManualFolds> =
-    decodeVersionedJsonSnapshot(raw, CatalogFoldsSnapshotVersion) { obj ->
-        val envArray = obj["collapsedEnvironments"] as? JsonArray ?: return@decodeVersionedJsonSnapshot null
-        val collapsed = linkedSetOf<TaskEnvironmentKey>()
-        for (element in envArray) {
-            val item = element as? JsonObject ?: return@decodeVersionedJsonSnapshot null
-            val statusName = (item["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: return@decodeVersionedJsonSnapshot null
-            if (statusName == "AwaitingEvent") continue
-            val status = TaskSessionStatus.entries.firstOrNull { it.name == statusName }
-                ?: return@decodeVersionedJsonSnapshot null
-            val envId = (item["environmentId"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-                ?: return@decodeVersionedJsonSnapshot null
-            collapsed += TaskEnvironmentKey(status, envId)
-        }
-        SubagentsSidebarManualFolds(collapsedEnvironments = collapsed)
-    }
-
 private class CatalogFoldsPersistenceSpec<T>(
     val storageKey: String,
     val diagnosticLabel: String,
@@ -672,14 +640,6 @@ private val SchedulesCatalogFoldsSpec = CatalogFoldsPersistenceSpec(
     decode = ::decodeSchedulesCatalogFoldsSnapshot,
     encode = ::encodeSchedulesCatalogFoldsSnapshot,
     isEmpty = SchedulesCatalogManualFolds::isEmpty,
-)
-
-private val SubagentsCatalogFoldsSpec = CatalogFoldsPersistenceSpec(
-    storageKey = SubagentsCatalogFoldsStorageKey,
-    diagnosticLabel = "subagents folds",
-    decode = ::decodeSubagentsFoldsSnapshot,
-    encode = ::encodeSubagentsFoldsSnapshot,
-    isEmpty = SubagentsSidebarManualFolds::isEmpty,
 )
 
 private fun <T> decodeNonEmptyCatalogFolds(
@@ -783,9 +743,6 @@ internal suspend fun preloadLocalWorkspaceSeed(
     val schedulesFolds = foldsEntries[SchedulesCatalogFoldsSpec.storageKey]?.let {
         decodeNonEmptyCatalogFolds(it, SchedulesCatalogFoldsSpec, logWarning)
     }
-    val subagentsFolds = foldsEntries[SubagentsCatalogFoldsSpec.storageKey]?.let {
-        decodeNonEmptyCatalogFolds(it, SubagentsCatalogFoldsSpec, logWarning)
-    }
 
     val recentDirsMap = readNamespaceSafe(RecentDirsStorageNamespace)?.let {
         decodeRecentDirsNamespace(it, logWarning)
@@ -798,7 +755,6 @@ internal suspend fun preloadLocalWorkspaceSeed(
         sessionCatalogFolds = sessionFolds,
         tasksCatalogFolds = tasksFolds,
         schedulesCatalogFolds = schedulesFolds,
-        subagentsFolds = subagentsFolds,
         recentDirectories = recentDirsMap,
         environmentFileFolds = envFileFoldsMap.takeIf { it.isNotEmpty() },
     )
@@ -865,6 +821,56 @@ internal suspend fun clearAllBrowserLocalStorage(
         if (backendScope != null) put(backendScope, BackendBusinessNamespaces)
     },
 )
+
+// The caller owns the I/O lock and the attempt. Only a null *after* beforeMutation is a CAS miss.
+private suspend inline fun <T> ClientLocalStore.writeVersionedLocked(
+    scope: LocalStorageScope,
+    namespace: String,
+    key: String,
+    decode: (String) -> VersionedSnapshotDecodeResult<T>,
+    logWarning: (String) -> Unit,
+    current: () -> Boolean,
+    beforeMutation: () -> Unit = {},
+    payload: (T?, ClientLocalStoreDurability) -> String?,
+): ClientLocalStoreDurability? {
+    val conditional = this as? ConditionalClientLocalStore
+    val read = conditional?.readForComparison(scope, namespace, key)
+    currentCoroutineContext().ensureActive()
+    if (!current()) return null
+    if (conditional == null || read == null) {
+        logWarning("Skipping '$namespace/$key': exact comparison unavailable.")
+        return null
+    }
+    val expected = read.value
+    // Only the decoder skips a single BOM. The atomic comparison always includes it.
+    val decoded = when {
+        expected == null -> null
+        !expected.startsWith('\uFEFF') -> decode(expected)
+        namespace == PreviewModeStorageNamespace || namespace == RecentDirsStorageNamespace ||
+            expected.startsWith("\uFEFF\uFEFF") -> {
+            logWarning("Skipping '$namespace/$key': ambiguous leading BOM.")
+            return null
+        }
+        else -> decode(expected.substring(1)).also {
+            if (it !is VersionedSnapshotDecodeResult.Valid) {
+                logWarning("Skipping '$namespace/$key': no supported snapshot after leading BOM.")
+                return null
+            }
+        }
+    }
+    if (decoded is VersionedSnapshotDecodeResult.UnsupportedVersion) {
+        logWarning("Preserving '$namespace/$key': unsupported version ${decoded.version}.")
+        return null
+    }
+    val stored = if (decoded is VersionedSnapshotDecodeResult.Valid) decoded.value else null
+    val value = payload(stored, read.durability)
+    currentCoroutineContext().ensureActive()
+    if (!current()) return null
+    beforeMutation()
+    val durability = conditional.compareAndSetWithDurability(scope, namespace, key, expected, value)
+    if (durability == null) logWarning("Skipping '$namespace/$key': stored value changed.")
+    return durability
+}
 
 /**
  * Reusable asynchronous non-blocking local persistence channel for UI preferences and workspace
@@ -933,31 +939,33 @@ internal class NonBlockingLocalPersistenceChannel(
         }
     }
 
-    fun scheduleWrite(
+    fun <T> scheduleWrite(
         channelKey: String,
         storageScope: LocalStorageScope?,
         namespace: String,
         key: String,
         debounceMs: Long,
-        encode: () -> String?,
+        decode: (String) -> VersionedSnapshotDecodeResult<T>,
+        encode: (T?) -> String?,
     ) {
-        val targetScope = storageScope ?: return
-        scheduleOperation(channelKey, namespace, key, debounceMs) {
-            val payload = encode()
-            when {
-                targetScope == LocalStorageScope.Device &&
-                    namespace == PreviewModeStorageNamespace && key == PreviewModeStorageKey -> {
-                    writeVersionedLocked(
-                        storageScope = targetScope,
-                        namespace = namespace,
-                        key = key,
-                        decode = ::decodeDocumentPreviewModeSnapshot,
-                    ) { payload }
-                }
-                payload == null -> store.deleteWithDurability(targetScope, namespace, key)
-                else -> store.putWithDurability(targetScope, namespace, key, payload)
-            }
+        if (closed || storageScope == null) return
+        pendingEntries.remove(channelKey)?.job?.cancel()
+        lateinit var entry: PendingEntry
+        val writeJob = scope.launch(start = CoroutineStart.LAZY) {
+            if (debounceMs > 0L) delay(debounceMs)
+            writeNow(channelKey, entry, fromFlush = false)
         }
+        val write: suspend () -> ClientLocalStoreDurability? = {
+            store.writeVersionedLocked(
+                storageScope, namespace, key, decode, logWarning, current = { !closed },
+            ) { stored, _ -> encode(stored) }
+        }
+        entry = PendingEntry(namespace, key, write, writeJob)
+        pendingEntries[channelKey] = entry
+        writeJob.invokeOnCompletion {
+            if (pendingEntries[channelKey] === entry) pendingEntries.remove(channelKey)
+        }
+        writeJob.start()
     }
 
     fun scheduleRecentDirectoriesWrite(
@@ -971,71 +979,31 @@ internal class NonBlockingLocalPersistenceChannel(
         val targetScope = storageScope ?: return
         val namespace = RecentDirsStorageNamespace
         val key = recentDirsStorageKey(normalizedEnvironmentId)
-        scheduleOperation(channelKey, namespace, key, debounceMs) {
-            val backendScope = targetScope as? LocalStorageScope.Backend
-            if (backendScope == null || !BackendInstanceIdPattern.matches(backendScope.backendKey)) {
-                logWarning("Skipping '$namespace/$key': invalid backend scope.")
-                return@scheduleOperation null
-            }
-            writeVersionedLocked(
-                storageScope = backendScope,
-                namespace = namespace,
-                key = key,
-                decode = ::decodeRecentDirsSnapshot,
-            ) { decoded ->
-                if (boundedDirectories.isEmpty()) {
-                    null
-                } else {
-                    val storedEntry = when (decoded) {
-                        is VersionedSnapshotDecodeResult.Valid -> decoded.value
-                        else -> null
-                    }
-                    val directories = if (
-                        mergeStoredHistory &&
-                        boundedDirectories.size < DefaultMaxRecentDirectoriesPerEnvironment &&
-                        storedEntry != null &&
-                        storedEntry.environmentId == normalizedEnvironmentId &&
-                        recentDirsStorageKey(storedEntry.environmentId) == key
-                    ) {
-                        boundRecentDirectories(
-                            boundedDirectories + storedEntry.directories,
-                            DefaultMaxRecentDirectoriesPerEnvironment,
-                        )
-                    } else {
-                        boundedDirectories
-                    }
-                    encodeRecentDirsSnapshot(normalizedEnvironmentId, directories)
-                }
-            }
+        if (targetScope !is LocalStorageScope.Backend || !BackendInstanceIdPattern.matches(targetScope.backendKey)) {
+            logWarning("Skipping '$namespace/$key': invalid backend scope.")
+            return
         }
-    }
-
-    private fun scheduleOperation(
-        channelKey: String,
-        namespace: String,
-        key: String,
-        debounceMs: Long,
-        write: suspend () -> ClientLocalStoreDurability?,
-    ) {
-        if (closed) return
-        pendingEntries.remove(channelKey)?.job?.cancel()
-        lateinit var entry: PendingEntry
-        val writeJob = scope.launch(start = CoroutineStart.LAZY) {
-            if (debounceMs > 0L) delay(debounceMs)
-            writeNow(channelKey, entry, fromFlush = false)
+        scheduleWrite(channelKey, targetScope, namespace, key, debounceMs, ::decodeRecentDirsSnapshot) { storedEntry ->
+            if (boundedDirectories.isEmpty()) return@scheduleWrite null
+            val directories = if (
+                mergeStoredHistory &&
+                boundedDirectories.size < DefaultMaxRecentDirectoriesPerEnvironment &&
+                storedEntry != null &&
+                storedEntry.environmentId == normalizedEnvironmentId &&
+                recentDirsStorageKey(storedEntry.environmentId) == key
+            ) {
+                boundRecentDirectories(
+                    boundedDirectories + storedEntry.directories,
+                    DefaultMaxRecentDirectoriesPerEnvironment,
+                )
+            } else boundedDirectories
+            encodeRecentDirsSnapshot(normalizedEnvironmentId, directories)
         }
-        entry = PendingEntry(namespace, key, write, writeJob)
-        pendingEntries[channelKey] = entry
-        writeJob.invokeOnCompletion {
-            if (pendingEntries[channelKey] === entry) {
-                pendingEntries.remove(channelKey)
-            }
-        }
-        writeJob.start()
     }
 
     private suspend fun writeNow(channelKey: String, entry: PendingEntry, fromFlush: Boolean) {
         ioMutex.withLock {
+            currentCoroutineContext().ensureActive()
             if (closed || pendingEntries[channelKey] !== entry) return
             pendingEntries.remove(channelKey)
             if (fromFlush) entry.job.cancel()
@@ -1043,7 +1011,8 @@ internal class NonBlockingLocalPersistenceChannel(
             val key = entry.key
             try {
                 val durability = entry.write()
-                if (durability != null) onDurability(durability)
+                currentCoroutineContext().ensureActive()
+                if (!closed && durability != null) onDurability(durability)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: LocalStorageCapacityException) {
@@ -1057,45 +1026,6 @@ internal class NonBlockingLocalPersistenceChannel(
                 logWarning("Unexpected non-blocking local write failure for '$namespace/$key': ${failure.diagnosticSummary()}")
             }
         }
-    }
-
-    private suspend fun <T> writeVersionedLocked(
-        storageScope: LocalStorageScope,
-        namespace: String,
-        key: String,
-        decode: (String) -> VersionedSnapshotDecodeResult<T>,
-        resolvePayload: (VersionedSnapshotDecodeResult<T>?) -> String?,
-    ): ClientLocalStoreDurability? {
-        val conditional = store as? ConditionalClientLocalStore
-        if (conditional == null) {
-            logWarning("Skipping '$namespace/$key': conditional writes unavailable.")
-            return null
-        }
-        val expected = store.get(storageScope, namespace, key)
-        currentCoroutineContext().ensureActive()
-        if (closed) return null
-        var decodedResult: VersionedSnapshotDecodeResult<T>? = null
-        if (expected != null) {
-            // The worker's UTF-8 decoder can strip one BOM. Rebinding a remaining BOM is ambiguous.
-            if (expected.startsWith('\uFEFF')) {
-                logWarning("Skipping '$namespace/$key': ambiguous leading BOM.")
-                return null
-            }
-            val decoded = decode(expected)
-            if (decoded is VersionedSnapshotDecodeResult.UnsupportedVersion) {
-                logWarning("Preserving '$namespace/$key': unsupported version ${decoded.version}.")
-                return null
-            }
-            decodedResult = decoded
-        }
-        val payload = resolvePayload(decodedResult)
-        currentCoroutineContext().ensureActive()
-        if (closed) return null
-        val durability = conditional.compareAndSetWithDurability(
-            storageScope, namespace, key, expected, payload,
-        )
-        if (durability == null) logWarning("Skipping '$namespace/$key': stored value changed.")
-        return durability
     }
 
     /** Drains pending debounced non-blocking writes on page visibility/unload (never called by reload barrier). */
@@ -1355,6 +1285,8 @@ internal class BrowserLocalPersistenceController(
             return
         }
 
+        val initialNavigation = viewModel.navigation.value
+        val initialTabs = alignTabs(initialNavigation)
         controllerScope.launch {
             try {
                 migrateLegacyDeviceBusinessData(activeBackendScope)
@@ -1370,12 +1302,11 @@ internal class BrowserLocalPersistenceController(
             migrationReady.await()
             if (!closed) observeTabComposers(activeBackendScope)
         }
-        val initialNavigation = viewModel.navigation.value
-        alignTabs()
         controllerScope.launch {
             migrationReady.await()
             if (closed) return@launch
-            restoreOpenTabs(activeBackendScope, initialNavigation)
+            restoreOpenTabs(activeBackendScope, initialNavigation, initialTabs)
+            currentCoroutineContext().ensureActive()
             if (closed) return@launch
             tabsRestoreCompleted = true
             observeNavigationForTabsPersistence()
@@ -1404,13 +1335,6 @@ internal class BrowserLocalPersistenceController(
                 spec = SchedulesCatalogFoldsSpec,
                 manualFolds = catalog.localFoldsPersistence,
             ) { catalog.restoreManualFolds(it, onlyIfUntouched = true) }
-        }
-        viewModel.subagentsSidebar?.let { sidebar ->
-            startCatalogFoldsObserver(
-                activeBackendScope = activeBackendScope,
-                spec = SubagentsCatalogFoldsSpec,
-                manualFolds = sidebar.localFoldsPersistence,
-            ) { sidebar.restoreManualFolds(it, onlyIfUntouched = true) }
         }
         viewModel.recentDirectories?.let { registry ->
             controllerScope.launch {
@@ -1658,23 +1582,15 @@ internal class BrowserLocalPersistenceController(
                 val attempt = PendingDraftWrite(tracked, content)
                 submit(attempt, false, ::current, {}, { medium ->
                     if (medium == ClientLocalStoreDurability.Persistent) content.evidence = Evidence.Persistent
-                }) { writeDraft(scope, key, content.text) }
+                }) { beginMutation ->
+                    beginMutation()
+                    writeDraft(scope, key, content.text)
+                }
             }
         }
         if (navigation.evidence != Evidence.Protected || !tabsRestoreCompleted) return
         val observer = tabsObserver ?: return
-        tabsIoMutex.withLock {
-            fun current() = valid() && tabsObserver === observer && pendingTabsFlush == null && alignTabs() === navigation
-            submit(PendingTabsWrite(observer, navigation), false, ::current, {}, { medium ->
-                when (medium) {
-                    ClientLocalStoreDurability.Persistent -> navigation.evidence = Evidence.Persistent
-                    ClientLocalStoreDurability.InMemory -> if (sampleDrafts().values.none { it.content.required }) {
-                        navigation.evidence = Evidence.None
-                    }
-                    ClientLocalStoreDurability.Unknown -> Unit
-                }
-            }) { store.putWithDurability(scope, TabsStorageNamespace, OpenTabsStorageKey, encodeTabsSnapshot(navigation.snapshot)) }
-        }
+        commitTabsIfCurrent(PendingTabsWrite(observer, navigation), rescue = valid)
     }
 
     private fun observeDurability(durability: ClientLocalStoreDurability) {
@@ -1710,6 +1626,7 @@ internal class BrowserLocalPersistenceController(
                 namespace = SidebarsStorageNamespace,
                 key = SidebarsStorageKey,
                 debounceMs = preferenceDebounceMs,
+                decode = ::decodeSidebarsSnapshot,
             ) {
                 encodeSidebarsSnapshot(seed)
             }
@@ -1735,6 +1652,7 @@ internal class BrowserLocalPersistenceController(
                 namespace = PreviewModeStorageNamespace,
                 key = PreviewModeStorageKey,
                 debounceMs = preferenceDebounceMs,
+                decode = ::decodeDocumentPreviewModeSnapshot,
             ) {
                 encodeDocumentPreviewModeSnapshot(mode)
             }
@@ -1765,6 +1683,7 @@ internal class BrowserLocalPersistenceController(
                 namespace = NewSessionOverrideStorageNamespace,
                 key = NewSessionOverrideStorageKey,
                 debounceMs = preferenceDebounceMs,
+                decode = ::decodeNewSessionOverridesSnapshot,
             ) {
                 if (overrides.isEmpty) null else encodeNewSessionOverridesSnapshot(overrides)
             }
@@ -1798,6 +1717,7 @@ internal class BrowserLocalPersistenceController(
                     namespace = CatalogFoldsStorageNamespace,
                     key = spec.storageKey,
                     debounceMs = preferenceDebounceMs,
+                    decode = spec.decode,
                 ) {
                     if (spec.isEmpty(folds)) null else spec.encode(folds)
                 }
@@ -1907,6 +1827,7 @@ internal class BrowserLocalPersistenceController(
                     namespace = EnvFileFoldsStorageNamespace,
                     key = storageKey,
                     debounceMs = preferenceDebounceMs,
+                    decode = ::decodeEnvFileFoldsSnapshot,
                 ) {
                     if (expanded.isEmpty()) null else encodeEnvFileFoldsSnapshot(root, expanded)
                 }
@@ -1999,8 +1920,8 @@ internal class BrowserLocalPersistenceController(
         schedule(slot, if (slot.firstDelete) 0L else draftDebounceMs) { commitDraftIfCurrent(slot) }
     }
 
-    private fun alignTabs(): TabsContent {
-        val snapshot = currentNavigationSnapshot()
+    private fun alignTabs(navigation: ApplicationNavigationState = viewModel.navigation.value): TabsContent {
+        val snapshot = navigation.toPersistedTabsSnapshot()
         val previous = tabsContent
         val content = if (previous == null || previous.snapshot != snapshot) {
             TabsContent(snapshot, previous != null || snapshot.tabs.isNotEmpty()).also { tabsContent = it }
@@ -2190,8 +2111,10 @@ internal class BrowserLocalPersistenceController(
         try {
             viewModel.navigation.collect { nav ->
                 if (closed) return@collect
+                // During restoration there is no write observer yet. Record even an intermediate
+                // open so a subsequent close back to the initial empty list is a real change.
+                alignTabs(nav)
                 sampleDrafts()
-                alignTabs()
                 val currentTabs = nav.tabs.associateBy { it.agentId }
                 val removedIds = activeTabJobs.entries
                     .filter { (agentId, tracked) -> currentTabs[agentId] !== tracked.first }
@@ -2262,7 +2185,7 @@ internal class BrowserLocalPersistenceController(
         current: () -> Boolean,
         consume: () -> Unit,
         received: (ClientLocalStoreDurability) -> Unit,
-        write: suspend () -> ClientLocalStoreDurability,
+        write: suspend (beginMutation: () -> Unit) -> ClientLocalStoreDurability?,
     ) {
         if (!current() || slot.retryOnly != retry) return
         currentCoroutineContext().ensureActive()
@@ -2270,9 +2193,17 @@ internal class BrowserLocalPersistenceController(
         slot.attempting = true
         val epoch = pageHideEpoch
         val fresh = !pageHideFlushActive
+        var mutationStarted = false
         var retain = false
         try {
-            val durability = write()
+            val durability = write { mutationStarted = true }
+            if (durability == null) {
+                // A rejected read is not a conflict. Only CAS itself can prove a mismatch.
+                retain = mutationStarted
+                drainFailed = true
+                currentCoroutineContext().ensureActive()
+                return
+            }
             currentCoroutineContext().ensureActive()
             if (durability == ClientLocalStoreDurability.Unknown) {
                 drainFailed = true
@@ -2280,7 +2211,7 @@ internal class BrowserLocalPersistenceController(
             }
             if (!current()) {
                 // Retiring a browser callback cannot give an already dispatched rescue a second write.
-                if (slot.content.evidence == Evidence.Protected) slot.markUncertainRescue()
+                if (mutationStarted && slot.content.evidence == Evidence.Protected) slot.markUncertainRescue()
                 return
             }
             received(durability)
@@ -2290,13 +2221,18 @@ internal class BrowserLocalPersistenceController(
             observeDurability(durability)
         } catch (cancelled: CancellationException) {
             drainFailed = true
-            slot.markUncertainRescue()
+            retain = retain || !mutationStarted
+            if (!retain) slot.markUncertainRescue()
             throw cancelled
         } catch (failure: Throwable) {
             drainFailed = true
-            retain = failure is LocalStorageCapacityException ||
-                (failure is LocalStorageIOException && failure.definitelyNotDispatched)
-            if (!retain && failure !is LocalStorageValidationException) slot.markUncertainRescue()
+            retain = if (mutationStarted) {
+                failure is LocalStorageCapacityException ||
+                    (failure is LocalStorageIOException && failure.definitelyNotDispatched)
+            } else {
+                failure is LocalStorageIOException && failure !is LocalStorageIOException.InvalidResult
+            }
+            if (mutationStarted && !retain && failure !is LocalStorageValidationException) slot.markUncertainRescue()
             currentCoroutineContext().ensureActive()
             if (current()) {
                 logWarning("Workspace persistence failed: ${failure.diagnosticSummary()}")
@@ -2309,8 +2245,8 @@ internal class BrowserLocalPersistenceController(
             }
         } finally {
             slot.debounce = null
+            if (retain && current()) slot.retryOnly = true else consume()
             slot.attempting = false
-            if (retain) slot.retryOnly = true else consume()
         }
     }
 
@@ -2344,7 +2280,10 @@ internal class BrowserLocalPersistenceController(
                     ) {
                         draft.content.evidence = Evidence.Persistent
                     }
-                }) { writeDraft(scope, key, draft.content.text) }
+                }) { beginMutation ->
+                    beginMutation()
+                    writeDraft(scope, key, draft.content.text)
+                }
             } finally {
                 if (isLive(tracked)) align()
             }
@@ -2401,11 +2340,22 @@ internal class BrowserLocalPersistenceController(
 
     private suspend fun readForRestore(
         scope: LocalStorageScope.Backend, namespace: String, key: String,
-    ): ClientLocalStoreReadResult? =
-        try {
-            val result = store.getWithDurability(scope, namespace, key)
-            if (!closed) observeDurability(result.durability)
-            result
+        current: () -> Boolean,
+    ): Pair<ClientLocalStoreReadResult, ConditionalClientLocalStore?>? {
+        return try {
+            val conditional = if (namespace == TabsStorageNamespace) store as? ConditionalClientLocalStore else null
+            // Preserve the ordinary display decoder for ambiguous text, but never use it to repair.
+            val exact = conditional?.readForComparison(scope, namespace, key)
+                ?.takeUnless { it.value?.startsWith('\uFEFF') == true }
+            val result = exact ?: run {
+                currentCoroutineContext().ensureActive()
+                if (!current()) return null
+                store.getWithDurability(scope, namespace, key)
+            }
+            currentCoroutineContext().ensureActive()
+            if (!current()) return null
+            observeDurability(result.durability)
+            result to conditional.takeIf { exact != null }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -2413,26 +2363,32 @@ internal class BrowserLocalPersistenceController(
             logWarning("Local restore unavailable for '$namespace/$key': ${failure.diagnosticSummary()}")
             null
         }
+    }
 
     private suspend fun restoreIfUntouched(
         scope: LocalStorageScope.Backend,
         namespace: String,
         key: String,
         untouched: () -> Boolean,
-        publish: suspend (String, ClientLocalStoreDurability) -> Unit,
+        publish: suspend (String, ClientLocalStoreDurability, ConditionalClientLocalStore?) -> Unit,
     ) {
         if (!untouched()) return
+        suspend fun read(window: Any) = readForRestore(scope, namespace, key) {
+            untouched() && window === restoreWindow
+        }
         val window = restoreWindow
-        val initial = if (window != null) readForRestore(scope, namespace, key) else null
+        val initial = if (window != null) read(window) else null
         flushMutex.withLock {
             currentCoroutineContext().ensureActive()
             if (!untouched()) return
-            val read = if (window != null && window === restoreWindow) initial else readForRestore(scope, namespace, key)
+            val active = restoreWindow ?: return
+            val result = if (window === active) initial else read(active)
             currentCoroutineContext().ensureActive()
-            val raw = read?.value ?: return
-            if (!untouched()) return
+            if (!untouched() || result == null) return
+            val (read, conditional) = result
+            val raw = read.value ?: return
             try {
-                publish(raw, read.durability)
+                publish(raw, read.durability, conditional)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -2446,7 +2402,7 @@ internal class BrowserLocalPersistenceController(
         val composer = tracked.composer
         restoreIfUntouched(scope, DraftsStorageNamespace, tracked.key, {
             isLive(tracked) && composer.state.value.canRestoreDraft()
-        }) { raw, medium ->
+        }) { raw, medium, _ ->
             val text = decodeDraftEnvelope(raw).text
             if (text.isBlank()) return@restoreIfUntouched
             val revision = composer.update(text, text.length)
@@ -2463,37 +2419,38 @@ internal class BrowserLocalPersistenceController(
     private suspend fun restoreOpenTabs(
         scope: LocalStorageScope.Backend,
         expected: ApplicationNavigationState,
+        initial: TabsContent,
     ) {
-        fun untouched() = !closed && expected.tabs.isEmpty() && viewModel.navigation.value === expected
-        restoreIfUntouched(scope, TabsStorageNamespace, OpenTabsStorageKey, ::untouched) { raw, medium ->
+        fun untouched() = !closed && backendScope === scope && expected.tabs.isEmpty() &&
+            alignTabs() === initial && viewModel.navigation.value === expected
+        restoreIfUntouched(scope, TabsStorageNamespace, OpenTabsStorageKey, ::untouched) { raw, medium, conditional ->
+            val window = restoreWindow ?: return@restoreIfUntouched
             when (val decoded = decodeTabsSnapshot(raw)) {
                 is VersionedSnapshotDecodeResult.UnsupportedVersion -> {
                     logWarning("Preserving unsupported workspace tabs version ${decoded.version}.")
                 }
                 VersionedSnapshotDecodeResult.Corrupted -> tabsIoMutex.withLock {
-                    if (!untouched()) return@withLock
-                    val repaired = alignTabs()
-                    if (repaired.cleared) return@withLock
-                    val result = store.putWithDurability(
-                        scope, TabsStorageNamespace, OpenTabsStorageKey, encodeTabsSnapshot(repaired.snapshot),
+                    currentCoroutineContext().ensureActive()
+                    if (conditional == null || !untouched() || initial.cleared || window !== restoreWindow) return@withLock
+                    val result = conditional.compareAndSetWithDurability(
+                        scope, TabsStorageNamespace, OpenTabsStorageKey, raw, encodeTabsSnapshot(initial.snapshot),
                     )
                     currentCoroutineContext().ensureActive()
-                    if (!closed && alignTabs() === repaired) {
+                    if (untouched() && window === restoreWindow && result != null) {
                         observeDurability(result)
-                        if (result == ClientLocalStoreDurability.Persistent) repaired.evidence = Evidence.Persistent
+                        if (result == ClientLocalStoreDurability.Persistent) initial.evidence = Evidence.Persistent
                     }
                 }
                 is VersionedSnapshotDecodeResult.Valid -> {
                     val snapshot = decoded.value
                     if (snapshot.tabs.isEmpty()) return@restoreIfUntouched
-                    val before = alignTabs()
                     viewModel.restoreTabs(expected, snapshot.tabs, snapshot.selected)
                     currentCoroutineContext().ensureActive()
-                    if (closed) return@restoreIfUntouched
-                    val unobserved = tabsContent === before
+                    if (closed || window !== restoreWindow) return@restoreIfUntouched
+                    val unobserved = tabsContent === initial
                     val actual = alignTabs()
-                    if (actual.snapshot == snapshot && !actual.cleared) {
-                        if (unobserved) actual.needsWrite = false
+                    if (unobserved && actual.snapshot == snapshot && !actual.cleared) {
+                        actual.needsWrite = false
                         if (medium == ClientLocalStoreDurability.Persistent) actual.evidence = Evidence.Persistent
                     }
                 }
@@ -2501,16 +2458,38 @@ internal class BrowserLocalPersistenceController(
         }
     }
 
-    private suspend fun commitTabsIfCurrent(tabs: PendingTabsWrite, retry: Boolean = false) {
+    private suspend fun commitTabsIfCurrent(
+        tabs: PendingTabsWrite,
+        retry: Boolean = false,
+        rescue: (() -> Boolean)? = null,
+    ) {
         tabsIoMutex.withLock {
             val scope = backendScope ?: return
-            fun current() = !closed && tabsObserver === tabs.observer && pendingTabsFlush === tabs &&
-                alignTabs() === tabs.content && !tabs.content.cleared
+            val navigation = tabs.content
+            fun allowMemoryRescue() = rescue != null && sampleDrafts().values.none { it.content.required }
+            fun current(): Boolean {
+                if (closed || tabsObserver !== tabs.observer || alignTabs() !== navigation) return false
+                return if (rescue == null) pendingTabsFlush === tabs && !navigation.cleared
+                else rescue() && pendingTabsFlush == null && navigation.evidence == Evidence.Protected
+            }
             try {
                 submit(tabs, retry, ::current, { if (pendingTabsFlush === tabs) pendingTabsFlush = null }, { medium ->
-                    if (medium == ClientLocalStoreDurability.Persistent) tabs.content.evidence = Evidence.Persistent
-                }) {
-                    store.putWithDurability(scope, TabsStorageNamespace, OpenTabsStorageKey, encodeTabsSnapshot(tabs.content.snapshot))
+                    when (medium) {
+                        ClientLocalStoreDurability.Persistent -> navigation.evidence = Evidence.Persistent
+                        ClientLocalStoreDurability.InMemory -> if (allowMemoryRescue()) navigation.evidence = Evidence.None
+                        ClientLocalStoreDurability.Unknown -> Unit
+                    }
+                }) { beginMutation ->
+                    store.writeVersionedLocked(
+                        scope, TabsStorageNamespace, OpenTabsStorageKey, ::decodeTabsSnapshot,
+                        logWarning, ::current, beginMutation,
+                    ) { stored, medium ->
+                        if (rescue != null && stored == navigation.snapshot &&
+                            (medium == ClientLocalStoreDurability.Persistent ||
+                                (medium == ClientLocalStoreDurability.InMemory && allowMemoryRescue()))
+                        ) return@submit medium
+                        encodeTabsSnapshot(navigation.snapshot)
+                    }
                 }
             } finally {
                 if (!closed && tabsObserver === tabs.observer) alignTabs()
@@ -2522,6 +2501,8 @@ internal class BrowserLocalPersistenceController(
         val observer = Any()
         tabsObserver = observer
         try {
+            // Include changes observed by the composer collector while restoration was suspended.
+            alignTabs()
             viewModel.navigation.collect {
                 if (!closed && tabsObserver === observer) alignTabs()
             }
@@ -2532,9 +2513,6 @@ internal class BrowserLocalPersistenceController(
             }
         }
     }
-
-    private fun currentNavigationSnapshot(): PersistedTabsSnapshot =
-        viewModel.navigation.value.toPersistedTabsSnapshot()
 }
 
 private fun ComposerState.canRestoreDraft(): Boolean =

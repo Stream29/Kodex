@@ -55,9 +55,6 @@ private suspend fun KodexAgentStorage.selectRetention(
     }
 }
 
-internal fun CompactionPoint.boundedHistoryPrefix(): List<CompactionRetainedItem> =
-    selectItems(collectRetainedItems(), emptyList()) { _, _, _ -> }
-
 private inline fun selectItems(
     previous: List<CompactionRetainedItem>,
     required: List<CompactionRetainedItem>,
@@ -145,36 +142,13 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
             return write(batch, head)
         } catch (failure: MainTrackFrontierMismatchException) {
             if (!failure.progressDrift || failure.expectedReplayThrough != head || failure.actual.revertClock != epoch) throw failure
-            if (rebuild == null && commits.any {
-                    it is CompactionPoint &&
-                        it !is CompactionPoint.Native &&
-                        it !is CompactionPoint.Handoff
-                }
-            ) throw failure
+            if (rebuild == null && commits.any { it is CompactionPoint && it !is CompactionPoint.Native }) throw failure
             head = failure.actualHeadIndex?.takeIf { it > head } ?: throw failure
         }
         batch = rebuild?.invoke(head) ?: commits.map { item ->
-            when {
-                item is CompactionPoint -> {
-                    val retained = buildCompactionRetainedItems(head, epoch, item.requiredInbound())
-                    when (item) {
-                        is CompactionPoint.Native -> item.copy(retainedItems = retained)
-                        is CompactionPoint.Handoff -> {
-                            val throughPosition = getLastCommitsIn(head..head, limit = 1, expectedRevertClock = epoch)
-                                .lastOrNull()?.position
-                            item.copy(
-                                cut = item.cut.copy(
-                                    throughCommitIndex = throughPosition?.commitIndex ?: item.throughCommitIndex,
-                                    throughPartIndex = throughPosition?.partIndex ?: item.throughPartIndex,
-                                ),
-                                retainedItems = retained.essentialHandoffRetainedItems(),
-                            )
-                        }
-                        else -> item
-                    }
-                }
-                else -> item
-            }
+            if (item is CompactionPoint.Native) {
+                item.copy(retainedItems = buildCompactionRetainedItems(head, epoch, item.requiredInbound()))
+            } else item
         }
         validate(batch)
     }

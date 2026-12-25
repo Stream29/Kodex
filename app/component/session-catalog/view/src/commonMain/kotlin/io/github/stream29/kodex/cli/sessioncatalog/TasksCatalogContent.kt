@@ -2,19 +2,9 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.sessioncatalog.contract.InitialTasksIdleLimit
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
-import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-
-public actual fun tasksCatalogRows(
-    state: TasksCatalogState,
-    selected: AgentId?,
-    environments: List<EnvironmentDescriptor>,
-    isEnvironmentExpanded: (TaskEnvironmentKey) -> Boolean,
-): List<SessionGroupRow> = taskSessionGroupRows(state, selected, environments, InitialTasksIdleLimit, isEnvironmentExpanded)
 
 @Composable
 public actual fun TasksCatalogContent(

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.*
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.contract.PreparedSessionTitleTarget
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResult
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTitle
@@ -92,6 +93,7 @@ import io.github.stream29.kodex.provider.OpenAiSessionTitleGenerator
 import io.github.stream29.kodex.provider.OpenAiTitleResult
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
+import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogSnapshot
 import io.github.stream29.kodex.provider.llm.createLlmProvider
 import io.github.stream29.kodex.provider.llm.acp.probeAcpConfigOptions
@@ -182,7 +184,7 @@ internal class CloudBackendAssembly(
         val unified = PostgresUnifiedSettingsStore.open(
             database, sharedRedis, config.commandAdmissionNamespace, BackendSettings(
                 toolRouting = ToolRoutingSettings(), contextSources = AgentContextSourceSettings(),
-                newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(), mcpServers = emptyMap(),
+                newSession = KodexNewSessionSettings(), sessionTitle = SessionTitleSettings(autoBindFirstResponses = true), mcpServers = emptyMap(),
             ),
             onMcpLiveChanged = mcpAuthorizing::notifyChanged,
         )
@@ -237,7 +239,6 @@ internal class CloudBackendAssembly(
             client = api,
             providerResolver = providers.execution::resolveLlmExecutionTarget,
             geminiProviderResolver = providers.execution::resolveGeminiExecutionTarget,
-            modelResolver = providers.execution::resolveModel,
             admission = executionAdmission,
             clock = clock,
         )
@@ -300,6 +301,15 @@ internal class CloudBackendAssembly(
             creation = AgentCreationResolver(
                 defaults = { unified.settings.value.newSession },
                 resolveCatalog = providers.execution::resolveCreationCatalog,
+                resolveCatalogWithIdentity = { providerId, responsesOnly ->
+                    providers.execution.resolveCreationCatalogWithStore(providerId, responsesOnly)?.let {
+                        CreationCatalogHandle(it.entry, it.store)
+                    }
+                },
+                revalidateCatalog = { providerId, identity ->
+                    val store = identity as? OpenAiModelCatalogStore
+                    if (store == null) null else providers.execution.revalidateCreationCatalog(providerId, store)
+                },
                 acpClientLookup = AcpClientConfigLookup(acpClientConfigService::getClientConfig),
                 environments = environments,
                 cwdValidator = CwdValidatorPort { id, query ->
@@ -309,13 +319,36 @@ internal class CloudBackendAssembly(
             catalogChanges = persistence.unifiedSessionCatalogNonce,
             checkAdmission = persistence::ensureAdmission,
             titleGeneration = SessionTitleGenerationConfig(
-                owner, turnStore::listControlsWithVersion, { unified.settings.value.sessionTitle },
-                SessionTitleGenerator { text, model, effort ->
-                    when (val result = titles.generateTitle(truncateSessionTitleInput(text), model, effort)) {
+                backgroundScope = owner,
+                readControls = turnStore::listControlsWithVersion,
+                settings = { unified.settings.value.sessionTitle },
+                generator = SessionTitleGenerator { text, model, effort, expectedTarget ->
+                    when (val result = titles.generateTitle(
+                        userText = truncateSessionTitleInput(text),
+                        model = model,
+                        reasoningEffort = effort,
+                        expectedProviderId = expectedTarget?.providerId,
+                        expectedCatalogIdentity = expectedTarget?.catalogIdentity,
+                        expectedRowSource = expectedTarget?.rowSource,
+                    )) {
                         is OpenAiTitleResult.Rejected -> SessionTitleGenerationResult.Rejected(result.reason)
                         is OpenAiTitleResult.Generated -> sanitizeGeneratedSessionTitle(result.title)
                             ?.let { SessionTitleGenerationResult.Generated(it) }
                             ?: SessionTitleGenerationResult.Rejected("The generated title was invalid after normalization.")
+                    }
+                },
+                resolveTarget = {
+                    providers.execution.resolveSessionTitleTarget()?.let { resolved ->
+                        val providerId = resolved.selection.providerId ?: return@let null
+                        val identity = resolved.catalogIdentity ?: return@let null
+                        val rowSource = resolved.rowSource ?: return@let null
+                        PreparedSessionTitleTarget(
+                            providerId = providerId,
+                            model = resolved.selection.model,
+                            reasoningEffort = resolved.selection.reasoningEffort,
+                            catalogIdentity = identity,
+                            rowSource = rowSource,
+                        )
                     }
                 },
                 sanitizeFailure = Throwable::forDiagnosticLog,

@@ -19,6 +19,7 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     allowCipherRecovery: Boolean,
     compact: suspend () -> CompactionPoint.Native,
     recoverCipher: suspend () -> Long?,
+    beforeCommit: suspend (Boolean) -> Unit = {},
 ): Long? {
     requireActiveTurn()
     val checkpoint = try {
@@ -29,10 +30,15 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
         failure.requireCipherRecovery(allowCipherRecovery, window)
         return recoverCipher()
     }
+    val windowRequiresImage = window.containsImageCommitInput()
     return storage.commitRetainedView(listOfNotNull(
         checkpoint, settings.nextContextWindow(),
         Resume().takeIf { purpose != RemoteCompactionPurpose.Manual },
-    ), headIndex, frontier.revertClock) { batch, head -> commit(frontier, batch, replayThrough = head) }
+    ), headIndex, frontier.revertClock) { batch, head ->
+        requireActiveTurn()
+        beforeCommit(windowRequiresImage || batch.containsImageCommitInput())
+        commit(frontier, batch, replayThrough = head)
+    }
 }
 
 private class Segments(val slots: List<ReplaySlot>, private val deepSeek: Boolean) {

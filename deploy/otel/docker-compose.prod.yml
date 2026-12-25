@@ -1,6 +1,6 @@
 # Production override layered onto docker-compose.yml on the same Docker engine.
 # Always invoke with the Phase A-verified context and explicit project name:
-#   docker --context <CONTEXT> compose -p kodex-otel-prod \
+#   docker --context desktop-linux compose -p kodex-otel-prod \
 #     -f docker-compose.yml -f docker-compose.prod.yml <command>
 # Manages only: collector, prometheus, tempo, grafana, probe.
 # Do not run `down -v`, do not attach unrelated containers, and do not publish non-loopback ports.
@@ -26,16 +26,13 @@ services:
       - --storage.tsdb.retention.size=${KODEX_PROMETHEUS_RETENTION_SIZE:-2GB}
       - --enable-feature=exemplar-storage
     volumes:
-      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./alerts:/etc/prometheus/alerts:ro
-      # Fail closed: require the Phase A.2-verified expected JVM count N rule file.
+      # Do not create a nested file mount under the read-only alerts directory.
       - type: bind
         source: ${KODEX_EXPECTED_JVMS_FILE:?Set KODEX_EXPECTED_JVMS_FILE to the A.2-verified kodex:expected_jvms rule file}
-        target: /etc/prometheus/alerts/kodex-expected-jvms.yml
+        target: /etc/prometheus/kodex-expected-jvms.yml
         read_only: true
         bind:
           create_host_path: false
-      - prometheus-data:/prometheus
     logging:
       driver: local
       options:
@@ -63,11 +60,8 @@ services:
   probe:
     cpus: "${KODEX_OTEL_PROBE_CPUS:-0.25}"
     mem_limit: "${KODEX_OTEL_PROBE_MEM_LIMIT:-64m}"
-    # Container 127.0.0.1 is not the host; use host.docker.internal (or a reachable private DNS name)
-    # when the backend runs on the same host. Note: a same-host probe cannot detect full host loss.
-    # For a private CA, mount the CA cert read-only and set SSL_CERT_FILE; never disable TLS verification.
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    # Desktop supplies host.docker.internal. Preserve the backend's real TLS name.
+    command: [python3, -B, /opt/probe-kodex.py, --desktop-host, --listen, "0.0.0.0", --port, "9115"]
     logging:
       driver: local
       options:

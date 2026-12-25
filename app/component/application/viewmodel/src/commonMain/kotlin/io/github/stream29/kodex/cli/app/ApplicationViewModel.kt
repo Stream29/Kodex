@@ -165,7 +165,7 @@ internal class ApplicationViewModelImpl(
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
             } != null
-        }, initialFolds = initialWorkspaceSeed?.subagentsFolds)
+        })
     }
 
     init {
@@ -360,13 +360,23 @@ internal class ApplicationViewModelImpl(
         valid: () -> Boolean,
     ): ApplicationNavigationState? {
         val snapshot = navigation.value
-        return commandMutex.withLock {
-            ensureOpen()
-            if (navigation.value !== snapshot || !valid() ||
-                (relation != null && !isValidChildAncestry(relation.second, relation.first))
-            ) return@withLock null
-            val tab = sessions.acquire(agentId)
-            selectOpened(tab, relation)
+        var abandoned: AgentTabViewModel? = null
+        try {
+            return commandMutex.withLock {
+                ensureOpen()
+                fun canSelect() = navigation.value === snapshot && valid() &&
+                    (relation == null || isValidChildAncestry(relation.second, relation.first))
+                if (!canSelect()) return@withLock null
+                val tab = sessions.acquire(agentId)
+                if (canSelect()) return@withLock selectOpened(tab, relation)
+                if (navigation.value.tabs.none { it === tab }) {
+                    abandoned = tab
+                    withContext(NonCancellable) { sessions.release(tab) }
+                }
+                null
+            }
+        } finally {
+            abandoned?.let { withContext(NonCancellable) { it.shutdown() } }
         }
     }
 

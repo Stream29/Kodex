@@ -43,7 +43,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import java.sql.Connection
@@ -350,7 +349,7 @@ public class PostgresUnifiedSessionCatalog(
                     """
                     SELECT r.id, COALESCE(${rootAgentIdSql("a.agent_id")}, a.parent_agent_id), a.parent_agent_id,
                            a.cwd_environment, a.cwd_path, a.name, a.archived_at, a.session_type,
-                           (a.agent_id IS NOT NULL AND a.parent_agent_id IS NULL AND ${pendingAskSql("a.agent_id")}),
+                           (a.agent_id IS NOT NULL AND ${pendingAskSql("a.agent_id")}),
                            agent_state.*
                     FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
                     LEFT JOIN agents a ON a.agent_id = r.id
@@ -371,23 +370,17 @@ public class PostgresUnifiedSessionCatalog(
     }
 
     public suspend fun subagents(agentId: AgentId, query: SubagentsQuery): SubagentsSnapshot? {
-        val limit = query.idleLimit ?: DefaultIdleLimit
+        require(query.completedLimit >= 0) { "completedLimit must not be negative: ${query.completedLimit}" }
         val running = sessions.readRunningAgents()
         val online = onlineEnvironments()
         val neighborhood = sessions.readAgentNeighborhood(
-            agentId, query.includeCompleted, limit, running,
+            agentId, query.includeCompleted, query.completedLimit, running,
         ) ?: return null
         fun summary(row: StoredAgentSummary) = row.toSubagentSummary(running, online)
-        val children = neighborhood.children.map(::summary).sortedWith(
-            compareBy<SubagentSummary> { it.status }
-                .thenByDescending { it.updatedAt }
-                .thenByDescending { it.agentId.value },
-        )
         return SubagentsSnapshot(
-            children = children,
-            parent = neighborhood.parent?.let(::summary),
-            hiddenIdleCount = neighborhood.hiddenIdleCount,
-            selectedSessionLifecycle = neighborhood.selectedSessionLifecycle,
+            children = neighborhood.children.map(::summary),
+            hiddenCompletedCount = neighborhood.hiddenCompletedCount,
+            selectedCwd = neighborhood.selectedCwd,
         )
     }
 

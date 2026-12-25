@@ -45,14 +45,16 @@ val modelCatalogResolutionTest by testSuite {
         }
     }
 
-    test("resolveModelInfo obeys closure invariants: published equals resolve for Base and exact rules never leak via prefix") {
-        val baseCatalog = enrichModelCatalog(
-            models = listOf(
+    test("published equals exact resolution and overrides never grant membership") {
+        val baseCatalog = enumerateCatalogModels(
+            remoteModels = listOf(
                 ModelInfo(slug = OpenAiModelId("gpt-6-sol"), displayName = "GPT-6-Sol", contextWindow = 272_000L, maxContextWindow = 872_000L),
                 ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "GPT-6.2-Sol", contextWindow = 500_000L, maxContextWindow = 872_000L),
             ),
-            extraModelIds = listOf(OpenAiModelId("custom-local")),
-        )
+            effectiveExtraModelIds = listOf(OpenAiModelId("custom-local")),
+            protocol = OpenAiResponsesProtocol.CodexApi,
+            extraModelMetadata = emptyMap(),
+        ).map { it.model }
         val rules = listOf(
             ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 300_000L, effectiveContextWindowPercent = 92L),
             ProviderModelOverrideRule(pattern = "gpt-6-sol", contextWindow = 128_000L, autoCompactionTokenLimit = 100_000L),
@@ -61,34 +63,19 @@ val modelCatalogResolutionTest by testSuite {
 
         val publishedBySlug = baseCatalog.associate { it.slug to applyModelOverrides(rules, it) }
         for (base in baseCatalog) {
-            assertEquals(publishedBySlug[base.slug], resolveModelInfo(baseCatalog, base.slug, rules))
+            assertEquals(publishedBySlug[base.slug], exactModelOrNull(baseCatalog, base.slug, rules))
         }
 
         // Later rule overrides earlier matching rule per field without erasing unspecified fields
-        val exactSol = resolveModelInfo(baseCatalog, OpenAiModelId("gpt-6-sol"), rules)
+        val exactSol = checkNotNull(exactModelOrNull(baseCatalog, OpenAiModelId("gpt-6-sol"), rules))
         assertEquals(128_000L, exactSol.contextWindow)
         assertEquals(872_000L, exactSol.maxContextWindow) // maxContextWindow is never rewritten
         assertEquals(128_000L, exactSol.resolvedContextWindow())
         assertEquals(92L, exactSol.effectiveContextWindowPercent)
         assertEquals(100_000L, exactSol.autoCompactionTokenLimit)
 
-        // Exact rule for "gpt-6-sol" MUST NOT leak to unlisted suffix "gpt-6-sol-preview"!
-        // Only the wildcard "gpt-6*" matches "gpt-6-sol-preview".
-        val unlistedSuffix = resolveModelInfo(baseCatalog, OpenAiModelId("gpt-6-sol-preview"), rules)
-        assertEquals(OpenAiModelId("gpt-6-sol-preview"), unlistedSuffix.slug)
-        assertEquals(300_000L, unlistedSuffix.contextWindow)
-        assertEquals(92L, unlistedSuffix.effectiveContextWindowPercent)
-        assertNull(unlistedSuffix.autoCompactionTokenLimit)
-
-        // Unknown model falls back to 272k, then applies rules matching its raw slug
-        val unknownMatched = resolveModelInfo(baseCatalog, OpenAiModelId("custom-unlisted"), rules)
-        assertEquals(64_000L, unknownMatched.contextWindow)
-        assertEquals(FallbackContextWindow, unknownMatched.maxContextWindow)
-        assertEquals(64_000L, unknownMatched.resolvedContextWindow())
-
-        val unknownUnmatched = resolveModelInfo(baseCatalog, OpenAiModelId("totally-unknown"), rules)
-        assertEquals(FallbackContextWindow, unknownUnmatched.contextWindow)
-        assertEquals(FallbackContextWindow, unknownUnmatched.maxContextWindow)
+        assertNull(exactModelOrNull(baseCatalog, OpenAiModelId("gpt-6-sol-preview"), rules))
+        assertNull(exactModelOrNull(baseCatalog, OpenAiModelId("custom-unlisted"), rules))
     }
 
     test("compactionThreshold handles pct < 90, session > model.auto, and auto > 0.9W consistently") {
@@ -173,14 +160,9 @@ val modelCatalogResolutionTest by testSuite {
     }
 
     test("projectEffectiveModel reports strict two-state provenance (Rule or Base) independent of enrichment or 95 percent value") {
-        val enrichedFromBuiltIn = enrichModelCatalog(
-            models = listOf(
-                ModelInfo(
-                    slug = OpenAiModelId("gpt-6-sol"),
-                    displayName = "gpt-6-sol",
-                ),
-            ),
-        ).single()
+        val enrichedFromBuiltIn = projectCatalogModel(
+            ModelInfo(OpenAiModelId("gpt-6-sol"), "gpt-6-sol"), OpenAiResponsesProtocol.CodexApi, true,
+        ).model
         val explicitDefaultPercent = ModelInfo(
             slug = OpenAiModelId("gpt-6-explicit-95"),
             displayName = "Explicit 95",
@@ -259,54 +241,14 @@ val modelCatalogResolutionTest by testSuite {
         }
     }
 
-    test("resolveModelInfo prefers direct prefixes over exact short-name fallback without early exit") {
-        val fallbackOnlyCatalog = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),
-            testModelInfo("gpt-6.3-astra", contextWindow = 500_000L, displayName = "GPT-6.3-Astra"),
-        )
-        val fallbackResolved = resolveModelInfo(fallbackOnlyCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), fallbackResolved.slug)
-        assertEquals("Short GPT-5.5", fallbackResolved.displayName)
-        assertEquals(128_000L, fallbackResolved.contextWindow)
-
-        val shortExactThenDirectPrefix = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),
-            testModelInfo("ac", contextWindow = 64_000L, displayName = "Direct Prefix ac"),
-        )
-        val directPrefixResolved = resolveModelInfo(shortExactThenDirectPrefix, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), directPrefixResolved.slug)
-        assertEquals("Direct Prefix ac", directPrefixResolved.displayName)
-        assertEquals(64_000L, directPrefixResolved.contextWindow)
-
-        val longerDirectPrefixCatalog = listOf(
-            testModelInfo("ac", contextWindow = 64_000L, displayName = "Direct Prefix ac"),
-            testModelInfo("acme/gpt", contextWindow = 320_000L, displayName = "Direct Prefix acme/gpt"),
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),
-        )
-        val longerDirectResolved = resolveModelInfo(longerDirectPrefixCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), longerDirectResolved.slug)
-        assertEquals("Direct Prefix acme/gpt", longerDirectResolved.displayName)
-        assertEquals(320_000L, longerDirectResolved.contextWindow)
-
-        val shorterThenLongerFallback = listOf(
-            testModelInfo("gpt", contextWindow = 64_000L, displayName = "Short Prefix gpt"),
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),
-        )
-        val longerFallbackResolved = resolveModelInfo(shorterThenLongerFallback, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals("Short GPT-5.5", longerFallbackResolved.displayName)
-        assertEquals(128_000L, longerFallbackResolved.contextWindow)
-    }
-
-    test("resolveModelInfo scans catalog once on short-name fallback and stops early on k-th direct exact match") {
+    test("exact resolution never shortens an ID and stops at the first exact match") {
         val fallbackCatalog = CountingModelList(
             listOf(
                 testModelInfo("gpt-5.5", contextWindow = 128_000L),
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        val fallbackResolved = resolveModelInfo(fallbackCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), fallbackResolved.slug)
-        assertEquals(128_000L, fallbackResolved.contextWindow)
+        assertNull(exactModelOrNull(fallbackCatalog, OpenAiModelId("acme/gpt-5.5")))
         assertEquals(2, fallbackCatalog.readCount)
 
         val exactAtFirstCatalog = CountingModelList(
@@ -316,8 +258,8 @@ val modelCatalogResolutionTest by testSuite {
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        val exactAtFirstResolved = resolveModelInfo(exactAtFirstCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(400_000L, exactAtFirstResolved.contextWindow)
+        val exactAtFirstResolved = exactModelOrNull(exactAtFirstCatalog, OpenAiModelId("acme/gpt-5.5"))
+        assertEquals(400_000L, exactAtFirstResolved?.contextWindow)
         assertEquals(1, exactAtFirstCatalog.readCount)
 
         val exactAtThirdCatalog = CountingModelList(
@@ -328,17 +270,16 @@ val modelCatalogResolutionTest by testSuite {
                 testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
             ),
         )
-        val exactAtThirdResolved = resolveModelInfo(exactAtThirdCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(400_000L, exactAtThirdResolved.contextWindow)
+        val exactAtThirdResolved = exactModelOrNull(exactAtThirdCatalog, OpenAiModelId("acme/gpt-5.5"))
+        assertEquals(400_000L, exactAtThirdResolved?.contextWindow)
         assertEquals(3, exactAtThirdCatalog.readCount)
 
         val emptyCatalog = CountingModelList(emptyList())
-        val emptyResolved = resolveModelInfo(emptyCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(FallbackContextWindow, emptyResolved.contextWindow)
+        assertNull(exactModelOrNull(emptyCatalog, OpenAiModelId("acme/gpt-5.5")))
         assertEquals(0, emptyCatalog.readCount)
     }
 
-    test("resolveModelInfo keeps first entry on duplicate IDs across all match paths and applies overrides after early exit") {
+    test("exact resolution keeps first entry on duplicate IDs and applies overrides after early exit") {
         val exactDupCatalog = CountingModelList(
             listOf(
                 testModelInfo("acme/gpt-5.5", contextWindow = 111_000L, maxContextWindow = 888_000L, displayName = "first-exact"),
@@ -350,7 +291,7 @@ val modelCatalogResolutionTest by testSuite {
             ProviderModelOverrideRule(pattern = "acme/*", effectiveContextWindowPercent = 90L),
             ProviderModelOverrideRule(pattern = "acme/gpt-5.5", autoCompactionTokenLimit = 80_000L),
         )
-        val exactResolved = resolveModelInfo(exactDupCatalog, OpenAiModelId("acme/gpt-5.5"), exactRules)
+        val exactResolved = checkNotNull(exactModelOrNull(exactDupCatalog, OpenAiModelId("acme/gpt-5.5"), exactRules))
         assertEquals(1, exactDupCatalog.readCount)
         assertEquals("first-exact", exactResolved.displayName)
         assertEquals(111_000L, exactResolved.contextWindow)
@@ -358,199 +299,72 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(90L, exactResolved.effectiveContextWindowPercent)
         assertEquals(80_000L, exactResolved.autoCompactionTokenLimit)
 
-        val directPrefixDupCatalog = listOf(
-            testModelInfo("acme/gpt", contextWindow = 130_000L, displayName = "first-direct-prefix"),
-            testModelInfo("acme/gpt", contextWindow = 260_000L, displayName = "second-direct-prefix"),
-        )
-        val directPrefixResolved = resolveModelInfo(directPrefixDupCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), directPrefixResolved.slug)
-        assertEquals("first-direct-prefix", directPrefixResolved.displayName)
-        assertEquals(130_000L, directPrefixResolved.contextWindow)
-
-        val shortExactDupCatalog = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 140_000L, displayName = "first-short-exact"),
-            testModelInfo("gpt-5.5", contextWindow = 280_000L, displayName = "second-short-exact"),
-        )
-        val shortExactResolved = resolveModelInfo(shortExactDupCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), shortExactResolved.slug)
-        assertEquals("first-short-exact", shortExactResolved.displayName)
-        assertEquals(140_000L, shortExactResolved.contextWindow)
-
-        val shortPrefixDupCatalog = listOf(
-            testModelInfo("gpt-5", contextWindow = 150_000L, displayName = "first-short-prefix"),
-            testModelInfo("gpt-5", contextWindow = 300_000L, displayName = "second-short-prefix"),
-        )
-        val shortPrefixResolved = resolveModelInfo(shortPrefixDupCatalog, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), shortPrefixResolved.slug)
-        assertEquals("first-short-prefix", shortPrefixResolved.displayName)
-        assertEquals(150_000L, shortPrefixResolved.contextWindow)
-
-        val equalLengthDirectBeatsFallback = listOf(
-            testModelInfo("gpt-5", contextWindow = 160_000L, displayName = "fallback-len-5"),
-            testModelInfo("acme/", contextWindow = 320_000L, displayName = "direct-len-5"),
-        )
-        val equalLengthResolved = resolveModelInfo(equalLengthDirectBeatsFallback, OpenAiModelId("acme/gpt-5.5"))
-        assertEquals("direct-len-5", equalLengthResolved.displayName)
-        assertEquals(320_000L, equalLengthResolved.contextWindow)
     }
 
-    test("resolveModelInfo falls back only for valid single-layer ASCII provider namespaces") {
-        val catalog = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, displayName = "Short GPT-5.5"),
-        )
-
-        val validIds = listOf(
-            OpenAiModelId("acme_1-2/gpt-5.5"),
-            OpenAiModelId("OpenAI_0-9/gpt-5.5"),
-        )
-        for (id in validIds) {
-            val resolved = resolveModelInfo(catalog, id)
-            assertEquals(id, resolved.slug)
-            assertEquals("Short GPT-5.5", resolved.displayName)
-            assertEquals(128_000L, resolved.contextWindow)
-        }
-
-        val invalidIds = listOf(
-            OpenAiModelId("a/b/gpt-5.5"),
-            OpenAiModelId("/gpt-5.5"),
-            OpenAiModelId("acme/"),
-            OpenAiModelId("ac.me/gpt-5.5"),
-        )
-        for (id in invalidIds) {
-            val resolved = resolveModelInfo(catalog, id)
-            assertEquals(id, resolved.slug)
-            assertEquals(id.value, resolved.displayName)
-            assertEquals(FallbackContextWindow, resolved.contextWindow)
-            assertEquals(FallbackContextWindow, resolved.maxContextWindow)
-            assertEquals(DefaultEffectiveContextWindowPercent, resolved.effectiveContextWindowPercent)
-        }
+    test("only omitted fields contribute, and a synthesized default is never an online contribution") {
+        val protocol = OpenAiResponsesProtocol.ChatGptOAuth
+        val raw = ModelInfo(OpenAiModelId("gpt-6.3-astra"), "remote", defaultReasoningLevel = ReasoningEffort.Auto)
+        val online = ExtraModelMetadata(922_000L, 128_000L, listOf(ReasoningEffort.Low, ReasoningEffort.High))
+        val projected = projectCatalogModel(raw, protocol, true, online)
+        assertEquals(online, projected.contribution)
+        assertEquals(listOf(ReasoningEffort.Low, ReasoningEffort.High, ReasoningEffort.Auto), projected.model.availableReasoningEfforts())
+        assertEquals(875_900L, projected.model.effectiveContextWindow())
+        assertEquals(829_800L, projected.model.compactionThreshold())
+        assertTrue(projected.model.serviceTiers.isEmpty())
+        val explicit = raw.copy(maxContextWindow = 272_000L)
+        val blocked = projectCatalogModel(explicit, protocol, false, online)
+        assertEquals(ExtraModelMetadata(maxOutputTokens = 128_000L), blocked.contribution)
+        assertNull(blocked.model.contextWindow)
+        assertEquals(244_800L, blocked.model.compactionThreshold())
+        assertTrue(blocked.model.supportedReasoningLevels.isEmpty())
+        assertEquals(listOf(ReasoningEffort.Auto), blocked.model.availableReasoningEfforts(protocol))
     }
 
-    test("resolveModelInfo matches override rules strictly against requested raw ID on short-name fallback") {
-        val catalog = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 128_000L, maxContextWindow = 256_000L, displayName = "Short GPT-5.5"),
-        )
-        val shortNameExactRuleOnly = listOf(
-            ProviderModelOverrideRule(
-                pattern = "gpt-5.5",
-                contextWindow = 999_000L,
-                effectiveContextWindowPercent = 70L,
-                autoCompactionTokenLimit = 50_000L,
-            ),
-        )
-        val isolated = resolveModelInfo(catalog, OpenAiModelId("acme/gpt-5.5"), shortNameExactRuleOnly)
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), isolated.slug)
-        assertEquals(128_000L, isolated.contextWindow)
-        assertEquals(256_000L, isolated.maxContextWindow)
-        assertEquals(DefaultEffectiveContextWindowPercent, isolated.effectiveContextWindowPercent)
-        assertNull(isolated.autoCompactionTokenLimit)
-
-        val combinedRules = shortNameExactRuleOnly + listOf(
-            ProviderModelOverrideRule(pattern = "acme/*", contextWindow = 200_000L, effectiveContextWindowPercent = 85L),
-            ProviderModelOverrideRule(pattern = "acme/gpt-5.5", autoCompactionTokenLimit = 150_000L),
-        )
-        val matched = resolveModelInfo(catalog, OpenAiModelId("acme/gpt-5.5"), combinedRules)
-        assertEquals(OpenAiModelId("acme/gpt-5.5"), matched.slug)
-        assertEquals("Short GPT-5.5", matched.displayName)
-        assertEquals(200_000L, matched.contextWindow)
-        assertEquals(256_000L, matched.maxContextWindow)
-        assertEquals(85L, matched.effectiveContextWindowPercent)
-        assertEquals(150_000L, matched.autoCompactionTokenLimit)
+    test("projection respects protocol, case, namespace and exact version") {
+        val protocol = OpenAiResponsesProtocol.CodexApi
+        for (slug in listOf("acme/gpt-6.2-sol", "gpt-6.2-sol-preview", "GPT-6.2-sol")) {
+            val row = ModelInfo(OpenAiModelId(slug), slug)
+            assertEquals(row, projectCatalogModel(row, protocol, true).model)
+        }
+        val row = ModelInfo(OpenAiModelId("deepseek-flash"), "flash")
+        assertEquals(row, projectCatalogModel(row, protocol, true).model)
+        val deepSeek = OpenAiResponsesProtocol.DeepSeekResponses
+        val filled = projectCatalogModel(row, deepSeek, true)
+        assertEquals(ReasoningEffort.High, filled.model.defaultReasoningLevel)
+        assertEquals(1_048_576L, filled.model.contextWindow)
+        assertNull(filled.contribution)
+        assertTrue(projectCatalogModel(row, deepSeek, false).model.availableReasoningEfforts(deepSeek).isEmpty())
     }
 
-    test("enrichModelCatalog, projectEffectiveModel, and exactModelOrNull preserve single-namespace matching and isolation") {
-        val enriched = enrichModelCatalog(
-            models = listOf(
-                ModelInfo(slug = OpenAiModelId("acme/gpt-6.2-sol"), displayName = "Acme GPT-6.2-Sol"),
-                ModelInfo(slug = OpenAiModelId("a/b/gpt-6.2-sol"), displayName = "Multi-Layer"),
-                ModelInfo(slug = OpenAiModelId("acme/unknown-model"), displayName = "Unknown Namespaced"),
-            ),
-        ).associateBy { it.slug }
-
-        val directHit = enrichModelCatalog(
-            models = listOf(ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "Direct GPT-6.2-Sol")),
-        ).single()
-        val enrichedValid = enriched.getValue(OpenAiModelId("acme/gpt-6.2-sol"))
-        assertEquals(OpenAiModelId("acme/gpt-6.2-sol"), enrichedValid.slug)
-        assertEquals(directHit.contextWindow, enrichedValid.contextWindow)
-        assertEquals(directHit.maxContextWindow, enrichedValid.maxContextWindow)
-        assertEquals(directHit.defaultReasoningLevel, enrichedValid.defaultReasoningLevel)
-        assertEquals(directHit.supportedReasoningLevels, enrichedValid.supportedReasoningLevels)
-        assertTrue(enrichedValid.serviceTiers.isEmpty())
-
-        for (unmatchedId in listOf(OpenAiModelId("a/b/gpt-6.2-sol"), OpenAiModelId("acme/unknown-model"))) {
-            val unchanged = enriched.getValue(unmatchedId)
-            assertNull(unchanged.contextWindow)
-            assertNull(unchanged.maxContextWindow)
-            assertNull(unchanged.defaultReasoningLevel)
-            assertTrue(unchanged.supportedReasoningLevels.isEmpty())
-        }
-
+    test("preview and admission do not borrow budgets across namespaces") {
         val namespacedNoWindow = ModelInfo(slug = OpenAiModelId("acme/gpt-5.5"), displayName = "Acme GPT-5.5")
-        val fallbackBuiltIn = CountingModelList(
-            listOf(
-                testModelInfo("gpt-5.5", contextWindow = 128_000L),
-                testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
-            ),
-        )
         val noRuleProjection = projectEffectiveModel(
             baseModel = namespacedNoWindow,
             rules = emptyList(),
-            builtInCatalog = fallbackBuiltIn,
         )
         assertNull(noRuleProjection.contextWindow)
         assertEquals(ModelFieldSource.Base, noRuleProjection.contextWindowSource)
         assertTrue(noRuleProjection.warnings.isEmpty())
-        assertEquals(2, fallbackBuiltIn.readCount)
 
-        val raisedProjectionBuiltIn = CountingModelList(
-            listOf(
-                testModelInfo("gpt-5.5", contextWindow = 128_000L),
-                testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
-            ),
-        )
-        val raisedProjection = projectEffectiveModel(
+        // D4: override preview warnings never borrow built-in windows when the base row lacks a window.
+        val raisedWithoutBaseWindow = projectEffectiveModel(
             baseModel = namespacedNoWindow,
             rules = listOf(ProviderModelOverrideRule(pattern = "acme/gpt-5.5", contextWindow = 200_000L)),
-            builtInCatalog = raisedProjectionBuiltIn,
         )
-        assertEquals(200_000L, raisedProjection.contextWindow)
-        assertTrue(ModelOverrideWarning.RaisedAboveCatalog in raisedProjection.warnings)
-        assertEquals(2, raisedProjectionBuiltIn.readCount)
+        assertEquals(200_000L, raisedWithoutBaseWindow.contextWindow)
+        assertFalse(ModelOverrideWarning.RaisedAboveCatalog in raisedWithoutBaseWindow.warnings)
 
-        val directPrefixOverShortBuiltIn = listOf(
-            testModelInfo("gpt-5.5", contextWindow = 500_000L),
-            testModelInfo("ac", contextWindow = 128_000L),
+        val baseWithMaxWindowOnly = ModelInfo(
+            slug = OpenAiModelId("acme/gpt-5.5"),
+            displayName = "Acme GPT-5.5",
+            maxContextWindow = 128_000L,
         )
-        val directPrefixProjection = projectEffectiveModel(
-            baseModel = namespacedNoWindow,
+        val raisedAboveMaxWindow = projectEffectiveModel(
+            baseModel = baseWithMaxWindowOnly,
             rules = listOf(ProviderModelOverrideRule(pattern = "acme/gpt-5.5", contextWindow = 200_000L)),
-            builtInCatalog = directPrefixOverShortBuiltIn,
         )
-        assertTrue(ModelOverrideWarning.RaisedAboveCatalog in directPrefixProjection.warnings)
-
-        val exactEarlyExitBuiltIn = CountingModelList(
-            listOf(
-                testModelInfo("gpt-5.5", contextWindow = 500_000L),
-                testModelInfo("acme/gpt-5.5", contextWindow = 128_000L),
-                testModelInfo("gpt-6.3-astra", contextWindow = 500_000L),
-            ),
-        )
-        val exactEarlyExitProjection = projectEffectiveModel(
-            baseModel = namespacedNoWindow,
-            rules = listOf(ProviderModelOverrideRule(pattern = "acme/gpt-5.5", contextWindow = 200_000L)),
-            builtInCatalog = exactEarlyExitBuiltIn,
-        )
-        assertTrue(ModelOverrideWarning.RaisedAboveCatalog in exactEarlyExitProjection.warnings)
-        assertEquals(2, exactEarlyExitBuiltIn.readCount)
-
-        val invalidNamespaceProjection = projectEffectiveModel(
-            baseModel = ModelInfo(slug = OpenAiModelId("a/b/gpt-5.5"), displayName = "Multi-Layer"),
-            rules = listOf(ProviderModelOverrideRule(pattern = "a/b/gpt-5.5", contextWindow = 400_000L)),
-            builtInCatalog = listOf(testModelInfo("gpt-5.5", contextWindow = 128_000L)),
-        )
-        assertEquals(400_000L, invalidNamespaceProjection.contextWindow)
-        assertFalse(ModelOverrideWarning.RaisedAboveCatalog in invalidNamespaceProjection.warnings)
+        assertEquals(200_000L, raisedAboveMaxWindow.contextWindow)
+        assertTrue(ModelOverrideWarning.RaisedAboveCatalog in raisedAboveMaxWindow.warnings)
 
         val admissionCatalog = listOf(
             testModelInfo("gpt-5.5", contextWindow = 128_000L),
@@ -631,7 +445,7 @@ val modelCatalogResolutionTest by testSuite {
         assertEquals(ModelFieldSource.Rule(2), projected.autoCompactionTokenLimitSource)
     }
 
-    test("enrichModelCatalog keeps remote order, deduplicates by first occurrence, preserves explicit metadata, and appends extra IDs") {
+    test("enumeration keeps remote order, deduplicates by first occurrence, preserves explicit metadata, and appends extra IDs") {
         val builtIn = BuiltInModelCatalog.first()
         val explicitWindow = (builtIn.contextWindow ?: 0L) + 100_000L
         val explicitMaxWindow = maxOf(explicitWindow, builtIn.maxContextWindow ?: 0L) + 200_000L
@@ -655,15 +469,18 @@ val modelCatalogResolutionTest by testSuite {
         val extraFirst = OpenAiModelId("extra-first")
         val extraSecond = OpenAiModelId("extra-second")
 
-        val enriched = enrichModelCatalog(
-            models = listOf(explicit, remoteUnknown, duplicate),
-            extraModelIds = listOf(explicit.slug, extraFirst, extraSecond),
-        )
+        val enriched = enumerateCatalogModels(
+            remoteModels = listOf(explicit, remoteUnknown, duplicate),
+            effectiveExtraModelIds = listOf(explicit.slug, extraFirst, extraSecond),
+            protocol = OpenAiResponsesProtocol.ChatGptOAuth,
+            extraModelMetadata = mapOf(explicit.slug to ExtraModelMetadata(1L), extraFirst to ExtraModelMetadata(2L)),
+        ).map { it.model }
 
         assertEquals(listOf(explicit.slug, remoteUnknown.slug, extraFirst, extraSecond), enriched.map { it.slug })
         assertEquals(explicit, enriched[0])
         assertEquals(remoteUnknown.slug.value, enriched[1].displayName)
         assertEquals(extraFirst.value, enriched[2].displayName)
+        assertEquals(2L, enriched[2].contextWindow)
         assertEquals(extraSecond.value, enriched[3].displayName)
         assertTrue(enriched.all { it.serviceTiers.isEmpty() })
     }

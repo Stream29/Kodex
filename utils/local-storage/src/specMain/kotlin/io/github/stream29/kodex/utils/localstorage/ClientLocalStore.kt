@@ -162,6 +162,24 @@ public interface ClientLocalStore {
 /** Optional atomic single-key writes. A separate read and unconditional write are not a substitute. */
 public interface ConditionalClientLocalStore : ClientLocalStore {
     /**
+     * Reads the exact text for [compareAndSetWithDurability] and the medium of that same read.
+     * A null result means exact comparison is unavailable (the default returns it without
+     * reading). Only a non-null result with a null value proves absence. Present text must
+     * round-trip through strict UTF-8, including every leading U+FEFF.
+     *
+     * @throws IllegalStateException if a supporting store is closed at admission.
+     * @throws LocalStorageValidationException if the backend, namespace or key is invalid.
+     * @throws LocalStorageIOException on storage or communication failure.
+     * @throws LocalStorageIOException.InvalidResult for a malformed or oversized result.
+     * @throws CancellationException if the read or wait is cancelled.
+     */
+    public suspend fun readForComparison(
+        scope: LocalStorageScope,
+        namespace: String,
+        key: String,
+    ): ClientLocalStoreReadResult? = null
+
+    /**
      * Compares the complete stored text with [expected] exactly, without normalization or
      * reserialization. Null matches only absence. On a match, stores [value] or deletes the
      * key if null, in the same atomic operation. Never writes if exact comparison is unavailable.

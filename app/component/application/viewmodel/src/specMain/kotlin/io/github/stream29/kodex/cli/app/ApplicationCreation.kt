@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.rpc.models.AgentTurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.EnvironmentFilesRootKey
-import io.github.stream29.kodex.app.application.contract.SubagentsSidebarManualFolds
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogManualFolds
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummaryStore
@@ -33,7 +32,6 @@ public data class WorkspaceLocalSeed(
     public val sessionCatalogFolds: SessionCatalogManualFolds? = null,
     public val tasksCatalogFolds: TasksCatalogManualFolds? = null,
     public val schedulesCatalogFolds: SchedulesCatalogManualFolds? = null,
-    public val subagentsFolds: SubagentsSidebarManualFolds? = null,
     public val recentDirectories: Map<String, List<String>>? = null,
     public val environmentFileFolds: Map<EnvironmentFilesRootKey, List<String>>? = null,
 )

@@ -29,7 +29,6 @@ import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMenu
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.*
-import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
@@ -111,7 +110,7 @@ private class ComposeSessionSidebarRenderer(
         }
     }
 
-    @Composable override fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit) {
+    @Composable override fun Header(side: SessionSidebarSide, label: String, onToggleExpanded: () -> Unit) {
         val fallback = LocalRowMenuFallback.current
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -127,6 +126,13 @@ private class ComposeSessionSidebarRenderer(
             )
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+    }
+
+    @Composable override fun NoAgent() {
+        Text(
+            "Select a session to use this tool window.", Modifier.padding(12.dp),
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 
     @Composable override fun Shells(entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit) {

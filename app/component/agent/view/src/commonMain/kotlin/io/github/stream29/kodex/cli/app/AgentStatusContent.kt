@@ -29,6 +29,7 @@ public actual fun AgentRuntimeStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
+    awaitingParentReply: Boolean,
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState?,
 ) {
@@ -46,6 +47,7 @@ public actual fun AgentRuntimeStatusContent(
         settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environment,
         coreSync ?: viewModel.coreSync.collectAsState().value,
         canStopParked = canStopParked,
+        awaitingParentReply = awaitingParentReply,
     )
 }
 
@@ -62,6 +64,7 @@ internal fun renderAgentRuntimeStatus(
     onOpenSettings: () -> Unit,
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState,
+    awaitingParentReply: Boolean,
     canStopParked: Boolean = false,
 ) {
     val pending = viewModel.pendingWorkspace.collectAsState().value
@@ -71,6 +74,7 @@ internal fun renderAgentRuntimeStatus(
         regular = {
             val ready = coreSync == AgentCoreSyncState.Ready
             if (ready) metrics?.let { renderer.Metrics(it) }
+            if (awaitingParentReply) renderer.Text(AwaitingParentReplyLabel)
             if (turnState is TurnState.Active || canStopParked) {
                 renderer.Action("Stop", ready && !turnState.isCancelling()) {
                     val liveTurn = viewModel.turnState.value

@@ -184,6 +184,16 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = dbTransaction { get(agentId) }
 
+    public override suspend fun currentRevertClock(agentId: AgentId): RevertClock? =
+        dbTransaction {
+            AgentsTable
+                .select(AgentsTable.revertClock)
+                .where { AgentsTable.agentId eq agentId.value }
+                .singleOrNull()
+                ?.get(AgentsTable.revertClock)
+                ?.let { RevertClock(it) }
+        }
+
     public override suspend fun readAgentState(agentId: AgentId): AgentState? =
         dbTransaction { (connection.connection as Connection).readAgentState(agentId) }
 
@@ -220,7 +230,7 @@ public class PostgresKodexSessionRepository internal constructor(
                         requireReader()
                         require(agentId == view.agentId)
                         return tx.readAgentNeighborhood(
-                            agentId, includeCompleted = true, idleLimit = null,
+                            agentId, includeCompleted = true, completedLimit = null,
                             running = activeAgentIds, includeChildren = includeChildren,
                             selectedHead = view.currentHead().headIndex,
                         )
@@ -262,11 +272,11 @@ public class PostgresKodexSessionRepository internal constructor(
     public suspend fun readAgentNeighborhood(
         agentId: AgentId,
         includeCompleted: Boolean = true,
-        idleLimit: Int? = null,
+        completedLimit: Int? = null,
         running: Set<AgentId> = emptySet(),
         includeChildren: Boolean = true,
     ): AgentNeighborhood? =
-        dbTransaction { readAgentNeighborhood(agentId, includeCompleted, idleLimit, running, includeChildren) }
+        dbTransaction { readAgentNeighborhood(agentId, includeCompleted, completedLimit, running, includeChildren) }
 
     /** Returns `true` if [agentId] exists and is a root Session Agent (`parent_agent_id IS NULL`). */
     public suspend fun isRootAgent(agentId: AgentId): Boolean =

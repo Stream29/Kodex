@@ -136,7 +136,8 @@ val modelCatalogModelsSerializationTest by testSuite {
     test("protocol effort fallback depends on absent presets, not an empty list after filtering") {
         val idOnly = ModelInfo(OpenAiModelId("custom-x"), "custom-x")
         val extra = OpenAiModelId("custom-extra")
-        assertEquals(listOf(idOnly, ModelInfo(extra, extra.value)), enrichModelCatalog(listOf(idOnly), listOf(extra)))
+        val rows = enumerateCatalogModels(listOf(idOnly), listOf(extra), OpenAiResponsesProtocol.CodexApi, emptyMap())
+        assertEquals(listOf(idOnly, ModelInfo(extra, extra.value)), rows.map { it.model })
 
         val future = ReasoningEffort.Custom("future")
         val unknownPresets = idOnly.copy(supportedReasoningLevels = listOf(ReasoningEffortPreset(future, "Future")))

@@ -66,11 +66,31 @@ public actual val OpenAiResponsesProtocol.builtInCatalog: List<ModelInfo>
         OpenAiResponsesProtocol.Unknown -> emptyList()
     }
 
-public actual val OpenAiResponsesProtocol.enrichesCatalogWithBuiltIn: Boolean
-    get() = when (this) {
-        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi -> true
-        OpenAiResponsesProtocol.DeepSeekResponses, OpenAiResponsesProtocol.Unknown -> false
-    }
+public actual val geminiInteractionModels: Map<OpenAiModelId, ModelInfo> = run {
+    val common = listOf(ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High)
+    val extended = common + ReasoningEffort.XHigh
+    fun row(
+        id: String,
+        label: String,
+        efforts: List<ReasoningEffort.Known>,
+        default: ReasoningEffort.Known = ReasoningEffort.High,
+        hasLimits: Boolean = true,
+    ) = ModelInfo(
+        slug = OpenAiModelId(id),
+        displayName = label,
+        defaultReasoningLevel = default,
+        supportedReasoningLevels = efforts.map { ReasoningEffortPreset(it, it.wireName) },
+        contextWindow = if (hasLimits) 1_048_576L else null,
+        maxOutputTokens = if (hasLimits) 65_536L else null,
+    )
+    listOf(
+        row("gemini-4-hydrogen", "Gemini 4 Hydrogen", extended),
+        row("gemini-4-neon", "Gemini 4 Neon", extended),
+        row("gemini-helium", "Gemini Helium", listOf(ReasoningEffort.Minimal) + extended),
+        row("gemini-4-carbon", "Gemini 4 Carbon", common, ReasoningEffort.Medium),
+        row("gemini-3.8-flash", "Gemini 3.8 Flash", common, ReasoningEffort.Medium, hasLimits = false),
+    ).associateBy { it.slug }
+}
 
 public actual fun OpenAiResponsesProtocol.normalizeEffort(effort: ReasoningEffort): ReasoningEffort {
     if (this != OpenAiResponsesProtocol.ChatGptOAuth && this != OpenAiResponsesProtocol.CodexApi) return effort
@@ -103,6 +123,113 @@ public actual fun exactModelOrNull(
     model: OpenAiModelId,
     rules: List<ProviderModelOverrideRule>,
 ): ModelInfo? = baseModels.firstOrNull { it.slug == model }?.let { applyModelOverrides(rules, it) }
+
+private val DeepSeekConfiguredReasoningEfforts: List<ReasoningEffort.Known> = listOf(
+    ReasoningEffort.Minimal,
+    ReasoningEffort.Low,
+    ReasoningEffort.Medium,
+    ReasoningEffort.High,
+    ReasoningEffort.XHigh,
+    ReasoningEffort.Max,
+)
+
+public actual fun ModelInfo.availableReasoningEfforts(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): List<ReasoningEffort.Known> = when (source) {
+    ModelCatalogRowSource.Remote -> availableReasoningEfforts(protocol)
+    ModelCatalogRowSource.Configured -> when (protocol) {
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi ->
+            (listOf(ReasoningEffort.Medium) + availableReasoningEfforts()).distinct()
+        OpenAiResponsesProtocol.DeepSeekResponses -> DeepSeekConfiguredReasoningEfforts
+        OpenAiResponsesProtocol.Unknown -> emptyList()
+    }
+}
+
+public actual fun ModelInfo.availableServiceTiers(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): List<ServiceTier> = when (source) {
+    ModelCatalogRowSource.Remote -> availableServiceTiers(protocol)
+    ModelCatalogRowSource.Configured -> listOf(ServiceTier.Default)
+}
+
+public actual fun ModelInfo.isApiSupported(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+): Boolean = !(protocol == OpenAiResponsesProtocol.CodexApi &&
+    source == ModelCatalogRowSource.Remote &&
+    supportedInApi == false)
+
+public actual fun ModelInfo.supportsInputModality(
+    modality: String,
+    source: ModelCatalogRowSource,
+): Boolean = when (source) {
+    ModelCatalogRowSource.Configured -> true
+    ModelCatalogRowSource.Remote -> inputModalities?.contains(modality) ?: true
+}
+
+public actual fun ModelInfo.supportsTextInput(source: ModelCatalogRowSource): Boolean =
+    supportsInputModality("text", source)
+
+public actual fun ModelInfo.supportsImageInput(source: ModelCatalogRowSource): Boolean =
+    supportsInputModality("image", source)
+
+public actual fun ModelInfo.isResponsesEligible(
+    protocol: OpenAiResponsesProtocol,
+    source: ModelCatalogRowSource,
+    requireImage: Boolean,
+): Boolean = when (protocol) {
+    OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi ->
+        isApiSupported(protocol, source) &&
+            supportsTextInput(source) &&
+            (!requireImage || supportsImageInput(source))
+    OpenAiResponsesProtocol.DeepSeekResponses -> true
+    OpenAiResponsesProtocol.Unknown -> false
+}
+
+public actual fun exactCatalogModelOrNull(
+    remoteModels: List<ModelInfo>,
+    effectiveExtraModelIds: List<OpenAiModelId>?,
+    model: OpenAiModelId,
+    protocol: OpenAiResponsesProtocol?,
+    extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata>,
+    rules: List<ProviderModelOverrideRule>,
+): CatalogModelRow? {
+    val remote = remoteModels.firstOrNull { it.slug == model }
+    if (remote != null) {
+        return CatalogModelRow(applyModelOverrides(rules, remote), ModelCatalogRowSource.Remote)
+    }
+    if (effectiveExtraModelIds != null && model in effectiveExtraModelIds) {
+        return configuredRow(model, protocol, extraModelMetadata[model], rules)
+    }
+    return null
+}
+
+public actual fun enumerateCatalogModels(
+    remoteModels: List<ModelInfo>,
+    effectiveExtraModelIds: List<OpenAiModelId>?,
+    protocol: OpenAiResponsesProtocol?,
+    extraModelMetadata: Map<OpenAiModelId, ExtraModelMetadata>,
+    rules: List<ProviderModelOverrideRule>,
+): List<CatalogModelRow> {
+    if (remoteModels.isEmpty() && effectiveExtraModelIds.isNullOrEmpty()) return emptyList()
+    val seen = hashSetOf<OpenAiModelId>()
+    val rows = ArrayList<CatalogModelRow>(remoteModels.size + (effectiveExtraModelIds?.size ?: 0))
+    for (model in remoteModels) {
+        if (seen.add(model.slug)) {
+            rows += CatalogModelRow(applyModelOverrides(rules, model), ModelCatalogRowSource.Remote)
+        }
+    }
+    if (effectiveExtraModelIds != null) {
+        for (id in effectiveExtraModelIds) {
+            if (seen.add(id)) {
+                rows += configuredRow(id, protocol, extraModelMetadata[id], rules)
+            }
+        }
+    }
+    return rows
+}
 
 public actual val BuiltInModelCatalog: List<ModelInfo> = listOf(
     ModelInfo(
@@ -270,6 +397,19 @@ public actual fun validateExtraModelIds(extraModelIds: List<OpenAiModelId>) {
     }
 }
 
+public actual fun validateGeminiExtraModelIds(extraModelIds: List<OpenAiModelId>) {
+    validateExtraModelIds(extraModelIds)
+    for (id in extraModelIds) {
+        val raw = id.value
+        require(!raw.startsWith("models/") && '/' !in raw) {
+            "Gemini extra model ID must be a single-segment exact model slug without 'models/' or '/': '$raw'."
+        }
+        require(raw.none { it.isWhitespace() || it.isISOControl() }) {
+            "Gemini extra model ID must not contain whitespace or control characters: '$raw'."
+        }
+    }
+}
+
 public actual fun validateModelOverrideRules(rules: List<ProviderModelOverrideRule>) {
     val seen = hashSetOf<String>()
     for (rule in rules) {
@@ -279,24 +419,83 @@ public actual fun validateModelOverrideRules(rules: List<ProviderModelOverrideRu
     }
 }
 
-public actual fun enrichModelCatalog(
-    models: List<ModelInfo>,
-    extraModelIds: List<OpenAiModelId>,
-    enrichWithBuiltIn: Boolean,
-): List<ModelInfo> {
-    val merged = linkedMapOf<OpenAiModelId, ModelInfo>()
-    for (model in models) {
-        if (model.slug !in merged) {
-            merged[model.slug] = if (enrichWithBuiltIn) model.overlayBuiltInMetadata() else model
+private val knownEfforts = (DeepSeekConfiguredReasoningEfforts + ReasoningEffort.None + ReasoningEffort.Auto)
+    .associateBy { it.wireName }
+
+public actual fun catalogReferenceEffort(protocol: OpenAiResponsesProtocol?, value: String): ReasoningEffort.Known? {
+    val known = knownEfforts[value]
+    return when (protocol) {
+        OpenAiResponsesProtocol.ChatGptOAuth, OpenAiResponsesProtocol.CodexApi ->
+            known ?: protocol.normalizeEffort(ReasoningEffort.Custom(value)) as? ReasoningEffort.Known
+        OpenAiResponsesProtocol.DeepSeekResponses -> known?.takeIf { it in DeepSeekConfiguredReasoningEfforts }
+        null -> known?.takeIf { it in DeepSeekConfiguredReasoningEfforts && it != ReasoningEffort.Max }
+        OpenAiResponsesProtocol.Unknown -> null
+    }
+}
+
+public actual fun projectCatalogModel(
+    model: ModelInfo,
+    protocol: OpenAiResponsesProtocol?,
+    enrichableEffort: Boolean,
+    reference: ExtraModelMetadata?,
+): CatalogModelProjection {
+    val builtin = if (protocol == null) geminiInteractionModels[model.slug]
+    else protocol.builtInCatalog.firstOrNull { it.slug == model.slug }
+    val missingWindow = model.resolvedContextWindow() == null
+    val canFillLevels = enrichableEffort && model.supportedReasoningLevels.isEmpty()
+    val online = reference?.let {
+        ExtraModelMetadata(
+            contextWindow = it.contextWindow.takeIf { missingWindow },
+            maxOutputTokens = it.maxOutputTokens.takeIf { model.maxOutputTokens == null },
+            supportedReasoningLevels = if (canFillLevels) it.supportedReasoningLevels.mapNotNull { level ->
+                catalogReferenceEffort(protocol, level.wireName)
+            }.distinct() else emptyList(),
+        ).takeUnless { fields ->
+            fields.contextWindow == null && fields.maxOutputTokens == null && fields.supportedReasoningLevels.isEmpty()
         }
     }
-    for (extraId in extraModelIds) {
-        if (extraId !in merged) {
-            val base = ModelInfo(slug = extraId, displayName = extraId.value)
-            merged[extraId] = if (enrichWithBuiltIn) base.overlayBuiltInMetadata() else base
+    val window = if (missingWindow) online?.contextWindow ?: builtin?.resolvedContextWindow() else model.contextWindow
+    var levels = model.supportedReasoningLevels
+    var default = model.defaultReasoningLevel?.let { protocol?.normalizeEffort(it) ?: it }
+    if (canFillLevels) {
+        levels = online?.supportedReasoningLevels?.map { ReasoningEffortPreset(it, it.wireName) }
+            .orEmpty().ifEmpty { builtin?.supportedReasoningLevels.orEmpty() }
+        if (levels.isNotEmpty()) {
+            val available = levels.map { it.effort }
+            val openAi = protocol == OpenAiResponsesProtocol.ChatGptOAuth || protocol == OpenAiResponsesProtocol.CodexApi
+            if (default == null) {
+                default = builtin?.defaultReasoningLevel?.takeIf { it in available } ?: when {
+                    protocol == null -> null
+                    openAi && ReasoningEffort.Medium in available -> ReasoningEffort.Medium
+                    protocol == OpenAiResponsesProtocol.DeepSeekResponses && ReasoningEffort.High in available -> ReasoningEffort.High
+                    else -> available.first()
+                }
+            } else if (openAi && default is ReasoningEffort.Known && default !in available) {
+                levels = levels + ReasoningEffortPreset(default, default.wireName)
+            }
         }
     }
-    return merged.values.toList()
+    return CatalogModelProjection(
+        model.copy(
+            contextWindow = window,
+            maxOutputTokens = model.maxOutputTokens ?: online?.maxOutputTokens ?: builtin?.maxOutputTokens,
+            supportedReasoningLevels = levels,
+            defaultReasoningLevel = default,
+        ),
+        online,
+    )
+}
+
+private fun configuredRow(
+    id: OpenAiModelId,
+    protocol: OpenAiResponsesProtocol?,
+    reference: ExtraModelMetadata?,
+    rules: List<ProviderModelOverrideRule>,
+): CatalogModelRow {
+    val projected = projectCatalogModel(ModelInfo(id, id.value), protocol, true, reference)
+    // Omission for configured models is a request policy, not an advertised default.
+    val base = projected.model.copy(defaultReasoningLevel = null)
+    return CatalogModelRow(applyModelOverrides(rules, base), ModelCatalogRowSource.Configured)
 }
 
 private inline fun <R> mergeModelOverrides(
@@ -355,21 +554,10 @@ public actual fun applyModelOverrides(
     model: ModelInfo,
 ): ModelInfo = mergeModelOverrides(rules, model) { effective, _, _, _ -> effective }
 
-public actual fun resolveModelInfo(
-    baseModels: List<ModelInfo>,
-    model: OpenAiModelId,
-    rules: List<ProviderModelOverrideRule>,
-): ModelInfo {
-    val baseMatch = baseModels.matchCatalogModel(model.value)
-    val baseResolved = baseMatch?.copy(slug = model) ?: fallbackModelInfo(model)
-    return applyModelOverrides(rules, baseResolved)
-}
-
 public actual fun projectEffectiveModel(
     baseModel: ModelInfo,
     rules: List<ProviderModelOverrideRule>,
     sessionAutoCompactionLimit: Long?,
-    builtInCatalog: List<ModelInfo>,
 ): EffectiveModelProjection {
     val matchedRuleIndices = if (rules.isEmpty()) null else mutableListOf<Int>()
     return mergeModelOverrides(rules, baseModel, matchedRuleIndices) {
@@ -392,7 +580,6 @@ public actual fun projectEffectiveModel(
 
         val warnings = linkedSetOf<ModelOverrideWarning>()
         val baselineWindow = baseModel.resolvedContextWindow()
-            ?: builtInCatalog.matchCatalogModel(baseModel.slug.value)?.resolvedContextWindow()
         if (contextWindowRuleIndex >= 0 && resolvedWindow != null && baselineWindow != null && resolvedWindow > baselineWindow) {
             warnings += ModelOverrideWarning.RaisedAboveCatalog
         }
@@ -450,86 +637,3 @@ public actual fun parseEffectiveContextWindowPercent(raw: String): Long? {
     if (digits.isEmpty() || digits.any { it !in '0'..'9' }) return null
     return digits.toLongOrNull()?.takeIf { it in MinEffectiveContextWindowPercent..MaxEffectiveContextWindowPercent }
 }
-
-private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {
-    val builtIn = BuiltInModelCatalog.matchCatalogModel(slug.value) ?: return this
-    val resolvedContextWindow = contextWindow ?: builtIn.contextWindow
-    val resolvedMaxContextWindow = maxContextWindow ?: if (contextWindow == null) builtIn.maxContextWindow else null
-    val resolvedDefaultReasoning = defaultReasoningLevel ?: builtIn.defaultReasoningLevel
-    val resolvedSupportedReasoning = supportedReasoningLevels.ifEmpty { builtIn.supportedReasoningLevels }
-    if (
-        resolvedContextWindow == contextWindow &&
-        resolvedMaxContextWindow == maxContextWindow &&
-        resolvedDefaultReasoning == defaultReasoningLevel &&
-        resolvedSupportedReasoning == supportedReasoningLevels
-    ) {
-        return this
-    }
-    return copy(
-        contextWindow = resolvedContextWindow,
-        maxContextWindow = resolvedMaxContextWindow,
-        defaultReasoningLevel = resolvedDefaultReasoning,
-        supportedReasoningLevels = resolvedSupportedReasoning,
-    )
-}
-
-private fun List<ModelInfo>.matchCatalogModel(requestedSlug: String): ModelInfo? {
-    if (isEmpty()) return null
-    var bestDirect: ModelInfo? = null
-    var bestDirectLength = -1
-    var bestFallback: ModelInfo? = null
-    var bestFallbackLength = -1
-    var fallbackResolved = false
-    var fallbackSlug: String? = null
-
-    for (candidate in this) {
-        val candidateSlug = candidate.slug.value
-        if (candidateSlug.length > bestDirectLength && requestedSlug.startsWith(candidateSlug)) {
-            if (candidateSlug.length == requestedSlug.length) {
-                return candidate
-            }
-            bestDirect = candidate
-            bestDirectLength = candidateSlug.length
-            continue
-        }
-        if (bestDirect != null) continue
-        if (!fallbackResolved) {
-            fallbackSlug = requestedSlug.singleNamespaceSuffix()
-            fallbackResolved = true
-        }
-        val activeFallbackSlug = fallbackSlug ?: continue
-        if (candidateSlug.length > bestFallbackLength && activeFallbackSlug.startsWith(candidateSlug)) {
-            bestFallback = candidate
-            bestFallbackLength = candidateSlug.length
-        }
-    }
-
-    return bestDirect ?: bestFallback
-}
-
-private fun String.singleNamespaceSuffix(): String? {
-    val slashIndex = indexOf('/')
-    if (slashIndex <= 0 || slashIndex == lastIndex || indexOf('/', slashIndex + 1) >= 0) {
-        return null
-    }
-    val namespace = substring(0, slashIndex)
-    if (namespace.any { character -> !character.isAsciiProviderNamespaceCharacter() }) {
-        return null
-    }
-    return substring(slashIndex + 1)
-}
-
-private fun Char.isAsciiProviderNamespaceCharacter(): Boolean =
-    isAsciiLetterOrDigit() || this == '_' || this == '-'
-
-private fun Char.isAsciiLetterOrDigit(): Boolean =
-    this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
-
-private fun fallbackModelInfo(model: OpenAiModelId): ModelInfo =
-    ModelInfo(
-        slug = model,
-        displayName = model.value,
-        contextWindow = FallbackContextWindow,
-        maxContextWindow = FallbackContextWindow,
-        effectiveContextWindowPercent = DefaultEffectiveContextWindowPercent,
-    )

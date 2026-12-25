@@ -11,7 +11,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuRequest
-import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 
 public const val SessionSidebarCollapsedButtonColumns: Int = 3
 public const val SessionSidebarCollapsedButtonRows: Int = 1
@@ -48,11 +48,16 @@ public expect class SessionSidebarResizeHandle() {
     public fun cancel(): Boolean
 }
 
-/** Renders one independently configured side, borrowing its exact Agent and children. */
+/**
+ * Renders one independently configured side, borrowing its exact Agent and children.
+ * @param content Null means no shared body; the outer frame and any override still render.
+ * @param selectedAgent Null shows a selection prompt for shared tools.
+ * @param bodyOverride Null delegates to the shared body; otherwise this takes precedence.
+ */
 @Composable
 public expect fun SessionSidebar(
     side: SessionSidebarSide,
-    content: SidebarContent,
+    content: ToolWindowId?,
     selectedAgent: AgentViewModel?,
     columns: Int,
     rows: Int,

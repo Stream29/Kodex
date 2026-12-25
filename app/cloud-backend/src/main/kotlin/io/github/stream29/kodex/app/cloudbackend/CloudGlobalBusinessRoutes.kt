@@ -111,7 +111,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     }
     unary(G.listSubagents) { p, query ->
         catalogRead {
-            requireIdleLimit(query.idleLimit)
+            requireCompletedLimit(query.completedLimit)
             catalog.subagents(p.agentId, query) ?: throw AgentNotFound()
         }
     }
@@ -356,5 +356,9 @@ internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): T
 }
 
 private fun requireIdleLimit(limit: Int?) {
-        if (limit != null && limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Idle limit must not be negative.")
-    }
+    if (limit != null && limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Idle limit must not be negative.")
+}
+
+private fun requireCompletedLimit(limit: Int) {
+    if (limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Completed limit must not be negative.")
+}

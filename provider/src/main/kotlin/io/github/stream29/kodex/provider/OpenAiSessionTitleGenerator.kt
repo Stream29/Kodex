@@ -2,6 +2,7 @@ package io.github.stream29.kodex.provider
 
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.Reasoning
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -37,71 +38,101 @@ public class OpenAiSessionTitleGenerator(
         userText: String,
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
+        expectedProviderId: String? = null,
+        expectedCatalogIdentity: Any? = null,
+        expectedRowSource: ModelCatalogRowSource? = null,
     ): OpenAiTitleResult {
         val current = targetResolver()
             ?: return OpenAiTitleResult.Rejected("No title provider is configured.")
-        if (current.selection.model != model || current.selection.reasoningEffort != reasoningEffort) {
-            return OpenAiTitleResult.Rejected("The title model or reasoning effort has changed.")
+        if ((expectedProviderId != null && current.selection.providerId != expectedProviderId) ||
+            current.selection.model != model ||
+            current.selection.reasoningEffort != reasoningEffort ||
+            (expectedCatalogIdentity != null && current.catalogIdentity !== expectedCatalogIdentity) ||
+            (expectedRowSource != null && current.rowSource != expectedRowSource)
+        ) {
+            return OpenAiTitleResult.Rejected("The title provider, model, reasoning effort, source, or connection has changed.")
         }
         val target = current.target
+        val pinnedProviderId = expectedProviderId ?: current.selection.providerId
+        val pinnedCatalogIdentity = expectedCatalogIdentity ?: current.catalogIdentity
+        val pinnedRowSource = expectedRowSource ?: current.rowSource
         var terminal: TitleStreamTerminal = TitleStreamTerminal.Open
         val threadId = Uuid.generateV7().toString()
         val turnId = Uuid.generateV7().toString()
         val windowId = "$threadId:0"
-        client.createResponse(
-            model = model,
-            threadId = threadId,
-            turnId = turnId,
-            windowId = windowId,
-            threadSource = "thread_title",
-            input = listOf(
-                ResponseItem.Message(
-                    role = MessageRole.User,
-                    content = listOf(
-                        ContentItem.InputText(
-                            "User prompt:\n${userText.trim()}\n",
+        try {
+            client.createResponse(
+                model = model,
+                threadId = threadId,
+                turnId = turnId,
+                windowId = windowId,
+                threadSource = "thread_title",
+                input = listOf(
+                    ResponseItem.Message(
+                        role = MessageRole.User,
+                        content = listOf(
+                            ContentItem.InputText(
+                                "User prompt:\n${userText.trim()}\n",
+                            ),
                         ),
                     ),
                 ),
-            ),
-            instructions = SessionTitlePrompt,
-            store = false,
-            tools = emptyList(),
-            parallelToolCalls = false,
-            reasoning = Reasoning(effort = reasoningEffort),
-            text = TextControls(
-                format = TextFormat(
-                    name = "session_title",
-                    schema = OpenAiJsonCodec.encodeToJsonElement(SessionTitleOutputSchema).jsonObject,
+                instructions = SessionTitlePrompt,
+                store = false,
+                tools = emptyList(),
+                parallelToolCalls = false,
+                reasoning = Reasoning(effort = reasoningEffort),
+                text = TextControls(
+                    format = TextFormat(
+                        name = "session_title",
+                        schema = OpenAiJsonCodec.encodeToJsonElement(SessionTitleOutputSchema).jsonObject,
+                    ),
                 ),
-            ),
-            target = target,
-        ).collectResponseEvents(target.protocol) { observed ->
-            when (val event = observed.event) {
-                is ResponsesStreamEvent.Completed -> {
-                    val failure = event.toFailureDiagnostic()
-                    terminal = if (failure == null) TitleStreamTerminal.Completed(event.response)
-                    else TitleStreamTerminal.Rejected(
-                        failure.errorMessage?.takeIf(String::isNotBlank)
-                            ?: failure.incompleteReason?.takeIf(String::isNotBlank)
-                            ?: failure.errorCode?.takeIf(String::isNotBlank)
-                            ?: failure.errorType?.takeIf(String::isNotBlank)
-                            ?: "The title response did not complete successfully.",
+                target = target,
+                beforeSend = {
+                    val latest = targetResolver()
+                    val matches = latest != null &&
+                        latest.selection.providerId == pinnedProviderId &&
+                        latest.selection.model == model &&
+                        latest.selection.reasoningEffort == reasoningEffort &&
+                        latest.catalogIdentity === pinnedCatalogIdentity &&
+                        latest.rowSource == pinnedRowSource &&
+                        latest.target == target
+                    if (!matches) {
+                        throw TitleTargetChangedException(
+                            "The title provider, model, reasoning effort, source, or connection changed before send.",
+                        )
+                    }
+                },
+            ).collectResponseEvents(target.protocol) { observed ->
+                when (val event = observed.event) {
+                    is ResponsesStreamEvent.Completed -> {
+                        val failure = event.toFailureDiagnostic()
+                        terminal = if (failure == null) TitleStreamTerminal.Completed(event.response)
+                        else TitleStreamTerminal.Rejected(
+                            failure.errorMessage?.takeIf(String::isNotBlank)
+                                ?: failure.incompleteReason?.takeIf(String::isNotBlank)
+                                ?: failure.errorCode?.takeIf(String::isNotBlank)
+                                ?: failure.errorType?.takeIf(String::isNotBlank)
+                                ?: "The title response did not complete successfully.",
+                        )
+                    }
+                    is ResponsesStreamEvent.Error -> terminal = TitleStreamTerminal.Rejected(
+                        event.error.message ?: "The title stream failed.",
                     )
+                    is ResponsesStreamEvent.Failed -> terminal = TitleStreamTerminal.Rejected(
+                        event.response.error?.message ?: "The title response failed.",
+                    )
+
+                    is ResponsesStreamEvent.Incomplete -> terminal = TitleStreamTerminal.Rejected(
+                        event.response.incompleteDetails?.reason ?: "The title response was incomplete.",
+                    )
+
+                    else -> Unit
                 }
-                is ResponsesStreamEvent.Error -> terminal = TitleStreamTerminal.Rejected(
-                    event.error.message ?: "The title stream failed.",
-                )
-                is ResponsesStreamEvent.Failed -> terminal = TitleStreamTerminal.Rejected(
-                    event.response.error?.message ?: "The title response failed.",
-                )
-
-                is ResponsesStreamEvent.Incomplete -> terminal = TitleStreamTerminal.Rejected(
-                    event.response.incompleteDetails?.reason ?: "The title response was incomplete.",
-                )
-
-                else -> Unit
             }
+        } catch (changed: TitleTargetChangedException) {
+            return OpenAiTitleResult.Rejected(changed.message ?: "The title target changed before send.")
         }
 
         val completed = when (val result = terminal) {
@@ -147,6 +178,8 @@ private val SessionTitleOutputSchema: ObjectPropertyDefinition =
 
 @Serializable
 private data class SessionTitleOutput(val title: String)
+
+private class TitleTargetChangedException(message: String) : RuntimeException(message)
 
 private sealed interface TitleStreamTerminal {
     data object Open : TitleStreamTerminal

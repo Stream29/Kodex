@@ -5,8 +5,10 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ChildKind
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
 import io.github.stream29.kodex.app.application.contract.TrailingRefreshScheduler
@@ -142,6 +144,19 @@ internal class RpcSessionViews private constructor(
     internal val draftBackend: SessionDraftBackend get() = backend
 
     internal fun reportDraftFailure(failure: Throwable) = reportUnhandledError(failure)
+
+    internal suspend fun readyBoundSettingsForFirstSubmit(
+        agentId: AgentId,
+        expectedRevertClock: RevertClock,
+    ): KodexAgentSettings? = mutex.withLock {
+        val tab = views[agentId]?.takeIf { it.isOpen && it.status.value == SessionViewStatus.Ready } ?: return@withLock null
+        val binding = tab.binding.value?.takeIf { tab.isOpenBinding(it) && it.isActive } ?: return@withLock null
+        if (binding.coreSync.value != AgentCoreSyncState.Ready) return@withLock null
+        val published = binding.publishedCore.value ?: return@withLock null
+        val head = binding.head.value
+        if (published.head != head || head.revertClock != expectedRevertClock) return@withLock null
+        published.core.settings
+    }
 
     internal companion object {
         fun createHttp(
@@ -680,7 +695,7 @@ internal class RpcAgentTab internal constructor(
                             durablePosition = core.state.value.durablePosition,
                             // Open already committed its timestamp on the original read ticket.
                             updatedAt = if (snapshot is AgentSnapshotResult.Core) Known(core.updatedAt) else null,
-                            hasPendingAsk = core.pendingAsk != null,
+                            hasPendingAsk = if (open.selected.parentAgentId == null) core.pendingAsk != null else null,
                         )
                     },
                 ) { running, durable ->

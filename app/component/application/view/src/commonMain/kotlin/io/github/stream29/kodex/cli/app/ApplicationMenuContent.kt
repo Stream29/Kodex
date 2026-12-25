@@ -2,7 +2,14 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.app.ui.formatCopiedId
+import io.github.stream29.kodex.app.application.contract.SubagentMainStatus
+import io.github.stream29.kodex.app.application.contract.subagentMainStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
+import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.PendingReply
+import io.github.stream29.kodex.app.sessioncatalog.contract.pendingReply
+import io.github.stream29.kodex.app.sessioncatalog.contract.visibleUpdatedAt
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import io.github.stream29.kodex.app.sessioncatalog.contract.isIdleForDeletion
 import androidx.compose.runtime.*
@@ -46,7 +53,7 @@ public actual fun applicationTabMenuEntries(
     onSetArchived: (Boolean) -> Unit,
     onArchiveAndClose: () -> Unit,
     statusLabels: List<String>,
-    running: Boolean,
+    resumeEnabled: Boolean,
     closeOthersEnabled: Boolean,
     closeCompletedEnabled: Boolean,
     onCloseOthers: () -> Unit,
@@ -70,9 +77,9 @@ public actual fun applicationTabMenuEntries(
                     is SessionLifecycle.Archived -> add("Archived")
                     null -> Unit
                 }
-                is AgentTabRole.Subagent -> if (completion == null) add("Open")
+                is AgentTabRole.Subagent -> Unit
             }
-            when (completion) {
+            if (role !is AgentTabRole.Subagent) when (completion) {
                 AgentStateValue.Completed.Success -> add("Completed")
                 is AgentStateValue.Completed.Failure -> add("Failed")
                 null -> Unit
@@ -113,7 +120,9 @@ public actual fun applicationTabMenuEntries(
             if (deleteEnabled) onDelete()
         })
     } else if (completion != null) {
-        add(ApplicationMenuEntry.Action("resume", "Resume", enabled = !running, onClick = onResume))
+        add(ApplicationMenuEntry.Action("resume", "Resume", enabled = resumeEnabled) {
+            if (resumeEnabled) onResume()
+        })
     }
 }
 
@@ -167,8 +176,6 @@ public actual fun ApplicationTabMenuContent(
     val reader = LocalAgentSummaryReader.current
     val summary = reader.readSummary(current.target.agentId)
     val role = summary?.role ?: AgentTabRole.Resolving
-    val running = summary?.running == true
-    val displayRunning = summary?.displayRunning == true
     val lifecycle = current.target.lifecycle.collectAsState().value
     val binding = current.target.agent.collectAsState().value
     // Loading and failed tabs can still be copied/closed, without admitting binding-dependent actions.
@@ -191,10 +198,14 @@ public actual fun ApplicationTabMenuContent(
     val sessionLifecycle = if (isRoot) summary?.lifecycle?.value else null
     val completion = summary?.durablePosition?.completion
     val turnState = binding?.turnState?.collectAsState()?.value
-    val statusLabels = tabMenuStatusLabels(summary, turnState, displayRunning, completion)
+    val statusLabels = tabMenuStatusLabels(summary, turnState)
     val canRead = openReady && role != AgentTabRole.Resolving
     val created = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
-    val updated = if (canRead) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
+    val updated = when {
+        !canRead -> null
+        isRoot -> rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() }
+        else -> summary?.visibleUpdatedAt()?.let { formatPopupTimestamp(it, TimeZone.currentSystemDefault()) }
+    }
     val entries = applicationTabMenuEntries(
         agentId = current.target.agentId,
         title = name,
@@ -208,9 +219,8 @@ public actual fun ApplicationTabMenuContent(
         onRename = { if (isCurrent() && isRoot) onRename(current) },
         onClose = { if (isCurrent()) onClose(current) },
         onResume = {
-            if (isCurrent() && role is AgentTabRole.Subagent &&
-                liveSummary()?.durablePosition?.completion != null && liveSummary()?.running == false
-            ) {
+            val latest = liveSummary()
+            if (isCurrent() && latest?.role == role && latest.canResumeFromTab(binding?.turnState?.value)) {
                 onResume(current)
             }
         },
@@ -230,7 +240,7 @@ public actual fun ApplicationTabMenuContent(
             }
         },
         statusLabels = statusLabels,
-        running = running,
+        resumeEnabled = summary.canResumeFromTab(turnState),
         closeOthersEnabled = closeOthersEnabled,
         closeCompletedEnabled = closeCompletedEnabled,
         onCloseOthers = { if (isCurrent()) onCloseOthers(current) },
@@ -284,22 +294,38 @@ public actual fun ApplicationHistoryMenuContent(
     key(current) { renderer.History(current.placement, entries) { onDismiss(current) } }
 }
 
-internal fun tabMenuStatusLabels(
-    summary: io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary?,
-    turnState: io.github.stream29.kodex.agentturn.contract.TurnState?,
-    displayRunning: Boolean,
-    completion: AgentStateValue.Completed?,
-): List<String> = buildList {
-    when {
-        turnState?.isCancelling() == true -> add("Cancelling")
-        displayRunning -> add("Running")
+internal fun AgentSummary?.canResumeFromTab(turnState: TurnState?): Boolean =
+    this != null && role is AgentTabRole.Subagent && running == false && displayRunning == false &&
+        durablePosition?.completion != null && turnState?.isCancelling() == false
+
+internal fun tabMenuStatusLabels(summary: AgentSummary?, turnState: TurnState?): List<String> = buildList {
+    val child = summary?.takeIf { it.role is AgentTabRole.Subagent }
+    val primary = when {
+        turnState?.isCancelling() == true -> "Cancelling"
+        child != null -> child.subagentMainStatus()?.menuLabel()
+        summary?.displayRunning == true -> "Running"
+        else -> null
     }
-    if (summary?.hasPendingAsk == true) add("Awaiting reply")
+    primary?.let(::add)
+    when (summary?.pendingReply) {
+        PendingReply.User -> add("Awaiting reply")
+        PendingReply.Parent -> add("Awaiting parent reply")
+        PendingReply.None, null -> Unit
+    }
     when {
         summary?.awaitingEvent == true -> add("Awaiting event")
-        summary?.durablePosition is AgentStateValue.ToolPending -> if (summary.running != true) add("Pending tools")
-        summary?.hasError == true && completion == null -> add("Error")
+        summary?.durablePosition is AgentStateValue.ToolPending -> if (summary.running == false) add("Pending tools")
+        child == null && summary?.hasError == true && summary.durablePosition?.completion == null -> add("Error")
     }
+    if (child?.online == false) add("Offline")
+}
+
+private fun SubagentMainStatus.menuLabel(): String = when (this) {
+    SubagentMainStatus.Running -> "Running"
+    SubagentMainStatus.Success -> "Success"
+    SubagentMainStatus.Failed -> "Failed"
+    SubagentMainStatus.Cancelled -> "Cancelled"
+    SubagentMainStatus.Completed -> "Completed"
 }
 
 @Composable

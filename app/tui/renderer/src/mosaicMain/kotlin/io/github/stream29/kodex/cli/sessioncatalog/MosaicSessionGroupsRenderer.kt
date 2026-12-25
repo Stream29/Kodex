@@ -102,7 +102,6 @@ private class MosaicSessionGroupsRendererImpl(
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
-        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -129,7 +128,6 @@ private class MosaicSessionGroupsRendererImpl(
         }
         val panelMenuAnchor = rememberTuiPopupAnchor()
         val archived = rememberUpdatedState(showArchived)
-        val archivedLabel = rememberUpdatedState(showArchivedLabel)
         val scheduled = rememberUpdatedState(showScheduled)
         val toggleArchived = rememberUpdatedState(onShowArchived)
         val toggleScheduled = rememberUpdatedState(onShowScheduled)
@@ -167,7 +165,7 @@ private class MosaicSessionGroupsRendererImpl(
                 if (panelMenuAnchor.isPlaced) {
                     onOpenInteractiveOverlay()
                     pathHover = null
-                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, archivedLabel, scheduled, toggleScheduled,
+                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, scheduled, toggleScheduled,
                         { toggleArchived.value(!archived.value) })
                 }
             }
@@ -179,7 +177,6 @@ private class MosaicSessionGroupsRendererImpl(
                             if (title == "Tasks") "No tasks" else "No persisted sessions",
                             color = TuiTheme.colorScheme.onSurface,
                         )
-                        is SessionGroupRow.Notice -> EllipsizedText(row.message, color = TuiTheme.colorScheme.onSurfaceVariant)
                         is SessionGroupRow.Failed -> Text(
                             row.message.terminalDiagnosticText().wrapToTerminalWidth(width).joinToString("\n"),
                             color = TuiTheme.colorScheme.error,
@@ -447,9 +444,7 @@ private class MosaicSessionGroupsRendererImpl(
         onDelete: (() -> Unit)?,
         deleteEnabled: Boolean,
         onCopyId: (() -> Unit)?,
-        copyIdLabel: String,
         onSetArchived: ((AgentId, Boolean) -> Unit)?,
-        onResume: ((AgentId) -> Unit)?,
     ) {
         val native = origin as MosaicCatalogOrigin
         entryMenu.Publish {
@@ -468,9 +463,7 @@ private class MosaicSessionGroupsRendererImpl(
                         onDelete = onDelete,
                         deleteEnabled = deleteEnabled,
                         onCopyId = onCopyId,
-                        copyIdLabel = copyIdLabel,
                         onSetArchived = onSetArchived,
-                        onResume = onResume,
                     )
                 }
             }
@@ -528,7 +521,7 @@ private class MosaicSessionGroupsRendererImpl(
                         onClick = {
                             if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) groupMenu.onArchive()
                         },
-                    ) { Text((if (groupMenu.archived.value) "[x] " else "[ ] ") + groupMenu.archivedLabel.value) }
+                    ) { Text((if (groupMenu.archived.value) "[x] " else "[ ] ") + "Show archived") }
                     if (groupMenu.toggleSchedule.value != null) {
                         TuiPopupMenuItem(key = "show-scheduled", dismissOnClick = false, onClick = {
                             if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) {
@@ -585,7 +578,6 @@ internal class HostOverlaySlot {
 private class ArchiveMenu(
     val anchor: TuiPopupAnchor,
     val archived: State<Boolean>,
-    val archivedLabel: State<String>,
     val scheduled: State<Boolean>,
     val toggleSchedule: State<((Boolean) -> Unit)?>,
     val onArchive: () -> Unit,
@@ -656,7 +648,7 @@ private fun catalogHeaderLabel(columns: Int, prefix: String, name: String, suffi
 private fun limitLabel(hiddenCount: Int?): String = hiddenCount?.let { "Show more ($it)" } ?: "Show less"
 
 private enum class GroupRowType {
-    Loading, Empty, Notice, Failed, Retry, TaskHeader, EnvironmentHeader, TaskEnvironmentHeader, Header, LoadingEntries, Entry,
+    Loading, Empty, Failed, Retry, TaskHeader, EnvironmentHeader, TaskEnvironmentHeader, Header, LoadingEntries, Entry,
     Limit, IdleLimit,
 }
 
@@ -671,7 +663,6 @@ private data class IdleLimitRowKey(val showMore: Boolean)
 private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
     SessionGroupRow.Loading -> GroupRowType.Loading
     SessionGroupRow.Empty -> GroupRowType.Empty
-    is SessionGroupRow.Notice -> GroupRowType.Notice
     is SessionGroupRow.Failed -> GroupRowType.Failed
     SessionGroupRow.Retry -> GroupRowType.Retry
     is SessionGroupRow.TaskHeader -> GroupRowType.TaskHeader
@@ -685,7 +676,7 @@ private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
 }
 
 private fun SessionGroupRow.mosaicKey(): Any = when (this) {
-    SessionGroupRow.Loading, SessionGroupRow.Empty, is SessionGroupRow.Notice,
+    SessionGroupRow.Loading, SessionGroupRow.Empty,
     is SessionGroupRow.Failed, SessionGroupRow.Retry -> mosaicType()
     is SessionGroupRow.TaskHeader -> status
     is SessionGroupRow.EnvironmentHeader -> EnvRowKey(environmentId)
