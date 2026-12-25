@@ -20,6 +20,8 @@ import com.webauthn4j.verifier.attestation.trustworthiness.certpath.NullCertPath
 import com.webauthn4j.verifier.attestation.trustworthiness.self.NullSelfAttestationTrustworthinessVerifier
 import com.webauthn4j.verifier.exception.VerificationException
 import io.github.stream29.kodex.backend.http.credentialFailure
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
 import java.net.URI
 import java.security.MessageDigest
 import java.util.Base64
@@ -46,6 +48,8 @@ public data class PasskeyInfo(
 )
 
 public class CloudPasskeyRecord(
+    public val userId: UserId,
+    public val userHandle: ByteArray,
     public val info: PasskeyInfo,
     public val publicKeyCose: ByteArray,
     public val count: Long,
@@ -74,22 +78,19 @@ public data class PasskeyRelyingParty(public val origin: String, public val id: 
 }
 
 @Serializable
-public data class PasskeyRegistration(public val owner: String, public val label: String)
+public data class PasskeyRegistration(public val userId: UserId, public val label: String, public val fingerprint: String)
 
 @Serializable
 public data class PasskeyChallenge(
     public val rp: PasskeyRelyingParty,
-    public val adminFingerprint: String,
     public val registration: PasskeyRegistration?,
 )
-
-private fun AdminPasswordRecord.fingerprint(): String = sha256Hex("$username\u0000$passwordHash")
-
 
 @Serializable
 public data class PasskeyLoginOptions(
     public val challenge: String,
     public val rpId: String,
+    public val allowCredentials: List<PasskeyRegistrationOptions.Descriptor>,
     public val timeout: Long = WebAuthnTtl.inWholeMilliseconds,
     public val userVerification: String = "required",
 )
@@ -121,23 +122,22 @@ public class PasskeyVerifyRequest(public val challenge: String, public val crede
 
 public interface PasskeyStore {
     public fun get(id: String): CloudPasskeyRecord?
-    public fun credentialIds(): List<String>
-    public fun list(): List<PasskeyInfo>
-    public fun delete(id: String): Boolean
+    public fun list(userId: UserId): List<PasskeyInfo>
+    public fun delete(userId: UserId, id: String): Boolean
     public fun insert(
         transaction: AuthTransaction, id: String, label: String, cose: ByteArray, count: Long,
-        transports: List<String>, aaguid: String?,
+        transports: List<String>, aaguid: String?, userHandle: ByteArray,
     ): PasskeyInfo?
     public fun advanceCounter(transaction: AuthTransaction, previous: CloudPasskeyRecord, next: Long): Boolean
     public fun issueChallenge(
-        tx: AuthTransaction, id: String, challenge: PasskeyChallenge, ttlSeconds: Long, capacity: Int,
+        tx: AuthTransaction?, id: String, challenge: PasskeyChallenge, ttlSeconds: Long, capacity: Int,
     ): String?
-    public fun consumeChallenge(tx: AuthTransaction, id: String, owner: String?): PasskeyChallenge?
+    public fun consumeChallenge(tx: AuthTransaction, id: String, owner: UserId?): PasskeyChallenge?
 }
 
 internal class PasskeyVerifier(
-    backendId: String,
-    private val adminStore: AdminUserStore,
+    private val backendId: String,
+    private val users: UserStore,
     private val store: PasskeyStore,
     private val tokenStore: AuthTokenStore,
     private val challengeCapacity: Int = 2048,
@@ -154,48 +154,47 @@ internal class PasskeyVerifier(
     private val publicKeyParameters = WebAuthnAlgorithms.map {
         PublicKeyCredentialParameters(PublicKeyCredentialType.PUBLIC_KEY, it)
     }
-    // A stable, backend-specific opaque user handle. No user key is added to application records.
-    private val userHandle = MessageDigest.getInstance("SHA-256")
-        .digest("kodex:webauthn:admin:${backendId}".encodeToByteArray())
+    private fun userHandle(id: UserId): ByteArray = MessageDigest.getInstance("SHA-256")
+        .digest("kodex:webauthn:user:$backendId\u0000${id.value}".encodeToByteArray())
 
-    private fun issue(admin: AdminPasswordRecord, rp: PasskeyRelyingParty, registration: PasskeyRegistration?): String? =
-        adminStore.issueIfUnchanged(admin) {
-            store.issueChallenge(this, randomUrlSafeToken(32), PasskeyChallenge(rp, admin.fingerprint(), registration),
-                WebAuthnTtl.inWholeSeconds, challengeCapacity)
-        }
+    private fun issue(tx: AuthTransaction?, rp: PasskeyRelyingParty, registration: PasskeyRegistration?): String? =
+        store.issueChallenge(tx, randomUrlSafeToken(32), PasskeyChallenge(rp, registration),
+            WebAuthnTtl.inWholeSeconds, challengeCapacity)
 
     // Signature verification runs outside the lock. A rejected binding rolls the deletion back.
     private fun AuthTransaction.consume(
-        id: String, rp: PasskeyRelyingParty, admin: AdminPasswordRecord, owner: String?,
+        id: String, rp: PasskeyRelyingParty, account: UserPasswordRecord?,
     ): PasskeyChallenge {
+        val owner = account?.user?.userId
         val challenge = store.consumeChallenge(this, id, owner)
             ?: rejectPasskey("Passkey challenge is no longer current.")
-        if (challenge.rp != rp || challenge.registration?.owner != owner || challenge.adminFingerprint != admin.fingerprint()) {
-            rejectPasskey("Passkey challenge is not current for this origin, owner and administrator.")
+        if (challenge.rp != rp || challenge.registration?.userId != owner ||
+            challenge.registration?.fingerprint != account?.let { sha256Hex(it.passwordHash) }) {
+            rejectPasskey("Passkey challenge is not current for this origin and user.")
         }
         return challenge
     }
 
     public fun loginOptions(rp: PasskeyRelyingParty): PasskeyLoginOptions? {
-        val admin = adminStore.read() ?: return null
-        return issue(admin, rp, null)?.let { PasskeyLoginOptions(it, rp.id) }
+        return issue(null, rp, null)?.let { PasskeyLoginOptions(it, rp.id, emptyList()) }
     }
 
-    public fun registerOptions(rp: PasskeyRelyingParty, owner: String, label: String): PasskeyRegistrationOptions? {
-        val admin = adminStore.read() ?: return null
-        val existing = store.credentialIds()
-        val challenge = issue(admin, rp, PasskeyRegistration(owner, label)) ?: return null
+    public fun registerOptions(rp: PasskeyRelyingParty, caller: UserContext, label: String): PasskeyRegistrationOptions? {
+        val account = users.read(caller.userId)?.takeIf { it.user == caller } ?: return null
+        val challenge = users.issueIfUnchanged(account) {
+            issue(this, rp, PasskeyRegistration(caller.userId, label, sha256Hex(account.passwordHash)))
+        } ?: return null
         return PasskeyRegistrationOptions(
             challenge,
             PasskeyRegistrationOptions.Rp(rp.id),
-            PasskeyRegistrationOptions.User(WebAuthnB64.encodeToString(userHandle), admin.username),
+            PasskeyRegistrationOptions.User(WebAuthnB64.encodeToString(userHandle(caller.userId)), caller.userId.value),
             WebAuthnAlgorithms.map { PasskeyRegistrationOptions.Algorithm(it.value) },
-            existing.map { PasskeyRegistrationOptions.Descriptor(it) },
+            store.list(caller.userId).map { PasskeyRegistrationOptions.Descriptor(it.id) },
         )
     }
 
-    public fun register(rp: PasskeyRelyingParty, owner: String, request: PasskeyVerifyRequest): PasskeyInfo? {
-        val admin = adminStore.read() ?: return null
+    public fun register(rp: PasskeyRelyingParty, caller: UserContext, request: PasskeyVerifyRequest): PasskeyInfo? {
+        val account = users.read(caller.userId)?.takeIf { it.user == caller } ?: return null
         val expectedId = request.credential.validCredentialId() ?: rejectPasskey("Invalid credential ID, rawId, or credential type.")
         val data = verifyCredential {
             verifier.verifyRegistrationResponseJSON(
@@ -211,19 +210,19 @@ internal class PasskeyVerifier(
         if (!cose.hasPublicKey() || cose.hasPrivateKey()) rejectPasskey("Attestation must contain only a public key.")
         val transports = data.transports.orEmpty().map { it.value }.filter { it in WebAuthnTransports }.distinct()
         val encoded = converter.cborMapper.writeValueAsBytes(cose)
-        return adminStore.issueIfUnchanged(admin) {
-            val registration = checkNotNull(consume(request.challenge, rp, admin, owner).registration)
+        return users.issueIfUnchanged(account) {
+            val registration = checkNotNull(consume(request.challenge, rp, account).registration)
             store.insert(
                 this, WebAuthnB64.encodeToString(expectedId), registration.label, encoded, authenticator.signCount,
-                transports, credential.aaguid.value?.toString(),
+                transports, credential.aaguid.value?.toString(), userHandle(caller.userId),
             )
         }
     }
 
     public fun login(rp: PasskeyRelyingParty, request: PasskeyVerifyRequest, ttlSeconds: Long): String? {
         val id = request.credential.validCredentialId() ?: rejectPasskey("Invalid credential ID, rawId, or credential type.")
-        val admin = adminStore.read() ?: return null
         val saved = store.get(WebAuthnB64.encodeToString(id)) ?: return null
+        val account = users.read(saved.userId) ?: return null
         val publicKey = converter.cborMapper.readValue(saved.publicKeyCose, COSEKeyEnvelope::class.java)?.coseKey ?: return null
         val credentialRecord = CredentialRecordImpl(
             null, true, null, null, saved.count, AttestedCredentialData(AAGUID(saved.aaguid), id, publicKey),
@@ -236,10 +235,10 @@ internal class PasskeyVerifier(
             )
         }
         if (data.collectedClientData?.crossOrigin != false) rejectPasskey("Cross-origin authentication is not allowed.")
-        if (data.userHandle?.let { MessageDigest.isEqual(it, userHandle) } != true) rejectPasskey("User handle mismatch.")
+        if (data.userHandle?.let { MessageDigest.isEqual(it, saved.userHandle) } != true) rejectPasskey("User handle mismatch.")
         val count = data.authenticatorData?.signCount ?: rejectPasskey("Missing authenticator signature counter.")
-        return adminStore.issueIfUnchanged(admin) {
-            consume(request.challenge, rp, admin, null)
+        return users.issueIfUnchanged(account) {
+            consume(request.challenge, rp, null)
             if (!store.advanceCounter(this, saved, count)) return@issueIfUnchanged null
             tokenStore.issueSession(this, BrowserAuthMethod.Passkey, ttlSeconds)
         }

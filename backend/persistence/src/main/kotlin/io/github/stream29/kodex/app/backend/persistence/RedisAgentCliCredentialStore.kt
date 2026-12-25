@@ -16,6 +16,11 @@ import io.github.stream29.kodex.auth.AgentCliCredentialStore
 import io.github.stream29.kodex.auth.AgentCliHostLiveness
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import java.sql.Connection
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.TerminalStore
@@ -121,18 +126,36 @@ public class CloudAgentCliHostLiveness internal constructor(
 public class RedisAgentCliCredentialStore(
     private val redis: SharedRedisClient,
     namespace: String,
+    private val database: PostgresDatabase,
 ) : AgentCliCredentialStore {
-    private val root = "${namespace.trimEnd(':')}:agent-cli:"
+    private val root = "${namespace.trimEnd(':')}:agent-cli:v22:"
     private val revocations = authRevocationChannel(namespace)
     init { require(namespace.trimEnd(':').isNotBlank()) }
 
+    override suspend fun activeOwner(agentId: AgentId): UserContext? = database.suspendTransaction {
+        (connection.connection as Connection).prepareStatement(
+            """SELECT u.user_id, u.tenant_id, u.tenant_role FROM agents a
+               JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
+               WHERE a.agent_id = ? AND u.deleting_at IS NULL""",
+        ).use { stmt ->
+            stmt.setInt(1, agentId.value)
+            stmt.executeQuery().use { rows ->
+                if (!rows.next()) null else UserContext(
+                    UserId(rows.getString(1)), TenantId(rows.getString(2)), tenantRole(rows.getString(3)),
+                )
+            }
+        }
+    }
+
     override suspend fun issue(
         digest: String, id: String, host: AgentCliHostKey, replicaId: String, ttl: Duration, rotate: Boolean,
+        user: UserContext,
     ): Pair<Instant, List<String>> {
         val result = execute(
             Issue, digest, id, host.agentId.value.toString(), host.invocationId, host.environmentId.value,
             host.connectionGeneration?.value?.toString().orEmpty(), host.terminalId?.value.orEmpty(), replicaId,
             ttl.inWholeMilliseconds.coerceAtLeast(1L).toString(), rotate.toString(),
+            user.userId.value, user.tenantId.value, user.role.name,
         )
         return Instant.fromEpochMilliseconds(result.first().toLong()) to result.drop(1)
     }
@@ -140,7 +163,7 @@ public class RedisAgentCliCredentialStore(
     override suspend fun read(digest: String): ActiveAgentCliCredential? = execute(Read, digest).takeIf { it.isNotEmpty() }?.let(::credential)
     override suspend fun isActive(id: String): Boolean = execute(Check, id).isNotEmpty()
     override suspend fun invocation(agentId: AgentId, invocationId: String): List<ActiveAgentCliCredential> =
-        execute(Invocation, agentId.value.toString(), invocationId).chunked(7, ::credential)
+        execute(Invocation, agentId.value.toString(), invocationId).chunked(10, ::credential)
     override suspend fun revokeId(id: String): List<String> = execute(RevokeId, id)
     override suspend fun revokeIndex(index: String, generation: Long?): List<String> =
         execute(RevokeIndex, index, generation?.toString().orEmpty())
@@ -158,6 +181,7 @@ public class RedisAgentCliCredentialStore(
             row[5].takeIf(String::isNotEmpty)?.let(::EnvironmentTerminalRef),
         ),
         expiresAt = Instant.fromEpochMilliseconds(row[6].toLong()),
+        user = UserContext(UserId(row[7]), TenantId(row[8]), TenantRole.valueOf(row[9])),
     )
 
     private suspend fun execute(script: RedisLuaScript, vararg args: String): List<String> =
@@ -175,7 +199,8 @@ public class RedisAgentCliCredentialStore(
             local function read(digest)
                 if not digest then return nil end
                 local key = root .. 'token:' .. digest
-                local row = redis.call('HMGET', key, 'id', 'agent', 'invocation', 'env', 'gen', 'term', 'expires', 'owner')
+                local row = redis.call('HMGET', key, 'id', 'agent', 'invocation', 'env', 'gen', 'term', 'expires',
+                    'user', 'tenant', 'role', 'owner')
                 if not row[1] or redis.call('GET', root .. 'id:' .. row[1]) ~= digest then return nil end
                 return row
             end
@@ -186,7 +211,7 @@ public class RedisAgentCliCredentialStore(
         val Read = RedisLuaScript(Lookup + """
             local row = read(ARGV[1])
             if not row then return {} end
-            return {unpack(row, 1, 7)}
+            return {unpack(row, 1, 10)}
         """)
         val Check = RedisLuaScript(Lookup + """
             return byId(ARGV[1]) and {ARGV[1]} or {}
@@ -197,7 +222,7 @@ public class RedisAgentCliCredentialStore(
             for _, id in ipairs(redis.call('ZRANGE', index, 0, -1)) do
                 local row = byId(id)
                 if row and row[2] == ARGV[1] and row[3] == ARGV[2] then
-                    for i = 1, 7 do result[#result+1] = row[i] end
+                    for i = 1, 10 do result[#result+1] = row[i] end
                 end
             end
             return result
@@ -214,8 +239,9 @@ public class RedisAgentCliCredentialStore(
         // and prune hot indexes as new credentials arrive. Terminals never join the owner index.
         const val Mutation = Lookup + """
             local function indexes(row)
-                local id, agent, invocation, env, gen, term, expires, owner = unpack(row)
+                local id, agent, invocation, env, gen, term, expires, user, tenant, role, owner = unpack(row)
                 return {
+                    root .. 'user:' .. user,
                     root .. 'all', root .. 'agent:' .. agent, root .. 'inv:' .. agent .. ':' .. invocation,
                     root .. 'env:' .. env, term ~= '' and root .. 'term:' .. term or root .. 'owner:' .. owner
                 }
@@ -266,9 +292,9 @@ public class RedisAgentCliCredentialStore(
             return publish()
         """)
         val Issue = RedisLuaScript(Mutation + Clock + """
-            local digest, id, agent, invocation, env, gen, term, owner, ttl, rotate = unpack(ARGV)
+            local digest, id, agent, invocation, env, gen, term, owner, ttl, rotate, user, tenant, role = unpack(ARGV)
             local expires = string.format('%.0f', now + tonumber(ttl))
-            local row = {id, agent, invocation, env, gen, term, expires, owner}
+            local row = {id, agent, invocation, env, gen, term, expires, user, tenant, role, owner}
             if rotate == 'true' then
                 local index = root .. 'inv:' .. agent .. ':' .. invocation
                 for _, oldId in ipairs(redis.call('ZRANGE', index, 0, -1)) do
@@ -278,7 +304,7 @@ public class RedisAgentCliCredentialStore(
             end
             local key = root .. 'token:' .. digest
             redis.call('HSET', key, 'id', id, 'agent', agent, 'invocation', invocation, 'env', env,
-                'gen', gen, 'term', term, 'owner', owner, 'expires', expires)
+                'gen', gen, 'term', term, 'owner', owner, 'expires', expires, 'user', user, 'tenant', tenant, 'role', role)
             redis.call('PEXPIREAT', key, expires)
             redis.call('SET', root .. 'id:' .. id, digest, 'PXAT', expires)
             for _, idx in ipairs(indexes(row)) do

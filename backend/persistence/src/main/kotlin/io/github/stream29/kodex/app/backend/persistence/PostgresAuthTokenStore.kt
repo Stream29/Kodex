@@ -7,8 +7,13 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.auth.AuthTokenStore
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.BrowserAuthMethod
+import io.github.stream29.kodex.auth.DeviceRegistration
+import io.github.stream29.kodex.auth.AuthReason
+import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.VerifiedBrowserSession
+import io.github.stream29.kodex.auth.VerifiedDeviceToken
 import io.github.stream29.kodex.auth.acceptsBrowserSession
+import io.github.stream29.kodex.auth.approvedOwner
 import io.github.stream29.kodex.auth.issueDeviceToken
 import io.github.stream29.kodex.auth.randomUrlSafeToken
 import io.github.stream29.kodex.auth.sha256Hex
@@ -18,8 +23,16 @@ import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.environment.host.ActiveConnectionAuthCheck
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import java.sql.Connection
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
@@ -40,9 +53,9 @@ import org.jetbrains.exposed.v1.core.isNotNull
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.leftJoin
 import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.core.neq
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.andWhere
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
@@ -57,10 +70,11 @@ public class PostgresAuthTokenStore(
     private val onRevoked: () -> Unit = {},
 ) : AuthTokenStore {
     private val touchInterval = touchMinIntervalMillis.coerceAtLeast(0).milliseconds
-    private val tokens = CloudDeviceTokensTable
-    private val sessions = CloudBrowserSessionsTable
+    private val tokens = AuthTokens
+    private val sessions = AuthSessions
+    private val env = AuthEnvironments
     private val tokenFields = tokens.columns - tokens.tokenHash
-    private val sessionFields = tokenFields + with(sessions) { listOf(tokenId, authMethod, expiresAt, revokedAt, lastSeenAt) }
+    private val sessionFields = tokenFields + with(sessions) { listOf(userId, tokenId, authMethod, expiresAt, revokedAt, lastSeenAt) }
 
     public val ioDispatcher: CoroutineDispatcher get() = database.ioDispatcher
 
@@ -74,65 +88,134 @@ public class PostgresAuthTokenStore(
         BackendInstanceId(raw)
     }
 
-    public fun createBrowserSession(tokenId: String, ttlSeconds: Long): String = database.transaction {
-        insertBrowserSession(this, tokenId, BrowserAuthMethod.DeviceToken, ttlSeconds)
+    public fun createBrowserSession(verified: VerifiedDeviceToken.Personal, ttlSeconds: Long): String = database.transaction {
+        val caller = lockCaller(verified.user)
+        val tokenId = verified.record.tokenId
+        val row = tokens.select(tokenFields).where { (tokens.tokenId eq tokenId) and (tokens.userId eq caller.userId.value) }
+            .forUpdate().singleOrNull()
+        if (row == null || !record(row).acceptsBrowserSession(clock.now())) throw AuthRejected(AuthReason.UNAUTHENTICATED)
+        insertBrowserSession(PostgresAuthTransaction(this, caller), tokenId, BrowserAuthMethod.DeviceToken, ttlSeconds)
     }
 
     private fun insertToken(
-        transaction: JdbcTransaction,
-        label: String,
-        role: TokenRole,
-        boundEnvironmentId: EnvironmentId?,
+        tx: AuthTransaction,
+        target: DeviceTokenTarget,
         expiresAt: Instant? = null,
-    ): IssuedDeviceToken = with(transaction) {
-        val issued = issueDeviceToken(DeviceTokenTarget(role, label, boundEnvironmentId), clock.now(), expiresAt)
+    ): IssuedDeviceToken = with(tx.jdbc) {
+        val issued = issueDeviceToken(target, clock.now(), expiresAt)
         val record = issued.record
         tokens.insert {
             it[tokens.tokenId] = record.tokenId
             it[tokens.label] = record.label
             it[tokens.tokenHash] = sha256Hex(issued.plaintextToken)
-            it[tokens.role] = role.name
-            it[tokens.boundEnvironmentId] = boundEnvironmentId?.value
+            it[tokens.role] = target.role.name
+            it[tokens.userId] = if (record.isFrontend) tx.user.userId.value else null
+            it[tokens.boundEnvironmentId] = target.environmentId?.value
             it[tokens.createdAt] = record.createdAt
             it[tokens.expiresAt] = expiresAt
         }
         issued
     }
 
+    internal fun approverCreatedAt(caller: UserContext): Instant = database.transaction {
+        lockCaller(caller)
+        accountCreatedAt(caller.userId)
+    }
+
+    private fun accountCreatedAt(user: UserId): Instant = AuthUsers.select(AuthUsers.createdAt)
+        .where { AuthUsers.userId eq user.value }.single()[AuthUsers.createdAt]
+
     internal fun createEnrolledEnvironmentTokens(
+        caller: UserContext,
+        createdAt: Instant,
+        scope: ResourceScope,
         environmentId: EnvironmentId,
         displayName: String,
+        platform: OsPlatform,
+        hostname: String,
+        expiresAt: Instant,
     ): Pair<IssuedDeviceToken, IssuedDeviceToken> = database.transaction {
+        val current = activeUser(caller.userId, lock = true)?.takeIf { it.tenantId == caller.tenantId }
+            ?: throw AuthRejected(AuthReason.FORBIDDEN)
+        if (accountCreatedAt(current.userId) != createdAt) throw AuthRejected(AuthReason.FORBIDDEN)
         val name = displayName.trim().take(64).ifEmpty { environmentId.value.take(64) }
-        val agent = insertToken(this, "env-$name", TokenRole.EnvironmentAgent, environmentId)
-        val client = insertToken(this, "env-client-$name", TokenRole.FrontendClient, environmentId)
+        val target = DeviceTokenTarget(TokenRole.EnvironmentAgent, "env-$name", environmentId)
+        val owner = target.approvedOwner(current, scope) ?: throw AuthRejected(AuthReason.FORBIDDEN)
+        if (expiresAt <= clock.now()) throw AuthRejected(AuthReason.UNAUTHENTICATED)
+        val tx = PostgresAuthTransaction(this, current)
+        if (!registerEnvironment(tx, owner, environmentId, displayName, DeviceRegistration(platform, hostname))) {
+            throw AuthRejected(AuthReason.FORBIDDEN)
+        }
+        if (expiresAt <= clock.now()) throw AuthRejected(AuthReason.UNAUTHENTICATED)
+        val agent = insertToken(tx, target)
+        val client = insertToken(tx, DeviceTokenTarget(TokenRole.FrontendClient, "env-client-$name", null))
         agent to client
     }
 
-    override fun issueToken(tx: AuthTransaction?, target: DeviceTokenTarget, expiresAt: Instant?): IssuedDeviceToken =
-        if (tx == null) database.transaction { insertToken(this, target.label, target.role, target.environmentId, expiresAt) }
-        else insertToken(tx.jdbc, target.label, target.role, target.environmentId, expiresAt)
+    private fun registerEnvironment(
+        tx: AuthTransaction, owner: ResourceOwner, id: EnvironmentId, displayName: String, registration: DeviceRegistration,
+    ): Boolean = (tx.jdbc.connection.connection as Connection).prepareStatement(
+        """INSERT INTO cloud_environments (environment_id, display_name, os_platform, hostname,
+           created_at, owner_kind, tenant_id, user_id) VALUES (?, ?, ?, ?, statement_timestamp(), ?, ?, ?)
+           ON CONFLICT DO NOTHING""",
+    ).use { stmt ->
+        stmt.setString(1, id.value)
+        stmt.setString(2, displayName)
+        stmt.setString(3, registration.osPlatform.name)
+        stmt.setString(4, registration.hostname)
+        stmt.setString(5, if (owner is ResourceOwner.User) "user" else "tenant")
+        stmt.setString(6, tx.user.tenantId.value)
+        stmt.setString(7, (owner as? ResourceOwner.User)?.userId?.value)
+        stmt.executeUpdate() == 1
+    }
+
+    override fun issueToken(
+        tx: AuthTransaction, target: DeviceTokenTarget, scope: ResourceScope?, expiresAt: Instant?,
+        registration: DeviceRegistration?,
+    ): IssuedDeviceToken? {
+        val owner = target.approvedOwner(tx.user, scope) ?: return null
+        val environmentId = target.environmentId
+        if (registration != null) {
+            if (environmentId == null || !registerEnvironment(tx, owner, environmentId, target.label, registration)) return null
+        } else if (environmentId != null && environmentOwner(environmentId, lock = true) != owner) return null
+        return insertToken(tx, target, expiresAt)
+    }
+
+    private fun environmentOwner(id: EnvironmentId, lock: Boolean = false): ResourceOwner? {
+        val query = env.select(env.tenantId, env.userId).where { (env.environmentId eq id.value) and env.revokedAt.isNull() }
+        val row = (if (lock) query.forUpdate() else query).singleOrNull() ?: return null
+        val tenant = TenantId(row[env.tenantId])
+        val user = row[env.userId]?.let(::UserId) ?: return ResourceOwner.Tenant(tenant)
+        if (activeUser(user)?.tenantId != tenant) return null
+        return ResourceOwner.User(user, tenant)
+    }
 
     override fun issueSession(tx: AuthTransaction, method: BrowserAuthMethod, ttlSeconds: Long): String =
-        insertBrowserSession(tx.jdbc, null, method, ttlSeconds)
+        insertBrowserSession(tx, null, method, ttlSeconds)
 
-    override fun listTokens(): List<DeviceTokenRecord> = database.transaction {
-        tokens.select(tokenFields)
-            .where { tokens.role neq TokenRole.AgentCli.name }
+    private fun managedTokens(caller: UserContext) = tokens.leftJoin(env, { boundEnvironmentId }, { environmentId })
+        .select(tokenFields).where {
+            val owned = if (caller.role == TenantRole.Owner) (env.userId eq caller.userId.value) or env.userId.isNull()
+                else env.userId eq caller.userId.value
+            (tokens.userId eq caller.userId.value) or ((env.tenantId eq caller.tenantId.value) and owned)
+        }
+
+    override fun listTokens(caller: UserContext): List<DeviceTokenRecord> = database.transaction {
+        managedTokens(lockCaller(caller))
             .orderBy(tokens.createdAt to SortOrder.DESC, tokens.tokenId to SortOrder.ASC)
             .map(::record)
     }
 
-    public fun isTokenActive(tokenId: String, now: Instant = clock.now()): Boolean {
-        val id = tokenId.trim()
-        if (id.isEmpty()) return false
-        return database.transaction {
-            tokens.select(tokens.tokenId).where {
-                (tokens.tokenId eq id) and tokens.revokedAt.isNull() and
-                    (tokens.expiresAt.isNull() or (tokens.expiresAt greater now))
-            }.singleOrNull() != null
-        }
+    private fun activeToken(tokenId: String): VerifiedDeviceToken? = database.transaction {
+        tokens.select(tokenFields).where {
+            (tokens.tokenId eq tokenId) and tokens.revokedAt.isNull() and
+                (tokens.expiresAt.isNull() or (tokens.expiresAt greater clock.now()))
+        }.singleOrNull()?.let { verified(it, record(it)) }
     }
+
+    public fun tokenUser(tokenId: String): UserContext? = (activeToken(tokenId) as? VerifiedDeviceToken.Personal)?.user
+
+    public fun isTokenActive(tokenId: String): Boolean = activeToken(tokenId) is VerifiedDeviceToken.Environment
 
     public fun findRevokedConnections(
         connections: Collection<ActiveConnectionAuthCheck>,
@@ -140,39 +223,22 @@ public class PostgresAuthTokenStore(
     ): Set<ActiveConnectionAuthCheck> {
         if (connections.isEmpty()) return emptySet()
         return database.transaction {
-            val envIds = connections.map { it.environmentId.value }.distinct()
-            val revokedEnvIds = CloudEnvironmentsTable
-                .select(CloudEnvironmentsTable.environmentId)
-                .where { (CloudEnvironmentsTable.environmentId inList envIds) and CloudEnvironmentsTable.revokedAt.isNotNull() }
-                .mapTo(HashSet()) { it[CloudEnvironmentsTable.environmentId] }
-            val remainingTokenIds = connections
-                .asSequence()
-                .filter { it.environmentId.value !in revokedEnvIds }
-                .mapNotNull { it.tokenId.trim().takeIf(String::isNotEmpty) }
-                .distinct()
-                .toList()
-            val activeTokenIds = if (remainingTokenIds.isEmpty()) {
-                emptySet()
-            } else {
-                tokens
-                    .select(tokens.tokenId)
-                    .where {
-                        (tokens.tokenId inList remainingTokenIds) and tokens.revokedAt.isNull() and
-                            (tokens.expiresAt.isNull() or (tokens.expiresAt greater now))
-                    }
-                    .mapTo(HashSet()) { it[tokens.tokenId] }
-            }
-            connections.filterTo(LinkedHashSet()) { check ->
-                check.environmentId.value in revokedEnvIds ||
-                    check.tokenId.trim().let { id -> id.isEmpty() || id !in activeTokenIds }
-            }
+            val valid = tokens.leftJoin(env, { boundEnvironmentId }, { environmentId })
+                .leftJoin(AuthUsers, { env.userId }, { userId })
+                .select(tokens.tokenId, env.environmentId).where {
+                    (tokens.tokenId inList connections.map { it.tokenId }) and tokens.revokedAt.isNull() and
+                        (tokens.expiresAt.isNull() or (tokens.expiresAt greater now)) and
+                        env.environmentId.isNotNull() and env.revokedAt.isNull() and AuthUsers.deletingAt.isNull()
+                }.associate { it[tokens.tokenId] to it[env.environmentId] }
+            connections.filterTo(LinkedHashSet()) { valid[it.tokenId] != it.environmentId.value }
         }
     }
 
-    override fun revokeToken(tokenId: String): Boolean {
+    override fun revokeToken(caller: UserContext, tokenId: String): Boolean {
         val id = tokenId.trim()
         if (id.isEmpty()) return false
         return database.transaction {
+            if (managedTokens(lockCaller(caller)).andWhere { tokens.tokenId eq id }.empty()) return@transaction false
             val now = clock.now()
             val changed = tokens.update({ (tokens.tokenId eq id) and tokens.revokedAt.isNull() }) {
                 it[revokedAt] = now
@@ -197,15 +263,21 @@ public class PostgresAuthTokenStore(
         sessions.update({ (sessions.tokenId inList ids) and sessions.revokedAt.isNull() }) { it[revokedAt] = now }
     }
 
-    override fun lookupToken(hash: String): DeviceTokenRecord? {
+    private fun verified(row: ResultRow, token: DeviceTokenRecord): VerifiedDeviceToken? = when (token.role) {
+        TokenRole.FrontendClient -> row[tokens.userId]?.let { activeUser(UserId(it)) }?.let { VerifiedDeviceToken.Personal(token, it) }
+        TokenRole.EnvironmentAgent -> token.boundEnvironmentId?.let { environmentOwner(it) }?.let { VerifiedDeviceToken.Environment(token, it) }
+        TokenRole.AgentCli -> null
+    }
+
+    override fun lookupToken(hash: String): VerifiedDeviceToken? {
         return database.transaction {
             val now = clock.now()
-            val token = tokens.select(tokenFields).where { tokens.tokenHash eq hash }
-                .singleOrNull()?.let(::record) ?: return@transaction null
+            val row = tokens.select(tokenFields).where { tokens.tokenHash eq hash }.singleOrNull() ?: return@transaction null
+            val token = record(row)
             if (token.expiresAt?.let { it <= now } == true) return@transaction null
-            if (token.revokedAt != null) return@transaction token
+            if (token.revokedAt != null) return@transaction verified(row, token)
             touchToken(token, now)
-            token.copy(lastUsedAt = now)
+            verified(row, token.copy(lastUsedAt = now))
         }
     }
 
@@ -220,16 +292,17 @@ public class PostgresAuthTokenStore(
     }
 
     private fun insertBrowserSession(
-        transaction: JdbcTransaction,
+        tx: AuthTransaction,
         tokenId: String?,
         method: BrowserAuthMethod,
         ttlSeconds: Long,
-    ): String = with(transaction) {
+    ): String = with(tx.jdbc) {
         require(ttlSeconds > 0L) { "Session TTL must be positive: $ttlSeconds" }
         require((tokenId != null) == (method == BrowserAuthMethod.DeviceToken))
         val now = clock.now()
         val sessionId = randomUrlSafeToken(32)
         sessions.insert {
+            it[userId] = tx.user.userId.value
             it[sessionIdHash] = sha256Hex(sessionId)
             it[sessions.tokenId] = tokenId
             it[authMethod] = method.wireName
@@ -251,9 +324,10 @@ public class PostgresAuthTokenStore(
             val method = BrowserAuthMethod.entries.firstOrNull { it.wireName == row[sessions.authMethod] }
                 ?: return@transaction null
             val tokenId = row[sessions.tokenId]
+            val user = activeUser(UserId(row[sessions.userId])) ?: return@transaction null
             if ((tokenId != null) != (method == BrowserAuthMethod.DeviceToken)) return@transaction null
             val token = if (tokenId != null) {
-                if (row.getOrNull(tokens.tokenId) == null) return@transaction null
+                if (row.getOrNull(tokens.tokenId) == null || row[tokens.userId] != user.userId.value) return@transaction null
                 record(row).also {
                     if (!it.acceptsBrowserSession(now)) return@transaction null
                     touchToken(it, now)
@@ -268,7 +342,7 @@ public class PostgresAuthTokenStore(
                         (sessions.lastSeenAt.isNull() or (sessions.lastSeenAt lessEq cutoff))
                 }) { it[lastSeenAt] = now }
             }
-            VerifiedBrowserSession(method, token, row[sessions.expiresAt])
+            VerifiedBrowserSession(user, method, token, row[sessions.expiresAt])
         }
     }
 
@@ -286,24 +360,15 @@ public class PostgresAuthTokenStore(
         (sessions.expiresAt lessEq now) or sessions.revokedAt.isNotNull()
     }
 
-    private suspend fun pruneExpiredRows() = database.suspendTransaction {
-        val now = clock.now()
-        deleteExpiredSessions(now)
-        tokens.deleteWhere {
-            (tokens.role eq TokenRole.AgentCli.name) and
-                ((tokens.expiresAt lessEq now) or tokens.revokedAt.isNotNull())
-        }
-    }
-
     public suspend fun runExpiryCleanup() {
         while (currentCoroutineContext().isActive) {
             delay(5.minutes)
             try {
-                pruneExpiredRows()
+                database.suspendTransaction { deleteExpiredSessions(clock.now()) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                logger.warn(credentialFailure("Pruning expired browser sessions and CLI tokens", failure)) {
+                logger.warn(credentialFailure("Pruning expired browser sessions", failure)) {
                     "Periodic authentication cleanup failed."
                 }
             }

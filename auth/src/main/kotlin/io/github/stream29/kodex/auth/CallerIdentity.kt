@@ -1,10 +1,15 @@
 package io.github.stream29.kodex.auth
 
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import kotlin.time.Instant
 
-public data class AuthenticatedPrincipal(
+public class AuthenticatedPrincipal internal constructor(
+    public val user: UserContext?,
+    public val environment: CallerIdentity.EnvironmentAgent? = null,
     public val tokenId: String?,
     public val label: String?,
     public val device: DeviceTokenRecord? = null,
@@ -12,20 +17,35 @@ public data class AuthenticatedPrincipal(
     public val sessionId: String? = null,
     public val agentCliCredential: ActiveAgentCliCredential? = null,
     public val expiresAt: Instant? = null,
-)
+) {
+    init {
+        require((user == null) != (environment == null))
+        require(viaCookie == (sessionId != null))
+        require(agentCliCredential == null || agentCliCredential.user == user)
+    }
+}
 
-public data class AgentPrincipal(public val record: DeviceTokenRecord)
+public class AgentPrincipal(verified: VerifiedDeviceToken.Environment) {
+    public val record: DeviceTokenRecord = verified.record
+    public val owner: ResourceOwner = verified.owner
+}
 
 /** The authenticated identity; only [Cli] variants may reach the server CLI. */
 public sealed interface CallerIdentity {
-    public sealed interface Cli : CallerIdentity {
+    public sealed interface Business : CallerIdentity {
+        public val user: UserContext
         public val credential: BusinessCredential
     }
+    public sealed interface Cli : Business
 
-    public data class OperatorBearer(override val credential: BusinessCredential) : Cli
-    public data class AgentCli(public val host: AgentCliHostKey, override val credential: BusinessCredential) : Cli
-    public data class OperatorCookie(public val credential: BusinessCredential) : CallerIdentity
-    public data object EnvironmentAgent : CallerIdentity
+    public data class OperatorBearer(override val user: UserContext, override val credential: BusinessCredential) : Cli
+    public data class AgentCli(
+        override val user: UserContext, public val host: AgentCliHostKey, override val credential: BusinessCredential,
+    ) : Cli
+    public data class OperatorCookie(override val user: UserContext, override val credential: BusinessCredential) : Business
+    public data class EnvironmentAgent(public val environmentId: EnvironmentId, public val owner: ResourceOwner) : CallerIdentity {
+        init { require(owner != ResourceOwner.Platform) }
+    }
 }
 
 public sealed interface BusinessCredentialKey {
@@ -44,13 +64,14 @@ public class BusinessCredential(
 public suspend fun resolvePrincipal(
     bearer: String?, authorizationPresent: Boolean, readCookie: () -> String?,
     agentCliRegistry: AgentCliCredentialRegistry,
-    verifyDevice: suspend (String) -> DeviceTokenRecord?,
+    verifyDevice: suspend (String) -> VerifiedDeviceToken?,
     verifyBrowser: suspend (String) -> VerifiedBrowserSession?,
 ): AuthenticatedPrincipal? {
     if (!bearer.isNullOrEmpty()) {
         if (agentCliRegistry.isCliToken(bearer)) {
             val activeCli = agentCliRegistry.verify(bearer) ?: return null
             return AuthenticatedPrincipal(
+                user = activeCli.user,
                 tokenId = activeCli.credentialId,
                 label = null,
                 viaCookie = false,
@@ -58,9 +79,13 @@ public suspend fun resolvePrincipal(
                 expiresAt = activeCli.expiresAt,
             )
         }
-        val record = verifyDevice(bearer)
-        return record?.let {
+        val verified = verifyDevice(bearer) ?: return null
+        return verified.record.let {
             AuthenticatedPrincipal(
+                user = (verified as? VerifiedDeviceToken.Personal)?.user,
+                environment = (verified as? VerifiedDeviceToken.Environment)?.let { env ->
+                    CallerIdentity.EnvironmentAgent(checkNotNull(env.record.boundEnvironmentId), env.owner)
+                },
                 device = it,
                 tokenId = it.tokenId,
                 label = it.label,
@@ -75,6 +100,7 @@ public suspend fun resolvePrincipal(
         val record = verifyBrowser(sessionCookie)
         return record?.let {
             AuthenticatedPrincipal(
+                user = it.user,
                 tokenId = it.token?.tokenId,
                 label = it.token?.label,
                 viaCookie = true,
@@ -88,9 +114,11 @@ public suspend fun resolvePrincipal(
 
 public suspend fun classifyCaller(
     principal: AuthenticatedPrincipal, agentCli: AgentCliCredentialRegistry, isLiveHost: AgentCliHostLiveness,
-    isBrowserActive: suspend (String) -> Boolean, isTokenActive: suspend (String) -> Boolean,
+    browserUser: suspend (String) -> UserContext?, tokenUser: suspend (String) -> UserContext?,
     requireCookieOrigin: () -> Unit,
 ): CallerIdentity {
+    principal.environment?.let { return it }
+    val user = principal.user ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
     val sessionId = principal.sessionId
     val cli = principal.agentCliCredential
     val tokenId = principal.tokenId
@@ -98,9 +126,10 @@ public suspend fun classifyCaller(
         sessionId != null -> {
             requireCookieOrigin()
             CallerIdentity.OperatorCookie(
+                user,
                 BusinessCredential(
                     BusinessCredentialKey.Browser(sha256Hex(sessionId)), tokenId, principal.expiresAt,
-                ) { isBrowserActive(sessionId) },
+                ) { browserUser(sessionId) == user },
             )
         }
         cli != null -> {
@@ -108,6 +137,7 @@ public suspend fun classifyCaller(
                 throw AuthRejected(AuthReason.UNAUTHENTICATED)
             }
             CallerIdentity.AgentCli(
+                user,
                 cli.hostKey,
                 BusinessCredential(BusinessCredentialKey.AgentCli(cli.credentialId), null, cli.expiresAt) {
                     agentCli.isAuthorized(cli, isLiveHost)
@@ -115,11 +145,11 @@ public suspend fun classifyCaller(
             )
         }
         principal.device?.isFrontend == true && tokenId != null -> CallerIdentity.OperatorBearer(
+            user,
             BusinessCredential(BusinessCredentialKey.Device(tokenId), tokenId, principal.expiresAt) {
-                isTokenActive(tokenId)
+                tokenUser(tokenId) == user
             },
         )
-        principal.device?.isEnvironmentAgent == true -> CallerIdentity.EnvironmentAgent
         // A durable AgentCli row alone cannot establish a live execution host.
         else -> throw AuthRejected(AuthReason.UNAUTHENTICATED)
     }

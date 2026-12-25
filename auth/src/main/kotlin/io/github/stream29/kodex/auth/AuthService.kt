@@ -4,6 +4,10 @@ import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -80,118 +84,101 @@ public object AdminPasswordHash {
     }
 }
 
-public data class AdminAuthStatus(public val username: String?, public val passkeyAvailable: Boolean)
-
-public data class AdminPasswordRecord(public val username: String, public val passwordHash: String) {
-    override fun toString(): String = "AdminPasswordRecord(username=$username, passwordHash=<redacted>)"
+public data class UserPasswordRecord(public val user: UserContext, public val passwordHash: String) {
+    override fun toString(): String = "UserPasswordRecord(user=$user, passwordHash=<redacted>)"
 }
 
-public fun validAdminUsername(username: String): Boolean =
-    username.length in 1..128 && username.none { it.isWhitespace() || it.isISOControl() }
-
-public interface AdminUserStore {
-    public fun status(): AdminAuthStatus
-    public fun initialize(username: String, passwordHash: String): Boolean
-    public fun read(): AdminPasswordRecord?
-    public fun <T> issueIfUnchanged(previous: AdminPasswordRecord, issue: AuthTransaction.() -> T): T?
-    public fun resetPassword(passwordHash: String, expected: AdminPasswordRecord? = null): Boolean
-    public fun revokeBrowserSessions()
+public interface UserStore {
+    public fun read(userId: UserId): UserPasswordRecord?
+    public fun <T> issueIfUnchanged(previous: UserPasswordRecord, issue: AuthTransaction.() -> T): T?
+    public fun resetPassword(expected: UserPasswordRecord, passwordHash: String): Boolean
+    public fun revokeBrowserSessions(caller: UserContext)
 }
 
 public class AuthService(
-    internal val store: AdminUserStore,
+    private val store: UserStore,
     internal val tokens: AuthTokenStore,
     internal val passkeys: PasskeyStore,
     internal val devices: DeviceAuthStore,
     backendId: String,
-    bootstrapCode: String?,
     private val limiter: IpAttemptLimiter,
 ) {
     private val webAuthn = PasskeyVerifier(backendId, store, passkeys, tokens)
     public fun loginOptions(rp: PasskeyRelyingParty): PasskeyLoginOptions? = webAuthn.loginOptions(rp)
-    public fun registerOptions(rp: PasskeyRelyingParty, owner: String, label: String): PasskeyRegistrationOptions? =
-        webAuthn.registerOptions(rp, owner, label)
-    public fun register(rp: PasskeyRelyingParty, owner: String, request: PasskeyVerifyRequest): PasskeyInfo? =
-        webAuthn.register(rp, owner, request)
+    public fun registerOptions(rp: PasskeyRelyingParty, caller: UserContext, label: String): PasskeyRegistrationOptions? =
+        webAuthn.registerOptions(rp, caller, label)
+    public fun register(rp: PasskeyRelyingParty, caller: UserContext, request: PasskeyVerifyRequest): PasskeyInfo? =
+        webAuthn.register(rp, caller, request)
     public fun login(rp: PasskeyRelyingParty, request: PasskeyVerifyRequest, ttlSeconds: Long): String? =
         webAuthn.login(rp, request, ttlSeconds)
-    public fun status(): AdminAuthStatus = store.status()
-    public fun logoutAllBrowserSessions(): Unit = store.revokeBrowserSessions()
-    public fun listPasskeys(): List<PasskeyInfo> = passkeys.list()
-    public fun deletePasskey(id: String): Boolean = passkeys.delete(id)
-    public fun listTokens(): List<DeviceTokenRecord> = tokens.listTokens()
-    public fun createToken(target: DeviceTokenTarget, expiresAt: Instant?): IssuedDeviceToken =
-        tokens.issueToken(null, target, expiresAt)
-    public fun revokeToken(id: String): Boolean = tokens.revokeToken(id.trim())
-    public fun verifyDeviceToken(raw: String): DeviceTokenRecord? = tokens.verifyDeviceToken(raw)
+    public fun logoutAllBrowserSessions(caller: UserContext): Unit = store.revokeBrowserSessions(caller)
+    public fun listPasskeys(caller: UserContext): List<PasskeyInfo> = passkeys.list(caller.userId)
+    public fun deletePasskey(caller: UserContext, id: String): Boolean = passkeys.delete(caller.userId, id)
+    public fun listTokens(caller: UserContext): List<DeviceTokenRecord> = tokens.listTokens(caller)
+    public fun createToken(
+        caller: UserContext, target: DeviceTokenTarget, expiresAt: Instant?, scope: ResourceScope? = null,
+    ): IssuedDeviceToken {
+        val account = store.read(caller.userId)?.takeIf { it.user == caller }
+            ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
+        return store.issueIfUnchanged(account) { tokens.issueToken(this, target, scope, expiresAt) }
+            ?: throw AuthRejected(AuthReason.FORBIDDEN)
+    }
+    public fun revokeToken(caller: UserContext, id: String): Boolean = tokens.revokeToken(caller, id.trim())
+    public fun verifyDeviceToken(raw: String): VerifiedDeviceToken? = tokens.verifyDeviceToken(raw)
     public fun verifyBrowserSession(id: String): VerifiedBrowserSession? = tokens.verifyBrowserSession(id)
     public fun revokeBrowserSession(id: String): Boolean = tokens.revokeBrowserSession(id)
 
-    @Volatile private var bootstrapCodeHash = bootstrapCode?.let(::sha256Hex)
     private val hashPermits = Semaphore(4)
 
-    public enum class Outcome { Allowed, Invalid, Limited, Busy, AlreadyConfigured }
-
-    public suspend fun setup(ip: String, code: String, username: String, password: CharArray): Outcome {
-        if (!hashPermits.tryAcquire()) return Outcome.Busy
-        try {
-            if (!limiter.tryAcquire(ip)) return Outcome.Limited
-            val capability = bootstrapCodeHash ?: return Outcome.AlreadyConfigured
-            if (!constantTimeEquals(capability, sha256Hex(code))) return Outcome.Invalid
-            val passwordHash = withContext(Dispatchers.Default) { AdminPasswordHash.hash(password) }
-            return if (store.initialize(username, passwordHash)) {
-                bootstrapCodeHash = null
-                Outcome.Allowed
-            } else {
-                Outcome.AlreadyConfigured
-            }
-        } finally {
-            hashPermits.release()
-        }
-    }
+    public enum class Outcome { Allowed, Invalid, Limited, Busy }
 
     public suspend fun loginPassword(
-        ip: String, username: String, password: CharArray, ttlSeconds: Long, issued: (String) -> Unit,
-    ): Outcome = authenticate(ip, username, password) {
-        issued(tokens.issueSession(this, BrowserAuthMethod.Password, ttlSeconds))
+        ip: String, userId: String, password: CharArray, ttlSeconds: Long, issued: (String) -> Unit,
+    ): Outcome = authenticate(ip, userId, password, issued) {
+        tokens.issueSession(this, BrowserAuthMethod.Password, ttlSeconds)
     }
 
     public suspend fun loginDevice(
-        ip: String, username: String, password: CharArray, target: DeviceTokenTarget, issued: (IssuedDeviceToken) -> Unit,
-    ): Outcome = authenticate(ip, username, password) { issued(tokens.issueToken(this, target)) }
+        ip: String, userId: String, password: CharArray, target: DeviceTokenTarget, issued: (IssuedDeviceToken) -> Unit,
+    ): Outcome = authenticate(ip, userId, password, issued) { tokens.issueToken(this, target) }
 
-    private suspend fun authenticate(
+    private suspend fun <T : Any> authenticate(
         ip: String,
-        username: String,
+        userId: String,
         password: CharArray,
-        issue: AuthTransaction.() -> Unit,
+        issued: (T) -> Unit,
+        issue: AuthTransaction.() -> T?,
     ): Outcome {
         if (!hashPermits.tryAcquire()) return Outcome.Busy
         try {
             if (!limiter.tryAcquire(ip)) return Outcome.Limited
-            val admin = store.read()
+            val account = if (validUserId(userId)) store.read(UserId(userId)) else null
             val hashMatches = withContext(Dispatchers.Default) {
-                AdminPasswordHash.verify(password, admin?.passwordHash ?: AdminPasswordHash.dummyHash)
+                AdminPasswordHash.verify(password, account?.passwordHash ?: AdminPasswordHash.dummyHash)
             }
-            if (!hashMatches || admin == null || !constantTimeEquals(admin.username, username)) return Outcome.Invalid
-            return if (store.issueIfUnchanged(admin, issue) != null) Outcome.Allowed else Outcome.Invalid
+            if (!hashMatches || account == null) return Outcome.Invalid
+            issued(store.issueIfUnchanged(account, issue) ?: return Outcome.Invalid)
+            return Outcome.Allowed
         } finally {
             hashPermits.release()
         }
     }
 
-    public suspend fun changePassword(ip: String, current: CharArray, replacement: CharArray): AccessPasswordChangeResult {
+    public suspend fun changePassword(
+        caller: UserContext, ip: String, current: CharArray, replacement: CharArray,
+    ): AccessPasswordChangeResult {
         if (!AdminPasswordHash.isValidNewPassword(replacement)) return AccessPasswordChangeResult.InvalidNewPassword
         if (!hashPermits.tryAcquire()) {
             throw AuthRejected(AuthReason.BUSY, "Authentication service is busy. Try again shortly.")
         }
         try {
             if (!limiter.tryAcquire(ip)) return AccessPasswordChangeResult.RateLimited
-            val admin = store.read() ?: return AccessPasswordChangeResult.Uninitialized
+            val account = store.read(caller.userId)?.takeIf { it.user == caller }
+                ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
             val replacementHash = withContext(Dispatchers.Default) {
-                if (AdminPasswordHash.verify(current, admin.passwordHash)) AdminPasswordHash.hash(replacement) else null
+                if (AdminPasswordHash.verify(current, account.passwordHash)) AdminPasswordHash.hash(replacement) else null
             } ?: return AccessPasswordChangeResult.WrongPassword
-            return if (store.resetPassword(replacementHash, expected = admin)) {
+            return if (store.resetPassword(account, replacementHash)) {
                 AccessPasswordChangeResult.Changed
             } else {
                 AccessPasswordChangeResult.WrongPassword
