@@ -19,7 +19,7 @@ import io.github.stream29.kodex.app.tui.renderer.sessionrename.SessionRenamePopu
 import io.github.stream29.kodex.cli.settings.OpenAiLoginPopup
 import io.github.stream29.kodex.cli.settings.SettingsPopup
 import io.github.stream29.kodex.app.tui.renderer.workingdirectory.WorkingDirectoryPopup
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 
 @Composable
 public actual fun BoxScope.rememberMosaicApplicationPopupRenderer(): ApplicationPopupRenderer =
@@ -27,7 +27,7 @@ public actual fun BoxScope.rememberMosaicApplicationPopupRenderer(): Application
 
 private class MosaicApplicationPopups(private val scope: BoxScope) : ApplicationPopupRenderer {
     @Composable
-    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
+    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (GlobalSettingsEffect.OpenLogin) -> Unit) {
         with(scope) {
             TuiTheme(colorScheme = tuiColorSchemeFor(LocalTerminalState.current.theme)) {
                 SettingsPopup(viewModel, onClose, onLogin)

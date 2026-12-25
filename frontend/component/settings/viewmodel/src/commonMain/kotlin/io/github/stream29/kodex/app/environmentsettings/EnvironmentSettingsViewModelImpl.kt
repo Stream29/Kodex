@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.app.environmentsettings
 
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
+import io.github.stream29.kodex.app.settings.contract.ResourcePageContext
+import io.github.stream29.kodex.cli.settings.ResourcesTab
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -16,11 +20,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.cancelChildren
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -47,46 +50,48 @@ private class DefaultEnvironmentSettingsViewModel(
     private val mutableRoute = MutableStateFlow<EnvironmentSettingsRoute>(EnvironmentSettingsRoute.Overview)
     private val mutableReturnFocus = MutableStateFlow<EnvironmentId?>(null)
     private val mutableDialog = MutableStateFlow<EnvironmentSettingsDialog>(EnvironmentSettingsDialog.Hidden)
-    private val mutableClosed = MutableStateFlow(false)
+    private var context = ResourcePageContext(SettingsNavState(), null)
+    private val operations = Job(owner)
+    private val operationScope = CoroutineScope(scope.coroutineContext + operations)
+    private val writeScope get() = context.writeScope.takeIf { context.tab == ResourcesTab.Environments }
+    private val visible = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
+    private val published = MutableStateFlow(EnvironmentSettingsState())
+    override val state: StateFlow<EnvironmentSettingsState> = published
 
     override val allEnvironments: StateFlow<List<EnvironmentDescriptor>> = dependencies.environments
 
-    override val environments: StateFlow<List<EnvironmentDescriptor>> = dependencies.environments
-        .map(::visibleEnvironments)
-        .stateIn(scope, SharingStarted.Eagerly, visibleEnvironments(dependencies.environments.value))
+    override val environments: StateFlow<List<EnvironmentDescriptor>> = visible
 
-    override val state: StateFlow<EnvironmentSettingsState> = combine(
-        environments,
-        mutableRoute,
-        mutableReturnFocus,
-        mutableDialog,
-        mutableClosed,
-    ) { visible, route, returnFocus, dialog, isClosed ->
-        if (isClosed) {
-            EnvironmentSettingsState(closed = true)
-        } else {
-            val reconciledRoute = reconcileRoute(route, visible)
-            val reconciledDialog = reconcileDialog(dialog, visible)
-            val reconciledReturnFocus = returnFocus?.takeIf { id -> visible.any { it.environmentId == id } }
-            EnvironmentSettingsState(
-                environments = visible,
-                route = reconciledRoute,
-                returnFocusEnvironmentId = reconciledReturnFocus,
-                dialog = reconciledDialog,
-                closed = false,
-            )
-        }
-    }.stateIn(
-        scope,
-        SharingStarted.Eagerly,
-        EnvironmentSettingsState(
-            environments = visibleEnvironments(dependencies.environments.value),
-            route = EnvironmentSettingsRoute.Overview,
-            returnFocusEnvironmentId = null,
-            dialog = EnvironmentSettingsDialog.Hidden,
-            closed = false,
-        ),
-    )
+    override fun setContext(nav: SettingsNavState, user: UserContext?) {
+        val next = ResourcePageContext(nav, user)
+        if (!active || context == next) return
+        hidePage()
+        operations.cancelChildren()
+        context = next
+        updateEnvironments()
+        publish()
+    }
+
+    private fun updateEnvironments() {
+        visible.value = visibleEnvironments(allEnvironments.value.filter { context.owns(it.owner) })
+    }
+
+    private fun writable(id: EnvironmentId): EnvironmentDescriptor? = allEnvironments.value.firstOrNull {
+        writeScope != null && it.environmentId == id && context.owns(it.owner) && !it.readOnly &&
+            it.status != EnvironmentStatus.Revoked
+    }
+
+    private fun publish() {
+        if (!active) return
+        val rows = visible.value
+        published.value = EnvironmentSettingsState(
+            canWrite = writeScope != null,
+            environments = rows,
+            route = reconcileRoute(mutableRoute.value, rows),
+            returnFocusEnvironmentId = mutableReturnFocus.value?.takeIf { id -> rows.any { it.environmentId == id } },
+            dialog = reconcileDialog(mutableDialog.value, rows.filterNot { it.readOnly }),
+        )
+    }
 
     private val active: Boolean
         get() = !closed && owner.isActive
@@ -96,6 +101,11 @@ private class DefaultEnvironmentSettingsViewModel(
         if (!owner.isActive) {
             close()
         } else {
+            scope.launch { allEnvironments.collect { updateEnvironments() } }
+            scope.launch {
+                combine(environments, mutableRoute, mutableReturnFocus, mutableDialog) { _, _, _, _ -> Unit }
+                    .collect { publish() }
+            }
             scope.launch {
                 environments.collect { visible ->
                     val detail = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return@collect
@@ -167,9 +177,10 @@ private class DefaultEnvironmentSettingsViewModel(
                 }
             }
         }
-        shellLoadJob = scope.launch {
+        shellLoadJob = operationScope.launch {
             try {
                 val catalog = dependencies.listShells(environmentId)
+                ensureActive()
                 mutableRoute.update { route ->
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
                         route.copy(shellCatalog = catalog, loadingShells = false, shellError = null)
@@ -195,7 +206,7 @@ private class DefaultEnvironmentSettingsViewModel(
     }
 
     override fun openDetail(environmentId: EnvironmentId) {
-        if (!active) return
+        if (!active || context.tab != ResourcesTab.Environments) return
         val target = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
         shellLoadJob?.cancel()
         shellRefreshJob?.cancel()
@@ -240,7 +251,7 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun edit(environmentId: EnvironmentId) {
         if (!active) return
         if (mutableDialog.value.isBusy()) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
         mutableDialog.value = EnvironmentSettingsDialog.Editing(
             token = issueToken(),
             environmentId = latest.environmentId,
@@ -262,6 +273,8 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun save(token: String) {
         if (!active) return
         val current = mutableDialog.value as? EnvironmentSettingsDialog.Editing ?: return
+        val targetScope = writeScope ?: return
+        writable(current.environmentId) ?: return
         if (current.token != token || current.saving) return
         val normalized = try {
             requireNotNull(normalizeOptionalEnvironmentDisplayName(current.displayName))
@@ -283,9 +296,9 @@ private class DefaultEnvironmentSettingsViewModel(
             }
         }
         val targetId = current.environmentId
-        scope.launch {
+        operationScope.launch {
             try {
-                dependencies.rename(targetId, normalized)
+                dependencies.rename(targetId, normalized, targetScope)
                 mutableDialog.update { dialog ->
                     if (dialog is EnvironmentSettingsDialog.Editing && dialog.token == token) {
                         EnvironmentSettingsDialog.Hidden
@@ -310,7 +323,7 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun requestDelete(environmentId: EnvironmentId) {
         if (!active) return
         if (mutableDialog.value.isBusy()) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
         mutableDialog.value = EnvironmentSettingsDialog.Deleting(
             token = issueToken(),
             environment = latest,
@@ -322,6 +335,8 @@ private class DefaultEnvironmentSettingsViewModel(
         val current = mutableDialog.value as? EnvironmentSettingsDialog.Deleting ?: return
         if (current.token != token || current.deleting) return
         val targetId = current.environment.environmentId
+        val targetScope = writeScope ?: return
+        writable(targetId) ?: return
         mutableDialog.update { dialog ->
             if (dialog is EnvironmentSettingsDialog.Deleting && dialog.token == token) {
                 dialog.copy(deleting = true, error = null)
@@ -329,9 +344,10 @@ private class DefaultEnvironmentSettingsViewModel(
                 dialog
             }
         }
-        scope.launch {
+        operationScope.launch {
             try {
-                check(dependencies.revoke(targetId)) { "Environment '${targetId.value}' was not revoked." }
+                check(dependencies.revoke(targetId, targetScope)) { "Environment '${targetId.value}' was not revoked." }
+                ensureActive()
                 if ((mutableRoute.value as? EnvironmentSettingsRoute.Detail)?.environmentId == targetId) {
                     shellLoadJob?.cancel()
                     shellRefreshJob?.cancel()
@@ -361,7 +377,7 @@ private class DefaultEnvironmentSettingsViewModel(
     }
 
     override fun connect() {
-        if (!active) return
+        if (!active || writeScope == null) return
         if (mutableDialog.value.isBusy()) return
         mutableDialog.value = EnvironmentSettingsDialog.Connecting(
             token = issueToken(),
@@ -391,6 +407,7 @@ private class DefaultEnvironmentSettingsViewModel(
     }
 
     override fun generateConnectCommand(token: String) {
+        val targetScope = writeScope ?: return
         if (!active) return
         val current = mutableDialog.value as? EnvironmentSettingsDialog.Connecting ?: return
         if (current.token != token || current.generating) return
@@ -414,11 +431,12 @@ private class DefaultEnvironmentSettingsViewModel(
                 dialog
             }
         }
-        scope.launch {
+        operationScope.launch {
             try {
                 val issued = dependencies.createConnectCommand(
                     displayName = normalizedDisplayName,
                     foreground = foreground,
+                    scope = targetScope,
                 )
                 mutableDialog.update { dialog ->
                     if (dialog is EnvironmentSettingsDialog.Connecting && dialog.token == token) {
@@ -448,7 +466,8 @@ private class DefaultEnvironmentSettingsViewModel(
         if (!active) return
         val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
         if (current.environmentId != environmentId || current.refreshingShells || current.loadingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
+        val targetScope = writeScope ?: return
         if (latest.status != EnvironmentStatus.Online) return
         shellLoadJob?.cancel()
         shellRefreshJob?.cancel()
@@ -459,9 +478,10 @@ private class DefaultEnvironmentSettingsViewModel(
                 route
             }
         }
-        shellRefreshJob = scope.launch {
+        shellRefreshJob = operationScope.launch {
             try {
-                val catalog = dependencies.refreshShells(latest.environmentId)
+                val catalog = dependencies.refreshShells(latest.environmentId, targetScope)
+                ensureActive()
                 mutableRoute.update { route ->
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == environmentId) {
                         route.copy(
@@ -496,7 +516,7 @@ private class DefaultEnvironmentSettingsViewModel(
         if (mutableDialog.value.isBusy()) return
         val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
         if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
         val catalog = current.shellCatalog ?: return
         val bases = catalog.baseShellNames
         val base = catalog.defaultShell?.takeIf { it in bases } ?: bases.firstOrNull() ?: return
@@ -513,7 +533,7 @@ private class DefaultEnvironmentSettingsViewModel(
         if (mutableDialog.value.isBusy()) return
         val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
         if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
         val catalog = current.shellCatalog ?: return
         val shell = catalog.shells.firstOrNull { it.name == shellName } ?: return
         val spec = shell.spec as? EnvironmentShellSpec.Derived ?: return
@@ -546,6 +566,8 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun saveShell(token: String) {
         if (!active) return
         val current = mutableDialog.value as? EnvironmentSettingsDialog.EditingShell ?: return
+        val targetScope = writeScope ?: return
+        writable(current.environment.environmentId) ?: return
         if (current.token != token || current.saving) return
         val draft = current.draft
         val name = draft.name.trim()
@@ -582,6 +604,7 @@ private class DefaultEnvironmentSettingsViewModel(
         }
         val envId = current.environment.environmentId
         val request = UpsertEnvironmentShellRequest(
+            scope = targetScope,
             environmentId = envId,
             name = name,
             base = draft.base,
@@ -593,9 +616,10 @@ private class DefaultEnvironmentSettingsViewModel(
                 UpsertEnvironmentShellMode.UpdateOnly
             },
         )
-        scope.launch {
+        operationScope.launch {
             try {
                 val updatedCatalog = dependencies.upsertShell(request)
+                ensureActive()
                 mutableRoute.update { route ->
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == envId) {
                         route.copy(shellCatalog = updatedCatalog, loadingShells = false, shellError = null)
@@ -632,7 +656,7 @@ private class DefaultEnvironmentSettingsViewModel(
         if (mutableDialog.value.isBusy()) return
         val current = mutableRoute.value as? EnvironmentSettingsRoute.Detail ?: return
         if (current.environmentId != environmentId || current.loadingShells || current.refreshingShells) return
-        val latest = environments.value.firstOrNull { it.environmentId == environmentId } ?: return
+        val latest = writable(environmentId) ?: return
         val catalog = current.shellCatalog ?: return
         val shell = catalog.shells.firstOrNull {
             it.name == shellName && it.spec is EnvironmentShellSpec.Derived
@@ -648,6 +672,8 @@ private class DefaultEnvironmentSettingsViewModel(
     override fun confirmDeleteShell(token: String) {
         if (!active) return
         val current = mutableDialog.value as? EnvironmentSettingsDialog.DeletingShell ?: return
+        val targetScope = writeScope ?: return
+        writable(current.environment.environmentId) ?: return
         if (current.token != token || current.deleting) return
         mutableDialog.update { dialog ->
             if (dialog is EnvironmentSettingsDialog.DeletingShell && dialog.token == token) {
@@ -658,12 +684,14 @@ private class DefaultEnvironmentSettingsViewModel(
         }
         val envId = current.environment.environmentId
         val request = DeleteEnvironmentShellRequest(
+            scope = targetScope,
             environmentId = envId,
             name = current.shell.name,
         )
-        scope.launch {
+        operationScope.launch {
             try {
                 val updatedCatalog = dependencies.deleteShell(request)
+                ensureActive()
                 mutableRoute.update { route ->
                     if (route is EnvironmentSettingsRoute.Detail && route.environmentId == envId) {
                         route.copy(shellCatalog = updatedCatalog, loadingShells = false, shellError = null)
@@ -745,7 +773,8 @@ private class DefaultEnvironmentSettingsViewModel(
         shellLoadJob?.cancel()
         shellRefreshJob?.cancel()
         observedDetailsGeneration = null
-        mutableClosed.value = true
+        visible.value = emptyList()
+        published.value = EnvironmentSettingsState(closed = true)
         mutableDialog.value = EnvironmentSettingsDialog.Hidden
         mutableRoute.value = EnvironmentSettingsRoute.Overview
         mutableReturnFocus.value = null

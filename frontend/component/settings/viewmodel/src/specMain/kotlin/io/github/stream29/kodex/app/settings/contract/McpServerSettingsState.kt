@@ -5,6 +5,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpOAuthSummary
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.identity.ResourceOwner
 
 /**
  * Sanitized application-wide MCP row. Config and runtime streams are not an atomic pair.
@@ -25,6 +26,9 @@ public data class McpServerSettingsState(
     public val description: String = "",
     public val stdioEnvironmentId: String? = null,
     public val stdioCommand: String? = null,
+    public val serverId: String? = null,
+    public val owner: ResourceOwner? = null,
+    public val readOnly: Boolean = false,
 ) {
     init {
         require(serverName.isNotBlank()) { "An MCP Settings server name must not be blank." }

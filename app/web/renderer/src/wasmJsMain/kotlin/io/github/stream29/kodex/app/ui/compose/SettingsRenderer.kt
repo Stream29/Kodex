@@ -55,7 +55,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
                 } else {
                     MaterialTheme.typography.titleMedium
                 },
-                color = if (isSubsection) colors.onSurfaceVariant else colors.onSurface,
+                color = if (isSubsection) colors.onSurfaceVariant else colors.primary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -88,7 +88,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
                 } else {
                     MaterialTheme.typography.titleMedium
                 },
-                color = if (isSubsection) colors.onSurfaceVariant else colors.onSurface,
+                color = if (isSubsection) colors.onSurfaceVariant else colors.primary,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -550,6 +550,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
         key(token, label) { BrowserPasswordField(label, value, autoFocus = autoFocus, readOnly = false, onChange = onChange) }
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     override fun Choice(
         fieldKey: String,
@@ -570,6 +571,50 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
             val selected = options.firstOrNull { it.key == selectedKey }?.label ?: selectedKey
             LaunchedEffect(enabled, options.isEmpty()) { if (!enabled || options.isEmpty()) expanded = false }
             Item(label, supportingText, enabled) {
+                val menu: @Composable ColumnScope.() -> Unit = {
+                    val firstFocusable = options.firstOrNull { it.enabled && it.key == selectedKey }
+                        ?: options.firstOrNull { it.enabled }
+                    options.forEach { option ->
+                        key(option.key) {
+                            CompactChoiceMenuItem(
+                                label = option.label,
+                                selected = option.key == selectedKey,
+                                autoFocus = option.key == firstFocusable?.key,
+                                enabled = enabled && expanded && option.enabled,
+                                onClick = {
+                                    if (mounted && expanded && currentEnabled &&
+                                        currentOptions.any { it.key == option.key && it.enabled }) {
+                                        expanded = false
+                                        currentSelect(option.key)
+                                    }
+                                },
+                                modifier = Modifier.semantics { contentDescription = "$label: ${option.label}" },
+                            )
+                        }
+                    }
+                }
+                if (fieldKey.startsWith("shared:")) {
+                    val canOpen = enabled && options.isNotEmpty()
+                    ExposedDropdownMenuBox(
+                        expanded = expanded,
+                        onExpandedChange = { expanded = canOpen && it },
+                        modifier = Modifier.width(264.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = selected, onValueChange = {}, readOnly = true, enabled = canOpen,
+                            singleLine = true, shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier.fillMaxWidth()
+                                .menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled = canOpen)
+                                .semantics { contentDescription = "$label: $selected" },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) },
+                        )
+                        DropdownMenu(
+                            expanded = expanded, onDismissRequest = { expanded = false },
+                            modifier = Modifier.exposedDropdownSize(), content = menu,
+                        )
+                    }
+                    return@Item
+                }
                 Box {
                     val colors = MaterialTheme.colorScheme
                     val inModal = LocalSettingsInModal.current
@@ -601,30 +646,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
                             tint = colors.onSurfaceVariant,
                         )
                     }
-                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        val firstFocusable = options.firstOrNull { it.enabled && it.key == selectedKey }
-                            ?: options.firstOrNull { it.enabled }
-                        options.forEach { option ->
-                            key(option.key) {
-                                CompactChoiceMenuItem(
-                                    label = option.label,
-                                    selected = option.key == selectedKey,
-                                    autoFocus = option.key == firstFocusable?.key,
-                                    enabled = enabled && expanded && option.enabled,
-                                    onClick = {
-                                        if (mounted && expanded && currentEnabled &&
-                                            currentOptions.any { it.key == option.key && it.enabled }) {
-                                            expanded = false
-                                            currentSelect(option.key)
-                                        }
-                                    },
-                                    modifier = Modifier.semantics {
-                                        contentDescription = "$label: ${option.label}"
-                                    },
-                                )
-                            }
-                        }
-                    }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }, content = menu)
                 }
             }
         }

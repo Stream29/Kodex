@@ -43,7 +43,7 @@ public actual fun EnvironmentSettingsPage(
             EnvironmentSettingsRoute.Overview -> EnvironmentSettingsContent(
                 environments = state.environments,
                 renderer = renderer,
-                onConnect = viewModel::connect,
+                onConnect = if (state.canWrite) viewModel::connect else null,
                 onOpenDetails = { viewModel.openDetail(it.environmentId) },
                 returnFocusEnvironmentId = state.returnFocusEnvironmentId,
             )
@@ -53,13 +53,14 @@ public actual fun EnvironmentSettingsPage(
                     EnvironmentSettingsContent(
                         environments = state.environments,
                         renderer = renderer,
-                        onConnect = viewModel::connect,
+                        onConnect = if (state.canWrite) viewModel::connect else null,
                         onOpenDetails = { viewModel.openDetail(it.environmentId) },
                         returnFocusEnvironmentId = state.returnFocusEnvironmentId,
                     )
                 } else {
                     EnvironmentDetailPageContent(
                         environment = environment,
+                        canWrite = state.canWrite && !environment.readOnly,
                         detail = route,
                         renderer = renderer,
                         onBack = viewModel::navigateToOverview,
@@ -133,13 +134,13 @@ public actual fun EnvironmentSettingsDialogHost(
 public actual fun EnvironmentSettingsContent(
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
-    onConnect: () -> Unit,
+    onConnect: (() -> Unit)?,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
     returnFocusEnvironmentId: EnvironmentId?,
 ) {
     UiColumn {
         renderer.SectionHeader("Execution environments") {
-            renderer.Action(
+            if (onConnect != null) renderer.Action(
                 label = "Connect",
                 onClick = onConnect,
                 enabled = true,
@@ -155,7 +156,7 @@ public actual fun EnvironmentSettingsContent(
                     val label = env.displayName.takeIf(String::isNotBlank) ?: env.environmentId.value
                     val subtitle = buildList {
                         add(env.osPlatform.settingsLabel())
-                        env.hostname.takeIf(String::isNotBlank)?.let(::add)
+                        if (onConnect != null && !env.readOnly) env.hostname.takeIf(String::isNotBlank)?.let(::add)
                     }.joinToString(", ")
                     renderer.Entry(
                         label = label,
@@ -177,6 +178,7 @@ public actual fun EnvironmentSettingsContent(
 @Composable
 private fun EnvironmentDetailPageContent(
     environment: EnvironmentDescriptor,
+    canWrite: Boolean,
     detail: EnvironmentSettingsRoute.Detail,
     renderer: SettingsRenderer,
     onBack: () -> Unit,
@@ -203,7 +205,7 @@ private fun EnvironmentDetailPageContent(
         renderer.Section("Overview") {
             EnvironmentDetail("Status", environment.status.environmentBadgeLabel())
             EnvironmentDetail("Platform", environment.osPlatform.settingsLabel())
-            if (environment.hostname.isNotBlank()) {
+            if (canWrite && environment.hostname.isNotBlank()) {
                 EnvironmentDetail("Hostname", environment.hostname)
             }
             EnvironmentDetail("Environment ID", environment.environmentId.value)
@@ -213,7 +215,7 @@ private fun EnvironmentDetailPageContent(
                     formatPopupTimestamp(Instant.fromEpochMilliseconds(epochMillis), TimeZone.currentSystemDefault()),
                 )
             }
-            UiActions {
+            if (canWrite) UiActions {
                 renderer.Action(
                     label = "Rename…",
                     onClick = onEdit,
@@ -232,6 +234,7 @@ private fun EnvironmentDetailPageContent(
         }
 
         renderer.SectionHeader("Shells") {
+            if (!canWrite) return@SectionHeader
             renderer.Action(
                 label = if (detail.refreshingShells) "Refreshing…" else "Refresh",
                 onClick = onRefreshShells,
@@ -260,7 +263,7 @@ private fun EnvironmentDetailPageContent(
                             supportingText = shell.settingsSupportingText(),
                             enabled = !shellsBusy,
                         ) {
-                            if (shell.spec is EnvironmentShellSpec.Derived) {
+                            if (canWrite && shell.spec is EnvironmentShellSpec.Derived) {
                                 renderer.Action(
                                     label = "Edit",
                                     onClick = { onEditShell(shell.name) },

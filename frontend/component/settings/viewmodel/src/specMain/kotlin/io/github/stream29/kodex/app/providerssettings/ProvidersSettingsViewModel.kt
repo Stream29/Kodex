@@ -14,7 +14,10 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
-import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.cli.settings.ResourcesTab
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
@@ -36,7 +39,7 @@ public const val ProviderGenerationConflictMessage: String = "Changed elsewhere,
 /**
  * Host-owned read sources and backend mutation ports for `Settings > Providers`,
  * unifying OAuth and API key providers, ACP client profiles,
- * per-provider model catalogs/usage, and global cloud tool routing.
+ * and per-provider model catalogs and usage.
  *
  * Closing the child releases its observations and in-flight UI waits only; it never closes
  * these borrowed host sources.
@@ -45,16 +48,11 @@ public interface ProvidersSettingsDataSource {
     /** Per-provider summaries paired with their isolated base model catalogs and statuses. */
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
 
-    /** Global cloud tool routing settings (`BackendSettings.toolRouting`). */
-    public val toolRouting: StateFlow<ToolRoutingSettings>
-
     /** Execution environment inventory for binding ACP clients and online/offline badges. */
     public val environments: StateFlow<List<EnvironmentDescriptor>>
 
-    /** Application-owned shared failure flag. */
-
     /** Request opening the host OAuth / Device Code login overlay for [target]. */
-    public fun openChatGptOAuthLogin(target: OpenAiOAuthTarget): Unit
+    public fun openChatGptOAuthLogin(target: OpenAiOAuthTarget, resourceScope: ResourceScope): Unit
 
     /** Create or update an API key provider without changing its protocol. */
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
@@ -63,27 +61,27 @@ public interface ProvidersSettingsDataSource {
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
 
     /** Delete a cloud provider by id. */
-    public suspend fun deleteProvider(providerId: String): Boolean
+    public suspend fun deleteProvider(providerId: String, scope: ResourceScope): Boolean
 
     /** Test connectivity against a provider's `/models` endpoint. */
-    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
+    public suspend fun testProviderConnection(providerId: String, scope: ResourceScope): TestProviderConnectionResult
 
     /** Explicitly refresh one provider's isolated model catalog. */
-    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
+    public suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope): ModelCatalogRefreshResult
 
     /** Read cached usage without starting a new provider request. */
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
 
     /** Trigger a backend account-usage refresh for one ChatGPT OAuth provider. */
-    public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState
+    public suspend fun refreshProviderAccountUsage(providerId: String, scope: ResourceScope): SettingsAccountUsageState
 
     /** Consume an explicitly selected and confirmed usage reset credit for one OAuth provider. */
-    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
+    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String, scope: ResourceScope): CodexRateLimitResetOutcome
 
     /** List registered ACP client profiles. */
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
     public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState
-    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long? = null): AcpAccountUsageState
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, scope: ResourceScope, maxAgeSeconds: Long? = null): AcpAccountUsageState
 
     /** Create or update an ACP client profile. */
     public suspend fun upsertAcpClientConfig(
@@ -93,21 +91,18 @@ public interface ProvidersSettingsDataSource {
         command: String,
         args: List<String> = emptyList(),
         defaults: Map<String, String> = emptyMap(),
+        scope: ResourceScope,
     ): AcpClientConfig
 
     /** Delete an ACP client profile by id. */
-    public suspend fun deleteAcpClientConfig(id: String): Boolean
+    public suspend fun deleteAcpClientConfig(id: String, scope: ResourceScope): Boolean
 
     /** Probe live config options from an online ACP client profile. */
-    public suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig
-
-    /** Admit a CAS update to `BackendSettings.toolRouting`. */
-    public fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings)
+    public suspend fun probeAcpClientConfigOptions(id: String, scope: ResourceScope): AcpClientConfig
 
     /** Report a non-cancellation failure to the shared host failure authority. */
     public fun reportFailure(failure: Throwable): Unit
 
-    /** Acknowledge the shared failure authority. */
 }
 
 /** Transient connectivity-test status for one cloud provider. */
@@ -393,12 +388,14 @@ public sealed interface ProvidersDialog {
 
 /** Complete read-only UI projection for `Settings > Providers`. */
 public data class ProvidersSettingsState(
+    public val tab: ResourcesTab = ResourcesTab.Providers,
+    public val canWrite: Boolean = false,
+    public val platformLabels: List<String> = emptyList(),
     public val providerCatalogs: List<ProviderCatalogEntry> = emptyList(),
     public val acpClients: List<AcpClientConfig> = emptyList(),
     public val acpClientsLoading: Boolean = false,
     public val acpClientsError: String? = null,
     public val environments: List<EnvironmentDescriptor> = emptyList(),
-    public val toolRouting: ToolRoutingSettings = ToolRoutingSettings(),
     public val testStates: Map<String, ProviderConnectionTestState> = emptyMap(),
     public val catalogRefreshStates: Map<String, ProviderModelRefreshState> = emptyMap(),
     public val route: ProvidersRoute = ProvidersRoute.Overview,
@@ -417,14 +414,6 @@ public data class ProvidersSettingsState(
     public val providers: List<ProviderSummary>
         get() = providerCatalogs.map { it.provider }
 
-    public val webSearchProviders: List<ProviderSummary>
-        get() = providerCatalogs.mapNotNull { entry ->
-            entry.provider.takeIf { ProviderCapability.WebSearch in it.capabilities && entry.webSearchModel != null }
-        }
-
-    public val imageProviders: List<ProviderSummary>
-        get() = providers.filter { ProviderCapability.Image in it.capabilities }
-
     public val activeDetailEntry: ProviderCatalogEntry?
         get() = (route as? ProvidersRoute.ProviderDetail)?.let { detail ->
             providerCatalogs.firstOrNull { it.provider.id == detail.providerId }
@@ -442,6 +431,7 @@ public data class ProvidersSettingsState(
  * and every mutation sends optimistic CAS `expectedGeneration` without page-level dirty state.
  */
 public interface ProvidersSettingsViewModel : AutoCloseable {
+    public fun setContext(nav: SettingsNavState, user: UserContext?)
     public val state: StateFlow<ProvidersSettingsState>
 
     /** Active per-provider usage reset modal child when opened from an OAuth provider detail page. */
@@ -595,12 +585,6 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
 
     /** Confirms ACP client deletion for the modal matching [token]. */
     public fun confirmDeleteAcpClient(token: Long): Unit
-
-    /** Sets the global Web Search provider id (`null` disables web search). */
-    public fun setWebSearchProvider(providerId: String?): Unit
-
-    /** Sets the global Image Generation provider id (`null` disables image generation). */
-    public fun setImageProvider(providerId: String?): Unit
 
     override fun close(): Unit
 }

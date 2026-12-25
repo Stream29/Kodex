@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -191,8 +192,5 @@ public interface OpenAiLoginViewModel : AutoCloseable {
  * must not initiate login until the returned child's start command.
  */
 public fun interface OpenAiLoginViewModelFactory {
-    public fun create(target: OpenAiOAuthTarget): OpenAiLoginViewModel
+    public fun create(target: OpenAiOAuthTarget, scope: ResourceScope): OpenAiLoginViewModel
 }
-
-public fun OpenAiLoginViewModelFactory.create(): OpenAiLoginViewModel =
-    create(OpenAiOAuthTarget.CreateNew())

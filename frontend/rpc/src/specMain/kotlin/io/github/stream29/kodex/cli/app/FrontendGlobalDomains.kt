@@ -12,6 +12,7 @@ import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,5 +35,5 @@ public class FrontendGlobalDomains internal constructor(
 
 public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
-    startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
+    startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains

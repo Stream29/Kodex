@@ -44,7 +44,8 @@ import io.github.stream29.kodex.frontend.component.session.contract.PersistedSes
 import io.github.stream29.kodex.app.sessioncatalog.contract.PendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.pendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.cli.settings.SettingsSectionId
+import io.github.stream29.kodex.cli.app.rememberSessionEditor
 import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorOverlay
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorOverlayStratum
@@ -57,6 +58,7 @@ import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessionca
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
+import io.github.stream29.kodex.cli.settings.SettingsNavState
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -244,7 +246,13 @@ private fun GraphicalApplication(
             Column(
                 Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent),
             ) {
-                WorkspaceTopBar({ openSettings { viewModel.openSettings(initialPage = SettingsPage.General) } }) { tabMaximum ->
+                WorkspaceTopBar(
+                    identity = viewModel.identity.collectAsState().value,
+                    signOut = browserSession?.signOut,
+                    onOpenSettings = { scope ->
+                        openSettings { viewModel.openSettings(initialPage = SettingsNavState(scope)) }
+                    },
+                ) { tabMaximum ->
                     ApplicationTabBarContent(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(tabMaximum),
                         onOperationFailure, onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
@@ -677,8 +685,8 @@ private fun GraphicalApplication(
                                             key(GraphicalRootOwnerKey(selectedBuiltIn), GraphicalRootOwnerKey(selectedAgent)) {
                                                 val pageTarget = rememberAgentPageActionTarget(selectedBuiltIn, selectedAgent)
                                                 val summary = readSummary(selectedBuiltIn.agentId)
-                                                val canRenameSession = summary?.role == AgentTabRole.Root
-                                                ComposeBuiltInSessionConfigBody(
+                                                val editor = rememberSessionEditor(viewModel, pageTarget)
+                                                if (editor != null) ComposeBuiltInSessionConfigBody(
                                                     agent = selectedAgent,
                                                     awaitingParentReply = summary?.pendingReply == PendingReply.Parent,
                                                     environments = viewModel.sessionCatalog?.environments,
@@ -687,26 +695,7 @@ private fun GraphicalApplication(
                                                             actions.browseAgentWorkingDirectory(pageTarget)
                                                         }
                                                     },
-                                                    onOpenSettings = {
-                                                        openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) }
-                                                    },
-                                                    onRenameSession = if (canRenameSession) {
-                                                        {
-                                                            fun canOpenRenameNow(): Boolean =
-                                                                viewModel.navigation.value.selectedTab === selectedBuiltIn &&
-                                                                    pageTarget.isCurrent() &&
-                                                                    viewModel.summaries.value[selectedBuiltIn.agentId]?.role == AgentTabRole.Root &&
-                                                                    selectedBuiltIn.lifecycle.value == PersistedSessionLifecycleState.Open &&
-                                                                    selectedAgent.lifecycle.value == AgentLifecycleState.Open
-                                                            if (canOpenRenameNow()) {
-                                                                command {
-                                                                    if (canOpenRenameNow()) {
-                                                                        viewModel.openRename(selectedBuiltIn.agentId, selectedBuiltIn)
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    } else null,
+                                                    sessionSettings = editor,
                                                     onOperationFailure = onOperationFailure,
                                                     isCurrent = {
                                                         viewModel.navigation.value.selectedTab === selectedBuiltIn &&
@@ -778,7 +767,7 @@ private fun GraphicalApplication(
                                         newLineKey = currentNewLineKey,
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory() },
-                                        onOpenSettings = { openSettings { viewModel.openSettings(initialPage = SettingsPage.NewSession) } },
+                                        onOpenSettings = { openSettings { viewModel.openSettings(SettingsNavState(section = SettingsSectionId.SharedSettings)) } },
                                         onOperationFailure = onOperationFailure,
                                         isConfigurationCurrent = {
                                             viewModel.navigation.value.selection == ApplicationTabSelection.NewSession
@@ -846,7 +835,7 @@ private fun GraphicalApplication(
                                                             actions.browseAgentWorkingDirectory(pageTarget)
                                                         }
                                                     },
-                                                    { openSettings { viewModel.openSettings(pageTarget, SettingsPage.CurrentSession) } },
+                                                    { toggle(ToolWindowId.SessionConfig) },
                                                     awaitingParentReply = false,
                                                 )
                                             }
@@ -1064,9 +1053,15 @@ private fun GraphicalApplication(
                 }
             }
             ApplicationPopupContent(
-                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, openExternalUrl),
+                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(openExternalUrl),
                 onOperationFailure, openExternalUrl,
             )
+            browserSession?.signOut?.let { signOut ->
+                BrowserSignOutConfirmation(signOut)
+                signOut.failure?.let { failure ->
+                    LaunchedEffect(failure) { viewModel.toastHost?.show(failure, FrontendToastSeverity.Error) }
+                }
+            }
             if (pendingPreviewReplacement) {
                 val saveState = (preview.state.value as? EnvironmentPreviewState.File)?.editSession?.saveState
                 val unknown = saveState is EnvironmentSaveState.OutcomeUnknown

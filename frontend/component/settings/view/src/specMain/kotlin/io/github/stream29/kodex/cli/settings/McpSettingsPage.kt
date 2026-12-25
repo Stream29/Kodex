@@ -71,7 +71,7 @@ public expect fun McpSettingsContent(
     reconnectingServers: Set<String>,
     returnFocusServerName: String?,
     renderer: SettingsRenderer,
-    onAdd: () -> Unit,
+    onAdd: (() -> Unit)?,
     onOpenDetails: (McpServerSettingsState) -> Unit,
     onSetEnabled: (McpServerSettingsState, Boolean) -> Unit,
     onReconnect: (McpServerSettingsState) -> Unit,

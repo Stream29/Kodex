@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.cli.settings.SettingsScope
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
+
 import io.github.stream29.kodex.frontend.component.widgets.ui.AgentSummaryReader
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
@@ -52,11 +55,13 @@ public expect fun ApplicationPersistedSurfaceContent(
 public interface ApplicationRootActions {
     public fun openNewSession()
     public fun browseWorkingDirectory(): Unit
-    /** Opens Current Session for a captured target, or New Session for the singleton draft. */
-    public fun openSettings(target: AgentTabViewModel?): Unit
+    public fun openSharedSettings(): Unit
+    public fun openAccountSettings(scope: SettingsScope): Unit
     public fun browseAgentWorkingDirectory(target: AgentPageActionTarget): Unit
-    public fun openAgentSettings(target: AgentPageActionTarget): Unit
 }
+
+@Composable
+public expect fun rememberSessionEditor(viewModel: ApplicationViewModel, target: AgentPageActionTarget): SessionSettingsViewModel?
 
 /** Captures the page's existing selection without choosing or opening any Agent. */
 @Composable

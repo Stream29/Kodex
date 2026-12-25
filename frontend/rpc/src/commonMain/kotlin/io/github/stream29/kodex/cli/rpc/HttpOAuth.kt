@@ -10,6 +10,7 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -33,12 +34,13 @@ internal suspend fun startHttpOAuth(
     business: GlobalBusiness,
     target: OAuthTarget,
     scope: CoroutineScope,
+    resourceScope: ResourceScope,
 ): KodexAuthLoginAttempt {
     currentCoroutineContext().ensureActive()
     scope.coroutineContext.ensureActive()
 
     val started = try {
-        business.startOAuthAttempt(target)
+        business.startOAuthAttempt(target, resourceScope)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {

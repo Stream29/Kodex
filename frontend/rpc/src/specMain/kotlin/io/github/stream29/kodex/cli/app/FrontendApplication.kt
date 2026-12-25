@@ -35,11 +35,12 @@ public expect fun httpFrontendServices(
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
 ): FrontendApplicationServices
 
-/** Installs the same service graph with a host-owned online signal for interrupting read backoff. */
+/** Check the host's preloaded partition before consuming seeds or starting business subscriptions. */
 public expect fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: Flow<Unit>,
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)? = null,
+    validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit = {},
 ): FrontendApplicationServices
 
 /** Returns whether a frontend startup read failed temporarily, rather than being rejected. */

@@ -8,7 +8,6 @@ import androidx.compose.runtime.key
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
-import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiColumn
 
 @Composable
@@ -26,15 +25,12 @@ public actual fun ApplicationPreferencesContent(
                 PreferencesWidthItem(renderer, "Right sidebar width", state.rightWidth, viewModel::setRightWidth)
             }
         }
-        renderer.Section(title = "Input") {
-            renderer.Choice(
-                fieldKey = PreferencesChoiceField.InputKeys.name, label = "Send and new line",
-                options = NewLineKey.entries.map { UiChoiceOption(it.name, it.preferencesLabel()) },
-                selectedKey = state.newLineKey.name,
-                onSelect = { selected -> NewLineKey.entries.firstOrNull { it.name == selected }?.let(viewModel::setNewLineKey) },
-                enabled = true, supportingText = null,
-            )
-        }
+    } }
+}
+
+@Composable
+internal fun BrowserPushContent(renderer: SettingsRenderer) {
+    UiColumn {
         LocalBrowserPushSettings.current?.let { push ->
             LaunchedEffect(push) { push.refresh() }
             val status by push.state.collectAsState()
@@ -58,7 +54,7 @@ public actual fun ApplicationPreferencesContent(
                 }
             }
         }
-    } }
+    }
 }
 
 @Composable
@@ -73,16 +69,4 @@ private fun PreferencesWidthItem(renderer: SettingsRenderer, label: String, colu
             onClick = { onChange(columns + 1) }, autoFocus = false, role = UiActionRole.Normal,
         )
     }
-}
-
-private fun NewLineKey.preferencesLabel(): String {
-    val send = when (submitKey) {
-        SubmitKey.Enter -> "Enter"
-        SubmitKey.CtrlEnter -> "Ctrl+Enter"
-    }
-    val newline = when (this) {
-        NewLineKey.ShiftEnter -> "Shift+Enter"
-        NewLineKey.Enter -> "Enter"
-    }
-    return "$send sends; $newline adds a new line"
 }

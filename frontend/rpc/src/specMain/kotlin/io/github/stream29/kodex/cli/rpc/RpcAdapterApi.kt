@@ -6,15 +6,11 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
-import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
-import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
-import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
@@ -26,6 +22,7 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -59,31 +56,17 @@ public expect class RpcGlobalEditor(
     global: RpcGlobalSettings,
     rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
-    startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)? = null,
+    startLogin: (suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt)? = null,
 ) : GlobalSettingsViewModel {
     override val environmentSettings: EnvironmentSettingsViewModel
-    override val contextSourceSettings: ContextSourceSettingsViewModel
-    override val sessionTitleSettings: SessionTitleSettingsViewModel
     override val applicationPreferences: ApplicationPreferencesViewModel
     override val providersSettings: ProvidersSettingsViewModel
     override val mcpSettings: McpSettingsViewModel
-    override val hookSettings: HookSettingsViewModel
-    override val frontendErrorHooks: HookSettingsViewModel
     override val effects: Flow<GlobalSettingsEffect>
     override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>
     override fun dismissOperationFailure(): Unit
     override fun close(): Unit
 }
-
-/**
- * Host composition of a real defaults component and its independent application-scope write queue.
- * All projection, revisions and command admission belong to the component; this adapter owns only
- * field-specific backend writes and queue disposal. Closing the child cannot cancel accepted writes.
- */
-public expect fun RpcNewSessionSettings(
-    global: RpcGlobalSettings,
-    applicationScope: CoroutineScope,
-): NewSessionSettingsViewModel
 
 /** Local availability, not a remote execution state or a synthetic Agent lifecycle. */
 public sealed interface SessionViewStatus {

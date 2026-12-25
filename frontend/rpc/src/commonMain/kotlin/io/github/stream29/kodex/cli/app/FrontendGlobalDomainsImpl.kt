@@ -21,6 +21,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
@@ -28,7 +29,7 @@ import kotlinx.coroutines.coroutineScope
 
 public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
-    startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
+    startLogin: suspend (OAuthTarget, CoroutineScope, ResourceScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
     val notifications = rpcReconnectNotifications()
     val (settings, initialGroupHeads) = coroutineScope {
@@ -82,8 +83,10 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         },
         editSettings = { RpcGlobalEditor(settings, global, scope, startLogin) },
         editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { global }, scope, accessBackendUrl) },
-        login = OpenAiLoginViewModelFactory { target ->
-            createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope) }, scope)
+        login = OpenAiLoginViewModelFactory { target, resourceScope ->
+            createOpenAiLoginViewModel(
+                OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope, resourceScope) }, scope,
+            )
         },
         newLineKey = settings.settings.projectState { it.newLineKey },
         sidebarSettings = createSidebarSettingsViewModel(

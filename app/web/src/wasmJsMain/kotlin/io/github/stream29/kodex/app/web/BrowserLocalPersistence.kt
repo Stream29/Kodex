@@ -51,7 +51,6 @@ import io.github.stream29.kodex.utils.localstorage.LocalStorageValidationExcepti
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -132,10 +131,7 @@ private const val LeaderSwitchRetryDelayMs: Long = 150L
 /** Matches `LocalStorageValidation.kt`'s `backendKeyPattern`. */
 internal val BackendInstanceIdPattern: Regex = Regex("[a-zA-Z0-9._-]{1,128}")
 
-/**
- * Single source of truth for all `LocalStorageScope.Backend(backendInstanceId)` business namespaces.
- * Active sign-out and the Settings clear action target these namespaces for the current valid backend only.
- */
+/** Account data removed on sign-out, never from an unowned legacy namespace. */
 internal val BackendBusinessNamespaces: Set<String> = linkedSetOf(
     DraftsStorageNamespace,
     TabsStorageNamespace,
@@ -145,27 +141,16 @@ internal val BackendBusinessNamespaces: Set<String> = linkedSetOf(
     EnvFileFoldsStorageNamespace,
 )
 
-/** Non-sensitive Device-scoped UI preference namespaces preserved across active sign-out. */
-internal val DevicePreferenceNamespaces: Set<String> = linkedSetOf(
+/** Preferences share the account partition but survive sign-out until explicitly cleared. */
+private val AccountPreferenceNamespaces: Set<String> = linkedSetOf(
     SidebarsStorageNamespace,
     PreviewModeStorageNamespace,
-)
-
-/** Legacy namespaces previously stored under `LocalStorageScope.Device` before Backend(b) scoping. */
-internal val LegacyDeviceBusinessNamespaces: Set<String> = linkedSetOf(
-    DraftsStorageNamespace,
-    TabsStorageNamespace,
 )
 
 private val PersistenceJson: Json = Json {
     encodeDefaults = true
     ignoreUnknownKeys = false
 }
-
-internal fun validBackendStorageScope(backendInstanceId: String?): LocalStorageScope.Backend? =
-    backendInstanceId
-        ?.takeIf { BackendInstanceIdPattern.matches(it) }
-        ?.let { LocalStorageScope.Backend(it) }
 
 internal fun agentDraftStorageKey(agentId: AgentId): String = "agent:${agentId.value}"
 
@@ -829,10 +814,11 @@ private fun decodeEnvFileFoldsNamespace(
 
 internal suspend fun preloadLocalSidebarSeed(
     store: ClientLocalStore,
+    backendScope: LocalStorageScope.Backend,
     logWarning: (String) -> Unit = ::logBrowserPersistenceWarning,
 ): SidebarLocalSeed? {
     val raw = try {
-        store.get(LocalStorageScope.Device, SidebarsStorageNamespace, SidebarsStorageKey)
+        store.get(backendScope, SidebarsStorageNamespace, SidebarsStorageKey)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Throwable) {
@@ -849,12 +835,9 @@ internal suspend fun preloadLocalSidebarSeed(
 
 internal suspend fun clearAllBrowserLocalStorage(
     store: ClientLocalStore,
-    backendScope: LocalStorageScope.Backend?,
+    backendScope: LocalStorageScope.Backend,
 ): ClientLocalStoreDurability = store.clearNamespaces(
-    buildMap {
-        put(LocalStorageScope.Device, DevicePreferenceNamespaces + LegacyDeviceBusinessNamespaces)
-        if (backendScope != null) put(backendScope, BackendBusinessNamespaces)
-    },
+    mapOf(backendScope to (AccountPreferenceNamespaces + BackendBusinessNamespaces)),
 )
 
 // The caller owns the I/O lock and the attempt. Only a null *after* beforeMutation is a CAS miss.
@@ -1099,7 +1082,7 @@ internal class NonBlockingLocalPersistenceChannel(
 internal class BrowserLocalPersistenceBarrier(
     val store: ClientLocalStore,
     val controller: BrowserLocalPersistenceController?,
-    val backendScope: LocalStorageScope.Backend? = controller?.backendScope,
+    private val backendScope: LocalStorageScope.Backend,
 ) {
     private var storeClosed = false
 
@@ -1123,12 +1106,12 @@ internal class BrowserLocalPersistenceBarrier(
 
     /**
      * Stops the persistence controller write loop and waits for any in-flight controller work to
-     * finish, then clears all `Backend(b)` business namespaces while preserving `Device` UI preferences.
+     * finish, then clears the active account’s business data while preserving its UI preferences.
      */
     suspend fun stopControllerAndClearBackendData() {
         withContext(NonCancellable) {
             controller?.closeAndJoin()
-            if (!storeClosed && backendScope != null) {
+            if (!storeClosed) {
                 when (store.clearNamespaces(mapOf(backendScope to BackendBusinessNamespaces))) {
                     ClientLocalStoreDurability.Persistent -> Unit
                     ClientLocalStoreDurability.InMemory -> logBrowserPersistenceWarning(
@@ -1142,10 +1125,7 @@ internal class BrowserLocalPersistenceBarrier(
         }
     }
 
-    /**
-     * Targets Device preferences and legacy Device records, plus current-backend records when
-     * the backend scope is valid. Does not change cloud state.
-     */
+    /** Clears only this account’s partition; does not change cloud state. */
     suspend fun clearAllLocalBrowserData(): ClientLocalStoreDurability {
         check(!storeClosed) { "Local browser storage is closed." }
         val activeController = controller
@@ -1191,7 +1171,7 @@ internal class BrowserLocalPersistenceController(
     scope: CoroutineScope,
     private val viewModel: ApplicationViewModel,
     private val store: ClientLocalStore,
-    backendInstanceId: String? = null,
+    private val backendScope: LocalStorageScope.Backend,
     private val sidebarSettings: SidebarSettingsViewModel? = null,
     private val preloadedSidebarSeed: SidebarLocalSeed? = null,
     private val preloadedWorkspaceSeed: WorkspaceLocalSeed? = null,
@@ -1204,8 +1184,6 @@ internal class BrowserLocalPersistenceController(
     private val registerPageHide: ((() -> Unit) -> AutoCloseable)? = null,
     private val logWarning: (String) -> Unit = ::logBrowserPersistenceWarning,
 ) : AutoCloseable {
-    internal val backendScope: LocalStorageScope.Backend? = validBackendStorageScope(backendInstanceId)
-
     private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
         if (throwable !is CancellationException) {
             logWarning("Browser local persistence error: ${throwable.diagnosticSummary()}")
@@ -1218,7 +1196,6 @@ internal class BrowserLocalPersistenceController(
     private val draftIoMutex = Mutex()
     private val tabsIoMutex = Mutex()
     private val flushMutex = Mutex()
-    private val migrationReady = CompletableDeferred<Unit>()
     private val emittedWarningNotices = mutableSetOf<String>()
 
     /** Reusable non-blocking channel exposed for P0 preferences and future C3 continuity state. */
@@ -1235,7 +1212,7 @@ internal class BrowserLocalPersistenceController(
     private var tabsRestoreCompleted = false
     private var tabsRestoreJob: Job? = null
 
-    /** No backend scope means no restore job. Empty, corrupt and untouched snapshots all finish here. */
+    /** Empty, corrupt and untouched snapshots all finish here. */
     suspend fun awaitTabsRestored(): Boolean {
         tabsRestoreJob?.join()
         return !closed && tabsRestoreCompleted
@@ -1244,7 +1221,7 @@ internal class BrowserLocalPersistenceController(
     private var navigationJob: Job? = null
     private var tabIndex: Pair<List<AgentTabViewModel>, Map<AgentId, AgentTabViewModel>>? = null
     private val canPersistTabs: Boolean
-        get() = !closed && backendScope != null && tabsRestoreCompleted && navigationJob?.isActive == true
+        get() = !closed && tabsRestoreCompleted && navigationJob?.isActive == true
     private val draftContents = mutableMapOf<String, DraftContent>()
     private var tabsContent: TabsContent? = null
     private var drainFailed = false
@@ -1301,10 +1278,12 @@ internal class BrowserLocalPersistenceController(
         }
         controllerJob.invokeOnCompletion { releasePageFlush() }
 
+        // Unpartitioned drafts and tabs have no provable owner. Never adopt them on first sign-in.
+        val activeBackendScope = backendScope
         // Probe initial store durability once so :memory: fallback surfaces a clear one-time notice immediately.
         controllerScope.launch {
             val durability = try {
-                store.probeDurability(LocalStorageScope.Device, SidebarsStorageNamespace, SidebarsStorageKey)
+                store.probeDurability(activeBackendScope, SidebarsStorageNamespace, SidebarsStorageKey)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Throwable) {
@@ -1313,7 +1292,7 @@ internal class BrowserLocalPersistenceController(
             if (!closed) observeDurability(durability)
         }
 
-        // Device-scoped P0 UI preferences (non-blocking; never enter BrowserLocalPersistenceBarrier).
+        // Account-scoped UI preferences use the non-blocking channel.
         if (sidebarSettings != null) {
             controllerScope.launch {
                 restoreAndObserveSidebars(sidebarSettings)
@@ -1326,36 +1305,15 @@ internal class BrowserLocalPersistenceController(
             }
         }
 
-        // Backend(b)-scoped business persistence (fail-closed when backendScope is absent/invalid).
-        val activeBackendScope = backendScope
-        if (activeBackendScope == null) {
-            logWarning(
-                "Client local backend persistence disabled (missing or invalid backend_instance_id); fail-closed without falling back to Device scope.",
-            )
-            migrationReady.complete(Unit)
-            tabsRestoreCompleted = true
-            return
-        }
-
         val initialNavigation = viewModel.navigation.value
         val initialTabs = alignTabs(initialNavigation)
         controllerScope.launch {
-            try {
-                migrateLegacyDeviceBusinessData(activeBackendScope)
-            } finally {
-                migrationReady.complete(Unit)
-            }
-        }
-        controllerScope.launch {
-            migrationReady.await()
             if (!closed) observeComposer(activeBackendScope, NewSessionDraftKey, viewModel.newSession.composer)
         }
         navigationJob = controllerScope.launch {
-            migrationReady.await()
             if (!closed) observeNavigation(activeBackendScope)
         }
         tabsRestoreJob = controllerScope.launch {
-            migrationReady.await()
             if (closed) return@launch
             restoreOpenTabs(activeBackendScope, initialNavigation, initialTabs)
             currentCoroutineContext().ensureActive()
@@ -1365,7 +1323,6 @@ internal class BrowserLocalPersistenceController(
             alignTabs()
         }
         controllerScope.launch {
-            migrationReady.await()
             if (!closed) restoreAndObserveNewSessionOverrides(activeBackendScope)
         }
         viewModel.sessionCatalog?.let { catalog ->
@@ -1391,13 +1348,11 @@ internal class BrowserLocalPersistenceController(
         }
         viewModel.recentDirectories?.let { registry ->
             controllerScope.launch {
-                migrationReady.await()
                 if (!closed) restoreAndObserveRecentDirectories(activeBackendScope, registry)
             }
         }
         viewModel.environmentFiles?.let { files ->
             controllerScope.launch {
-                migrationReady.await()
                 if (!closed) restoreAndObserveEnvironmentFileFolds(activeBackendScope, files)
             }
         }
@@ -1410,16 +1365,9 @@ internal class BrowserLocalPersistenceController(
     }
 
     internal suspend fun hasUnsentDrafts(): Boolean {
-        val activeBackendScope = backendScope
-        if (activeBackendScope == null) {
-            return collectLiveActiveComposers().any { (_, composer) ->
-                val state = composer.state.value
-                state.lifecycle == ComposerLifecycle.Open && state.text.isNotBlank()
-            }
-        }
         if (sampleDrafts().values.any { it.content.text.isNotBlank() }) return true
         val persistedEntries = try {
-            store.getNamespace(activeBackendScope, DraftsStorageNamespace)
+            store.getNamespace(backendScope, DraftsStorageNamespace)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
@@ -1429,30 +1377,6 @@ internal class BrowserLocalPersistenceController(
         }
         return persistedEntries.values.any { raw ->
             decodeDraftEnvelope(raw).isNotBlank()
-        }
-    }
-
-    private suspend fun migrateLegacyDeviceBusinessData(backend: LocalStorageScope.Backend) {
-        for (namespace in LegacyDeviceBusinessNamespaces) {
-            currentCoroutineContext().ensureActive()
-            val durability = try {
-                store.moveDeviceNamespaceIfBackendEmpty(backend, namespace)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                logWarning("Could not confirm legacy '$namespace' migration: ${failure.diagnosticSummary()}")
-                continue
-            }
-            currentCoroutineContext().ensureActive()
-            try {
-                if (!closed) observeDurability(durability)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                currentCoroutineContext().ensureActive()
-                logWarning("Failed to report storage durability for '$namespace': ${failure.diagnosticSummary()}")
-            }
         }
     }
 
@@ -1476,7 +1400,7 @@ internal class BrowserLocalPersistenceController(
                             val written = revokeBeforeClear(drafts, tabs)
                             val medium = clearAllBrowserLocalStorage(store, backendScope)
                             currentCoroutineContext().ensureActive()
-                            if (!closed && backendScope != null && medium == ClientLocalStoreDurability.Persistent) {
+                            if (!closed && medium == ClientLocalStoreDurability.Persistent) {
                                 finishClear(drafts, tabs, written)
                             }
                             medium
@@ -1556,7 +1480,7 @@ internal class BrowserLocalPersistenceController(
     }
 
     internal suspend fun drainPending(sampleCurrentDrafts: Boolean) {
-        if (!closed && started && backendScope != null && migrationReady.isCompleted) {
+        if (!closed && started) {
             flushMutex.withLock {
                 currentCoroutineContext().ensureActive()
                 if (closed) return@withLock
@@ -1592,8 +1516,7 @@ internal class BrowserLocalPersistenceController(
     ): Deferred<BrowserPersistenceFlushResult> {
         val window = restoreWindow
         return controllerScope.async {
-            val scope = backendScope ?: return@async BrowserPersistenceFlushResult(false, "backend-instance-id-invalid")
-            if (!migrationReady.isCompleted) return@async BrowserPersistenceFlushResult(false, "migrating")
+            val scope = backendScope
             val epoch = pageHideEpoch
             flushMutex.withLock {
                 fun valid() = current() && started && !closed && pageHideEpoch == epoch && !pageHideFlushActive
@@ -1673,7 +1596,7 @@ internal class BrowserLocalPersistenceController(
 
     private suspend fun restoreAndObserveSidebars(sidebar: SidebarSettingsViewModel) {
         if (preloadedSidebarSeed == null) {
-            val raw = nonBlockingChannel.read(LocalStorageScope.Device, SidebarsStorageNamespace, SidebarsStorageKey)
+            val raw = nonBlockingChannel.read(backendScope, SidebarsStorageNamespace, SidebarsStorageKey)
             if (raw != null && !closed) {
                 versionedSnapshotValueOrNull(
                     decoded = decodeSidebarsSnapshot(raw),
@@ -1685,8 +1608,8 @@ internal class BrowserLocalPersistenceController(
         sidebar.localPersistenceState.collect { seed ->
             if (seed == null || closed) return@collect
             nonBlockingChannel.scheduleWrite(
-                channelKey = "device:$SidebarsStorageNamespace/$SidebarsStorageKey",
-                storageScope = LocalStorageScope.Device,
+                channelKey = "backend:$SidebarsStorageNamespace/$SidebarsStorageKey",
+                storageScope = backendScope,
                 namespace = SidebarsStorageNamespace,
                 key = SidebarsStorageKey,
                 debounceMs = preferenceDebounceMs,
@@ -1700,7 +1623,7 @@ internal class BrowserLocalPersistenceController(
     private suspend fun restoreAndObserveDocumentPreviewMode(
         preview: EnvironmentPreviewViewModel,
     ) {
-        val raw = nonBlockingChannel.read(LocalStorageScope.Device, PreviewModeStorageNamespace, PreviewModeStorageKey)
+        val raw = nonBlockingChannel.read(backendScope, PreviewModeStorageNamespace, PreviewModeStorageKey)
         if (raw != null && !closed) {
             versionedSnapshotValueOrNull(
                 decoded = decodeDocumentPreviewModeSnapshot(raw),
@@ -1711,8 +1634,8 @@ internal class BrowserLocalPersistenceController(
         preview.localDocumentModePersistence.collect { mode ->
             if (mode == null || closed) return@collect
             nonBlockingChannel.scheduleWrite(
-                channelKey = "device:$PreviewModeStorageNamespace/$PreviewModeStorageKey",
-                storageScope = LocalStorageScope.Device,
+                channelKey = "backend:$PreviewModeStorageNamespace/$PreviewModeStorageKey",
+                storageScope = backendScope,
                 namespace = PreviewModeStorageNamespace,
                 key = PreviewModeStorageKey,
                 debounceMs = preferenceDebounceMs,
@@ -1761,7 +1684,6 @@ internal class BrowserLocalPersistenceController(
         restoreManualFolds: (T) -> Unit,
     ) {
         controllerScope.launch {
-            migrationReady.await()
             if (closed) return@launch
             if (preloadedWorkspaceSeed == null) {
                 val raw = nonBlockingChannel.read(
@@ -1899,16 +1821,6 @@ internal class BrowserLocalPersistenceController(
         }
     }
 
-    private fun collectLiveActiveComposers(): List<Pair<String, ComposerViewModel>> {
-        val out = mutableListOf<Pair<String, ComposerViewModel>>()
-        out += NewSessionDraftKey to viewModel.newSession.composer
-        for (tab in viewModel.navigation.value.tabs) {
-            val agent = tab.agent.value ?: continue
-            out += agentDraftStorageKey(tab.agentId) to agent.composer
-        }
-        return out
-    }
-
     private fun removeDraftSlot(key: String) {
         pendingDrafts.remove(key)?.let { if (!it.attempting) it.debounce?.cancel() }
     }
@@ -1925,7 +1837,7 @@ internal class BrowserLocalPersistenceController(
     }
 
     private fun sampleDrafts(): Map<String, LiveDraft> {
-        if (closed || backendScope == null) return emptyMap()
+        if (closed) return emptyMap()
         val live = mutableMapOf<String, LiveDraft>()
         fun sample(key: String, composer: ComposerViewModel, tab: AgentTabViewModel?) {
             if (composer.state.value.lifecycle != ComposerLifecycle.Open) return
@@ -2406,7 +2318,7 @@ internal class BrowserLocalPersistenceController(
 
     private suspend fun commitDraftIfCurrent(draft: PendingDraftWrite, retry: Boolean = false) {
         draftIoMutex.withLock {
-            val scope = backendScope ?: return
+            val scope = backendScope
             val key = draft.tracked.key
             val tracked = draft.tracked
             fun align() = alignDraft(key, tracked.composer, tracked.tab)
@@ -2667,7 +2579,7 @@ internal class BrowserLocalPersistenceController(
         retry: Boolean = false,
     ) {
         tabsIoMutex.withLock {
-            val scope = backendScope ?: return
+            val scope = backendScope
             val navigation = tabs.content
             val rescue = tabs.rescue
             if (rescue == null && navigation.segment.basis == TabsWriteBasis.None) {

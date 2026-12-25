@@ -59,8 +59,8 @@
             <p id="device-note" hidden>Sign in first, then review the device authorization request.</p>
             <p id="auth-message" role="status"></p>
             <form id="password-login" method="post" hidden>
-                <label>Username
-                    <input name="username" type="text" autocomplete="username webauthn" autocapitalize="none" spellcheck="false" autofocus required>
+                <label>User ID
+                    <input name="user_id" type="text" autocomplete="username webauthn" maxlength="128" autocapitalize="none" spellcheck="false" autofocus required>
                 </label>
                 <label>Password
                     <input name="password" type="password" autocomplete="current-password" required>
@@ -68,28 +68,30 @@
                 <button type="submit">Sign in</button>
                 <button id="passkey-login" type="button" hidden>Sign in with a passkey</button>
             </form>
-            <form id="admin-setup" method="post" hidden>
-                <p>Use the one-time bootstrap code shown in the backend startup log.</p>
-                <label>Bootstrap code
-                    <input name="bootstrap_code" type="text" autocomplete="one-time-code" autocapitalize="none" spellcheck="false" autofocus required>
+            <form id="invite-registration" method="post" hidden>
+                <label>User ID
+                    <input name="user_id" type="text" autocomplete="username" maxlength="128" pattern="\S+" autocapitalize="none" spellcheck="false" required>
                 </label>
-                <label>Username
-                    <input name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+                <label>Display name (optional)
+                    <input name="display_name" type="text" autocomplete="nickname">
                 </label>
                 <label>New password
                     <input name="password" type="password" autocomplete="new-password" minlength="12" maxlength="1024" required>
                 </label>
-                <button type="submit">Set up administrator</button>
+                <button type="submit">Create account and join</button>
             </form>
-            <details id="token-fallback" hidden>
-                <summary>Use a device token</summary>
-                <form id="token-login" method="post">
-                    <label>Device token
-                        <input name="token" type="password" autocomplete="off" required>
-                    </label>
-                    <button type="submit">Sign in with device token</button>
-                </form>
-            </details>
+            <form id="device-approval" method="post" hidden>
+                <p id="device-target" dir="auto"></p>
+                <p>Only approve a request you started. Check that the code matches your Kodex client.</p>
+                <label id="device-owner" hidden>Environment owner
+                    <select name="scope">
+                        <option value="user">User (private)</option>
+                        <option value="tenant">Tenant (shared)</option>
+                    </select>
+                </label>
+                <button type="submit" value="approve">Approve</button>
+                <button type="submit" value="deny">Deny</button>
+            </form>
             <button id="auth-retry" type="button" hidden>Check session again</button>
         </section>
     </template>
@@ -104,6 +106,7 @@
             const isRecovering = currentUrl.searchParams.get("kodex-recover") === "1";
             const hasDevice = currentUrl.searchParams.has("device");
             const recoveryUrl = new URL(location.href);
+            if (recoveryUrl.pathname.endsWith("/invite")) recoveryUrl.hash = "";
             recoveryUrl.searchParams.set("kodex-recover", "1");
             if (reloadLink) reloadLink.href = recoveryUrl.href;
 

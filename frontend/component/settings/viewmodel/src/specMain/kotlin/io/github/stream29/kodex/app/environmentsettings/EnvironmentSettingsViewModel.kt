@@ -3,6 +3,9 @@ package io.github.stream29.kodex.app.environmentsettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
@@ -22,12 +25,12 @@ public interface EnvironmentSettingsDependencies {
     /**
      * Revoke registered daemon environment [environmentId].
      */
-    public suspend fun revoke(environmentId: EnvironmentId): Boolean
+    public suspend fun revoke(environmentId: EnvironmentId, scope: ResourceScope): Boolean
 
     /**
      * Rename registered daemon environment [environmentId] to [displayName].
      */
-    public suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+    public suspend fun rename(environmentId: EnvironmentId, displayName: String, scope: ResourceScope): EnvironmentDescriptor
 
     /**
      * Generate a short-lived single-use onboarding command for a new remote daemon environment.
@@ -35,6 +38,7 @@ public interface EnvironmentSettingsDependencies {
     public suspend fun createConnectCommand(
         displayName: String?,
         foreground: Boolean,
+        scope: ResourceScope,
     ): EnvironmentConnectCommand
 
     /** Fetch the current shell catalog for [environmentId]. */
@@ -53,7 +57,7 @@ public interface EnvironmentSettingsDependencies {
         error("Environment shell management is not configured.")
 
     /** Trigger a live host shell probe on an online environment and return the refreshed catalog. */
-    public suspend fun refreshShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+    public suspend fun refreshShells(environmentId: EnvironmentId, scope: ResourceScope): EnvironmentShellCatalog =
         error("Environment shell refresh is not configured.")
 }
 
@@ -127,6 +131,7 @@ public sealed interface EnvironmentSettingsDialog {
 }
 
 public data class EnvironmentSettingsState(
+    public val canWrite: Boolean = false,
     public val environments: List<EnvironmentDescriptor> = emptyList(),
     public val route: EnvironmentSettingsRoute = EnvironmentSettingsRoute.Overview,
     public val returnFocusEnvironmentId: EnvironmentId? = null,
@@ -135,7 +140,7 @@ public data class EnvironmentSettingsState(
 )
 
 /**
- * Settings management ViewModel for execution environments (`SettingsPage.Environments`).
+ * Execution environments for the selected Resources scope.
  *
  * Revoked environments are hidden from the visible inventory (`delete = revoke = remove`), while
  * [allEnvironments] preserves the raw read-only inventory (including `Revoked`) for cross-page
@@ -143,6 +148,7 @@ public data class EnvironmentSettingsState(
  * Ordinary RPC errors report to the shared `operationFailure` authority; cancellation propagates.
  */
 public interface EnvironmentSettingsViewModel : AutoCloseable {
+    public fun setContext(nav: SettingsNavState, user: UserContext?)
     public val state: StateFlow<EnvironmentSettingsState>
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     /** Raw read-only environment inventory including `Revoked` entries for historical name lookup. */

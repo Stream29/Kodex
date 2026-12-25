@@ -1,87 +1,79 @@
 package io.github.stream29.kodex.frontend.component.settings.viewmodel.settings
 
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.identity.UserContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 
 public actual fun createSettingsViewModel(
-    initialPage: SettingsPage,
+    initialPage: SettingsNavState,
+    identity: StateFlow<SettingsIdentity>,
     global: GlobalSettingsViewModel,
-    session: SessionSettingsViewModel,
-    newSession: NewSessionSettingsViewModel,
-    access: AccessSettingsViewModel?,
-    ownerScope: CoroutineScope?,
-): SettingsViewModel = SettingsViewModelImpl(initialPage, global, session, newSession, access, ownerScope)
+    governance: GovernanceViewModel,
+    shared: SharedPreferencesViewModel,
+    access: AccessSettingsViewModel,
+    ownerScope: CoroutineScope,
+): SettingsViewModel = SettingsViewModelImpl(initialPage, identity, global, governance, shared, access, ownerScope)
 
 private class SettingsViewModelImpl(
-    initialPage: SettingsPage,
+    initialPage: SettingsNavState,
+    override val identity: StateFlow<SettingsIdentity>,
     override val global: GlobalSettingsViewModel,
-    override val session: SessionSettingsViewModel,
-    override val newSession: NewSessionSettingsViewModel,
-    override val access: AccessSettingsViewModel?,
-    ownerScope: CoroutineScope?,
+    override val governance: GovernanceViewModel,
+    override val shared: SharedPreferencesViewModel,
+    override val access: AccessSettingsViewModel,
+    ownerScope: CoroutineScope,
 ) : SettingsViewModel {
-    private val normalizedInitialPage: SettingsPage =
-        if (initialPage == SettingsPage.CurrentSession && !session.state.value.showsCurrentSessionPage()) {
-            SettingsPage.General
-        } else {
-            initialPage
-        }
-    private val page = MutableStateFlow(normalizedInitialPage)
-    override val selectedPage = page.asStateFlow()
-    private val observerJob: Job? = ownerScope?.let { SupervisorJob(it.coroutineContext[Job]) }
+    private val current = MutableStateFlow(normalizeNavState(initialPage))
+    override val navigation = current.asStateFlow()
     private var closed = false
-
-    init {
-        if (normalizedInitialPage == SettingsPage.Providers) global.providersSettings.showPage()
-        if (normalizedInitialPage == SettingsPage.Access) access?.showPage()
-        if (ownerScope != null && observerJob != null) {
-            CoroutineScope(ownerScope.coroutineContext + observerJob).launch(start = CoroutineStart.UNDISPATCHED) {
-                session.state.collect { state ->
-                    if (!closed && !state.showsCurrentSessionPage() && page.value == SettingsPage.CurrentSession) {
-                        selectPage(SettingsPage.General)
-                    }
-                }
-            }
+    private val observer = ownerScope.launch(start = CoroutineStart.UNDISPATCHED) {
+        identity.map { UserContext(it.userId, it.tenantId, it.role) }.distinctUntilChanged().collect { user ->
+            if (!closed) activate(current.value, user)
         }
     }
 
-    override fun selectPage(page: SettingsPage) {
-        if (closed || this.page.value == page) return
-        if (page == SettingsPage.CurrentSession && !session.state.value.showsCurrentSessionPage()) return
-        if (this.page.value == SettingsPage.CurrentSession) session.hidePage()
-        if (this.page.value == SettingsPage.Mcp) global.mcpSettings.hidePage()
-        if (this.page.value == SettingsPage.Hooks) {
-            global.hookSettings.hidePage()
-            global.frontendErrorHooks.hidePage()
+    private fun activate(state: SettingsNavState, user: UserContext) {
+        global.providersSettings.setContext(state, user)
+        global.environmentSettings.setContext(state, user)
+        global.mcpSettings.setContext(state, user)
+        if (state.section == SettingsSectionId.Profile) access.showPage()
+        if (state.section == SettingsSectionId.Resources) when (state.resourcesTab) {
+            ResourcesTab.Providers, ResourcesTab.Acp -> global.providersSettings.showPage()
+            ResourcesTab.Environments -> access.showPage()
+            ResourcesTab.Mcp -> Unit
         }
-        if (this.page.value == SettingsPage.ContextSources) global.contextSourceSettings.hidePage()
-        if (this.page.value == SettingsPage.Providers) global.providersSettings.hidePage()
-        if (this.page.value == SettingsPage.Access) access?.hidePage()
-        if (this.page.value == SettingsPage.Environments) global.environmentSettings.hidePage()
-        if (this.page.value == SettingsPage.NewSession) {
-            newSession.hidePage()
-            global.sessionTitleSettings.cancelPending()
+    }
+
+    override fun navigate(state: SettingsNavState) {
+        val old = current.value
+        val next = if (old.scope != state.scope) switchScope(old, state.scope) else normalizeNavState(state)
+        if (closed || old == next) return
+        if (old.section == SettingsSectionId.Profile) access.hidePage()
+        if (old.section == SettingsSectionId.Resources) when (old.resourcesTab) {
+            ResourcesTab.Providers, ResourcesTab.Acp -> global.providersSettings.hidePage()
+            ResourcesTab.Environments -> {
+                global.environmentSettings.hidePage()
+                access.hidePage()
+            }
+            ResourcesTab.Mcp -> global.mcpSettings.hidePage()
         }
         global.dismissOperationFailure()
-        this.page.value = page
-        if (page == SettingsPage.Providers) global.providersSettings.showPage()
-        if (page == SettingsPage.Access) access?.showPage()
+        val user = identity.value
+        activate(next, UserContext(user.userId, user.tenantId, user.role))
+        current.value = next
     }
 
     override fun close() {
         if (closed) return
         closed = true
-        observerJob?.cancel()
-        global.dismissOperationFailure()
-        try { access?.close() } finally {
+        observer.cancel()
+        try { access.close() } finally {
             try { global.close() } finally {
-                try { session.close() } finally { newSession.close() }
+                try { governance.close() } finally { shared.close() }
             }
         }
     }

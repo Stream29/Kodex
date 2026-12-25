@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesViewModel
-import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
-import io.github.stream29.kodex.app.hooksettings.HookSettingsViewModel
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
-import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +13,8 @@ import kotlinx.coroutines.flow.StateFlow
 public sealed interface GlobalSettingsEffect {
     /** The host creates the Login child for [target]. */
     public data class OpenLogin(
-        public val target: OpenAiOAuthTarget = OpenAiOAuthTarget.CreateNew(),
+        public val target: OpenAiOAuthTarget,
+        public val scope: ResourceScope,
     ) : GlobalSettingsEffect
 }
 
@@ -28,19 +27,12 @@ public sealed interface GlobalSettingsEffect {
  * disposing the popup is not backend shutdown or cancellation of an accepted settings write.
  */
 public interface GlobalSettingsViewModel : AutoCloseable {
-    /** Global context roots, custom-source drafts and exact add-dialog interaction. */
-    public val contextSourceSettings: ContextSourceSettingsViewModel
-    /** Automatic-title configuration, not the generator or Session rename operation. */
-    public val sessionTitleSettings: SessionTitleSettingsViewModel
-    /** Runtime sidebar widths and persisted paired input keys, not sidebar navigation. */
+    /** Client-local sidebar widths, not sidebar navigation. */
     public val applicationPreferences: ApplicationPreferencesViewModel
-    /** Unified Cloud Providers (OAuth & Codex API), ACP clients, per-provider catalogs/usage, and tool routing. */
+    /** Provider and ACP inventories, catalogs and usage. */
     public val providersSettings: ProvidersSettingsViewModel
     /** MCP management dialogs/drafts; shared backend clients are not child-owned. */
     public val mcpSettings: McpSettingsViewModel
-    /** Local notification configuration; does not execute Hook commands. */
-    public val hookSettings: HookSettingsViewModel
-    public val frontendErrorHooks: HookSettingsViewModel
     /** Execution environment inventory and non-local revocation commands. */
     public val environmentSettings: EnvironmentSettingsViewModel
 

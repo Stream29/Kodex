@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
@@ -9,11 +12,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Exact editor-opening baseline capability. Raw configuration and credentials stay private.
- * initialDraft contains Keep markers for HTTP credentials and the full Operator-only stdio command;
- * null draft denotes Add.
- * Save renames from originalName with the existing field-conflict/CAS and OAuth identity rules.
- * It cannot replace its baseline with the latest same-name configuration.
+ * A null draft denotes Add. Existing editors bind the original server name, ID and scope.
+ * The draft uses Keep markers for HTTP credentials; only the server resolves them.
  */
 public interface McpEditHandle {
     public val originalName: String?
@@ -24,7 +24,7 @@ public interface McpEditHandle {
     public fun release(): Unit
 }
 
-/** Captures one name's raw baseline privately for delete/enable; no credentials are exposed. */
+/** Binds a scoped server identity before queuing delete/enable. */
 public interface McpServerHandle {
     public val serverName: String
     /** Await deletion of the captured configuration. */
@@ -68,9 +68,9 @@ public interface McpSettingsDependencies {
      * Capture Add (null name) or exact editor target. Missing target returns null.
      * @throws Exception Unexpected capture failure.
      */
-    public fun captureEditor(serverName: String?): McpEditHandle?
+    public fun captureEditor(server: McpServerSettingsState?, scope: ResourceScope): McpEditHandle?
     /** @throws Exception Unexpected capture failure; missing target returns null. */
-    public fun captureServer(serverName: String): McpServerHandle?
+    public fun captureServer(server: McpServerSettingsState, scope: ResourceScope): McpServerHandle?
     /** Optional backend-provided default redirect URI for newly added or previously non-OAuth drafts. */
     public suspend fun defaultOAuthRedirectUri(): String? = null
     /**
@@ -79,17 +79,17 @@ public interface McpSettingsDependencies {
      * @throws kotlinx.coroutines.CancellationException Preparation was cancelled.
      * @throws Exception Existing protocol preparation failed.
      */
-    public suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin?
+    public suspend fun startLogin(server: McpServerSettingsState, interactionScope: CoroutineScope, scope: ResourceScope): McpSettingsLogin?
     /** Exact existing server only; no implicit create/enable or shared-client ownership.
      * @throws kotlinx.coroutines.CancellationException Command wait was cancelled.
      * @throws Exception Existing backend command failed.
      */
-    public suspend fun reconnect(serverName: String): Unit
+    public suspend fun reconnect(server: McpServerSettingsState, scope: ResourceScope): Unit
     /** Existing logout semantics, not remote revoke or cancellation of a different attempt.
      * @throws kotlinx.coroutines.CancellationException Command wait was cancelled.
      * @throws Exception Existing backend command failed.
      */
-    public suspend fun logout(serverName: String): Unit
+    public suspend fun logout(server: McpServerSettingsState, scope: ResourceScope): Unit
     public fun reportFailure(failure: Throwable): Unit
 }
 
@@ -99,8 +99,7 @@ public class McpDialogToken
 /**
  * VM business draft, including temporarily invalid text and transport-specific inactive fields.
  * <keep> in secret entries/client-secret represents Keep; removing an entry/blank client-secret
- * represents Remove; other entered text represents Replace. The stdio command is copied as-is
- * from Operator settings and is only shown in the editor.
+ * represents Remove; other entered text represents Replace. Only writable rows expose commands.
  * Renderer only buffers cursor/undo/widget input and synchronizes every text edit into this value.
  */
 public data class McpEditorDraft(
@@ -130,6 +129,7 @@ public sealed interface McpSettingsRoute {
     public data class Detail(
         public val serverName: String,
         public val error: String? = null,
+        public val serverId: String? = null,
     ) : McpSettingsRoute
 }
 
@@ -159,11 +159,12 @@ public sealed interface McpSettingsDialog {
 /**
  * Ordered runtime rows / None configured and Add.
  * [pendingServers] gates concurrent Edit/Delete/SetEnabled on the same server to avoid stale baseline capture.
- * [reconnectingServers] tracks independent runtime reconnect commands (outside the persistence CAS queue).
+ * [reconnectingServers] tracks independent runtime reconnect commands outside the write queue.
  * Closed freezes rows, hides dialog and disables commands; hosts stop rendering it.
  */
 public data class McpSettingsState(
     public val servers: List<McpServerSettingsState>,
+    public val canWrite: Boolean = false,
     public val route: McpSettingsRoute = McpSettingsRoute.Overview,
     public val returnFocusServerName: String? = null,
     public val pendingServers: Set<String> = emptySet(),
@@ -198,7 +199,7 @@ public sealed interface McpSettingsEffect {
  * Complete MCP interaction owner. Commands run on owner dispatcher and reject post-close/late
  * tokens. Dialog failures remain in the exact active dialog; cancellation is not a failure.
  * Synchronous cancellation propagates; asynchronous cancellation terminates work without failure.
- * Hide clears dialogs and drafts, NOT OAuth. Close/owner termination stops child observations and
+ * Hide clears dialogs and drafts. Context changes also release pending OAuth. Close stops observations and
  * short-lived login/read/command waits; login disposal uses release, not explicit cancel.
  * Disposal/cancellation of a local wait does not revoke admitted application writes or accepted
  * backend exchange/persistence, and never closes shared clients. Explicit cancel remains separate.
@@ -207,6 +208,8 @@ public sealed interface McpSettingsEffect {
  * service locator and does not take ownership of shared clients.
  */
 public interface McpSettingsViewModel : AutoCloseable {
+    public fun setContext(nav: SettingsNavState, user: UserContext?)
+    public fun bindingTargets(environments: List<EnvironmentDescriptor>): List<EnvironmentDescriptor>
     public val state: StateFlow<McpSettingsState>
     public val effects: Flow<McpSettingsEffect>
     /** Current exact owner's transient manual URLs, never settings or persistent data. */
@@ -227,7 +230,7 @@ public interface McpSettingsViewModel : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
     public fun edit(serverName: String): Unit
-    /** Capture exact configuration baseline when requesting delete; gated by [McpSettingsState.pendingServers].
+    /** Capture server identity when requesting delete; gated by [McpSettingsState.pendingServers].
      * @throws kotlinx.coroutines.CancellationException Dependency capture was cancelled.
      */
     public fun requestDelete(serverName: String): Unit
@@ -248,9 +251,9 @@ public interface McpSettingsViewModel : AutoCloseable {
     public fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor> = emptyList()): Unit
     /** Await deletion of the captured configuration. */
     public fun confirmDelete(token: McpDialogToken): Unit
-    /** Capture exact current configuration baseline at click and await persistence update; gated by pendingServers. */
+    /** Capture server identity at click and await persistence update; gated by pendingServers. */
     public fun setEnabled(serverName: String, enabled: Boolean): Unit
-    /** Independent runtime reconnect command (outside persistence CAS queue). */
+    /** Independent runtime reconnect command outside the write queue. */
     public fun reconnect(serverName: String): Unit
     public fun logout(serverName: String): Unit
     /** One component-owned preparation/wait per exact name; duplicates ignored until cleanup. */

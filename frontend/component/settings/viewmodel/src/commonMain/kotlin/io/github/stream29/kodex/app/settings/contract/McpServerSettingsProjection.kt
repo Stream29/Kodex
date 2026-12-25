@@ -7,6 +7,9 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 public actual fun McpManagedServerState.asMcpServerSettingsState(): McpServerSettingsState =
     McpServerSettingsState(
         serverName = serverName,
+        serverId = serverId,
+        owner = owner,
+        readOnly = readOnly,
         transport = transport,
         enabled = enabled,
         authentication = authentication,

@@ -76,7 +76,7 @@ public actual fun ProvidersSettingsPage(
 ) {
     val state by viewModel.state.collectAsState()
     if (state.closed) return
-    key(viewModel) {
+    key(viewModel, state.tab) {
         when (val route = state.route) {
             ProvidersRoute.Overview -> ProvidersOverviewContent(
                 state = state,
@@ -119,6 +119,10 @@ private fun ProvidersOverviewContent(
     loginAvailable: Boolean,
     viewModel: ProvidersSettingsViewModel,
 ) {
+    if (state.tab == ResourcesTab.Acp) {
+        AcpClientsOverview(state, renderer, viewModel)
+        return
+    }
     val addProviderOptions = buildList {
         add(
             UiChoiceOption(
@@ -137,9 +141,8 @@ private fun ProvidersOverviewContent(
         }
     }
     UiColumn {
-        // Section 1: Cloud Providers
         renderer.SectionHeader("Providers") {
-            renderer.ActionMenu(
+            if (state.canWrite) renderer.ActionMenu(
                 menuKey = ProvidersChoiceField.AddProvider.name,
                 label = "+ Add provider",
                 options = addProviderOptions,
@@ -154,10 +157,10 @@ private fun ProvidersOverviewContent(
                 role = UiActionRole.Secondary,
             )
         }
-        if (!loginAvailable) {
+        if (state.canWrite && !loginAvailable) {
             UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
         }
-        if (state.providerCatalogs.isEmpty()) {
+        if (state.providerCatalogs.isEmpty() && state.platformLabels.isEmpty()) {
             UiText("No providers configured.", UiTextRole.Supporting)
         } else {
             for (entry in state.providerCatalogs) {
@@ -165,7 +168,7 @@ private fun ProvidersOverviewContent(
                 key(provider.id) {
                     renderer.Entry(
                         label = provider.label,
-                        supportingText = provider.overviewIdentity(),
+                        supportingText = if (provider.readOnly) "Read-only" else provider.overviewIdentity(),
                         trailingText = provider.overviewBadge(entry),
                         trailingTone = provider.overviewBadgeTone(entry),
                         enabled = true,
@@ -178,9 +181,27 @@ private fun ProvidersOverviewContent(
             }
         }
 
-        // Section 2: ACP Clients
+        if (state.platformLabels.isNotEmpty()) {
+            renderer.Section("Platform (Read-only)") {
+                for (label in state.platformLabels) {
+                    renderer.Item(label = label, supportingText = null, enabled = false) {
+                        UiText("Connected", UiTextRole.Supporting)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AcpClientsOverview(
+    state: ProvidersSettingsState,
+    renderer: SettingsRenderer,
+    viewModel: ProvidersSettingsViewModel,
+) {
+    UiColumn {
         renderer.SectionHeader("ACP clients") {
-            renderer.Action(
+            if (state.canWrite) renderer.Action(
                 label = "+ Add ACP client",
                 onClick = { viewModel.openAddAcpClient() },
                 enabled = true,
@@ -204,7 +225,7 @@ private fun ProvidersOverviewContent(
                     val envLabel = client.environmentName.ifBlank { client.environmentId }
                     renderer.Entry(
                         label = client.name,
-                        supportingText = "$envLabel: ${client.command}",
+                        supportingText = if (client.readOnly) envLabel else "$envLabel: ${client.command}",
                         trailingText = if (client.online) "Online" else "Offline",
                         trailingTone = if (client.online) UiBadgeTone.Positive else UiBadgeTone.Error,
                         enabled = true,
@@ -215,58 +236,6 @@ private fun ProvidersOverviewContent(
                     }
                 }
             }
-        }
-
-        // Section 3: Tool Routing
-        renderer.Section("Tool routing") {
-            val webSearchSelected = state.toolRouting.webSearchProviderId.orEmpty()
-            val catalogs = state.providerCatalogs.associateBy { it.provider.id }
-            val selectedSearch = catalogs[webSearchSelected]
-            val candidates = state.webSearchProviders
-            renderer.Choice(
-                fieldKey = ProvidersChoiceField.WebSearchProvider.name,
-                label = "Web search",
-                options = buildToolRoutingOptions(
-                    providers = candidates,
-                    selectedId = state.toolRouting.webSearchProviderId,
-                    formatLabel = { "${it.choiceLabel()} (${catalogs.getValue(it.id).searchDescription()})" },
-                ),
-                selectedKey = webSearchSelected,
-                onSelect = { selected ->
-                    viewModel.setWebSearchProvider(selected.takeIf(String::isNotEmpty))
-                },
-                enabled = true,
-                supportingText = when {
-                    selectedSearch != null -> selectedSearch.searchDescription()
-                    webSearchSelected.isNotEmpty() -> "Provider '$webSearchSelected' is no longer available."
-                    candidates.isEmpty() -> "Enable Web search and refresh the model list in provider details before selecting a provider."
-                    else -> "Uses the selected provider's remote catalog, independently of the session model."
-                },
-            )
-
-            val imageSelected = state.toolRouting.imageProviderId.orEmpty()
-            renderer.Choice(
-                fieldKey = ProvidersChoiceField.ImageProvider.name,
-                label = "Image generation",
-                options = buildToolRoutingOptions(
-                    providers = state.imageProviders,
-                    selectedId = state.toolRouting.imageProviderId,
-                    formatLabel = { provider ->
-                        val modelSuffix = provider.imageModel?.let { " ($it)" }.orEmpty()
-                        "${provider.choiceLabel()}$modelSuffix"
-                    },
-                ),
-                selectedKey = imageSelected,
-                onSelect = { selected ->
-                    viewModel.setImageProvider(selected.takeIf(String::isNotEmpty))
-                },
-                enabled = true,
-                supportingText = if (state.imageProviders.isEmpty()) {
-                    "Enable Image on a ChatGPT OAuth or Codex API provider to generate and edit images."
-                } else {
-                    "Provider used by built-in image generation and editing tools."
-                },
-            )
         }
     }
 }
@@ -280,13 +249,18 @@ private fun AcpClientDetailContent(
 ) {
     UiColumn {
         renderer.Action(
-            label = "← Providers",
+            label = "← ACP clients",
             onClick = viewModel::navigateToOverview,
             enabled = true,
             autoFocus = false,
             role = UiActionRole.Normal,
         )
         UiText(client.name, UiTextRole.Title)
+        if (client.readOnly || !state.canWrite) {
+            UiText(client.environmentName.ifBlank { client.environmentId })
+            UiText(if (client.online) "Online" else "Offline", UiTextRole.Supporting)
+            return@UiColumn
+        }
         renderer.Section("Connection") {
             val environment = client.environmentName.ifBlank { client.environmentId }
             UiProse("Environment: $environment (${if (client.online) "Online" else "Offline"})")
@@ -368,6 +342,19 @@ private fun ProviderDetailContent(
             role = UiActionRole.Normal,
         )
         UiText(provider.label, UiTextRole.Title)
+        if (provider.readOnly || !state.canWrite) {
+            renderer.Section("Connection (Read-only)") {
+                UiText(provider.protocol.displayLabel())
+                UiText(if (provider.health == ProviderHealth.Active) "Connected" else "Refresh failed")
+                if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
+                    AccountUsageContent(AccountUsageState(usage = state.detailUsage), onRefresh = null, onUseReset = null)
+                }
+            }
+            if (llmEnabled) renderer.Section("Compaction") {
+                UiText(provider.compactionStrategy.toKind().settingsLabel())
+            }
+            return@UiColumn
+        }
 
         state.detailError?.let { error ->
             UiProse(error, UiTextRole.Error)
@@ -1555,20 +1542,6 @@ private fun ProviderCatalogEntry.searchDescription(): String {
     val model = webSearchModel ?: return catalogStatus.webSearchUnavailableReason()
     val suffix = if (provider.protocol == ProviderProtocol.ChatGptOAuth) " (OAuth search access unverified)" else ""
     return "Candidate: ${model.value}$suffix"
-}
-
-private fun buildToolRoutingOptions(
-    providers: List<ProviderSummary>,
-    selectedId: String?,
-    formatLabel: (ProviderSummary) -> String,
-): List<UiChoiceOption> = buildList {
-    add(UiChoiceOption("", "Disabled"))
-    providers.forEach { provider ->
-        add(UiChoiceOption(provider.id, formatLabel(provider)))
-    }
-    if (selectedId != null && providers.none { it.id == selectedId }) {
-        add(UiChoiceOption(selectedId, "Unavailable ($selectedId)", enabled = false))
-    }
 }
 
 private fun ProviderSummary.overviewIdentity(): String = when (protocol) {

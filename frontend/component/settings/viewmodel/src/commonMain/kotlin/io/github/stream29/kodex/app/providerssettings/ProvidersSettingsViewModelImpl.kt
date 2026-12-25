@@ -33,6 +33,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.displayLabel
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
+import io.github.stream29.kodex.app.settings.contract.ResourcePageContext
+import io.github.stream29.kodex.cli.settings.ResourcesTab
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.MaxEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.MinEffectiveContextWindowPercent
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
@@ -51,6 +57,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -72,7 +79,11 @@ private class DefaultProvidersSettingsViewModel(
     ownerScope: CoroutineScope,
 ) : ProvidersSettingsViewModel {
     private val owner = SupervisorJob(ownerScope.coroutineContext[Job])
-    private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
+    private val lifetime = CoroutineScope(ownerScope.coroutineContext + owner)
+    private val scope = CoroutineScope(lifetime.coroutineContext + SupervisorJob(owner))
+    private var context = ResourcePageContext(SettingsNavState(), null)
+    private val providerScope get() = context.writeScope.takeIf { context.tab == ResourcesTab.Providers }
+    private val acpScope get() = context.writeScope.takeIf { context.tab == ResourcesTab.Acp }
     private var nextToken: Long = 1L
     private var nextConnectionTestEpoch = 0L
     private val connectionTestTrackers = mutableMapOf<String, ConnectionTestTracker>()
@@ -89,13 +100,7 @@ private class DefaultProvidersSettingsViewModel(
     private var acpUsageObservedTarget: AcpUsageObservedTarget? = null
     private var acpUsageRequestToken: Long? = null
 
-    private val mutableState = MutableStateFlow(
-        ProvidersSettingsState(
-            providerCatalogs = dataSource.providerCatalogs.value,
-            environments = dataSource.environments.value,
-            toolRouting = dataSource.toolRouting.value,
-        ),
-    )
+    private val mutableState = MutableStateFlow(ProvidersSettingsState())
     private val mutableUsageReset = MutableStateFlow<UsageResetViewModel?>(null)
 
     override val state: StateFlow<ProvidersSettingsState> = mutableState.asStateFlow()
@@ -104,16 +109,37 @@ private class DefaultProvidersSettingsViewModel(
     private val active: Boolean
         get() = owner.isActive && !mutableState.value.closed
 
+    override fun setContext(nav: SettingsNavState, user: UserContext?) {
+        val next = ResourcePageContext(nav, user)
+        if (!active || next == context) return
+        hidePage()
+        scope.coroutineContext.cancelChildren()
+        connectionTestTrackers.clear()
+        catalogRefreshTrackers.clear()
+        context = next
+        mutableState.value = ProvidersSettingsState(
+            tab = nav.resourcesTab,
+            canWrite = providerScope != null || acpScope != null,
+            environments = if (next.tab == ResourcesTab.Acp) next.bindingTargets(dataSource.environments.value) else emptyList(),
+        )
+        if (next.tab == ResourcesTab.Providers) reconcileProviderCatalogs(dataSource.providerCatalogs.value)
+    }
+
+    private fun writableAcpScope(id: String?): ResourceScope? = acpScope?.takeIf {
+        id == null || mutableState.value.acpClients.any { it.id == id && context.owns(it.owner) && !it.readOnly }
+    }
+
     init {
-        scope.launch {
+        lifetime.launch {
             dataSource.providerCatalogs.collect { catalogs ->
-                if (!active) return@collect
+                if (!active || context.tab != ResourcesTab.Providers) return@collect
                 reconcileProviderCatalogs(catalogs)
             }
         }
-        scope.launch {
-            dataSource.environments.collect { envs ->
-                if (!active) return@collect
+        lifetime.launch {
+            dataSource.environments.collect { inventory ->
+                if (!active || context.tab != ResourcesTab.Acp) return@collect
+                val envs = context.bindingTargets(inventory)
                 mutableState.value = mutableState.value.copy(
                     environments = envs,
                     acpClients = syncClientOnlineFlags(mutableState.value.acpClients, envs),
@@ -121,17 +147,21 @@ private class DefaultProvidersSettingsViewModel(
                 reconcileAcpDetail()
             }
         }
-        scope.launch {
-            dataSource.toolRouting.collect { routing ->
-                if (!active) return@collect
-                mutableState.value = mutableState.value.copy(toolRouting = routing)
-            }
-        }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
     }
 
-    private fun reconcileProviderCatalogs(catalogs: List<ProviderCatalogEntry>) {
+    private fun reconcileProviderCatalogs(inventory: List<ProviderCatalogEntry>) {
+        val catalogs = inventory.filter { context.owns(it.provider.owner) }.map { entry ->
+            val provider = entry.provider
+            if (providerScope != null && !provider.readOnly) entry else entry.copy(provider = provider.copy(
+                readOnly = true, baseUrl = null, apiKeyMasked = null, accountId = null, email = null,
+                planType = null, lastError = null, lastRefreshAt = null, generation = 0,
+            ))
+        }
+        val platformLabels = if (context.owner is ResourceOwner.Tenant) {
+            inventory.filter { it.provider.owner == ResourceOwner.Platform }.map { it.provider.label }
+        } else emptyList()
         val current = mutableState.value
         val validIds = catalogs.mapTo(HashSet(catalogs.size)) { it.provider.id }
         val nextTestStates = reconcileConnectionTests(current, catalogs)
@@ -144,11 +174,13 @@ private class DefaultProvidersSettingsViewModel(
         if (detailDeleted) stopUsageObservation()
         val nextRoute = if (detailDeleted) ProvidersRoute.Overview else route
         val dialogProviderId = current.dialog.targetProviderId()
-        val dialogDeleted = dialogProviderId != null && dialogProviderId !in validIds
+        val dialogDeleted = dialogProviderId != null && catalogs.none { it.provider.id == dialogProviderId && !it.provider.readOnly }
+        if (detailProvider?.readOnly == true) closeUsageResetChild()
         val nextDialog = if (dialogDeleted) ProvidersDialog.Hidden else current.dialog
         val nextReturnFocus = current.returnFocusProviderId?.takeIf { it in validIds }
         val nextState = current.copy(
             providerCatalogs = catalogs,
+            platformLabels = platformLabels,
             testStates = nextTestStates,
             catalogRefreshStates = nextRefreshStates,
             route = nextRoute,
@@ -181,7 +213,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun showPage() {
         if (!active) return
         clearExpiredCatalogCooldowns()
-        refreshAcpClients()
+        if (context.tab == ResourcesTab.Acp) refreshAcpClients()
         val acpDetail = mutableState.value.route as? ProvidersRoute.AcpClientDetail
         if (acpDetail != null) {
             if (acpUsageObservationToken == null) {
@@ -190,7 +222,7 @@ private class DefaultProvidersSettingsViewModel(
             return
         }
         val detail = mutableState.value.route as? ProvidersRoute.ProviderDetail ?: return
-        val provider = findProvider(detail.providerId)
+        val provider = visibleProvider(detail.providerId)
         if (provider == null) {
             navigateToOverview()
             return
@@ -221,7 +253,7 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun openProviderDetail(providerId: String) {
         if (!active) return
-        val provider = findProvider(providerId) ?: return
+        val provider = visibleProvider(providerId) ?: return
         clearExpiredCatalogCooldowns()
         stopAcpUsageObservation()
         val detail = mutableState.value.copy(
@@ -261,6 +293,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun startAcpUsageObservation(client: AcpClientConfig) {
+        if (writableAcpScope(client.id) == null) return
         val token = nextToken++
         acpUsageObservationToken = token
         acpUsageObservedTarget = observedAcpUsageTarget(client, mutableState.value.environments)
@@ -280,6 +313,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     private fun loadAcpUsage(clientId: String, token: Long, refresh: Boolean) {
+        val targetScope = writableAcpScope(clientId) ?: return
         val requestToken = nextToken++
         acpUsageRequestToken = requestToken
         acpUsageObservationJob?.cancel()
@@ -289,7 +323,7 @@ private class DefaultProvidersSettingsViewModel(
         acpUsageObservationJob = scope.launch {
             try {
                 val usage = if (refresh) {
-                    dataSource.refreshAcpClientAccountUsage(clientId)
+                    dataSource.refreshAcpClientAccountUsage(clientId, targetScope)
                 } else {
                     dataSource.getAcpClientAccountUsage(clientId)
                 }
@@ -335,7 +369,7 @@ private class DefaultProvidersSettingsViewModel(
     override fun navigateToOverview() {
         if (!active) return
         val originId = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId
-            ?.takeIf { findProvider(it) != null }
+            ?.takeIf { visibleProvider(it) != null }
         val acpOriginId = (mutableState.value.route as? ProvidersRoute.AcpClientDetail)?.clientId
             ?.takeIf { id -> mutableState.value.acpClients.any { it.id == id } }
         stopUsageObservation()
@@ -497,18 +531,20 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun requestAddChatGptOAuth(label: String?) {
         if (!active) return
+        val targetScope = providerScope ?: return
         val normalizedLabel = label?.trim()?.takeIf(String::isNotEmpty)
-        dataSource.openChatGptOAuthLogin(OpenAiOAuthTarget.CreateNew(normalizedLabel))
+        dataSource.openChatGptOAuthLogin(OpenAiOAuthTarget.CreateNew(normalizedLabel), targetScope)
     }
 
     override fun requestReloginProvider(providerId: String) {
         if (!active || providerId.isBlank()) return
         // Preserve current route (e.g. ProviderDetail(providerId)) across OAuth Re-login round-trip.
-        dataSource.openChatGptOAuthLogin(OpenAiOAuthTarget.Relogin(providerId))
+        if (findProvider(providerId)?.protocol != ProviderProtocol.ChatGptOAuth) return
+        dataSource.openChatGptOAuthLogin(OpenAiOAuthTarget.Relogin(providerId), providerScope ?: return)
     }
 
     override fun openAddApiKey(protocol: ProviderProtocol) {
-        if (!active || !protocol.isApiKey) return
+        if (!active || !protocol.isApiKey || providerScope == null) return
         dismissUsageReset()
         val token = nextToken++
         mutableState.value = mutableState.value.copy(
@@ -538,6 +574,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun saveAddApiKey(token: Long) {
+        val targetScope = providerScope ?: return
         val current = admissibleDialog<ProvidersDialog.AddApiKey>(token) ?: return
         val draft = current.draft
         val label = draft.label.trim()
@@ -568,6 +605,7 @@ private class DefaultProvidersSettingsViewModel(
             try {
                 dataSource.upsertApiKeyProvider(
                     UpsertApiKeyProviderRequest(
+                        scope = targetScope,
                         protocol = draft.protocol,
                         id = null,
                         expectedGeneration = null,
@@ -747,8 +785,13 @@ private class DefaultProvidersSettingsViewModel(
         if (!active) return
         val provider = findProvider(providerId) ?: return
         if (provider.compactionStrategy == strategy) return
-        if (strategy == ProviderCompactionStrategy.RemoteV2 && CompactionStrategyKind.RemoteV2 !in provider.protocol.compactionKinds()) {
-            setDetailError(providerId, "${provider.protocol.displayLabel()} does not support remote compaction.")
+        val kind = when (strategy) {
+            ProviderCompactionStrategy.RemoteV2 -> CompactionStrategyKind.RemoteV2
+            is ProviderCompactionStrategy.LocalSummary -> CompactionStrategyKind.LocalSummary
+            ProviderCompactionStrategy.Disabled -> CompactionStrategyKind.Disabled
+        }
+        if (ProviderCapability.Llm !in provider.capabilities || kind !in provider.protocol.compactionKinds()) {
+            setDetailError(providerId, "${provider.protocol.displayLabel()} does not support this compaction strategy.")
             return
         }
         submitInlineProviderUpdate(
@@ -975,6 +1018,7 @@ private class DefaultProvidersSettingsViewModel(
     // --- Cloud Providers: Diagnostics, Usage & Delete ---
 
     override fun testProviderConnection(providerId: String) {
+        val targetScope = providerScope ?: return
         if (!active || providerId.isBlank()) return
         val provider = findProvider(providerId) ?: return
         val tracker = ConnectionTestTracker(
@@ -988,7 +1032,7 @@ private class DefaultProvidersSettingsViewModel(
         )
         scope.launch {
             try {
-                val result = dataSource.testProviderConnection(providerId)
+                val result = dataSource.testProviderConnection(providerId, targetScope)
                 if (!isCurrentConnectionTest(providerId, tracker)) return@launch
                 mutableState.value = mutableState.value.copy(
                     testStates = mutableState.value.testStates + (
@@ -1054,7 +1098,8 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun refreshProviderModels(providerId: String) {
-        if (!active) return
+        if (!active || findProvider(providerId) == null) return
+        val targetScope = providerScope ?: return
         val startEntry = mutableState.value.providerCatalogs.refreshableCatalog(providerId) ?: return
         if (mutableState.value.catalogRefreshStates[providerId] is ProviderModelRefreshState.Refreshing) return
         val tracker = CatalogRefreshTracker(++nextCatalogRefreshEpoch, startEntry.provider.catalogConnection())
@@ -1063,7 +1108,7 @@ private class DefaultProvidersSettingsViewModel(
         scope.launch {
             if (!isCurrentCatalogRefresh(providerId, tracker.epoch)) return@launch
             val result = try {
-                dataSource.refreshProviderModelCatalog(providerId)
+                dataSource.refreshProviderModelCatalog(providerId, targetScope)
             } catch (cancelled: CancellationException) {
                 if (isCurrentCatalogRefresh(providerId, tracker.epoch)) setCatalogRefresh(providerId, null)
                 throw cancelled
@@ -1165,12 +1210,14 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun refreshProviderUsage(providerId: String) {
+        if (findProvider(providerId) == null) return
         val token = usageObservationToken ?: return
         if (!isCurrentProviderUsage(providerId, token) || usageObservationJob?.isActive == true) return
         usageObservationJob = scope.launch { loadProviderUsage(providerId, token, refresh = true) }
     }
 
     override fun requestProviderUsageReset(providerId: String) {
+        val targetScope = providerScope ?: return
         val token = usageObservationToken ?: return
         if (!isCurrentProviderUsage(providerId, token)) return
         val provider = findProvider(providerId) ?: return
@@ -1186,7 +1233,8 @@ private class DefaultProvidersSettingsViewModel(
                 override suspend fun consume(creditId: String): CodexRateLimitResetOutcome {
                     currentCoroutineContext().ensureActive()
                     if (!isCurrentProviderUsage(providerId, token)) throw CancellationException("Provider usage changed.")
-                    val outcome = dataSource.consumeProviderUsageReset(providerId, creditId)
+                    if (findProvider(providerId) == null) throw CancellationException("Provider is read-only.")
+                    val outcome = dataSource.consumeProviderUsageReset(providerId, creditId, targetScope)
                     if (isCurrentProviderUsage(providerId, token)) loadProviderUsage(providerId, token, refresh = false)
                     return outcome
                 }
@@ -1222,12 +1270,15 @@ private class DefaultProvidersSettingsViewModel(
     override fun confirmDeleteProvider(token: Long) {
         val current = admissibleDialog<ProvidersDialog.DeleteProvider>(token) ?: return
         val deletedId = current.provider.id
+        val targetScope = providerScope ?: return
+        findProvider(deletedId) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(deleting = true, error = null),
         )
         scope.launch {
             try {
-                dataSource.deleteProvider(deletedId)
+                dataSource.deleteProvider(deletedId, targetScope)
+                ensureActive()
                 if (!active) return@launch
                 val wasOnDeletedDetail = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == deletedId
                 if (wasOnDeletedDetail) stopUsageObservation()
@@ -1262,13 +1313,17 @@ private class DefaultProvidersSettingsViewModel(
     // --- ACP Clients (Unified Single-Dialog Workflow) ---
 
     override fun refreshAcpClients() {
-        if (!active) return
+        if (!active || context.tab != ResourcesTab.Acp || context.owner == null) return
         acpRefreshJob?.cancel()
         val refreshEpoch = ++acpCatalogEpoch
         mutableState.value = mutableState.value.copy(acpClientsLoading = true, acpClientsError = null)
         acpRefreshJob = scope.launch {
             try {
-                val clients = dataSource.listAcpClientConfigs()
+                val clients = dataSource.listAcpClientConfigs().filter { context.owns(it.owner) }.map { client ->
+                    if (acpScope != null && !client.readOnly) client else client.copy(
+                        readOnly = true, command = "", args = emptyList(), defaults = emptyMap(), cachedConfigOptions = emptyList(),
+                    )
+                }
                 ensureActive()
                 if (!active || refreshEpoch != acpCatalogEpoch) return@launch
                 mutableState.value = mutableState.value.copy(
@@ -1292,10 +1347,10 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun openAddAcpClient(defaultEnvironmentId: String?) {
-        if (!active) return
+        if (!active || acpScope == null) return
         dismissUsageReset()
         val envs = mutableState.value.environments
-        val chosenEnv = defaultEnvironmentId?.takeIf(String::isNotBlank)
+        val chosenEnv = defaultEnvironmentId?.takeIf { id -> envs.any { it.environmentId.value == id } }
             ?: envs.firstOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
             ?: envs.firstOrNull()?.environmentId?.value
             ?: ""
@@ -1310,7 +1365,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun openEditAcpClient(clientId: String) {
-        if (!active) return
+        if (!active || writableAcpScope(clientId) == null) return
         val client = mutableState.value.acpClients.firstOrNull { it.id == clientId } ?: return
         dismissUsageReset()
         val token = nextToken++
@@ -1349,6 +1404,7 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun saveAcpClientDraft(token: Long) {
         val current = admissibleDialog<ProvidersDialog.EditAcpClient>(token) ?: return
+        val targetScope = writableAcpScope(current.draft.clientId) ?: return
         if (current.probing) return
         val draft = current.draft
         val name = draft.name.trim()
@@ -1357,8 +1413,8 @@ private class DefaultProvidersSettingsViewModel(
             return
         }
         val environmentId = draft.environmentId.trim()
-        if (environmentId.isEmpty()) {
-            setEditAcpError(token, "Target environment is required.")
+        if (context.bindingTargets(dataSource.environments.value).none { it.environmentId.value == environmentId }) {
+            setEditAcpError(token, "Select an available environment for this scope.")
             return
         }
         val command = draft.command
@@ -1388,6 +1444,7 @@ private class DefaultProvidersSettingsViewModel(
         scope.launch {
             try {
                 val saved = dataSource.upsertAcpClientConfig(
+                    scope = targetScope,
                     id = draft.clientId,
                     name = name,
                     environmentId = environmentId,
@@ -1395,6 +1452,8 @@ private class DefaultProvidersSettingsViewModel(
                     args = args,
                     defaults = defaults,
                 )
+                ensureActive()
+                check(context.owns(saved.owner)) { "ACP client ownership changed." }
                 if (!active) return@launch
                 acpRefreshJob?.cancel()
                 acpRefreshJob = null
@@ -1422,6 +1481,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun probeAcpClientOptions(clientId: String) {
+        val targetScope = writableAcpScope(clientId) ?: return
         if (!active || clientId.isBlank()) return
         val snapshot = mutableState.value.acpClients.firstOrNull { it.id == clientId } ?: return
         val expectedLaunchKey = snapshot.acpLaunchIdentity()
@@ -1446,7 +1506,9 @@ private class DefaultProvidersSettingsViewModel(
         }
         scope.launch {
             try {
-                val updated = dataSource.probeAcpClientConfigOptions(clientId)
+                val updated = dataSource.probeAcpClientConfigOptions(clientId, targetScope)
+                ensureActive()
+                check(context.owns(updated.owner)) { "ACP client ownership changed." }
                 if (!active) return@launch
                 val stateNow = mutableState.value
                 val currentEntry = stateNow.acpClients.firstOrNull { it.id == clientId }
@@ -1519,7 +1581,7 @@ private class DefaultProvidersSettingsViewModel(
     }
 
     override fun requestDeleteAcpClient(clientId: String) {
-        if (!active) return
+        if (!active || writableAcpScope(clientId) == null) return
         val client = mutableState.value.acpClients.firstOrNull { it.id == clientId } ?: return
         dismissUsageReset()
         val token = nextToken++
@@ -1530,12 +1592,14 @@ private class DefaultProvidersSettingsViewModel(
 
     override fun confirmDeleteAcpClient(token: Long) {
         val current = admissibleDialog<ProvidersDialog.DeleteAcpClient>(token) ?: return
+        val targetScope = writableAcpScope(current.client.id) ?: return
         mutableState.value = mutableState.value.copy(
             dialog = current.copy(deleting = true, error = null),
         )
         scope.launch {
             try {
-                dataSource.deleteAcpClientConfig(current.client.id)
+                dataSource.deleteAcpClientConfig(current.client.id, targetScope)
+                ensureActive()
                 if (!active) return@launch
                 acpRefreshJob?.cancel()
                 acpRefreshJob = null
@@ -1562,26 +1626,6 @@ private class DefaultProvidersSettingsViewModel(
                 dataSource.reportFailure(failure)
             }
         }
-    }
-
-    // --- Tool Routing ---
-
-    override fun setWebSearchProvider(providerId: String?) {
-        if (!active) return
-        val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
-        if (normalized != null && mutableState.value.webSearchProviders.none { it.id == normalized }) return
-        val expected = dataSource.toolRouting.value
-        val requested = expected.copy(webSearchProviderId = normalized)
-        dataSource.admitToolRouting(expected, requested)
-    }
-
-    override fun setImageProvider(providerId: String?) {
-        if (!active) return
-        val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
-        if (normalized != null && mutableState.value.imageProviders.none { it.id == normalized }) return
-        val expected = dataSource.toolRouting.value
-        val requested = expected.copy(imageProviderId = normalized)
-        dataSource.admitToolRouting(expected, requested)
     }
 
     override fun close() {
@@ -1645,13 +1689,15 @@ private class DefaultProvidersSettingsViewModel(
         request: UpdateProviderRequest,
         fallbackError: String,
     ) {
+        val targetScope = providerScope ?: return
         val isCurrentDetail = (mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == providerId
         if (isCurrentDetail) {
             mutableState.value = mutableState.value.copy(detailUpdating = true, detailError = null)
         }
         scope.launch {
             try {
-                dataSource.updateProvider(request)
+                dataSource.updateProvider(request.copy(scope = targetScope))
+                ensureActive()
                 if (!active) return@launch
                 if ((mutableState.value.route as? ProvidersRoute.ProviderDetail)?.providerId == providerId) {
                     mutableState.value = mutableState.value.copy(detailUpdating = false, detailError = null)
@@ -1694,10 +1740,13 @@ private class DefaultProvidersSettingsViewModel(
             handleProviderUpdateFailure(token, failure, fallbackError)
             return
         }
+        val targetScope = providerScope ?: return
+        findProvider(request.id) ?: return
         updateProviderEditDialog(token) { it.copy(saving = true, error = null) }
         scope.launch {
             try {
-                val updated = dataSource.updateProvider(request)
+                val updated = dataSource.updateProvider(request.copy(scope = targetScope))
+                ensureActive()
                 if (!active) return@launch
                 onSuccess(updated)
             } catch (cancelled: CancellationException) {
@@ -1771,11 +1820,16 @@ private class DefaultProvidersSettingsViewModel(
         val previous = observedProviderUsage.value.snapshotOrNull()
         if (refresh) publish(SettingsAccountUsageState.Loading(previous))
         try {
+            val targetScope = providerScope?.takeIf { findProvider(providerId) != null }
+            if (targetScope == null) {
+                publish(dataSource.getProviderAccountUsage(providerId))
+                return
+            }
             val cached = if (refresh) null else dataSource.getProviderAccountUsage(providerId)
             when (cached) {
                 null, is SettingsAccountUsageState.Loading, is SettingsAccountUsageState.Redeeming -> {
                     if (!current()) return
-                    publish(dataSource.refreshProviderAccountUsage(providerId))
+                    publish(dataSource.refreshProviderAccountUsage(providerId, targetScope))
                 }
                 else -> publish(cached)
             }
@@ -1803,8 +1857,11 @@ private class DefaultProvidersSettingsViewModel(
         mutableUsageReset.value = null
     }
 
-    private fun findProvider(providerId: String): ProviderSummary? =
+    private fun visibleProvider(providerId: String): ProviderSummary? =
         mutableState.value.providerCatalogs.firstOrNull { it.provider.id == providerId }?.provider
+
+    private fun findProvider(providerId: String): ProviderSummary? =
+        visibleProvider(providerId)?.takeIf { providerScope != null && !it.readOnly && context.owns(it.owner) }
 
     private fun currentDialogToken(): Long? = when (val dlg = mutableState.value.dialog) {
         ProvidersDialog.Hidden -> null

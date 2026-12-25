@@ -18,7 +18,6 @@ import io.github.stream29.kodex.frontend.component.agent.view.agent.label
 import io.github.stream29.kodex.app.tui.components.SessionButtonBackground
 import io.github.stream29.kodex.app.tui.components.SessionButtonForeground
 import io.github.stream29.kodex.app.tui.components.SettingsLabel
-import io.github.stream29.kodex.app.tui.components.SettingsStatusButton
 import io.github.stream29.kodex.app.tui.components.StatusBarLayout
 import io.github.stream29.kodex.app.tui.components.TuiButton
 import io.github.stream29.kodex.app.tui.components.TuiTheme
@@ -34,11 +33,14 @@ import io.github.stream29.kodex.frontend.component.pathpicker.view.workingdirect
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
+internal const val SessionConfigLabel = "Session config"
 internal val LocalStatusMetricsFollowingWidths = compositionLocalOf<List<Int>> { emptyList() }
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
     private val executionUnavailable: ExecutionUnavailableReason? = null,
+    private val settingsLabel: String = SettingsLabel,
+    private val settingsEnabled: Boolean = true,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
@@ -54,7 +56,7 @@ internal class MosaicAgentStatusRenderer(
     @Composable
     override fun Metrics(metrics: AgentStatusMetrics) {
         val label = terminalStatusMetricsLabel(
-            metrics, statusBarWidth(columns), LocalStatusMetricsFollowingWidths.current, buttonWidth(SettingsLabel),
+            metrics, statusBarWidth(columns), LocalStatusMetricsFollowingWidths.current, buttonWidth(settingsLabel),
         )
         if (label.isNotEmpty()) MosaicText(label)
     }
@@ -100,7 +102,7 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
-    override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
+    override fun Settings(onOpen: () -> Unit) { Action(settingsLabel, settingsEnabled, onOpen) }
 }
 
 internal fun statusMetricsFollowingWidths(
@@ -155,7 +157,7 @@ internal fun agentRuntimeStatusBarRows(
 ): Int {
     val resolvedEnvironmentId = (pendingWorkspace ?: settings.cwd).environmentId
     val width = statusBarWidth(columns)
-    val settingsWidth = buttonWidth(SettingsLabel)
+    val settingsWidth = buttonWidth(SessionConfigLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     val configurationWidths = if (runtimeState != null) {
         runtimeConfigurationButtonWidths(runtimeState.withExecutionUnavailable(executionUnavailable))

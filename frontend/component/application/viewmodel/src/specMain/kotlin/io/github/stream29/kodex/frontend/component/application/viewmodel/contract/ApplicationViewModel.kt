@@ -10,15 +10,13 @@ import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.pathpicker.contract.RecentDirectoriesRegistry
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.settings.contract.SettingsIdentity
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
+import io.github.stream29.kodex.cli.settings.SettingsNavState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
 import kotlinx.coroutines.flow.StateFlow
-
-public sealed interface SettingsPopupTarget {
-    public data object Global : SettingsPopupTarget
-    public class Session(public val tab: AgentTabViewModel) : SettingsPopupTarget
-}
 
 public sealed interface WorkingDirectoryTarget {
     public data object NewSession : WorkingDirectoryTarget
@@ -37,7 +35,7 @@ public class AgentPageActionTarget(
     public val tab: AgentTabViewModel,
     public val agent: AgentViewModel,
     private val isSelected: () -> Boolean,
-) : SettingsPopupTarget, WorkingDirectoryTarget {
+) : WorkingDirectoryTarget {
     public fun isCurrent(): Boolean = isSelected() && agent.lifecycle.value == AgentLifecycleState.Open
 }
 
@@ -261,10 +259,9 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun submitNewSession(expectedRevision: Long): AgentTabViewModel?
 
-    /** Rejects a foreign Session with IllegalArgumentException; a stale page returns null. */
-    public suspend fun openSettings(
-        target: SettingsPopupTarget = SettingsPopupTarget.Global, initialPage: SettingsPage,
-    ): ApplicationPopupState.Settings?
+    public val identity: StateFlow<SettingsIdentity>
+    public suspend fun openSettings(initialPage: SettingsNavState): ApplicationPopupState.Settings?
+    public fun createSessionEditor(target: AgentPageActionTarget): SessionSettingsViewModel
 
     public fun initializeEnvironmentFiles(): Unit = Unit
     public suspend fun openWorkingDirectory(target: WorkingDirectoryTarget): ApplicationPopupState.WorkingDirectory?
@@ -276,7 +273,7 @@ public interface ApplicationViewModel : AutoCloseable {
         rootAgentId: AgentId, ownerTab: AgentTabViewModel? = null,
     ): ApplicationPopupState.DeleteSession?
     public suspend fun openLogin(
-        returnTo: ApplicationPopupState.Settings, target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
+        returnTo: ApplicationPopupState.Settings, target: GlobalSettingsEffect.OpenLogin,
     ): ApplicationPopupState.Login
 
     /**

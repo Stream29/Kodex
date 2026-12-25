@@ -42,6 +42,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
+import io.github.stream29.kodex.app.settings.contract.SettingsIdentity
+import io.github.stream29.kodex.cli.settings.SettingsScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -51,13 +53,16 @@ import kotlinx.coroutines.launch
 
 @Composable
 internal fun WorkspaceTopBar(
-    onOpenSettings: () -> Unit,
+    identity: SettingsIdentity,
+    signOut: BrowserSignOutAction?,
+    onOpenSettings: (SettingsScope) -> Unit,
     tabs: @Composable (Dp) -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
         .semantics { contentDescription = "Workspace top bar" }) {
         BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
-            val showTitle = maxWidth >= 372.dp
+            val showTitle = maxWidth >= 520.dp
+            val accountWidth = minOf(maxWidth * 0.48f, 260.dp)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (showTitle) {
                     Text(
@@ -69,7 +74,7 @@ internal fun WorkspaceTopBar(
                     )
                 }
                 BoxWithConstraints(Modifier.weight(1f)) { tabs(minOf(maxWidth, MaximumTabWidth)) }
-                SettingsEntry(onOpenSettings, Modifier.sceneFocusAnchor().semantics { contentDescription = "Global settings" })
+                WorkspaceAccountMenu(identity, signOut, onOpenSettings, Modifier.widthIn(max = accountWidth))
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))

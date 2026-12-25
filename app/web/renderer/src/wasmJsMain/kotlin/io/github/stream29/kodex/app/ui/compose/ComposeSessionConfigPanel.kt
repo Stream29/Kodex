@@ -38,7 +38,9 @@ import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncS
 import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
 import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.RequestUserInputState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.settings.contract.supportsSessionLimit
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.frontend.component.agent.view.agent.AgentIdleControl
 import io.github.stream29.kodex.frontend.component.agent.view.agent.canStopParkedAwait
@@ -50,6 +52,8 @@ import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.AwaitingParentReplyLabel
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
+import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
+import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
 import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -66,8 +70,7 @@ internal fun ComposeBuiltInSessionConfigBody(
     agent: AgentViewModel,
     environments: StateFlow<List<EnvironmentDescriptor>>?,
     onBrowseWorkingDirectory: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onRenameSession: (() -> Unit)? = null,
+    sessionSettings: SessionSettingsViewModel,
     onOperationFailure: (Throwable) -> Unit,
     isCurrent: () -> Boolean,
 ) {
@@ -211,31 +214,20 @@ internal fun ComposeBuiltInSessionConfigBody(
             ContextUsageSectionContent(metrics)
         }
 
-        val showRename = onRenameSession != null
-        val showSessionSettings = settings.runner.supportsSessionLimit()
-        if (showRename || showSessionSettings) {
-            ConfigSectionDivider()
-
-            ConfigSection("Session") {
-                FlowRow(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (showRename) {
-                        CompactTextButton(
-                            onClick = onRenameSession,
-                            modifier = Modifier.semantics { contentDescription = "Rename session" },
-                        ) { Text("Rename", maxLines = 1) }
-                    }
-                    if (showSessionSettings) {
-                        SettingsEntry(
-                            onOpen = onOpenSettings,
-                            modifier = Modifier.semantics { contentDescription = "Session settings" },
-                            label = "Session settings",
-                        )
-                    }
+        key(sessionSettings) {
+            val state = sessionSettings.state.collectAsState().value
+            if (state == SessionSettingsDataState.Loading ||
+                state is SessionSettingsDataState.Available && state.snapshot.hasConfigurableSettings()
+            ) {
+                ConfigSectionDivider()
+                Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    SessionSettingsContent(sessionSettings, rememberComposeSettingsRenderer())
                 }
+                SessionSettingsChildren(
+                    sessionSettings,
+                    rename = { handle, dismiss -> ComposeSessionRenamePopup(handle.viewModel, dismiss, onOperationFailure) },
+                    directory = { _, _ -> },
+                )
             }
         }
     }

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
@@ -33,7 +34,8 @@ internal fun AccessSettingsContent(
         allEnvironments.associateBy { it.environmentId.value }
     }
 
-    fields.SectionHeader("Server access") {
+    val agent = presentation.role == AccessDeviceRole.Agent
+    fields.SectionHeader(if (agent) "Daemon agent tokens" else "Security") {
         fields.AccessAction(
             label = if (state.refreshing) "Refreshing…" else "Refresh",
             onClick = viewModel::refresh,
@@ -44,15 +46,17 @@ internal fun AccessSettingsContent(
     state.error?.let { UiProse(it, UiTextRole.Error) }
     val zone = TimeZone.currentSystemDefault()
 
-    fields.SectionHeader("Device tokens") {
+    if (presentation.editable) {
         fields.AccessAction(
-            label = "+ Create token",
+            label = if (agent) "Create agent token" else "Create personal frontend token",
             onClick = { presentation.dialog = AccessDialog.CreateToken },
-            enabled = enabled,
+            enabled = enabled && (!agent || allEnvironments.any { it.status != EnvironmentStatus.Revoked && !it.readOnly }),
             role = UiActionRole.Secondary,
         )
     }
-    when (val tokens = state.tokens) {
+    when (val tokens = state.tokens?.filter { token ->
+        token.role == presentation.role && (!agent || token.environmentId in environmentIndex)
+    }) {
         null -> if (!state.refreshing) UiText("Device token metadata is unavailable.", UiTextRole.Supporting)
         else -> if (tokens.isEmpty()) UiText("No device tokens.", UiTextRole.Supporting) else {
             val now = Clock.System.now()
@@ -71,7 +75,7 @@ internal fun AccessSettingsContent(
                             fields = fields,
                             enabled = enabled,
                             presentation = presentation,
-                            onRevoke = { viewModel.revokeToken(token.id) },
+                            onRevoke = if (presentation.editable) ({ viewModel.revokeToken(token.id) }) else null,
                         )
                     }
                 }
@@ -107,6 +111,7 @@ internal fun AccessSettingsContent(
         }
     }
 
+    if (agent) return
     fields.Section("Passkeys") {
         when (val passkeys = state.passkeys) {
             null -> if (!state.refreshing) UiText("Passkey metadata is unavailable.", UiTextRole.Supporting)
@@ -218,30 +223,12 @@ private fun DeviceTokenRow(
     }
 }
 
-internal class AccessPagePresentation {
+internal class AccessPagePresentation(
+    val role: AccessDeviceRole,
+    val scope: ResourceScope,
+    val editable: Boolean,
+) {
     var dialog by mutableStateOf<AccessDialog?>(null)
-}
-
-@Composable
-internal fun LocalClientSignOutContent(fields: SettingsRenderer, presentation: AccessPagePresentation) {
-    val action = LocalClientSignOutAction.current ?: return
-    val state = action.state?.collectAsState()?.value
-    fields.Section("Local sign-in") {
-        UiProse(action.notice, UiTextRole.Supporting)
-        state?.error?.let { UiProse(it, UiTextRole.Error) }
-        action.confirm?.let { confirm ->
-            fields.AccessAction(if (state?.pending == true) "Signing out…" else "Sign out", onClick = {
-                presentation.dialog = AccessDialog.Confirm(
-                    "Sign out of this device?",
-                    "This ends the current TUI workspace and clears its saved local login. " +
-                        "The CLI also needs to sign in again when using this configuration. " +
-                        "The daemon, running tasks, other clients, and server access are not affected.",
-                    "Sign out",
-                    confirm,
-                )
-            }, enabled = state?.pending != true)
-        }
-    }
 }
 
 @Composable
@@ -267,9 +254,11 @@ internal fun AccessDialogHost(
     val dismiss = { presentation.dialog = null }
     when (val dialog = presentation.dialog) {
         null -> Unit
-        AccessDialog.CreateToken -> if (viewModel != null) {
+        AccessDialog.CreateToken -> if (viewModel != null && presentation.editable) {
             CreateTokenModal(
                 viewModel = viewModel,
+                role = presentation.role,
+                scope = presentation.scope,
                 root = root,
                 fields = fields,
                 allEnvironments = allEnvironments,
@@ -350,6 +339,8 @@ internal fun AccessDialogHost(
 @Composable
 private fun CreateTokenModal(
     viewModel: AccessSettingsViewModel,
+    role: AccessDeviceRole,
+    scope: ResourceScope,
     root: SettingsRootRenderer,
     fields: SettingsRenderer,
     allEnvironments: List<EnvironmentDescriptor>,
@@ -358,7 +349,7 @@ private fun CreateTokenModal(
     val state by viewModel.state.collectAsState()
     val selectableEnvironments = remember(allEnvironments) {
         allEnvironments
-            .filter { it.status != EnvironmentStatus.Revoked }
+            .filter { it.status != EnvironmentStatus.Revoked && !it.readOnly }
             .sortedWith(
                 compareBy<EnvironmentDescriptor>(
                     { it.status != EnvironmentStatus.Online },
@@ -368,33 +359,18 @@ private fun CreateTokenModal(
             )
     }
     var label by remember { mutableStateOf("") }
-    var role by remember { mutableStateOf(AccessDeviceRole.Frontend) }
     var selectedEnvironmentKey by remember {
-        mutableStateOf(selectableEnvironments.firstOrNull()?.environmentId?.value ?: CustomEnvironmentOptionKey)
+        mutableStateOf(selectableEnvironments.firstOrNull()?.environmentId?.value.orEmpty())
     }
-    var customEnvironmentId by remember { mutableStateOf("") }
     var expires by remember { mutableStateOf("") }
     var submitted by remember { mutableStateOf(false) }
-
-    LaunchedEffect(selectableEnvironments) {
-        if (selectedEnvironmentKey != CustomEnvironmentOptionKey &&
-            selectableEnvironments.none { it.environmentId.value == selectedEnvironmentKey }
-        ) {
-            selectedEnvironmentKey = selectableEnvironments.firstOrNull()?.environmentId?.value ?: CustomEnvironmentOptionKey
-        }
-    }
 
     val editable = !state.busy && !state.refreshing
     val dismiss = { if (!state.busy) onDismiss() }
     val days = expires.trim().toIntOrNull()
     val validExpiry = expires.isBlank() || (days != null && days in 1..3650)
-    val resolvedEnvironmentId = if (selectedEnvironmentKey == CustomEnvironmentOptionKey) {
-        customEnvironmentId.trim()
-    } else {
-        selectedEnvironmentKey
-    }
     val valid = validLabel(label.trim()) && validExpiry &&
-        (role == AccessDeviceRole.Frontend || validLabel(resolvedEnvironmentId))
+        (role == AccessDeviceRole.Frontend || selectableEnvironments.any { it.environmentId.value == selectedEnvironmentKey })
     val submit: () -> Unit = {
         if (editable && valid) {
             submitted = true
@@ -402,7 +378,8 @@ private fun CreateTokenModal(
                 CreateAccessDeviceToken(
                     label = label.trim(),
                     role = role,
-                    environmentId = resolvedEnvironmentId.takeIf { role == AccessDeviceRole.Agent },
+                    environmentId = selectedEnvironmentKey.takeIf { role == AccessDeviceRole.Agent },
+                    scope = scope.takeIf { role == AccessDeviceRole.Agent },
                     expiresInDays = days,
                 ),
             ) {
@@ -436,49 +413,16 @@ private fun CreateTokenModal(
             onSubmit = submit,
             onChange = { label = it },
         )
-        fields.Choice(
-            fieldKey = "DeviceTokenRole",
-            label = "Role",
-            options = listOf(
-                UiChoiceOption(AccessDeviceRole.Frontend.name, "Frontend (CLI, TUI, App or Web)"),
-                UiChoiceOption(AccessDeviceRole.Agent.name, "Agent (execution daemon)"),
-            ),
-            selectedKey = role.name,
-            onSelect = { role = AccessDeviceRole.valueOf(it) },
-            enabled = editable,
-            supportingText = null,
-        )
         if (role == AccessDeviceRole.Agent) {
-            val envOptions = buildList {
-                selectableEnvironments.forEach { env ->
-                    add(UiChoiceOption(env.environmentId.value, env.settingsDisplayLabel()))
-                }
-                add(UiChoiceOption(CustomEnvironmentOptionKey, "Custom environment ID…"))
-            }
             fields.Choice(
                 fieldKey = "DeviceTokenEnvironment",
                 label = "Environment",
-                options = envOptions,
+                options = selectableEnvironments.map { UiChoiceOption(it.environmentId.value, it.settingsDisplayLabel()) },
                 selectedKey = selectedEnvironmentKey,
                 onSelect = { selectedEnvironmentKey = it },
                 enabled = editable,
-                supportingText = if (selectableEnvironments.isEmpty()) {
-                    "No active environments available. Enter a custom environment ID below."
-                } else {
-                    "Binds this agent token to the selected environment's stable ID."
-                },
+                supportingText = "Binds this agent token to the selected environment's stable ID.",
             )
-            if (selectedEnvironmentKey == CustomEnvironmentOptionKey) {
-                fields.TextField(
-                    token = "modal-custom-environment-id",
-                    label = "Custom environment ID",
-                    value = customEnvironmentId,
-                    autoFocus = false,
-                    enabled = editable,
-                    onSubmit = submit,
-                    onChange = { customEnvironmentId = it },
-                )
-            }
         }
         fields.TextField(
             token = "modal-expiry-days",
@@ -509,8 +453,6 @@ internal sealed interface AccessDialog {
     class InspectEnvironmentId(val tokenLabel: String, val environmentId: String) : AccessDialog
     class Confirm(val title: String, val message: String, val confirmLabel: String, val confirm: () -> Unit) : AccessDialog
 }
-
-private const val CustomEnvironmentOptionKey: String = "__custom_environment_id__"
 
 private fun validLabel(label: String): Boolean = label.length in 1..128 && label.none(Char::isISOControl)
 private fun safeLabel(label: String): String = label.map { if (it.isISOControl()) '\uFFFD' else it }.joinToString("")

@@ -19,6 +19,7 @@ import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationNavigationState
 import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
+import io.github.stream29.kodex.app.settings.contract.SettingsIdentity
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabBarContent
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
@@ -34,6 +35,8 @@ public actual fun MosaicApplicationTabBar(
     navigation: ApplicationNavigationState,
     tabs: ApplicationTabBarProjection,
     columns: Int,
+    identity: SettingsIdentity,
+    accountMenu: TuiDropdownState,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
 ) {
@@ -41,8 +44,10 @@ public actual fun MosaicApplicationTabBar(
     val report by rememberUpdatedState(onOperationFailure)
     val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { readSummary(it.agentId)?.displayRunning == true })
     ApplicationTabBarContent(
-        viewModel, navigation, tabs, remember(columns, runningFrame) {
-            MosaicSessionTabBarRenderer(columns, runningFrame, measurementFrame = null)
+        viewModel, navigation, tabs, remember(columns, runningFrame, identity, accountMenu) {
+            val accountColumns = minOf(columns - LeadingActionColumns - 1, maxOf(20, columns / 2))
+            val account = AccountTrigger(accountMenu, identity.accountLabel(accountColumns))
+            MosaicSessionTabBarRenderer(columns, runningFrame, measurementFrame = null, account = account)
         },
         onOperationFailure, onOpenTabMenu,
         leadingAction = {
@@ -62,6 +67,10 @@ internal data class SessionTabBounds(
     val endExclusive: Int,
 )
 
+private class AccountTrigger(val menu: TuiDropdownState, val label: String) {
+    val columns = buttonWidth(dropdownTriggerLabel(label))
+}
+
 @Composable
 public actual fun rememberMosaicSessionTabBarRenderer(
     columns: Int, runningIndicatorFrame: State<String>,
@@ -74,13 +83,14 @@ public actual fun rememberMosaicSessionTabBarRenderer(
 private class MosaicSessionTabBarRenderer(
     private val columns: Int, private val runningIndicatorFrame: State<String>,
     private val measurementFrame: State<String>? = runningIndicatorFrame,
+    private val account: AccountTrigger? = null,
 ) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
         state: SessionTabBarState, leadingAction: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, Int) -> Unit,
     ) {
-        val controlsColumns = if (leadingAction == null) 0 else LeadingActionColumns
+        val controlsColumns = (if (leadingAction == null) 0 else LeadingActionColumns) + (account?.columns ?: 0)
         val minimumColumns = controlsColumns + 1
         val tabColumns = (columns - controlsColumns).coerceAtLeast(1)
         val scrollState = rememberScrollState()
@@ -111,6 +121,7 @@ private class MosaicSessionTabBarRenderer(
                 Row(Modifier.width(tabColumns).horizontalScroll(scrollState)) {
                     state.tabs.forEachIndexed { index, presentation -> tab(presentation, index) }
                 }
+                if (account != null) TuiDropdownTrigger(account.menu, account.label)
             }
         }
     }

@@ -28,8 +28,8 @@ import io.github.stream29.kodex.frontend.component.session.contract.AgentTabView
 import io.github.stream29.kodex.frontend.component.session.contract.AgentTabRegistry
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.frontend.component.session.contract.PersistedSessionLifecycleState
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.settings.contract.SettingsViewModelArguments
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import kotlinx.coroutines.*
@@ -506,22 +506,14 @@ internal class ApplicationViewModelImpl(
         return awaitAccepted(accepted)
     }
 
-    override suspend fun openSettings(
-        target: SettingsPopupTarget, initialPage: SettingsPage,
-    ): ApplicationPopupState.Settings? = commandMutex.withLock {
+    override val identity = settingsFactory.identity
+
+    override fun createSessionEditor(target: AgentPageActionTarget) =
+        settingsFactory.createSessionEditor(target.tab, target.agent) { isCurrentPage(target) }
+
+    override suspend fun openSettings(initialPage: SettingsNavState): ApplicationPopupState.Settings? = commandMutex.withLock {
         ensureOpen()
-        val page = target as? AgentPageActionTarget
-        val owner = when (target) {
-            SettingsPopupTarget.Global -> null
-            is SettingsPopupTarget.Session -> target.tab.also { require(ownsBinding(it, it.agent.value, AgentTabRole.Root)) }
-            is AgentPageActionTarget -> if (isCurrentPage(target)) target.tab else return@withLock null
-        }
-        val binding = owner?.agent?.value
-        val session = owner?.takeIf { it.role == AgentTabRole.Root }
-        val child = settingsFactory.create(SettingsViewModelArguments(session, initialPage, page?.agent) {
-            if (page != null) isCurrentPage(page) else owner == null || ownsBinding(owner, binding, AgentTabRole.Root)
-        })
-        installPopup(ApplicationPopupState.Settings(session, child, owner))
+        installPopup(ApplicationPopupState.Settings(settingsFactory.create(initialPage)))
     }
 
     override fun initializeEnvironmentFiles() {
@@ -638,7 +630,7 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun openLogin(
         returnTo: ApplicationPopupState.Settings,
-        target: io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget,
+        target: GlobalSettingsEffect.OpenLogin,
     ): ApplicationPopupState.Login =
         commandMutex.withLock {
             ensureOpen()
@@ -646,7 +638,7 @@ internal class ApplicationViewModelImpl(
                 "OpenAI Login can only return to the current Settings popup."
             }
             val created = ApplicationPopupState.Login(
-                viewModel = loginFactory.create(target),
+                viewModel = loginFactory.create(target.target, target.scope),
                 returnTo = returnTo,
             )
             if (!mutablePopup.compareAndSet(returnTo, created)) {

@@ -31,7 +31,7 @@ import io.github.stream29.kodex.cli.settings.OpenAiLoginContent
 import io.github.stream29.kodex.cli.settings.SettingsContent
 import io.github.stream29.kodex.cli.settings.SettingsRootRenderer
 import io.github.stream29.kodex.frontend.component.pathpicker.view.workingdirectory.WorkingDirectoryContent
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import kotlinx.coroutines.CoroutineStart
@@ -41,11 +41,10 @@ import kotlin.coroutines.resume
 
 @Composable
 internal fun rememberComposeApplicationPopupRenderer(
-    browserSession: BrowserSessionDisplay? = null,
     openExternalUrl: suspend (String) -> Boolean,
 ): ApplicationPopupRenderer {
     val open = rememberUpdatedState(openExternalUrl)
-    val settings = rememberComposeSettingsRootRenderer(browserSession)
+    val settings = rememberComposeSettingsRootRenderer()
     val directory = rememberComposeDirectoryPickerRenderer()
     return remember(open, settings, directory) { ComposeApplicationPopups(open, settings, directory) }
 }
@@ -56,7 +55,7 @@ private class ComposeApplicationPopups(
     private val directory: DirectoryPickerRenderer,
 ) : ApplicationPopupRenderer {
     @Composable
-    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
+    override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (GlobalSettingsEffect.OpenLogin) -> Unit) {
         SettingsContent(
             viewModel, settings, onClose, onLogin,
             LocalGraphicalHostCapabilities.current.copy(frontendErrorHooks = false, sidebarWidths = false),

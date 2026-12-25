@@ -2,19 +2,22 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
@@ -22,23 +25,23 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
 import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenameContent
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.web.renderer.ui.*
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
@@ -59,21 +62,15 @@ internal typealias ComposeSettingsModalHost =
     ) -> Unit
 
 @Composable
-internal fun rememberComposeSettingsRootRenderer(
-    browserSession: BrowserSessionDisplay? = null,
-): SettingsRootRenderer {
+internal fun rememberComposeSettingsRootRenderer(): SettingsRootRenderer {
     val fields = SettingsPageFields(
         preferences = rememberComposeSettingsRenderer(),
-        title = rememberComposeSettingsRenderer(),
-        defaults = rememberComposeSettingsRenderer(),
-        session = rememberComposeSettingsRenderer(),
         providers = rememberComposeSettingsRenderer(),
     )
     val directory = rememberComposeDirectoryPickerRenderer()
     val access = rememberComposeAccessSettingsRenderer()
-    val session = rememberUpdatedState(browserSession)
-    return remember(fields, directory, access, session) {
-        ComposeSettingsRoot(fields, directory, access, session)
+    return remember(fields, directory, access) {
+        ComposeSettingsRoot(fields, directory, access)
     }
 }
 
@@ -81,9 +78,7 @@ private class ComposeSettingsRoot(
     override val fields: SettingsPageFields,
     private val directory: DirectoryPickerRenderer,
     override val access: AccessSettingsRenderer,
-    private val browserSession: State<BrowserSessionDisplay?>,
 ) : SettingsRootRenderer {
-    override val frontendErrorHooksLabel: String = "Frontend errors"
     private var openModals by mutableIntStateOf(0)
 
     private val modalHost: ComposeSettingsModalHost = { title, onDismiss, description, footer, content ->
@@ -97,14 +92,13 @@ private class ComposeSettingsRoot(
         )
     }
 
-    override val hooks: HookDialogRenderer = createComposeHookDialogRenderer(modalHost)
     override val mcp: McpDialogRenderer = createComposeMcpDialogRenderer(modalHost)
     override val environments: EnvironmentDialogRenderer = createComposeEnvironmentDialogRenderer(modalHost)
 
     @Composable
     override fun Frame(
-        selectedPage: SettingsPage, navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
+        selectedPage: SettingsNavState, navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsNavState) -> Unit, onDismiss: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) {
         Frame(
@@ -119,10 +113,11 @@ private class ComposeSettingsRoot(
         )
     }
 
+    @OptIn(ExperimentalComposeUiApi::class, ExperimentalMaterial3Api::class)
     @Composable
     override fun Frame(
-        selectedPage: SettingsPage, routeKey: Any, navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
+        selectedPage: SettingsNavState, routeKey: Any, navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsNavState) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) {
         val routeScrolls = remember(selectedPage) { mutableMapOf<Any, ScrollState>() }
@@ -133,9 +128,28 @@ private class ComposeSettingsRoot(
         }
         var pageHeight by remember(selectedPage, routeKey) { mutableIntStateOf(1) }
         var navHeight by remember { mutableIntStateOf(1) }
-        var wideLayout by remember { mutableStateOf(false) }
+        val container = LocalWindowInfo.current.containerSize
+        val sizeClass = with(LocalDensity.current) {
+            classifySettingsWindow(container.width.toDp().value.toInt(), container.height.toDp().value.toInt())
+        }
+        val expanded = sizeClass == SettingsWindowSizeClass.Expanded
+        val compact = sizeClass == SettingsWindowSizeClass.Compact
+        var search by remember { mutableStateOf("") }
+        var showList by remember {
+            mutableStateOf(compact && routeKey == Unit && selectedPage.section == navigation.firstOrNull()?.page)
+        }
+        if (!compact && showList) SideEffect { showList = false }
+        val listOnly = compact && showList
+        val detailOnly = compact && !showList
         var navigationFocused by remember { mutableStateOf(false) }
-        val latestOnEscape by rememberUpdatedState(onEscape)
+        val back: () -> Unit = {
+            when {
+                detailOnly && routeKey == Unit -> showList = true
+                listOnly -> onDismiss()
+                else -> onEscape()
+            }
+        }
+        val latestOnEscape by rememberUpdatedState(back)
         fun escapeKey(event: KeyEvent): Boolean {
             if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) return false
             if (event.key != Key.Escape) return false
@@ -149,85 +163,98 @@ private class ComposeSettingsRoot(
                 Key.PageDown -> 1
                 else -> return false
             }
-            if (navigationFocused && wideLayout && navScroll.maxValue > 0) {
+            if (listOnly || (navigationFocused && !detailOnly && navScroll.maxValue > 0)) {
                 if (navScroll.dispatchRawDelta((direction * navHeight).toFloat()) != 0f) return true
+                if (listOnly) return false
             }
             return pageScroll.dispatchRawDelta((direction * pageHeight).toFloat()) != 0f
         }
         ComposeDialog(
-            onDismissRequest = onEscape,
-            properties = DialogProperties(usePlatformDefaultWidth = false),
-            focusRestoreKey = Triple(selectedPage, routeKey, openModals),
+            onDismissRequest = back,
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false, usePlatformInsets = false,
+                scrimColor = if (expanded) MaterialTheme.colorScheme.scrim.copy(alpha = 0.32f) else Color.Transparent,
+            ),
+            focusRestoreKey = Triple(selectedPage, routeKey, openModals to detailOnly),
         ) {
+            val bounds = if (expanded) {
+                Modifier.padding(24.dp).sizeIn(maxWidth = 1100.dp, maxHeight = 720.dp)
+            } else Modifier
             Surface(
-                Modifier.padding(12.dp).widthIn(max = 1040.dp).fillMaxWidth()
-                    .heightIn(max = 780.dp).fillMaxHeight().semantics { paneTitle = "Settings" },
-                shape = RoundedCornerShape(8.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                shadowElevation = 6.dp,
+                bounds.fillMaxSize().semantics { paneTitle = "Settings" },
+                shape = RoundedCornerShape(if (expanded) 28.dp else 0.dp),
+                color = if (expanded) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface,
+                shadowElevation = if (expanded) 6.dp else 0.dp,
             ) {
                 Column(
-                    Modifier.fillMaxSize()
+                    Modifier.fillMaxSize().safeDrawingPadding()
                         .onPreviewKeyEvent { escapeKey(it) || (navigationFocused && pageKey(it)) }
                         .onKeyEvent(::pageKey),
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text("Settings", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        ToolWindowIconButton(
-                            "Dismiss settings", ToolWindowIcon.Close, onDismiss,
-                            Modifier.sceneFocusAnchor(fallback = true),
-                        )
-                    }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                        // A short viewport also needs horizontal tabs to avoid vertical navigation shifts.
-                        val wide = maxWidth >= 720.dp && maxHeight >= 360.dp
-                        SideEffect { wideLayout = wide }
-                        @Composable fun Navigation() {
-                            navigation.forEach { entry ->
-                                key(entry.page) {
-                                    val reveal = remember { BringIntoViewRequester() }
-                                    val isSelected = entry.page == selectedPage
-                                    val modifier = (if (wide) Modifier.fillMaxWidth() else Modifier)
-                                        .sceneFocusAnchor(enabled = isSelected)
-                                        .bringIntoViewRequester(reveal).semantics {
-                                            contentDescription = "Settings page ${entry.page.name}"
-                                            role = Role.Tab
-                                            selected = isSelected
-                                        }
-                                    CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
-                                        val (focus, border) = kodexFocusBorder()
-                                        TextButton(
-                                            onClick = { onSelect(entry.page) },
-                                            modifier = modifier.then(focus).defaultMinSize(minWidth = 1.dp, minHeight = 36.dp),
-                                            shape = RoundedCornerShape(6.dp),
-                                            border = border,
-                                            colors = ButtonDefaults.textButtonColors(
-                                                containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
-                                                contentColor = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            ),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                        ) {
-                                            Text(
-                                                entry.label,
-                                                if (wide) Modifier.weight(1f) else Modifier,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                            )
-                                        }
-                                    }
-                                    LaunchedEffect(isSelected) { if (isSelected) reveal.bringIntoView() }
+                    TopAppBar(
+                        title = {
+                            Text(
+                                if (detailOnly) selectedPage.section.settingsLabel() else "Settings",
+                                style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        expandedHeight = 64.dp, windowInsets = WindowInsets(0),
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = if (listOnly) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer,
+                        ),
+                        navigationIcon = {
+                            if (compact) {
+                                IconButton(onClick = back, modifier = Modifier.sceneFocusAnchor(fallback = true)) {
+                                    if (detailOnly) Icon(SettingsIcons.ArrowBack, "Back")
+                                    else Icon(ToolWindowIcon.Close.vector, "Dismiss settings")
                                 }
                             }
+                        },
+                        actions = {
+                            if (!compact) {
+                                ScopeSelector(selectedPage, onSelect, Modifier.width(232.dp))
+                                Spacer(Modifier.width(12.dp))
+                                IconButton(onClick = onDismiss, modifier = Modifier.sceneFocusAnchor(fallback = true)) {
+                                    Icon(ToolWindowIcon.Close.vector, "Dismiss settings")
+                                }
+                            }
+                        },
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    if (listOnly) Box(Modifier.fillMaxWidth().heightIn(max = 144.dp)) { banner() }
+                    Row(Modifier.fillMaxWidth().weight(1f)) {
+                        if (!detailOnly) {
+                            val navWidth = if (listOnly) Modifier.fillMaxWidth() else Modifier.width(if (expanded) 256.dp else 224.dp)
+                            val navColor = if (listOnly) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerLow
+                            Box(navWidth.fillMaxHeight().background(navColor)) {
+                                Column(
+                                    Modifier.fillMaxSize()
+                                        .onSizeChanged { navHeight = it.height.coerceAtLeast(1) }
+                                        .verticalScroll(navScroll)
+                                        .padding(vertical = 12.dp)
+                                        .onFocusChanged { navigationFocused = it.hasFocus }.focusGroup(),
+                                ) {
+                                    if (listOnly) ScopeSelector(selectedPage, onSelect, Modifier.padding(horizontal = 16.dp).fillMaxWidth())
+                                    SettingsNavigation(
+                                        selectedPage, navigation, listOnly, search, onSearch = { search = it },
+                                        onOpen = { page ->
+                                            onSelect(selectedPage.copy(section = page))
+                                            showList = false
+                                        },
+                                    )
+                                }
+                                SettingsVerticalScrollbar(navScroll, Modifier.matchParentSize())
+                            }
                         }
-                        @Composable fun Page(modifier: Modifier) {
+                        if (!compact) VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        if (!listOnly) {
                             key(selectedPage, routeKey) {
-                                BoxWithConstraints(modifier.fillMaxWidth()) {
+                                BoxWithConstraints(Modifier.weight(1f).fillMaxHeight().background(MaterialTheme.colorScheme.surface)) {
                                     val bannerLimit = maxHeight * 0.4f
                                     Column(Modifier.fillMaxSize()) {
+                                        if (selectedPage.section == SettingsSectionId.Resources && routeKey == Unit) {
+                                            ResourceTabs(selectedPage, onSelect)
+                                        }
                                         Box(Modifier.fillMaxWidth().heightIn(max = bannerLimit)) { banner() }
                                         Box(Modifier.weight(1f).fillMaxWidth()) {
                                             CompositionLocalProvider(
@@ -236,15 +263,12 @@ private class ComposeSettingsRoot(
                                             ) {
                                                 Column(
                                                     Modifier.fillMaxSize()
-                                                        .semantics { contentDescription = "Settings content ${selectedPage.name}" }
+                                                        .semantics { contentDescription = "Settings content ${selectedPage.section.name}" }
                                                         .onSizeChanged { pageHeight = it.height.coerceAtLeast(1) }
                                                         .verticalScroll(pageScroll)
                                                         .padding(horizontal = 16.dp, vertical = 12.dp),
                                                     verticalArrangement = Arrangement.spacedBy(10.dp),
                                                 ) {
-                                                    if (selectedPage == SettingsPage.Access) {
-                                                        browserSession.value?.let { BrowserSessionSection(it) }
-                                                    }
                                                     content()
                                                 }
                                             }
@@ -254,60 +278,13 @@ private class ComposeSettingsRoot(
                                 }
                             }
                         }
-                        if (selectedPage == SettingsPage.Access) {
-                            val signOut = browserSession.value?.signOut
-                            val confirmation = signOut?.confirmationMessage
-                            if (signOut != null && confirmation != null) {
-                                val dismiss = signOut.dismissConfirmation ?: {}
-                                Modal(SettingsModalFrame.Access, "Sign out with unsent drafts?", dismiss) {
-                                    UiText(confirmation)
-                                    UiActions {
-                                        UiAction("Cancel", onClick = dismiss, enabled = !signOut.pending, autoFocus = true)
-                                        UiAction(
-                                            label = if (signOut.pending) "Signing out…" else "Sign out",
-                                            onClick = { signOut.confirm?.invoke() },
-                                            enabled = !signOut.pending && signOut.confirm != null,
-                                            role = UiActionRole.Destructive,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (wide) {
-                            Row(Modifier.fillMaxSize()) {
-                                Box(Modifier.width(192.dp).fillMaxHeight()) {
-                                    Column(
-                                        Modifier.fillMaxSize()
-                                            .onSizeChanged { navHeight = it.height.coerceAtLeast(1) }
-                                            .verticalScroll(navScroll)
-                                            .padding(8.dp)
-                                            .onFocusChanged { navigationFocused = it.hasFocus }
-                                            .focusGroup(),
-                                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                                    ) { Navigation() }
-                                    SettingsVerticalScrollbar(navScroll, Modifier.matchParentSize())
-                                }
-                                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                Page(Modifier.weight(1f).fillMaxHeight())
-                            }
-                        } else {
-                            Column(Modifier.fillMaxSize()) {
-                                Row(
-                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp)
-                                        .onFocusChanged { navigationFocused = it.hasFocus }.focusGroup(),
-                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                ) { Navigation() }
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                Page(Modifier.weight(1f))
-                            }
-                        }
                     }
                 }
             }
         }
     }
 
-    @Composable override fun PreparePage(page: SettingsPage) = Unit
+    @Composable override fun PreparePage(page: SettingsNavState) = Unit
     @Composable override fun Menus(group: SettingsFieldGroup) = Unit
     @Composable override fun FailureBanner(
         failure: io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure,
@@ -348,6 +325,116 @@ private class ComposeSettingsRoot(
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {
         WorkingDirectoryContent(viewModel, directory, onDismiss, onSelected = {})
+    }
+}
+
+@Composable
+private fun ScopeSelector(state: SettingsNavState, onSelect: (SettingsNavState) -> Unit, modifier: Modifier) {
+    SingleChoiceSegmentedButtonRow(modifier.height(40.dp)) {
+        SettingsScope.entries.forEachIndexed { index, scope ->
+            SegmentedButton(
+                selected = state.scope == scope,
+                onClick = { onSelect(switchScope(state, scope)) },
+                shape = SegmentedButtonDefaults.itemShape(index, SettingsScope.entries.size),
+                label = { Text(scope.name) },
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsNavigation(
+    state: SettingsNavState, navigation: List<SettingsNavigationEntry>, compact: Boolean,
+    search: String, onSearch: (String) -> Unit, onOpen: (SettingsSectionId) -> Unit,
+) {
+    val matches = navigation.filter { it.matches(search) }
+    SearchBar(
+        state = rememberSearchBarState(),
+        modifier = Modifier.padding(horizontal = if (compact) 16.dp else 12.dp, vertical = 12.dp).fillMaxWidth().height(48.dp),
+        colors = SearchBarDefaults.colors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        inputField = {
+            SearchBarDefaults.InputField(
+                query = search, onQueryChange = onSearch,
+                onSearch = { matches.singleOrNull()?.let { onOpen(it.page) } },
+                expanded = false, onExpandedChange = {},
+                modifier = Modifier.fillMaxWidth().height(48.dp),
+                placeholder = { Text("Search settings", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                leadingIcon = { Icon(SettingsIcons.Search, null) },
+                trailingIcon = if (search.isEmpty()) null else {
+                    { IconButton(onClick = { onSearch("") }) { Icon(ToolWindowIcon.Close.vector, "Clear search") } }
+                },
+            )
+        },
+    )
+    if (matches.isEmpty()) {
+        Text("No matching settings in ${state.scope.name} scope.", Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    matches.forEach { entry ->
+        key(entry.page) {
+            if (entry.page == SettingsSectionId.SharedSettings && search.isBlank()) {
+                HorizontalDivider(Modifier.padding(horizontal = 16.dp, vertical = 8.dp))
+            }
+            val selected = entry.page == state.section
+            val reveal = remember { BringIntoViewRequester() }
+            val modifier = Modifier.fillMaxWidth().height(56.dp)
+                .sceneFocusAnchor(enabled = selected).bringIntoViewRequester(reveal)
+                .semantics { contentDescription = "Settings page ${entry.page.name}" }
+            val icon: @Composable () -> Unit = { Icon(SettingsIcons.section(entry.page), null, Modifier.size(24.dp)) }
+            if (compact) {
+                ListItem(
+                    headlineContent = { Text(entry.label, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    leadingContent = icon, modifier = modifier.clickable { onOpen(entry.page) },
+                )
+            } else {
+                NavigationDrawerItem(
+                    label = { Text(entry.label, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    selected = selected, onClick = { onOpen(entry.page) }, icon = icon,
+                    modifier = modifier.padding(horizontal = 12.dp), shape = CircleShape,
+                    colors = NavigationDrawerItemDefaults.colors(
+                        selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        unselectedContainerColor = Color.Transparent,
+                    ),
+                )
+                LaunchedEffect(selected) { if (selected) reveal.bringIntoView() }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ResourceTabs(state: SettingsNavState, onSelect: (SettingsNavState) -> Unit) {
+    PrimaryTabRow(selectedTabIndex = state.resourcesTab.ordinal, modifier = Modifier.height(48.dp)) {
+        ResourcesTab.entries.forEach { tab ->
+            Tab(
+                selected = tab == state.resourcesTab, onClick = { onSelect(state.copy(resourcesTab = tab)) },
+                modifier = Modifier.fillMaxHeight().semantics { contentDescription = tab.tabLabel },
+            ) {
+                Text(tab.tabLabel, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+private object SettingsIcons {
+    private fun icon(name: String, path: String): ImageVector =
+        ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)
+            .addPath(PathParser().parsePathString(path).toNodes(), fill = SolidColor(Color.Black)).build()
+
+    val ArrowBack = icon("ArrowBack", "M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z")
+    val Search = icon("Search", "M15.5 14h-.79l-.28-.27A6.47 6.47 0 0 0 16 9.5a6.5 6.5 0 1 0-6.5 6.5c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zM9.5 14a4.5 4.5 0 1 1 0-9 4.5 4.5 0 0 1 0 9z")
+    private val Person = icon("Person", "M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z")
+    private val Bell = icon("Notifications", "M12 22a2 2 0 0 0 2-2h-4a2 2 0 0 0 2 2zm6-6v-5c0-3.07-1.64-5.64-4.5-6.32V4a1.5 1.5 0 0 0-3 0v.68C7.63 5.36 6 7.92 6 11v5l-2 2v1h16v-1z")
+    private val Group = icon("Group", "M16 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm-8 0a3 3 0 1 0 0-6 3 3 0 0 0 0 6zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0h-1c1.2.85 2 2 2 3.5V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z")
+    private val Cloud = icon("Cloud", "M19.35 10.04A7.49 7.49 0 0 0 12 4C9.11 4 6.6 5.64 5.35 8.04A5.99 5.99 0 0 0 0 14a6 6 0 0 0 6 6h13a5 5 0 0 0 .35-9.96zM19 18H6a4 4 0 1 1 0-8h.71C7.37 7.69 9.48 6 12 6a5.5 5.5 0 0 1 5.5 5.5v.5H19a3 3 0 1 1 0 6z")
+
+    fun section(page: SettingsSectionId): ImageVector = when (page) {
+        SettingsSectionId.Profile -> Person
+        SettingsSectionId.Notifications -> Bell
+        SettingsSectionId.Members -> Group
+        SettingsSectionId.SharedSettings -> ToolWindowIcon.SessionConfig.vector
+        SettingsSectionId.Resources -> Cloud
     }
 }
 
@@ -526,39 +613,6 @@ internal fun SettingsVerticalScrollbar(
                         cornerRadius = CornerRadius(thumbWidth / 2f, thumbWidth / 2f),
                     )
                 },
-        )
-    }
-}
-
-@Composable
-private fun BrowserSessionSection(session: BrowserSessionDisplay) {
-    val label = session.label?.takeIf { it.isNotBlank() }
-    val action = session.signOut
-    if (label == null && action == null) return
-    val colors = MaterialTheme.colorScheme
-    Column(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            if (action == null) "Host session" else "Browser session",
-            style = MaterialTheme.typography.titleMedium,
-            color = colors.onSurface,
-        )
-        if (label != null) UiText(label, UiTextRole.Supporting)
-        if (action != null) {
-            action.failure?.let { UiText(it, UiTextRole.Error) }
-            UiActions {
-                UiAction(
-                    label = if (action.pending) "Signing out…" else "Sign out",
-                    onClick = action.request,
-                    enabled = !action.pending,
-                )
-            }
-        }
-        HorizontalDivider(
-            modifier = Modifier.padding(top = 6.dp),
-            color = colors.outlineVariant.copy(alpha = 0.5f),
         )
     }
 }

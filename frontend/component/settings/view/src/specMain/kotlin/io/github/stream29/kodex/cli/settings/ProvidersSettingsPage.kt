@@ -6,8 +6,6 @@ import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 
 public enum class ProvidersChoiceField {
     AddProvider,
-    WebSearchProvider,
-    ImageProvider,
     CompactionStrategy,
     AcpEnvironment,
 }
@@ -21,9 +19,7 @@ public typealias ProvidersFooterDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, footer: @Composable () -> Unit, content: @Composable () -> Unit) -> Unit
 
 /**
- * Shared `Settings > Providers` body rendering either:
- * - L1 Overview: three unified sections (`Providers`, `ACP clients`, `Tool routing`)
- * - L2 ProviderDetail: in-place configuration (`Connection`, `Capabilities`, `Compaction`, `Models`, `Danger zone`)
+ * Renders the active Providers or ACP clients collection and its in-place detail.
  */
 @Composable
 public expect fun ProvidersSettingsPage(

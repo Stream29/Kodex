@@ -218,15 +218,10 @@ html, body, #kodex-app {
     background: light-dark(#E7E8EE, #282A31);
     color: inherit;
 }
-.auth-card details, #auth-retry, #bfcache-veil-retry { margin-top: 1rem; }
-.auth-card details form { margin-top: .75rem; }
-.auth-card summary {
-    cursor: pointer;
-    font-size: .875rem;
-    color: light-dark(#44474E, #C4C6D0);
-}
+#auth-retry, #bfcache-veil-retry { margin-top: 1rem; }
 
-.auth-card input, .auth-card button {
+#device-target { white-space: pre-line; overflow-wrap: anywhere; }
+.auth-card input, .auth-card select, .auth-card button {
     box-sizing: border-box;
     max-width: 100%;
     border: 1px solid light-dark(#74777F, #8E9099);

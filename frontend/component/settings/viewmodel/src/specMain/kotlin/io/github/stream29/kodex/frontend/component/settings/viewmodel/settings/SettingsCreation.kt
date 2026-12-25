@@ -1,19 +1,17 @@
 package io.github.stream29.kodex.frontend.component.settings.viewmodel.settings
 
-import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.cli.settings.SettingsNavState
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.StateFlow
 
 /** Navigation and child disposal only; each supplied child already owns its exact commands. */
 public expect fun createSettingsViewModel(
-    initialPage: SettingsPage,
+    initialPage: SettingsNavState,
+    identity: StateFlow<SettingsIdentity>,
     global: GlobalSettingsViewModel,
-    session: SessionSettingsViewModel,
-    newSession: NewSessionSettingsViewModel,
-    access: AccessSettingsViewModel? = null,
-    ownerScope: CoroutineScope? = null,
+    governance: GovernanceViewModel,
+    shared: SharedPreferencesViewModel,
+    access: AccessSettingsViewModel,
+    ownerScope: CoroutineScope,
 ): SettingsViewModel

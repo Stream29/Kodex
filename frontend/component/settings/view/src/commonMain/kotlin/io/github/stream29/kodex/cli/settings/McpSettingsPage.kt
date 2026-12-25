@@ -20,7 +20,7 @@ public actual fun McpSettingsPage(
 ) {
     val state = viewModel.state.collectAsState().value
     if (state.closed) return
-    val envList = environments.collectAsState().value
+    val envList = viewModel.bindingTargets(environments.collectAsState().value)
     key(viewModel) {
         when (val route = state.route) {
             McpSettingsRoute.Overview -> McpSettingsContent(
@@ -30,7 +30,7 @@ public actual fun McpSettingsPage(
                 reconnectingServers = state.reconnectingServers,
                 returnFocusServerName = state.returnFocusServerName,
                 renderer = renderer,
-                onAdd = viewModel::add,
+                onAdd = if (state.canWrite) viewModel::add else null,
                 onOpenDetails = { viewModel.openDetail(it.serverName) },
                 onSetEnabled = { server, enabled -> viewModel.setEnabled(server.serverName, enabled) },
                 onReconnect = { server -> viewModel.reconnect(server.serverName) },
@@ -45,7 +45,7 @@ public actual fun McpSettingsPage(
                         reconnectingServers = state.reconnectingServers,
                         returnFocusServerName = state.returnFocusServerName,
                         renderer = renderer,
-                        onAdd = viewModel::add,
+                        onAdd = if (state.canWrite) viewModel::add else null,
                         onOpenDetails = { viewModel.openDetail(it.serverName) },
                         onSetEnabled = { target, enabled -> viewModel.setEnabled(target.serverName, enabled) },
                         onReconnect = { target -> viewModel.reconnect(target.serverName) },
@@ -93,7 +93,7 @@ public actual fun McpSettingsContent(
     reconnectingServers: Set<String>,
     returnFocusServerName: String?,
     renderer: SettingsRenderer,
-    onAdd: () -> Unit,
+    onAdd: (() -> Unit)?,
     onOpenDetails: (McpServerSettingsState) -> Unit,
     onSetEnabled: (McpServerSettingsState, Boolean) -> Unit,
     onReconnect: (McpServerSettingsState) -> Unit,
@@ -103,11 +103,11 @@ public actual fun McpSettingsContent(
     }
     UiColumn {
         renderer.SectionHeader("MCP servers") {
-            renderer.Action("Add", onClick = onAdd, enabled = true, autoFocus = false, role = UiActionRole.Secondary)
+            if (onAdd != null) renderer.Action("Add", onClick = onAdd, enabled = true, autoFocus = false, role = UiActionRole.Secondary)
         }
         if (servers.isEmpty()) UiText("None configured", UiTextRole.Supporting)
         servers.forEach { server ->
-            key(server.serverName) {
+            key(server.owner, server.serverId ?: server.serverName) {
                 val isPending = server.serverName in pendingServers
                 val isReconnecting = server.serverName in reconnectingServers
                 val transportSummary = when (server.transport) {
@@ -129,7 +129,7 @@ public actual fun McpSettingsContent(
                     trailingTone = if (isPending) UiBadgeTone.Warning else server.status.settingsTone(),
                     enabled = true,
                     autoFocus = returnFocusServerName == server.serverName,
-                    trailingActions = {
+                    trailingActions = if (server.readOnly) null else ({
                         renderer.InlineToggle(
                             label = "Enabled",
                             contentDescription = "${server.serverName}: Enabled",
@@ -146,7 +146,7 @@ public actual fun McpSettingsContent(
                                 role = UiActionRole.Secondary,
                             )
                         }
-                    },
+                    }),
                 ) {
                     onOpenDetails(server)
                 }
@@ -186,6 +186,12 @@ private fun McpDetailPageContent(
             role = UiActionRole.Normal,
         )
         UiText(server.serverName, UiTextRole.Title)
+        if (server.readOnly) {
+            McpDetailRow("Transport", server.transport.settingsLabel())
+            McpDetailRow("Status", status.settingsLabel())
+            McpDetailRow("Authentication", server.authentication.settingsLabel())
+            return@UiColumn
+        }
 
         if (manualAuthorization != null && manualAuthorization.isActive()) {
             renderer.Section("Browser authorization") {
@@ -378,7 +384,7 @@ public actual fun McpSettingsDialogHost(
         McpSettingsDialog.Hidden -> Unit
         is McpSettingsDialog.Editing -> key(viewModel, dialog.token) {
             val inventory = if (dialog.draft.transport == McpTransportKind.Stdio) {
-                environments.collectAsState().value
+                viewModel.bindingTargets(environments.collectAsState().value)
             } else emptyList()
             renderer.Editor(
                 dialog, inventory, { viewModel.updateDraft(dialog.token, it) }, { viewModel.dismiss(dialog.token) },

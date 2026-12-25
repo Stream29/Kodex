@@ -21,6 +21,7 @@ import io.github.stream29.kodex.eventing.state.asSuspendMutableStateFlow
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -33,10 +34,13 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -65,6 +69,7 @@ internal suspend fun <T, F> SuspendMutableStateFlow<T>.editField(
 }
 
 public actual class RpcGlobalSettings private constructor(
+    internal val sharedSnapshots: StateFlow<SharedSettingsSnapshot>,
     public actual val settings: SuspendMutableStateFlow<BackendSettings>,
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
@@ -324,7 +329,7 @@ public actual class RpcGlobalSettings private constructor(
             val owner = SupervisorJob(scope.coroutineContext[Job])
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
-                val settings = async { local.resilientRpcStateIn("Settings", rpc::getSettingsFlow, notifications) }
+                val settings = async { local.resilientRpcStateIn("Settings", rpc::getSharedSettingsFlow, notifications) }
                 val providerCatalogs = async { local.resilientRpcStateIn(
                     "Provider catalogs",
                     rpc::getProviderCatalogsFlow,
@@ -337,12 +342,20 @@ public actual class RpcGlobalSettings private constructor(
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
                 val environments = environmentReads.await()
+                val snapshots = settings.await()
+                val catalogs = providerCatalogs.await()
+                val runtime = combine(snapshots, catalogs) { snapshot, entries -> snapshot.runtimeSettings(entries) }
+                    .stateIn(local, SharingStarted.Eagerly, snapshots.value.runtimeSettings(catalogs.value))
                 RpcGlobalSettings(
-                    settings = settings.await().asSuspendMutableStateFlow { expect, update ->
+                    sharedSnapshots = snapshots,
+                    settings = runtime.asSuspendMutableStateFlow { expect, update ->
                         owner.ensureActive()
-                        rpc.compareAndSetSettings(expect, update)
+                        val snapshot = snapshots.value
+                        val entries = catalogs.value
+                        if (snapshot.runtimeSettings(entries) != expect) return@asSuspendMutableStateFlow false
+                        expect == update || rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) != null
                     },
-                    providerCatalogs = providerCatalogs.await(),
+                    providerCatalogs = catalogs,
                     mcp = mcp.await(),
                     environments = environments,
                     widths = widths,

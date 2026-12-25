@@ -1,16 +1,12 @@
 package io.github.stream29.kodex.app.applicationpreferences
 
 import io.github.stream29.kodex.cli.settings.MinimumSidebarWidthColumns
-import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 public actual fun createApplicationPreferencesViewModel(
@@ -29,20 +25,7 @@ private class DefaultApplicationPreferencesViewModel(
 
     init {
         scope.launch {
-            combine(dependencies.widths, dependencies.newLineKey) { _, _ -> Unit }
-                .collect {
-                    if (active) {
-                        val widths = dependencies.widths.value
-                        val key = dependencies.newLineKey.value
-                        mutable.update { current ->
-                            current.copy(
-                                leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
-                                rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
-                                newLineKey = key,
-                            )
-                        }
-                    }
-                }
+            dependencies.widths.collect { if (active) mutable.value = project() }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
@@ -53,7 +36,6 @@ private class DefaultApplicationPreferencesViewModel(
         return ApplicationPreferencesState(
             leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
             rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
-            newLineKey = dependencies.newLineKey.value,
         )
     }
 
@@ -67,13 +49,6 @@ private class DefaultApplicationPreferencesViewModel(
         require(columns >= 0) { "Sidebar width must not be negative." }
         safely { dependencies.setRightWidth(columns) }
     }
-    override fun setNewLineKey(newLineKey: NewLineKey) {
-        if (!active) return
-        safely {
-            dependencies.setNewLineKey(newLineKey)
-        }
-    }
-    override fun setSubmitKey(submitKey: SubmitKey) { setNewLineKey(submitKey.newLineKey) }
 
     private fun safely(action: () -> Unit) {
         try {
@@ -84,7 +59,6 @@ private class DefaultApplicationPreferencesViewModel(
             dependencies.reportFailure(failure)
         }
     }
-    override fun dismissFailure() { if (active) dependencies.dismissFailure() }
     override fun close() {
         if (mutable.value.closed) return
         mutable.value = mutable.value.copy(closed = true)

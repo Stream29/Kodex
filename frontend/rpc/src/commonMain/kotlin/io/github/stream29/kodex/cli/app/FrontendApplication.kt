@@ -25,6 +25,9 @@ import io.github.stream29.kodex.frontend.component.application.viewmodel.newsess
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAuthBusiness
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -66,6 +69,7 @@ public actual fun httpFrontendServices(
     client: BusinessHttpClient,
     onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
     environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
+    validateSession: (io.github.stream29.kodex.rpc.models.AuthSession) -> Unit,
 ): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         context.onlineWakeups = onlineWakeups
@@ -77,13 +81,20 @@ public actual fun httpFrontendServices(
             }
         }
         val observedClient = client.withFailureObserver(observer)
+        val session = httpAuthBusiness(observedClient).session()
+        validateSession(session)
+        check(session.authenticated) { "Sign in to open this workspace." }
+        val identity = MutableStateFlow(SettingsIdentity(
+            checkNotNull(session.userId), checkNotNull(session.displayName), checkNotNull(session.tenantId),
+            checkNotNull(session.tenantName), checkNotNull(session.role),
+        ))
         val global = httpGlobalBusiness(observedClient)
         val agent = httpAgentBusiness(observedClient)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
             .buffer(16, BufferOverflow.DROP_OLDEST)
             .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
-        val domains = context.openFrontendGlobalDomains(global) { target, scope ->
-            startHttpOAuth(global, target, scope)
+        val domains = context.openFrontendGlobalDomains(global) { target, scope, resourceScope ->
+            startHttpOAuth(global, target, scope, resourceScope)
         }
         val views = openHttpSessionViews(
             scope = frontendScope,
@@ -114,6 +125,8 @@ public actual fun httpFrontendServices(
             summaries = views.summaries,
             newSession = draftFactory,
             settings = frontendSettingsFactory(
+                principal = identity,
+                rpc = global,
                 settings = domains.settings,
                 frontendScope = frontendScope,
                 directoryPicker = domains.directoryPicker,
@@ -147,6 +160,8 @@ public actual fun httpFrontendServices(
     }
 
 private fun frontendSettingsFactory(
+    principal: MutableStateFlow<SettingsIdentity>,
+    rpc: GlobalBusiness,
     settings: RpcGlobalSettings,
     frontendScope: CoroutineScope,
     directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
@@ -154,31 +169,27 @@ private fun frontendSettingsFactory(
     editAccess: () -> AccessSettingsViewModel,
     reportUnhandledError: (Throwable) -> Unit,
 ): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
-    SettingsViewModelFactory { arguments ->
-        val source = when (val target = arguments.target) {
-            is RpcAgentTab -> {
-                val selected = arguments.agent
-                val captured = target.current()
-                check(target.summary?.role == AgentTabRole.Root && (selected == null || target.agent.value === selected))
-                RpcSessionSettingsSource(target, captured, frontendScope, arguments.isAgentPageCurrent)
+    object : SettingsViewModelFactory {
+        override val identity = principal.asStateFlow()
+        override fun create(initialPage: SettingsNavState): SettingsViewModel = createSettingsViewModel(
+            initialPage, identity, editSettings(), createGovernance(frontendScope, rpc, settings, principal),
+            createSharedPreferences(frontendScope, rpc, settings, identity), editAccess(), frontendScope,
+        )
+
+        override fun createSessionEditor(
+            tab: AgentTabViewModel, agent: AgentViewModel, isCurrent: () -> Boolean,
+        ): SessionSettingsViewModel {
+            val target = tab as RpcAgentTab
+            val source = when {
+                target.agent.value !== agent -> UnavailableSessionSettingsDataSource
+                target.summary?.role == AgentTabRole.Root ->
+                    RpcSessionSettingsSource(target, target.current(), frontendScope, isCurrent)
+                else -> RpcSessionSettingsSource(agent as RpcAgentViewModel, frontendScope, isCurrent)
             }
-            null -> arguments.agent?.let { selected ->
-                RpcSessionSettingsSource(
-                    selected as? RpcAgentViewModel ?: error("Unknown frontend Agent view."),
-                    frontendScope, arguments.isAgentPageCurrent,
-                )
-            } ?: UnavailableSessionSettingsDataSource
-            else -> error("Unknown frontend Session view.")
-        }
-        val targetEnvId = arguments.agent?.environmentId?.value?.trim()
-            ?.takeIf(String::isNotEmpty)
-            ?: arguments.target?.let { root().summaries.value[it.agentId]?.environmentId?.trim() }
-                ?.takeIf(String::isNotEmpty)
-            ?: resolveAncestorEnvironmentId(root(), arguments.agent)
-        createSettingsViewModel(
-            arguments.initialPage,
-            editSettings(),
-            createSessionSettingsViewModel(
+            val targetEnvId = agent.environmentId.value.trim().takeIf(String::isNotEmpty)
+                ?: root().summaries.value[tab.agentId]?.environmentId?.trim()?.takeIf(String::isNotEmpty)
+                ?: resolveAncestorEnvironmentId(root(), agent)
+            return createSessionSettingsViewModel(
                 SessionSettingsDependencies(
                     source = source,
                     providerCatalogs = settings.providerCatalogs,
@@ -189,11 +200,8 @@ private fun frontendSettingsFactory(
                     reportUnhandledError = { error, _ -> reportUnhandledError(error) },
                 ),
                 frontendScope,
-            ),
-            RpcNewSessionSettings(settings, frontendScope),
-            editAccess(),
-            frontendScope,
-        )
+            )
+        }
     }
 }
 

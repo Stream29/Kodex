@@ -1,5 +1,10 @@
 // Resolve all public paths against this packaged asset, not against query parameters or <base>.
 const base = new URL("./", import.meta.url);
+let invitationToken = null;
+if (location.pathname === new URL("invite", base).pathname) {
+    invitationToken = /^#token=([A-Za-z0-9_-]{1,512})$/.exec(location.hash)?.[1] ?? "";
+    history.replaceState(history.state, "", base.pathname);
+}
 const questionFragment = "#kodex-question=";
 let pendingQuestion = null;
 let pushListener = null;
@@ -193,7 +198,24 @@ function isRecoveryQueryPresent() {
 let authGeneration = 0;
 let lastIssuedGeneration = 0;
 let pendingHandoff = null;
-let activeBackendInstanceId = null;
+let activeIdentity = null;
+
+function sessionIdentity(result) {
+    if (!result.authenticated) return null;
+    const backendInstanceId = parseBackendInstanceId(result.backend_instance_id);
+    const { user_id: userId, display_name: displayName, tenant_id: tenantId, tenant_name: tenantName, role } = result;
+    if (!backendInstanceId || typeof userId !== "string" || !userId || userId.length > 128 || /[\s\p{Cc}]/u.test(userId) ||
+        typeof displayName !== "string" || typeof tenantId !== "string" || !tenantId.trim() ||
+        typeof tenantName !== "string" || !tenantName.trim() || !["owner", "member"].includes(role)) {
+        throw new DisplayError("Invalid account identity in the session response.");
+    }
+    return Object.freeze({ backendInstanceId, userId, displayName, tenantId, tenantName, role });
+}
+
+function sameIdentity(a, b) {
+    return a != null && b != null && a.backendInstanceId === b.backendInstanceId && a.userId === b.userId &&
+        a.tenantId === b.tenantId && a.role === b.role;
+}
 let browserAuthenticated = false;
 let passkeyRegistrationAllowed = false;
 let authAdmitted = false;
@@ -205,7 +227,7 @@ let expiryCover = null; // Owned through application cleanup, then until a repla
 let kotlinResumeHook = null;
 let signInWaiter;
 let view;
-let registering = false;
+let registering = null;
 let activeBfCacheRecheck = null;
 let cancelBfCacheRetry = null;
 let speculativeFontPreload = null;
@@ -1041,11 +1063,16 @@ async function verifyProductionRelease(response, signal) {
     }
 }
 
-async function authRequest(path, body, failureMessage, { readJson = true, sessionProbe = false, workspace = false } = {}) {
+async function authRequest(path, body, failureMessage, { readJson = true, sessionProbe = false, workspace = false, signal } = {}) {
     const url = new URL(`api/v1/auth/${path}`, base);
     const post = body !== undefined;
     const secrets = new Set();
     secretValues(body, secrets);
+    const timeout = AbortSignal.timeout?.(sessionProbe ? 15_000 : 10_000);
+    const headers = { "Accept": "application/json" };
+    if (post) headers["Content-Type"] = "application/json";
+    const protocol = docProtocol ?? developmentProtocol;
+    if (post && protocol) headers["X-Kodex-Protocol"] = protocol;
     let response;
     try {
         response = await fetch(url, {
@@ -1056,10 +1083,9 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             redirect: "error",
             // Send the same-origin POST Origin header, without disclosing the page path or device code.
             referrerPolicy: "strict-origin",
-            headers: post ? { "Accept": "application/json", "Content-Type": "application/json" }
-                : { "Accept": "application/json" },
+            headers,
             body: post ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout?.(sessionProbe ? 15_000 : 10_000),
+            signal: signal && timeout && AbortSignal.any ? AbortSignal.any([signal, timeout]) : signal ?? timeout,
         });
     } catch (error) {
         const diagnostic = withDiagnostic(`${failureMessage()}\n${url.pathname}: request failed`, error, secrets);
@@ -1153,7 +1179,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             }
             const releaseCheck = await verifyProductionRelease(response);
             const protocol = result.authenticated ? (result.business_protocol ?? "") : "";
-            const backendInstanceId = result.authenticated ? parseBackendInstanceId(result.backend_instance_id) : null;
+            const identity = sessionIdentity(result);
             const protocolMismatch = isProductionManifest && result.authenticated &&
                 Boolean(docProtocol) && protocol !== docProtocol;
             const protocolDiagnostic = protocolMismatch
@@ -1165,7 +1191,8 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
                 httpStatus: response.status,
                 protocol,
                 tokenLabel: result.authenticated ? (result.token_label ?? null) : null,
-                backendInstanceId,
+                identity,
+                backendInstanceId: identity?.backendInstanceId ?? null,
                 release: releaseCheck.release,
                 releaseState: releaseCheck.state,
                 releaseMismatch: releaseCheck.state === "mismatch",
@@ -1180,7 +1207,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."), errorMeta);
         }
     } else if (response.ok) {
-        if ((path === "login" || path === "login/password" || path === "passkey/login/verify") &&
+        if ((path === "login/password" || path === "passkey/login/verify") &&
             result?.authenticated !== true) {
             throw new DisplayError(
                 describe(["Sign-in response did not confirm authentication.", detail].filter(Boolean).join("\n")),
@@ -1204,6 +1231,8 @@ function invalidateHandoff() {
 }
 
 function revokePasskeyAndSlot() {
+    registering?.abort();
+    registering = null;
     pendingHandoff = null;
     passkeyRegistrationAllowed = false;
     delete globalThis.kodexRegisterPasskey;
@@ -1214,7 +1243,7 @@ function revokeSessionUi() {
     if (bannerSaveNotice) hideUpdateBanner();
     revokeWorkspaceFrame();
     revokePasskeyAndSlot();
-    activeBackendInstanceId = null;
+    activeIdentity = null;
     browserAuthenticated = false;
     authAdmitted = false;
     invalidateNavigationLock();
@@ -1227,13 +1256,12 @@ function takeHandoffSession() {
     if (!slot) return null;
     if (slot.documentId !== documentId || slot.generation !== authGeneration) return null;
     if (isProductionManifest && slot.release !== docRelease) return null;
-    const backendInstanceId = parseBackendInstanceId(slot.backendInstanceId);
-    activeBackendInstanceId = backendInstanceId;
+    activeIdentity = slot.identity;
     return {
         authenticated: true,
         protocol: slot.protocol,
         tokenLabel: slot.tokenLabel,
-        backendInstanceId,
+        ...slot.identity,
         generation: slot.generation,
         release: slot.release,
         httpStatus: slot.httpStatus,
@@ -1288,15 +1316,14 @@ async function workspaceSession() {
             };
         }
         if (gen === authGeneration && updateCheck?.expired) cancelUpdateCheck();
-        const backendInstanceId = status.authenticated ? parseBackendInstanceId(status.backendInstanceId) : null;
         if (gen === authGeneration) {
-            activeBackendInstanceId = backendInstanceId;
+            activeIdentity = status.identity ?? null;
         }
         return {
             authenticated: status.authenticated,
             protocol: status.authenticated ? status.protocol : "",
             tokenLabel: status.authenticated ? status.tokenLabel : null,
-            backendInstanceId,
+            ...(status.identity ?? { backendInstanceId: null, userId: null, displayName: null, tenantId: null, tenantName: null, role: null }),
             generation: gen,
             release: status.release,
             httpStatus: status.httpStatus,
@@ -1473,16 +1500,19 @@ async function registerPasskey(label) {
     const failureMessage = (status) => ({
         401: "Your session expired. Sign in again before registering a passkey.",
         403: "This origin or session is not allowed to register passkeys.",
-        409: "Set up the administrator account before registering a passkey.",
+        409: "Could not register this passkey. Try another passkey.",
     }[status] ?? "Could not register a passkey.");
-    registering = true;
+    const controller = registering = new AbortController();
+    const { signal } = controller;
     let options;
     try {
-        options = await post("passkey/register/options", { label: label.trim() }, failureMessage);
-        const credential = await navigator.credentials.create({ publicKey: credentialOptions(options, true) });
+        options = await post("passkey/register/options", { label: label.trim() }, failureMessage, { signal });
+        if (signal.aborted) throw new DisplayError("Session changed.");
+        const credential = await navigator.credentials.create({ publicKey: credentialOptions(options, true), signal });
+        if (signal.aborted) throw new DisplayError("Session changed.");
         if (!credential) throw new DisplayError("No passkey was created.");
         await post("passkey/register/verify", { challenge: options.challenge, credential: credentialJson(credential) },
-            failureMessage, { readJson: false });
+            failureMessage, { readJson: false, signal });
     } catch (error) {
         if (error instanceof DisplayError) throw error;
         const secrets = new Set();
@@ -1490,7 +1520,7 @@ async function registerPasskey(label) {
         throw withDiagnostic(error?.name === "NotAllowedError" ? "Passkey registration was canceled or timed out."
             : "Could not register a passkey.", error, secrets);
     } finally {
-        registering = false;
+        if (registering === controller) registering = null;
         if (updateCheck?.paused || workspaceUpgradeRequired) {
             reconcileUpdate({ wake: true });
         }
@@ -3005,9 +3035,7 @@ function issueHandoffAndAdmit(gen, status) {
         cancelUpdateCheck();
         pendingHandoff = null;
         cancelSpeculativeFonts();
-        const approval = new URL("auth/device", base);
-        approval.searchParams.set("user_code", deviceCode);
-        location.replace(approval);
+        void reviewDevice(gen, status.identity);
         return;
     }
     if (rendererFailure) {
@@ -3035,7 +3063,7 @@ function issueHandoffAndAdmit(gen, status) {
             release: status.release ?? docRelease,
             protocol: status.protocol,
             tokenLabel: status.tokenLabel ?? null,
-            backendInstanceId: parseBackendInstanceId(status.backendInstanceId),
+            identity: status.identity,
             httpStatus: status.httpStatus ?? 200,
             authenticated: true,
         });
@@ -3077,8 +3105,97 @@ function submitWith(gate, operation) {
     })();
 }
 
+async function reviewDevice(gen, identity) {
+    const gate = renderGate(null, "Checking device request…");
+    const failure = () => "Could not confirm this device request. Check the code and try again.";
+    const current = () => gen === authGeneration && view === gate;
+    await submitWith(gate, async () => {
+        const target = await post("device/pending", { user_code: deviceCode }, failure);
+        if (!current()) return;
+        const agent = target?.role === "EnvironmentAgent";
+        if (!target || (!agent && target.role !== "FrontendClient") || (agent && !target.environmentId)) {
+            throw new DisplayError("This request is no longer pending or cannot be approved here.");
+        }
+        const chooseOwner = agent && identity.role === "owner";
+        const form = gate.card.querySelector("#device-approval");
+        gate.card.querySelector("#auth-title").textContent = "Authorize device";
+        gate.card.querySelector("#device-target").textContent = [
+            `Code: ${deviceCode}`, `Account: ${identity.userId} · ${identity.tenantName}`,
+            `Device: ${target.label}`, `Role: ${target.role}`,
+            agent ? `Environment ID: ${target.environmentId}` : null,
+            chooseOwner ? null : "Owner: User (private)",
+        ].filter(Boolean).join("\n");
+        form.querySelector("#device-owner").hidden = !chooseOwner;
+        form.elements.namedItem("scope").value = "user";
+        form.hidden = false;
+        form.addEventListener("submit", (event) => {
+            event.preventDefault();
+            if (!current() || !event.submitter) return;
+            const approved = event.submitter.value === "approve";
+            const decision = { user_code: deviceCode, approved };
+            if (approved && agent) {
+                decision.scope = chooseOwner && form.elements.namedItem("scope").value === "tenant" ? "tenant" : "user";
+            }
+            void submitWith(gate, async () => {
+                const latest = await session();
+                if (!current()) return;
+                if (!sameIdentity(identity, latest.identity)) return probe(false, "Account changed. Review the request again.");
+                const decided = await post("device/decide", decision, failure);
+                if (!current()) return;
+                if (decided !== true) throw new DisplayError("This request is no longer pending.");
+                history.replaceState(history.state, "", base.pathname);
+                renderGate(null, approved ? "Device approved. Return to your client." : "Device denied.", {
+                    retryLabel: "Open Kodex", retry: () => location.replace(base),
+                });
+            });
+        });
+    });
+}
+
+async function showInvitation(gen, status) {
+    const invalid = () => "This invitation is invalid, expired, or already used.";
+    const leave = () => { invitationToken = null; return probe(true); };
+    if (!invitationToken) {
+        renderGate(null, invalid(), { isError: true, retry: leave, retryLabel: "Open Kodex" });
+        return;
+    }
+    const preview = await post("invitations/lookup", { token: invitationToken }, invalid);
+    if (gen !== authGeneration) return;
+    if (!preview?.tenantId || !["owner", "member"].includes(preview.role)) throw new DisplayError(invalid());
+    const details = `Tenant: ${preview.tenantId} · Role: ${preview.role}\nExpires: ${preview.expiresAt}`;
+    if (status.authenticated) {
+        renderGate(null, `${details}\nSign out of ${status.identity.userId} to create a new account.`, {
+            retryLabel: "Sign out and continue",
+            retry: async () => {
+                await logout();
+                return probe(true);
+            },
+        });
+        return;
+    }
+    const gate = renderGate(null, details, { retry: leave, retryLabel: "Back to sign in" });
+    gate.card.querySelector("#auth-title").textContent = "Join Kodex";
+    const form = gate.card.querySelector("#invite-registration");
+    form.hidden = false;
+    form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (view !== gate || gen !== authGeneration || !invitationToken) return;
+        void submitWith(gate, async () => {
+            // AcceptTenantInvitationRequest uses the model's property names, unlike PasswordLoginRequest.
+            const { user_id: userId, display_name: displayName, password } = Object.fromEntries(new FormData(form));
+            await post("invitations/accept", { token: invitationToken, userId, displayName, password },
+                () => "Could not join. Check your invitation, user ID and password.", { readJson: false });
+            invitationToken = null;
+            form.reset();
+            if (view !== gate || gen !== authGeneration) return;
+            return probe(false, "Account created. Sign in to continue.");
+        });
+    });
+}
+
 async function confirmedLogin(result) {
     if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
+    announceSessionChange();
     const gen = advanceAuthGeneration();
     pendingHandoff = null;
     cancelSpeculativeFonts();
@@ -3102,6 +3219,9 @@ async function confirmedLogin(result) {
             status.diagnostic,
         ].filter(Boolean).join("\n"));
     }
+    if (!sameIdentity(status.identity, sessionIdentity(result))) {
+        return probe(false, "The signed-in account changed. Check your account before continuing.");
+    }
     if (status.protocolMismatch) {
         handleVersionOrReleaseConflict(status.protocolDiagnostic);
         return;
@@ -3109,7 +3229,7 @@ async function confirmedLogin(result) {
     issueHandoffAndAdmit(gen, status);
 }
 
-const passwordFailure = (status) => status === 401 ? "The username or password is incorrect."
+const passwordFailure = (status) => status === 401 ? "The user ID or password is incorrect."
     : status === 503 ? "Authentication service is busy. Try again shortly."
     : "Password sign-in failed.";
 const passkeyFailure = () => "Passkey sign-in failed. Try again or use your password.";
@@ -3118,7 +3238,8 @@ async function getPasskey({ mediation, signal } = {}) {
     const options = await post("passkey/login/options", {}, passkeyFailure);
     if (signal?.aborted) return null;
     try {
-        const credential = await navigator.credentials.get({ publicKey: credentialOptions(options, false), mediation, signal });
+        const publicKey = credentialOptions({ ...options, allowCredentials: [] }, false);
+        const credential = await navigator.credentials.get({ publicKey, mediation, signal });
         return credential ? { challenge: options.challenge, credential: credentialJson(credential) } : null;
     } catch (error) {
         const secrets = new Set();
@@ -3179,50 +3300,14 @@ function renderGate(status, message = "", {
 
     if (status && !status.authenticated) {
         const password = find("password-login");
-        const setup = find("admin-setup");
-        const token = find("token-login");
         const passkey = find("passkey-login");
-        password.hidden = status.setup_required === true;
-        setup.hidden = !password.hidden;
-        find("token-fallback").hidden = false;
-        passkey.hidden = password.hidden || status.passkey_available !== true || !supportedPasskeys();
-        if (!setup.hidden) find("auth-title").textContent = "Set up Kodex";
+        password.hidden = false;
+        passkey.hidden = status.passkey_available !== true || !supportedPasskeys();
 
         password.addEventListener("submit", (event) => {
             event.preventDefault();
             const body = Object.fromEntries(new FormData(password));
             void submitWith(gate, async () => confirmedLogin(await post("login/password", body, passwordFailure)));
-        });
-        setup.addEventListener("submit", (event) => {
-            event.preventDefault();
-            const { bootstrap_code, username, password } = Object.fromEntries(new FormData(setup));
-            void submitWith(gate, async () => {
-                let needsSignIn = false;
-                try {
-                    await post("setup", { bootstrap_code, username, password }, (status) => {
-                        needsSignIn = status === 409;
-                        return status === 401 ? "The bootstrap code was not accepted."
-                            : status === 503 ? "Authentication service is busy. Try again shortly."
-                            : "Could not set up Kodex. Use a username without spaces and a password of 12–1024 characters.";
-                    }, { readJson: false });
-                } catch (error) {
-                    if (!needsSignIn) throw error;
-                    return probe(true, withDiagnostic("Kodex is already set up. Sign in to continue.", error).message);
-                }
-                try {
-                    await confirmedLogin(await post("login/password", { username, password }, passwordFailure));
-                } catch (error) {
-                    await probe(true, withDiagnostic("Setup completed. Sign in to continue.", error).message, true);
-                }
-            });
-        });
-        token.addEventListener("submit", (event) => {
-            event.preventDefault();
-            const value = token.elements.namedItem("token").value.trim();
-            void submitWith(gate, async () => {
-                if (!value) throw new DisplayError("Enter a device token.");
-                await confirmedLogin(await post("login", { token: value }, () => "The device token was not accepted."));
-            });
         });
         passkey.addEventListener("click", () => submitWith(gate, async () => {
             const assertion = await getPasskey();
@@ -3258,7 +3343,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             void ensureSwRegistration();
         }
     }
-    if (useExistingSession) startHotSpeculation(gen);
+    if (useExistingSession && invitationToken === null) startHotSpeculation(gen);
     try {
         const status = await session(true);
         if (gen !== authGeneration) return;
@@ -3270,7 +3355,9 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             handleVersionOrReleaseConflict(status.protocolDiagnostic);
             return;
         }
-        if (status.authenticated && useExistingSession) {
+        if (invitationToken !== null) {
+            await showInvitation(gen, status);
+        } else if (status.authenticated && useExistingSession) {
             issueHandoffAndAdmit(gen, status);
         } else if (status.authenticated) {
             cancelSpeculativeFonts();
@@ -3315,6 +3402,36 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
     }
 }
 
+// The cookie is shared by tabs. Publish only an invalidation, never credentials or account data.
+let authChannel;
+try {
+    authChannel = new BroadcastChannel(`kodex-auth:${encodedScopeKey}`);
+    authChannel.onmessage = () => invalidateWorkspaceIdentity("Browser session changed in another tab.");
+} catch {
+    // Storage-restricted browsers still recheck the session when the document becomes visible.
+}
+
+function announceSessionChange() {
+    authChannel?.postMessage("changed");
+}
+
+async function logout() {
+    await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
+    announceSessionChange();
+}
+
+function invalidateWorkspaceIdentity(diagnostic) {
+    if (signingOut || expiryCover) return;
+    const notify = workspaceHooks?.onBfCacheSession;
+    if (!notify && !activeIdentity && !pendingHandoff) return;
+    advanceAuthGeneration();
+    if (notify) {
+        try { revokeActiveWorkspace(); } finally { notify(diagnostic, "identity-changed"); }
+    } else {
+        invalidateHandoff();
+    }
+}
+
 function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
     const hooks = workspaceHooks;
     if (!workspaceActive || !hooks || activeBfCacheRecheck) return activeBfCacheRecheck;
@@ -3332,24 +3449,17 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
         try {
             const status = await session(true);
             if (!current()) return;
-            const backendChanged = status.authenticated && activeBackendInstanceId != null &&
-                status.backendInstanceId !== activeBackendInstanceId;
+            const identityChanged = status.authenticated && !sameIdentity(status.identity, activeIdentity);
             const conflict = status.releaseMismatch || status.releaseState === "proof-failed" || status.protocolMismatch;
-            const changedDiagnostic = "Cloud backend instance changed.";
-            if (!status.authenticated || (backendChanged && !conflict)) {
+            if (!status.authenticated || identityChanged) {
                 const notify = hooks.onBfCacheSession;
                 try {
                     revokeActiveWorkspace();
                 } finally {
-                    notify?.(backendChanged ? changedDiagnostic : status.diagnostic || "Session expired.",
-                        backendChanged ? "backend-changed" : "unauthenticated");
+                    notify?.(identityChanged ? "Account, role or backend changed." : status.diagnostic || "Session expired.",
+                        identityChanged ? "identity-changed" : "unauthenticated");
                 }
                 return;
-            }
-            if (backendChanged) {
-                hooks.onBfCacheSession?.(changedDiagnostic, "changed-retained");
-                if (!current()) return;
-                revokeWorkspaceFrame();
             }
             hideBfCacheVeil();
             if (!current()) return;
@@ -3470,10 +3580,12 @@ function handlePageShow(event) {
 }
 
 globalThis.addEventListener?.("pagehide", handlePageHide);
+globalThis.addEventListener?.("authRevocation", () => invalidateWorkspaceIdentity("Session revoked."));
 globalThis.addEventListener?.("pageshow", handlePageShow);
 globalThis.addEventListener?.("online", () => reconcileUpdate({ wake: true }));
 document.addEventListener?.("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+        if (!pageHidden && workspaceActive && !signingOut && !expiryCover) void recheckActiveWorkspaceAfterBfCache();
         if (pushAdmitted()) pushListener?.refresh();
         requestFrame();
         reconcileUpdate({ wake: true });
@@ -3543,11 +3655,6 @@ globalThis.kodexBrowserAuth = {
         hideUpdateBanner();
         revokePasskeyAndSlot();
     },
-    onSignOutAborted: () => {
-        signingOut = false;
-        requestFrame();
-        reconcileUpdate({ wake: true });
-    },
     onSessionRevoked: () => {
         if (workspaceActive) revokeActiveWorkspace();
         else revokeSessionUi();
@@ -3605,7 +3712,11 @@ globalThis.kodexBrowserAuth = {
         invalidateNavigationLock();
         hideUpdateBanner();
         try {
-            await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
+            const identity = activeIdentity;
+            if (!sameIdentity(identity, (await session()).identity)) {
+                throw new DisplayError("Browser session changed. The new account was not signed out.");
+            }
+            await logout();
         } finally {
             if (!workspaceActive) {
                 signingOut = false;

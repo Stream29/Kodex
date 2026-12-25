@@ -16,6 +16,9 @@ import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
+import io.github.stream29.kodex.app.settings.contract.hasConfigurableSettings
 import io.github.stream29.kodex.app.tui.renderer.agent.*
 import io.github.stream29.kodex.frontend.component.agent.view.agent.*
 import io.github.stream29.kodex.frontend.component.composer.view.agent.*
@@ -28,7 +31,14 @@ import io.github.stream29.kodex.frontend.component.widgets.components.*
 import io.github.stream29.kodex.app.tui.renderer.history.AgentHistoryView
 import io.github.stream29.kodex.app.tui.renderer.history.AgentHistoryViewState
 import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.app.tui.renderer.sessionrename.SessionRenamePopup
+import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
+import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
+import io.github.stream29.kodex.cli.settings.MosaicSettingsRenderer
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SettingsActionButton
+import io.github.stream29.kodex.cli.settings.SettingsModalDialogFrame
+import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenamePresentation
 
 @Composable
 public actual fun AgentRuntimeScreen(
@@ -43,28 +53,61 @@ public actual fun AgentRuntimeScreen(
         anchor: TuiPopupAnchor, clickPosition: IntOffset?,
     ) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
-    onOpenSettings: () -> Unit,
+    sessionSettings: SessionSettingsViewModel,
     composerFocusRequester: FocusRequester?,
     historyViewState: AgentHistoryViewState,
 ) {
     val runtimeState = viewModel.runtimeConfiguration.state.collectAsState().value
     val executionUnavailable = viewModel.executionUnavailable.collectAsState().value
-    AgentPageContent(
-        viewModel, newLineKey,
-        MosaicAgentPageRenderer(
-            agent = viewModel,
-            columns = columns,
-            rows = rows,
-            dropdowns = dropdowns,
-            runtimeState = runtimeState,
-            executionUnavailable = executionUnavailable,
-            onOpenHistoryEntryContextMenu = onOpenHistoryEntryContextMenu,
-            composerFocusRequester = composerFocusRequester,
-            historyViewState = historyViewState,
-        ),
-        onBrowseWorkingDirectory = onBrowseWorkingDirectory,
-        onOpenSettings = onOpenSettings,
-        awaitingParentReply = awaitingParentReply,
+    val sessionState = key(sessionSettings) { sessionSettings.state.collectAsState().value }
+    val configurable = sessionState is SessionSettingsDataState.Available && sessionState.snapshot.hasConfigurableSettings()
+    var showConfig by remember(sessionSettings, configurable) { mutableStateOf(false) }
+    Box(Modifier.width(columns).height(rows)) {
+        AgentPageContent(
+            viewModel, newLineKey,
+            MosaicAgentPageRenderer(
+                agent = viewModel,
+                columns = columns,
+                rows = rows,
+                dropdowns = dropdowns,
+                sessionConfigEnabled = configurable,
+                runtimeState = runtimeState,
+                executionUnavailable = executionUnavailable,
+                onOpenHistoryEntryContextMenu = onOpenHistoryEntryContextMenu,
+                composerFocusRequester = composerFocusRequester,
+                historyViewState = historyViewState,
+            ),
+            onBrowseWorkingDirectory = onBrowseWorkingDirectory,
+            onOpenSettings = { showConfig = true },
+            awaitingParentReply = awaitingParentReply,
+        )
+        if (showConfig && configurable) {
+            SessionConfigDialog(sessionSettings, columns) { showConfig = false }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.SessionConfigDialog(
+    sessionSettings: SessionSettingsViewModel,
+    columns: Int,
+    onDismiss: () -> Unit,
+) {
+    val renderer = remember(sessionSettings) { MosaicSettingsRenderer() }
+    SettingsModalDialogFrame(
+        title = SessionConfigLabel,
+        maximumWidth = columns.coerceIn(1, 72),
+        onDismiss = onDismiss,
+        footer = { TuiDialogActionRow { SettingsActionButton("Close", onClick = onDismiss) } },
+    ) {
+        SessionSettingsContent(sessionSettings, renderer)
+    }
+    SessionSettingsChildren(
+        sessionSettings,
+        rename = { handle, dismiss ->
+            SessionRenamePopup(handle.viewModel, dismiss, dismiss, SessionRenamePresentation.Labeled)
+        },
+        directory = { _, _ -> },
     )
 }
 
@@ -73,6 +116,7 @@ private class MosaicAgentPageRenderer(
     private val columns: Int,
     private val rows: Int,
     dropdowns: RuntimeConfigurationDropdowns,
+    sessionConfigEnabled: Boolean,
     private val runtimeState: RuntimeConfigurationState,
     private val executionUnavailable: ExecutionUnavailableReason?,
     private val onOpenHistoryEntryContextMenu: (Long, Long, HistoryItemViewModel, TuiPopupAnchor, IntOffset?) -> Unit,
@@ -82,6 +126,8 @@ private class MosaicAgentPageRenderer(
     override val status = MosaicAgentStatusRenderer(
         columns = columns,
         dropdowns = dropdowns,
+        settingsLabel = SessionConfigLabel,
+        settingsEnabled = sessionConfigEnabled,
         executionUnavailable = executionUnavailable,
     )
     override val separator = MosaicHistorySeparatorRenderer(columns)

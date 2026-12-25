@@ -5,12 +5,11 @@ import androidx.compose.runtime.ProvidableCompositionLocal
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.app.settings.contract.GlobalSettingsEffect
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.StateFlow
 
@@ -51,15 +50,36 @@ public val LocalClientSignOutAction: ProvidableCompositionLocal<LocalClientSignO
 
 public data class SettingsPageFields(
     public val preferences: SettingsRenderer,
-    public val title: SettingsRenderer,
-    public val defaults: SettingsRenderer,
-    public val session: SettingsRenderer,
     public val providers: PasswordSettingsRenderer,
 )
 
-public data class SettingsNavigationEntry(public val page: SettingsPage, public val label: String)
-public enum class SettingsFieldGroup { Preferences, Title, Defaults, Session, Providers, Access }
-public enum class SettingsModalFrame { ContextSource, Providers, UsageReset, Access }
+public data class SettingsNavigationEntry(public val page: SettingsSectionId, public val label: String) {
+    private val keywords: String = when (page) {
+        SettingsSectionId.Profile ->
+            "identity security password passkeys browser sessions personal tokens PAT appearance theme local browser data cache clear sidebars local errors"
+        SettingsSectionId.Notifications -> "browser web push notification hooks alerts"
+        SettingsSectionId.Members -> "tenant identity workspace name id people roles invite invitations rbac"
+        SettingsSectionId.SharedSettings ->
+            "input new line key new session defaults model automatic session title web search image generation routing provider preferences context directories skills rules git root agents home"
+        SettingsSectionId.Resources -> "providers compaction environments daemon shell agent token ACP clients MCP"
+    }
+
+    public fun matches(query: String): Boolean {
+        val term = query.trim()
+        return label.contains(term, ignoreCase = true) || keywords.contains(term, ignoreCase = true)
+    }
+}
+
+public val ResourcesTab.tabLabel: String
+    get() = when (this) {
+        ResourcesTab.Providers -> "Providers"
+        ResourcesTab.Environments -> "Environments"
+        ResourcesTab.Acp -> "ACP clients"
+        ResourcesTab.Mcp -> "MCP"
+    }
+
+public enum class SettingsFieldGroup { Preferences, Providers, Access }
+public enum class SettingsModalFrame { Providers, UsageReset, Access }
 
 /** Actual host adapter readiness, not mutable Settings or backend authorization. */
 public data class SettingsHostCapabilities(
@@ -73,17 +93,15 @@ public data class SettingsHostCapabilities(
 /** Renderer state and component frames only; no Settings child ownership or page authority. */
 public interface SettingsRootRenderer {
     public val fields: SettingsPageFields
-    public val hooks: HookDialogRenderer
     public val mcp: McpDialogRenderer
     public val environments: EnvironmentDialogRenderer
     public val access: AccessSettingsRenderer
-    public val frontendErrorHooksLabel: String
 
     @Composable
     public fun Frame(
-        selectedPage: SettingsPage,
+        selectedPage: SettingsNavState,
         navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsPage) -> Unit,
+        onSelect: (SettingsNavState) -> Unit,
         onDismiss: () -> Unit,
         banner: @Composable () -> Unit,
         content: @Composable () -> Unit,
@@ -91,10 +109,10 @@ public interface SettingsRootRenderer {
 
     @Composable
     public fun Frame(
-        selectedPage: SettingsPage,
+        selectedPage: SettingsNavState,
         routeKey: Any,
         navigation: List<SettingsNavigationEntry>,
-        onSelect: (SettingsPage) -> Unit,
+        onSelect: (SettingsNavState) -> Unit,
         onDismiss: () -> Unit,
         onEscape: () -> Unit,
         banner: @Composable () -> Unit,
@@ -103,7 +121,7 @@ public interface SettingsRootRenderer {
 
     /** Clears renderer-only menu/focus state when the selected page changes. */
     @Composable
-    public fun PreparePage(page: SettingsPage)
+    public fun PreparePage(page: SettingsNavState)
 
     @Composable public fun Menus(group: SettingsFieldGroup)
     @Composable public fun FailureBanner(
@@ -130,7 +148,7 @@ public interface SettingsRootRenderer {
 public const val SettingsOperationFailureMessage: String =
     "Could not confirm a Settings operation. Check current values before retrying."
 
-public expect fun SettingsPage.settingsLabel(): String
+public expect fun SettingsSectionId.settingsLabel(): String
 
 public expect fun EnvironmentDescriptor.settingsDisplayLabel(): String
 
@@ -143,6 +161,6 @@ public expect fun SettingsContent(
     viewModel: SettingsViewModel,
     renderer: SettingsRootRenderer,
     onDismissRequest: () -> Unit,
-    onOpenLogin: (OpenAiOAuthTarget) -> Unit,
+    onOpenLogin: (GlobalSettingsEffect.OpenLogin) -> Unit,
     capabilities: SettingsHostCapabilities = SettingsHostCapabilities(),
 )

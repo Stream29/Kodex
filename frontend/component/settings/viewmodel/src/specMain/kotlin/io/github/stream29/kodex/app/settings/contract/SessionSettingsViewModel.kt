@@ -29,7 +29,7 @@ public data class SessionSettingsSnapshot(
 public fun AgentRunnerSettings.supportsSessionLimit(): Boolean =
     this is AgentRunnerSettings.Responses || this is AgentRunnerSettings.Gemini
 
-/** Whether this session snapshot exposes any editable session-level settings on CurrentSession. */
+/** Whether the session panel has editable session-level settings. */
 public fun SessionSettingsSnapshot.hasConfigurableSettings(): Boolean =
     canRenameSession || settings.runner.supportsSessionLimit()
 
@@ -42,19 +42,6 @@ public sealed interface SessionSettingsDataState {
     public data class Available(public val snapshot: SessionSettingsSnapshot) : SessionSettingsDataState
     /** Captured session target expired mid-flight (closed, deleted, or rebound). */
     public data object Expired : SessionSettingsDataState
-}
-
-/**
- * Whether Settings navigation should display [SettingsPage.CurrentSession] for this state.
- *
- * Loading keeps the destination visible to avoid navigation flicker while awaiting readiness;
- * explicitly targetless, confirmed non-configurable, and expired targets hide it.
- */
-public fun SessionSettingsDataState.showsCurrentSessionPage(): Boolean = when (this) {
-    SessionSettingsDataState.Unavailable -> false
-    SessionSettingsDataState.Loading -> true
-    is SessionSettingsDataState.Available -> snapshot.hasConfigurableSettings()
-    SessionSettingsDataState.Expired -> false
 }
 
 /** Bound to an exact persisted target. Delayed writes must never resolve the active tab again. */

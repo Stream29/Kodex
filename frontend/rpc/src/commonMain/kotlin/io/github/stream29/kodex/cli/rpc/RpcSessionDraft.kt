@@ -153,12 +153,17 @@ internal class RpcSessionDraft constructor(
     }
 
     private fun defaultEnvironment(defaults: KodexNewSessionSettings, online: List<String>): String =
-        defaults.defaultEnvironmentId ?: chooseEnvironment(online, preferredEnvironmentId)
+        defaults.defaultEnvironmentId ?: preferredEnvironmentId.takeIf { it in online }.orEmpty()
 
     private fun providerFor(defaults: KodexNewSessionSettings, location: DraftLocation): DraftProviderSelection =
         location.providerOverride ?: when (val provider = defaults.providerConfig) {
-            is AgentProviderSelection.Responses, is AgentProviderConfig.Gemini -> DraftProviderSelection.Selected(provider)
-            is AgentProviderConfig.Acp -> if (defaults.defaultEnvironmentId == location.environmentId) {
+            is AgentProviderSelection.Responses -> if (provider.providerId == null) {
+                DraftProviderSelection.Unselected
+            } else DraftProviderSelection.Selected(provider)
+            is AgentProviderConfig.Gemini -> DraftProviderSelection.Selected(provider)
+            is AgentProviderConfig.Acp -> if (defaults.defaultEnvironmentId == null ||
+                defaults.defaultEnvironmentId == location.environmentId
+            ) {
                 DraftProviderSelection.Selected(provider)
             } else DraftProviderSelection.Unselected
         }
@@ -246,7 +251,9 @@ internal class RpcSessionDraft constructor(
         checkOpen()
         userInteracted = true
         val before = location.value
-        if (before.providerOverride == null && global.settings.value.newSession.providerConfig is AgentProviderSelection.Responses) {
+        if (before.providerOverride == null) {
+            val provider = global.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
+            check(provider?.providerId != null) { "Select a Responses provider first." }
             super<NewSessionDraftPort>.editResponses(select, replace)
         } else {
             val provider = (before.providerOverride as? DraftProviderSelection.Selected)?.configuration
@@ -411,12 +418,7 @@ internal class RpcSessionDraft constructor(
                 // G45 has no client idempotency key. Propagate Unconfirmed; never replay creation.
                 val result = backend.spawnSession(SessionSpawnRequest(
                     cwd = cwd,
-                    providerConfig = when (provider) {
-                        is AgentProviderConfig.Acp, is AgentProviderConfig.Gemini -> provider
-                        is AgentProviderSelection.Responses -> provider.takeIf {
-                            it.providerId != null || capturedLocation.providerOverride != null
-                        }
-                    },
+                    providerConfig = provider,
                 ))
                 intent = when (result) {
                     is SessionSpawnResult.Created -> PendingFirstSubmit(
@@ -479,6 +481,3 @@ internal class RpcSessionDraft constructor(
 
 private fun List<EnvironmentDescriptor>.onlineIds(): List<String> =
     filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }
-
-private fun chooseEnvironment(online: List<String>, preferred: String): String =
-    preferred.takeIf { it in online } ?: online.firstOrNull().orEmpty()

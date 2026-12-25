@@ -7,6 +7,6 @@ import io.github.stream29.kodex.app.accountusage.AccountUsageState
 @Composable
 public expect fun AccountUsageContent(
     state: AccountUsageState,
-    onRefresh: () -> Unit,
-    onUseReset: () -> Unit,
+    onRefresh: (() -> Unit)?,
+    onUseReset: (() -> Unit)?,
 ): Unit

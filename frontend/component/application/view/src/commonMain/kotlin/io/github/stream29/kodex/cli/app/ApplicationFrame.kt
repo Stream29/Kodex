@@ -15,7 +15,10 @@ import io.github.stream29.kodex.frontend.component.session.contract.PersistedSes
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
+import io.github.stream29.kodex.cli.settings.SettingsNavState
+import io.github.stream29.kodex.cli.settings.SettingsScope
+import io.github.stream29.kodex.cli.settings.SettingsSectionId
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsViewModel
 import io.github.stream29.kodex.frontend.component.history.view.HistorySubagentNavigation
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexCompletion
 import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexNavigation
@@ -192,6 +195,20 @@ public actual fun rememberApplicationHistorySubagentNavigation(
 }
 
 @Composable
+public actual fun rememberSessionEditor(
+    viewModel: ApplicationViewModel, target: AgentPageActionTarget,
+): SessionSettingsViewModel? {
+    // The page target becomes current only after its own mount effect has run.
+    var editor by remember(viewModel, target) { mutableStateOf<SessionSettingsViewModel?>(null) }
+    DisposableEffect(viewModel, target) {
+        val child = viewModel.createSessionEditor(target)
+        editor = child
+        onDispose(child::close)
+    }
+    return editor
+}
+
+@Composable
 public actual fun rememberApplicationRootActions(
     viewModel: ApplicationViewModel, onOperationFailure: (Throwable) -> Unit,
 ): ApplicationRootActions {
@@ -210,22 +227,14 @@ public actual fun rememberApplicationRootActions(
             override fun browseWorkingDirectory() = command {
                 viewModel.openWorkingDirectory(WorkingDirectoryTarget.NewSession)
             }
-            override fun openSettings(target: AgentTabViewModel?) {
-                if (target == null) return command { viewModel.openSettings(initialPage = SettingsPage.NewSession) }
-                if (viewModel.summaries.value[target.agentId]?.role != AgentTabRole.Root) return
-                val binding = target.agent.value ?: return
-                command {
-                    if (viewModel.summaries.value[target.agentId]?.role == AgentTabRole.Root && target.agent.value === binding &&
-                        target.lifecycle.value == PersistedSessionLifecycleState.Open &&
-                        binding.lifecycle.value == io.github.stream29.kodex.frontend.component.agent.contract.AgentLifecycleState.Open
-                    ) viewModel.openSettings(SettingsPopupTarget.Session(target), SettingsPage.CurrentSession)
-                }
+            override fun openSharedSettings() = command {
+                viewModel.openSettings(SettingsNavState(section = SettingsSectionId.SharedSettings))
+            }
+            override fun openAccountSettings(scope: SettingsScope) = command {
+                viewModel.openSettings(SettingsNavState(scope))
             }
             override fun browseAgentWorkingDirectory(target: AgentPageActionTarget) = command {
                 viewModel.openWorkingDirectory(target)
-            }
-            override fun openAgentSettings(target: AgentPageActionTarget) = command {
-                viewModel.openSettings(target, SettingsPage.CurrentSession)
             }
         }
     }

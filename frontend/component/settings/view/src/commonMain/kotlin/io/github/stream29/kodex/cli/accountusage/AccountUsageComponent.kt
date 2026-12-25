@@ -24,17 +24,17 @@ import kotlin.time.Instant
 @Composable
 public actual fun AccountUsageContent(
     state: AccountUsageState,
-    onRefresh: () -> Unit,
-    onUseReset: () -> Unit,
+    onRefresh: (() -> Unit)?,
+    onUseReset: (() -> Unit)?,
 ) {
     val usage = state.usage
     val snapshot = usage.snapshotOrNull()
     UiColumn {
         UiText("Codex usage", UiTextRole.Title)
         when {
-            snapshot != null -> AccountUsageSnapshotContent(snapshot)
+            snapshot != null -> AccountUsageSnapshotContent(snapshot, showResetCredits = onUseReset != null)
             usage is SettingsAccountUsageState.Unavailable ->
-                UiText("Sign in to view Codex usage.", UiTextRole.Supporting)
+                UiText(if (onRefresh == null) "Usage unavailable." else "Sign in to view Codex usage.", UiTextRole.Supporting)
             usage is SettingsAccountUsageState.Loading ->
                 UiText("Loading usage…", UiTextRole.Supporting)
             usage is SettingsAccountUsageState.Failed ->
@@ -50,17 +50,17 @@ public actual fun AccountUsageContent(
             is SettingsAccountUsageState.Redeeming -> UiText("Using a reset…", UiTextRole.Supporting)
             is SettingsAccountUsageState.Available, SettingsAccountUsageState.Unavailable -> Unit
         }
-        if (state.actionsVisible) {
+        if (state.actionsVisible && (onRefresh != null || onUseReset != null)) {
             UiActions {
-                UiAction("Refresh", enabled = state.refreshEnabled, onClick = onRefresh)
-                UiAction("Use reset", enabled = state.resetEnabled, onClick = onUseReset)
+                if (onRefresh != null) UiAction("Refresh", enabled = state.refreshEnabled, onClick = onRefresh)
+                if (onUseReset != null) UiAction("Use reset", enabled = state.resetEnabled, onClick = onUseReset)
             }
         }
     }
 }
 
 @Composable
-private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot) {
+private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot, showResetCredits: Boolean) {
     val resetTimes = remember(snapshot) {
         snapshot.rateLimits
             .asSequence()
@@ -92,12 +92,14 @@ private fun AccountUsageSnapshotContent(snapshot: CodexAccountUsageSnapshot) {
     }
     val tokens = snapshot.tokenUsage?.lifetimeTokens
     UiText(tokens?.let { "Lifetime tokens: ${it.groupedDecimal()}" } ?: "Lifetime tokens: unavailable")
-    UiText(snapshot.resetCredits.availableCount?.let { "Usage limit resets: ${it.groupedDecimal()} available" }
-        ?: "Usage limit resets: unavailable")
-    if (snapshot.resetCredits.availableCount?.let { it > 0L } == true &&
-        (snapshot.resetCredits.credits == null ||
-            CodexAccountUsageSection.ResetCreditDetails in snapshot.unavailableSections)) {
-        UiText("Reset details unavailable. Refresh usage to view available reset credits.", UiTextRole.Supporting)
+    if (showResetCredits) {
+        UiText(snapshot.resetCredits.availableCount?.let { "Usage limit resets: ${it.groupedDecimal()} available" }
+            ?: "Usage limit resets: unavailable")
+        if (snapshot.resetCredits.availableCount?.let { it > 0L } == true &&
+            (snapshot.resetCredits.credits == null ||
+                CodexAccountUsageSection.ResetCreditDetails in snapshot.unavailableSections)) {
+            UiText("Reset details unavailable. Refresh usage to view available reset credits.", UiTextRole.Supporting)
+        }
     }
     if (CodexAccountUsageSection.TokenUsage in snapshot.unavailableSections) {
         UiText("Token activity details unavailable.", UiTextRole.Supporting)

@@ -32,12 +32,9 @@ public sealed interface ApplicationPopupState {
         public val owner: AgentTabViewModel?
     }
 
-    /** Captured persisted tab or no target; null never rebinds to later selection. */
-    public class Settings(
-        public val target: AgentTabViewModel?,
-        public val viewModel: SettingsViewModel,
-        override val owner: AgentTabViewModel? = target,
-    ) : Open
+    public class Settings(public val viewModel: SettingsViewModel) : Open {
+        override val owner: AgentTabViewModel? get() = null
+    }
 
     /** Render the Rename child's draft and confirmation for its captured target. */
     public class RenameSession(

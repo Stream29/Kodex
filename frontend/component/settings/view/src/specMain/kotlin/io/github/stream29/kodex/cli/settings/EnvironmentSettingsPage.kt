@@ -76,7 +76,7 @@ public expect fun EnvironmentSettingsDialogHost(
 public expect fun EnvironmentSettingsContent(
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
-    onConnect: () -> Unit,
+    onConnect: (() -> Unit)?,
     onOpenDetails: (EnvironmentDescriptor) -> Unit,
     returnFocusEnvironmentId: EnvironmentId? = null,
 ): Unit
