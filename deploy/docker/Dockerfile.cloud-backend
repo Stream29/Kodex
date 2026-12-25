@@ -48,8 +48,8 @@ RUN touch -d '2026-01-01T00:00:00Z' /opt/kodex/app.jar \
 
 # Unified JVM ergonomics flags shared strictly by aot-train, kodex-api, and kodex-worker.
 # API (2C/1152MiB) and Worker (3C/1408MiB) have different cgroup limits, so pinning heap,
-# GC, compressed oops/class pointers, and ActiveProcessorCount prevents AOT ergonomics drift.
-ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops -XX:+UseCompressedClassPointers"
+# GC, compressed oops, and ActiveProcessorCount prevents AOT ergonomics drift.
+ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
 
 # ---------------------------------------------------------------------------
 # Stage 2: Offline side-effect-free AOT training (no network, no secrets)
@@ -59,9 +59,12 @@ FROM base AS aot-train
 USER 10001:10001
 WORKDIR /opt/kodex
 
+# Temurin jdk-26.0.2.1+1 hits InternalError in AppClassLoader.<clinit> when loading
+# AOT-linked classes; disable AOTClassLinking while keeping full shared class + profile cache.
 RUN --network=none \
     set -eu; \
     java ${AOT_COMMON_FLAGS} \
+      -XX:-AOTClassLinking \
       -XX:AOTCacheOutput=/opt/kodex/app.aot \
       -jar /opt/kodex/app.jar aot-train; \
     test -s /opt/kodex/app.aot; \

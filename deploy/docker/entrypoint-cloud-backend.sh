@@ -4,7 +4,7 @@ set -eu
 # Unified ergonomics flags: MUST remain identical to the aot-train stage in
 # deploy/docker/Dockerfile.cloud-backend so both kodex-api (2C/1152MiB) and
 # kodex-worker (3C/1408MiB) pass JDK 26 -XX:AOTMode=on ergonomics validation.
-AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops -XX:+UseCompressedClassPointers"
+AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
 
 AOT_MODE="${KODEX_AOT_MODE:-on}"
 case "${AOT_MODE}" in
