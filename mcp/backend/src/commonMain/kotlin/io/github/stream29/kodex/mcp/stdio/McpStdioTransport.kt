@@ -31,6 +31,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -457,7 +459,14 @@ internal class ProcessOwnedTransport(
                     null
                 } else {
                     withTimeoutOrNull(250.milliseconds) {
-                        val exitRes = runCatching { process.exitCode.await() }
+                        val exitRes = try {
+                            Result.success(process.exitCode.await())
+                        } catch (cancellation: CancellationException) {
+                            currentCoroutineContext().ensureActive()
+                            Result.failure(cancellation)
+                        } catch (failure: Throwable) {
+                            Result.failure(failure)
+                        }
                         exitResult = exitRes
                         if (exitRes.isSuccess) {
                             reader?.join()
