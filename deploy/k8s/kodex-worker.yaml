@@ -78,6 +78,13 @@ spec:
               value: "on"
             - name: KODEX_AOT_LOG
               value: "false"
+            - name: KODEX_EXTRA_JAVA_OPTS
+              value: "-Djavax.net.ssl.trustStore=/run/secrets/otel-trust/cacerts -Djavax.net.ssl.trustStorePassword=changeit -Dhttp.proxyHost=10.42.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=10.42.0.1 -Dhttps.proxyPort=7897 -Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|*.svc|*.svc.cluster.local|postgres|redis|collector|prometheus|tempo|grafana|probe|kodex-api|kodex-worker|10.*|100.*"
+            - name: KODEX_TURN_KEY_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_TURN_KEY_PREFIX
             - name: KODEX_PUBLIC_BASE_URL
               valueFrom:
                 configMapKeyRef:
@@ -204,11 +211,18 @@ spec:
               drop:
                 - ALL
           volumeMounts:
+            - name: otel-truststore
+              mountPath: /run/secrets/otel-trust
+              readOnly: true
             - name: kodex-home
               mountPath: /var/lib/kodex
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: otel-truststore
+          secret:
+            secretName: kodex-otel-truststore
+            defaultMode: 0444
         - name: kodex-home
           emptyDir: {}
         - name: tmp

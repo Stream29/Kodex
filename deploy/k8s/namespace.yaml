@@ -32,8 +32,9 @@ data:
   # Independent probe target (must match a valid SAN on kodex-tailnet-tls or mount private CA via SSL_CERT_FILE).
   KODEX_PROBE_BASE_URL: "https://kodex-api.kodex.svc.cluster.local:8443"
   # Headless systemd mihomo explicit proxy on xiaoxin-ubuntu (Flannel bridge gateway IP; never enable host TUN).
-  HTTP_PROXY: "http://10.42.0.1:7890"
-  HTTPS_PROXY: "http://10.42.0.1:7890"
+  HTTP_PROXY: "http://10.42.0.1:7897"
+  HTTPS_PROXY: "http://10.42.0.1:7897"
   NO_PROXY: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
+  KODEX_TURN_KEY_PREFIX: "kodex:v7:turn"
   # Toggle to "no" ONLY during quiescent RDB import on empty PVC, then flip back to "yes" after BGREWRITEAOF.
   KODEX_REDIS_APPENDONLY: "yes"
