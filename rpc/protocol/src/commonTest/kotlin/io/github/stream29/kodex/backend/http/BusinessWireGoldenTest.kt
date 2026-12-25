@@ -29,6 +29,22 @@ internal fun assertJsonFrame(event: String, data: String, encoded: String) {
 }
 
 class BusinessWireGoldenTest {
+    @Test
+    fun identityRejectionsHaveDistinctWireCodesEvenAtTheSameHttpStatus() {
+        for ((tag, status) in mapOf(
+            "FORBIDDEN" to 403, "FORBIDDEN_SCOPE" to 403, "LAST_OWNER_PROTECTED" to 409,
+            "INVALID_INVITATION" to 400, "RATE_LIMITED" to 429, "BUSY" to 429, "RESOURCE_NAME_CONFLICT" to 409,
+            "DEVICE_AUTH_PENDING" to 400, "DEVICE_AUTH_DENIED" to 400, "DEVICE_AUTH_EXPIRED" to 400,
+            "DEVICE_AUTH_SLOW_DOWN" to 429,
+        )) {
+            val wire = """{"code":"$tag","requestId":"r","effect":"not_applied","details":null}"""
+            val error = BusinessJson.decode(BusinessError.serializer(), wire)
+            assertEquals(status, error.code.status)
+            assertEquals(BusinessEffect.NotApplied, error.effect)
+            assertEquals(Json.parseToJsonElement(wire), Json.parseToJsonElement(BusinessJson.encode(BusinessError.serializer(), error)))
+        }
+    }
+
     @Serializable
     private data class WireValue(
         val min: Long,

@@ -2,6 +2,8 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
@@ -14,7 +16,7 @@ import kotlin.test.assertTrue
 class BusinessRoutesGoldenTest {
     @Test
     fun routeRegistryUpHoldsStructuralAndContractInvariants() {
-        val routes = BusinessRoutes.all
+        val routes = BusinessRoutes.all + AuthRoutes.all
         assertTrue(routes.isNotEmpty())
         assertEquals(routes.size, routes.map { it.id }.toSet().size)
         assertEquals(routes.size, routes.map { it.family to it.businessMethod }.toSet().size)
@@ -26,6 +28,29 @@ class BusinessRoutesGoldenTest {
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
             if (row.requestSerializer == null) assertEquals(0, row.requestBytes, row.id)
             if (row.response.event != null) assertNotNull(row.budget.streamIdleTimeout, row.id)
+        }
+    }
+
+    @Test
+    fun accountBoundaryAndRevisionContracts() {
+        assertTrue(BusinessRoutes.all.none { it.relativePath.startsWith("/settings/backend/") || it.family == BusinessFamily.Auth })
+        assertTrue(AuthRoutes.all.all { it.family == BusinessFamily.Auth && it.pathTemplate.startsWith("/api/v1/") })
+        assertEquals(EnvironmentEnrollmentRedeemPath, AuthRoutes.redeemEnvironment.pathTemplate)
+        assertEquals(
+            setOf("/api/v1/auth/device/pending", "/api/v1/auth/device/decide",
+                "/api/v1/auth/passkey/register/options", "/api/v1/auth/passkey/register/verify"),
+            AuthRoutes.authenticated.map { it.pathTemplate }.toSet(),
+        )
+        for (route in listOf(AuthRoutes.acceptTenantInvitation, AuthRoutes.lookupTenantInvitation)) {
+            assertEquals(BusinessHttpMethod.POST, route.method)
+            assertTrue(route.url.query.isEmpty() && route.url.path.isEmpty())
+            assertTrue(BusinessErrorCode.INVALID_INVITATION in route.domainErrors)
+        }
+        assertEquals(BusinessRecovery.NeverReplay, AuthRoutes.acceptTenantInvitation.recovery)
+        assertEquals(BusinessHttpResponse.Snapshot, GlobalBusinessRoutes.getSharedSettingsFlow.response)
+        for (route in listOf(GlobalBusinessRoutes.compareAndSetUserSettings, GlobalBusinessRoutes.compareAndSetTenantSettings)) {
+            assertEquals(BusinessRecovery.NeverReplay, route.recovery)
+            assertNull(route.decodeValue("null".encodeToByteArray()))
         }
     }
 

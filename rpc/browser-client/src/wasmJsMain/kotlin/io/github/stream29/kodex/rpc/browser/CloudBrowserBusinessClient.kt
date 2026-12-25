@@ -11,6 +11,10 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAuthBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
@@ -40,6 +44,12 @@ public actual fun resolveBrowserBackendUrl(target: String): String {
         outcome.removePrefix("ERR:").ifEmpty { "Could not resolve browser backend URL." },
     )
 }
+
+public actual fun cloudBrowserAuthClient(protocolVersion: String): AuthBusiness =
+    httpAuthBusiness(businessHttpClient(protocolVersion, BrowserBusinessTransport))
+
+public actual fun cloudBrowserGlobalClient(protocolVersion: String): GlobalBusiness =
+    httpGlobalBusiness(businessHttpClient(protocolVersion, BrowserBusinessTransport))
 
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {

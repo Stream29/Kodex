@@ -5,8 +5,31 @@ import io.github.stream29.kodex.auth.*
 public fun AuthRejected.toBusinessRejected(): BusinessRejected = BusinessRejected(
     code = when (reason) {
         AuthReason.UNAUTHENTICATED -> BusinessErrorCode.UNAUTHENTICATED
+        AuthReason.FORBIDDEN -> BusinessErrorCode.FORBIDDEN
+        AuthReason.LAST_OWNER_PROTECTED -> BusinessErrorCode.LAST_OWNER_PROTECTED
+        AuthReason.INVALID_INVITATION -> BusinessErrorCode.INVALID_INVITATION
+        AuthReason.RATE_LIMITED -> BusinessErrorCode.RATE_LIMITED
         AuthReason.BUSY -> BusinessErrorCode.BUSY
     },
     effect = BusinessEffect.NotApplied,
     message = message,
 )
+
+public fun AuthService.Outcome.requireLoginAllowed() {
+    when (this) {
+        AuthService.Outcome.Allowed -> Unit
+        AuthService.Outcome.Invalid -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        AuthService.Outcome.Limited -> rejectBusiness(BusinessErrorCode.RATE_LIMITED)
+        AuthService.Outcome.Busy -> rejectBusiness(BusinessErrorCode.BUSY)
+    }
+}
+
+public fun DeviceAuthPoll.requireClaimedToken(): IssuedDeviceToken = when (this) {
+    is DeviceAuthPoll.Claimed -> issued
+    DeviceAuthPoll.Pending -> rejectBusiness(BusinessErrorCode.DEVICE_AUTH_PENDING)
+    DeviceAuthPoll.Expired -> rejectBusiness(BusinessErrorCode.DEVICE_AUTH_EXPIRED)
+    DeviceAuthPoll.Denied -> rejectBusiness(BusinessErrorCode.DEVICE_AUTH_DENIED)
+    is DeviceAuthPoll.SlowDown -> throw BusinessRejected(
+        BusinessErrorCode.DEVICE_AUTH_SLOW_DOWN, BusinessEffect.NotApplied, retryAfterSeconds = retryAfterSeconds,
+    )
+}

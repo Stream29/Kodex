@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -28,15 +30,22 @@ public object BusinessParameters {
 /** Only HTTP request envelopes; existing reusable request and result values retain their identities. */
 public object BusinessRequests {
     @Serializable public data class AccessId(public val id: String)
-    @Serializable public data class CompareAndSet<T>(public val expect: T, public val update: T)
-    @Serializable public data class ConsumeReset(public val creditId: String)
-    @Serializable public data class StartOAuth(public val target: OAuthTarget)
+    @Serializable public data class WriteScope(public val scope: ResourceScope? = null)
+    @Serializable public data class ConsumeReset(public val creditId: String, public val scope: ResourceScope? = null)
+    @Serializable public data class StartOAuth(public val target: OAuthTarget, public val scope: ResourceScope? = null)
     @Serializable public data class FrontendError(public val message: String?)
-    @Serializable public data class ProviderId(public val providerId: String)
-    @Serializable public data class RefreshAcpClientUsage(public val maxAgeSeconds: Long? = null)
-    @Serializable public data class McpServer(public val serverName: String)
-    @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)
-    @Serializable public data class RenameEnvironment(public val environmentId: EnvironmentId, public val displayName: String)
+    @Serializable public data class ProviderId(public val providerId: String, public val scope: ResourceScope? = null)
+    @Serializable public data class RefreshAcpClientUsage(public val maxAgeSeconds: Long? = null, public val scope: ResourceScope? = null)
+    @Serializable public data class McpServer(public val serverName: String, public val scope: ResourceScope? = null)
+    @Serializable public data class SetMcpServerEnabled(
+        public val serverName: String, public val enabled: Boolean, public val scope: ResourceScope? = null,
+    )
+    @Serializable public data class ListHooks(public val kind: UserNotificationHookKind)
+    @Serializable public data class DeleteHook(public val hookId: String)
+    @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId, public val scope: ResourceScope? = null)
+    @Serializable public data class RenameEnvironment(
+        public val environmentId: EnvironmentId, public val displayName: String, public val scope: ResourceScope? = null,
+    )
     @Serializable public data class DeleteSchedule(public val scheduleId: Long)
     @Serializable public data class UpdateSchedule(
         public val scheduleId: Long,
@@ -61,11 +70,13 @@ public object BusinessRequests {
         public val command: String,
         public val args: List<String> = emptyList(),
         public val defaults: Map<String, String> = emptyMap(),
+        public val scope: ResourceScope? = null,
     )
-    @Serializable public data class DeleteAcpClientConfig(public val id: String)
+    @Serializable public data class DeleteAcpClientConfig(public val id: String, public val scope: ResourceScope? = null)
     @Serializable public data class ProbeAcpClientConfig(
         public val id: String,
         public val cwd: String? = null,
+        public val scope: ResourceScope? = null,
     )
     @Serializable public data class RenameAgent(
         public val name: String,

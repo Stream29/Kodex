@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import kotlinx.coroutines.CoroutineScope
@@ -19,4 +20,13 @@ public expect suspend fun <R> withBearerBusinessHttpClient(
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
     allowInsecureLoopback: Boolean = false,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
+): R
+
+/** Login, enrollment and invitation redemption without a bearer. Same engine ownership as [withBearerBusinessHttpClient]. */
+public expect suspend fun <R> withAnonymousAuthClient(
+    baseUrl: String,
+    protocolVersion: String,
+    createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    allowInsecureLoopback: Boolean = false,
+    block: suspend CoroutineScope.(AuthBusiness) -> R,
 ): R

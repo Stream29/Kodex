@@ -5,6 +5,7 @@ import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
@@ -43,9 +44,28 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
     allowInsecureLoopback: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
+): R {
+    require(token.isNotBlank() && token.all { it.code in 33..126 }) { "Invalid bearer credential" }
+    return withKtorClient(baseUrl, token, protocolVersion, createClient, allowInsecureLoopback, block)
+}
+
+public actual suspend fun <R> withAnonymousAuthClient(
+    baseUrl: String,
+    protocolVersion: String,
+    createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    allowInsecureLoopback: Boolean,
+    block: suspend CoroutineScope.(AuthBusiness) -> R,
+): R = withKtorClient(baseUrl, null, protocolVersion, createClient, allowInsecureLoopback) { block(httpAuthBusiness(it)) }
+
+private suspend fun <R> withKtorClient(
+    baseUrl: String,
+    token: String?,
+    protocolVersion: String,
+    createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
+    allowInsecureLoopback: Boolean,
+    block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
     val endpoint = validateBackendEndpoint(baseUrl, allowInsecureLoopback = allowInsecureLoopback).httpBaseUrl
-    require(token.isNotBlank() && token.all { it.code in 33..126 }) { "Invalid bearer credential" }
     val newClient = {
         createClient {
             followRedirects = false
@@ -107,7 +127,7 @@ private suspend fun closeOwnedHttpClient(client: HttpClient) {
 
 private class KtorBusinessTransport(
     private val baseUrl: String,
-    private val token: String,
+    private val token: String?,
     private val shared: HttpClient,
     private val newClient: () -> HttpClient,
 ) : BusinessHttpTransport {
@@ -126,7 +146,7 @@ private class KtorBusinessTransport(
                         BusinessHttpMethod.POST -> HttpMethod.Post
                     }
                     header(HttpHeaders.Accept, request.accept)
-                    header(HttpHeaders.Authorization, "Bearer $token")
+                    if (token != null) header(HttpHeaders.Authorization, "Bearer $token")
                     header(HttpHeaders.XRequestId, request.requestId)
                     header(BusinessProtocolHeader, request.protocol)
                     request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }

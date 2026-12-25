@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
@@ -25,6 +26,7 @@ public data class CreateAccessDeviceToken(
     public val role: AccessDeviceRole,
     public val environmentId: String? = null,
     public val expiresInDays: Int? = null,
+    public val scope: ResourceScope? = null,
 )
 
 /** Returned only to the caller of a successful creation. */

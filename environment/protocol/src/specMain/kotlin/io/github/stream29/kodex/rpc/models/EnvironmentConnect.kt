@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
@@ -10,6 +11,7 @@ import kotlin.time.Instant
 public data class EnvironmentConnectRequest(
     public val displayName: String? = null,
     public val foreground: Boolean = false,
+    public val scope: ResourceScope? = null,
 )
 
 /** Copy-ready cross-platform bootstrap commands containing a single-use 15-minute enrollment token. */

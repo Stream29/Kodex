@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.rpc.browser
 
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.CoroutineScope
 
 /**
@@ -26,3 +28,6 @@ public expect suspend fun <R> withCloudBrowserBusinessClient(
  * or if [target] is not a valid root-relative path or escapes the deployment base path.
  */
 public expect fun resolveBrowserBackendUrl(target: String): String
+
+public expect fun cloudBrowserAuthClient(protocolVersion: String): AuthBusiness
+public expect fun cloudBrowserGlobalClient(protocolVersion: String): GlobalBusiness

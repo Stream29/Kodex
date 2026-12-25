@@ -18,13 +18,6 @@ public sealed interface Notification {
     public val rootAgentId: AgentId
     public val agentId: AgentId
 
-    public val hookType: NotificationHookType
-        get() = when (this) {
-            is AskUserCreated -> NotificationHookType.AskUserCreated
-            is Stop.AssistantMessage -> NotificationHookType.StopAssistantMessage
-            is Stop.UnhandledError -> NotificationHookType.StopUnhandledError
-        }
-
     /**
      * Emitted immediately when a new unanswered [AskUserEntry] is appended to [agentId]'s
      * `AskUserSnapshot` (`kodex ask create` or ACP native `ask_question`).

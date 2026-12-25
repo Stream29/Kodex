@@ -359,6 +359,7 @@ private val CommandUnconfirmedCodes = setOf(
 
 private val CommonErrors = setOf(
     BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.UNAUTHENTICATED, BusinessErrorCode.FORBIDDEN,
+    BusinessErrorCode.FORBIDDEN_SCOPE, BusinessErrorCode.RATE_LIMITED,
     BusinessErrorCode.UPGRADE_REQUIRED,
     BusinessErrorCode.REQUEST_TOO_LARGE,
     BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE, BusinessErrorCode.BUSY, BusinessErrorCode.INTERNAL,
@@ -498,10 +499,10 @@ private fun preparationTarget(parameters: Any?): String? = when (parameters) {
 private fun operationTarget(url: String, body: Any?): List<String?>? = when (body) {
     Unit -> listOf(url)
     is BusinessRequests.HistoryBoundary -> listOf(url, body.untilExclusive.toString(), body.expectedCacheNonce.toString())
-    is BusinessRequests.ProbeAcpClientConfig -> listOf(url, body.id, body.cwd)
-    is BusinessRequests.ProviderId -> listOf(url, body.providerId)
-    is BusinessRequests.DeleteAcpClientConfig -> listOf(url, body.id)
-    is BusinessRequests.RevokeEnvironment -> listOf(url, body.environmentId.value)
+    is BusinessRequests.ProbeAcpClientConfig -> listOf(url, body.id, body.cwd, body.scope?.name)
+    is BusinessRequests.ProviderId -> listOf(url, body.providerId, body.scope?.name)
+    is BusinessRequests.DeleteAcpClientConfig -> listOf(url, body.id, body.scope?.name)
+    is BusinessRequests.RevokeEnvironment -> listOf(url, body.environmentId.value, body.scope?.name)
     is BusinessRequests.DeleteSchedule -> listOf(url, body.scheduleId.toString())
     is io.github.stream29.kodex.rpc.models.DirectoryQuery -> listOf(url, body.path, body.launchBaseDirectory)
     else -> null

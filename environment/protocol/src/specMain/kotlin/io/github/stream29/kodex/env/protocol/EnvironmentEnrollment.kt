@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.env.protocol
 
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -69,6 +70,8 @@ public data class EnvironmentEnrollmentRedeemRequest(
     public val hostname: String? = null,
     @SerialName("os_platform")
     public val osPlatform: OsPlatform? = null,
+    /** Optional assertion only. Redemption cannot change the owner bound at issuance. */
+    public val scope: ResourceScope? = null,
 ) {
     override fun toString(): String =
         "EnvironmentEnrollmentRedeemRequest(enrollmentToken=<redacted>, displayName=$displayName, hostname=$hostname, osPlatform=$osPlatform)"

@@ -13,6 +13,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
@@ -84,21 +85,18 @@ val notificationModelsTest by testSuite {
         }
     }
 
-    test("notification wire types match hook types and agent identity survives round trip") {
+    test("notification event discriminators and agent identity survive round trip") {
         val expectedIdentities = listOf(
-            AgentId(7) to AgentId(90),
-            AgentId(8) to AgentId(91),
-            AgentId(7) to AgentId(7),
+            Triple("stop_assistant_message", AgentId(7), AgentId(90)),
+            Triple("stop_unhandled_error", AgentId(8), AgentId(91)),
+            Triple("ask_user_created", AgentId(7), AgentId(7)),
         )
         assertEquals(expectedIdentities.size, notifications.size)
         for ((notification, identity) in notifications.zip(expectedIdentities)) {
-            val (rootAgentId, agentId) = identity
+            val (kind, rootAgentId, agentId) = identity
             val encoded = Json.encodeToString<Notification>(notification)
             val wire = Json.parseToJsonElement(encoded).jsonObject
-            assertEquals(
-                Json.encodeToJsonElement(NotificationHookType.serializer(), notification.hookType),
-                wire.getValue("type"),
-            )
+            assertEquals(JsonPrimitive(kind), wire.getValue("type"))
             val decoded = Json.decodeFromString<Notification>(encoded)
             assertEquals(rootAgentId, decoded.rootAgentId)
             assertEquals(agentId, decoded.agentId)

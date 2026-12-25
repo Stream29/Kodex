@@ -19,6 +19,12 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.mcp.contract.McpSecretDraft
+import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -36,6 +42,51 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class FrontendHttpModelGoldenTest {
+    @Test
+    fun anonymousAndAuthenticatedIdentityAreDisjoint() {
+        val codec = AuthSession.serializer()
+        val public = """{"authenticated":false,"business_protocol":"v","passkey_available":true}"""
+        assertJsonEquals(public, BusinessJson.encode(codec, AuthSession(false, "v", passkeyAvailable = true)))
+        val private = """{"authenticated":true,"business_protocol":"v","passkey_available":false,"backend_instance_id":"b",
+            "user_id":"u","display_name":"","tenant_id":"t","tenant_name":"Tenant","role":"member"}"""
+        val session = AuthSession(true, "v", backendInstanceId = "b", userId = UserId("u"), displayName = "",
+            tenantId = TenantId("t"), tenantName = "Tenant", role = TenantRole.Member)
+        assertEquals(session, BusinessJson.decode(codec, private))
+        assertJsonEquals(private, BusinessJson.encode(codec, session))
+        assertFailsWith<SerializationException> { BusinessJson.decode(codec, private.replace("true", "false")) }
+        assertFailsWith<SerializationException> { BusinessJson.decode(codec, public.replace("false", "true")) }
+        assertJsonEquals("""{"user_id":"u","password":"sample"}""",
+            BusinessJson.encode(PasswordLoginRequest.serializer(), PasswordLoginRequest(UserId("u"), "sample")))
+    }
+
+    @Test
+    fun hookKindsAreNotEventFilters() {
+        val codec = SaveUserNotificationHookRequest.serializer()
+        for ((kind, tag) in listOf(UserNotificationHookKind.Notification to "notification", UserNotificationHookKind.TuiLocalError to "tui_local_error")) {
+            val wire = """{"kind":"$tag","name":"h","environmentId":"e","command":"run","enabled":true,"hookId":null}"""
+            val request = SaveUserNotificationHookRequest(kind, "h", "e", "run", true)
+            assertJsonEquals(wire, BusinessJson.encode(codec, request))
+            assertEquals(request, BusinessJson.decode(codec, wire))
+            assertFailsWith<SerializationException> { BusinessJson.decode(codec, wire.dropLast(1) + ",\"types\":[] }") }
+        }
+    }
+
+    @Test
+    fun mcpDraftHasAnExplicitEditTargetAndWriteOnlySecretOperations() {
+        val wire = """{"expected":{"serverName":"old","serverId":"s"},"scope":"tenant",
+            "draft":{"type":"streamable_http","serverName":"next","description":"","enabled":true,
+            "configuration":{"url":"https://example.invalid","oauth":null,
+                "headers":{"A":{"type":"keep"},"B":{"type":"replace","value":"sample"}}}}}"""
+        val codec = SaveMcpServerRequest.serializer()
+        val request = BusinessJson.decode(codec, wire)
+        assertEquals(ResourceScope.Tenant, request.scope)
+        assertEquals(McpServerEditTarget("old", "s"), request.expected)
+        val draft = assertIs<McpServerDraft.StreamableHttp>(request.draft)
+        assertEquals(McpSecretDraft.Keep, draft.configuration.headers["A"])
+        assertEquals(McpSecretDraft.Replace("sample"), draft.configuration.headers["B"])
+        assertJsonEquals(wire, BusinessJson.encode(codec, request))
+    }
+
     @Test
     fun terminalSpawnNotifiesByDefaultAndAllowsOptOut() {
         val serializer = EnvironmentTerminalSpawnRequest.serializer()

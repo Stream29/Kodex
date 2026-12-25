@@ -3,6 +3,7 @@ package io.github.stream29.kodex.mcp.contract
 import io.github.stream29.kodex.identity.ResourceOwner
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** Transport kind safe to render without exposing a configured endpoint. */
@@ -91,11 +92,14 @@ public data class McpOAuthSummary(
 )
 
 /** Secret input used only by a manager command and never published in state. */
+@Serializable
 public sealed interface McpSecretDraft {
     /** Retains the existing value while editing. Invalid for a new key. */
+    @Serializable @SerialName("keep")
     public data object Keep : McpSecretDraft
 
     /** Replaces the value with the supplied secret. */
+    @Serializable @SerialName("replace")
     public data class Replace(
         public val value: String,
     ) : McpSecretDraft {
@@ -104,6 +108,7 @@ public sealed interface McpSecretDraft {
 }
 
 /** Editable Streamable HTTP server input. */
+@Serializable
 public data class McpStreamableHttpDraft(
     public val url: String,
     public val headers: Map<String, McpSecretDraft> = emptyMap(),
@@ -111,6 +116,7 @@ public data class McpStreamableHttpDraft(
 )
 
 /** Editable stdio server input. */
+@Serializable
 public data class McpStdioDraft(
     public val command: String,
     public val environmentId: String,
@@ -123,6 +129,7 @@ public data class McpStdioDraft(
 }
 
 /** OAuth client input; [clientSecret] follows preserve-or-replace edit semantics. */
+@Serializable
 public data class McpOAuthDraft(
     public val clientId: String? = null,
     public val clientSecret: McpSecretDraft? = null,
@@ -134,11 +141,13 @@ public data class McpOAuthDraft(
 )
 
 /** Validated manager input for adding or editing one uniquely named server. */
+@Serializable
 public sealed interface McpServerDraft {
     public val serverName: String
     public val enabled: Boolean
     public val description: String
 
+    @Serializable @SerialName("streamable_http")
     public data class StreamableHttp(
         override val serverName: String,
         override val enabled: Boolean = true,
@@ -146,6 +155,7 @@ public sealed interface McpServerDraft {
         override val description: String = "",
     ) : McpServerDraft
 
+    @Serializable @SerialName("stdio")
     public data class Stdio(
         override val serverName: String,
         override val enabled: Boolean = true,

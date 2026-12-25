@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -61,6 +62,7 @@ public data class UpsertEnvironmentShellRequest(
     public val script: String,
     public val description: String = "",
     public val mode: UpsertEnvironmentShellMode,
+    public val scope: ResourceScope? = null,
 )
 
 /** Request payload for G112 (`POST /environments/shells/delete`). */
@@ -68,4 +70,5 @@ public data class UpsertEnvironmentShellRequest(
 public data class DeleteEnvironmentShellRequest(
     public val environmentId: EnvironmentId,
     public val name: String,
+    public val scope: ResourceScope? = null,
 )

@@ -1,7 +1,15 @@
 package io.github.stream29.kodex.backend.http
 
+import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.environment.host.EnvironmentRejected
+import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
+
+public fun RedeemEnrollmentResult.requireRedeemed(): EnvironmentEnrollmentRedeemResponse = when (this) {
+    is RedeemEnrollmentResult.Redeemed -> response
+    RedeemEnrollmentResult.InvalidOrExpired -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
+    RedeemEnrollmentResult.RateLimited -> rejectBusiness(BusinessErrorCode.RATE_LIMITED)
+}
 
 public fun EnvironmentRejected.toBusinessRejected(): BusinessRejected = when (this) {
     is EnvironmentRejected.InvalidId ->

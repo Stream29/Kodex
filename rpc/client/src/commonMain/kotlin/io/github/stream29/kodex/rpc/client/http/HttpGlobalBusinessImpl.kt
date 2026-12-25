@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -44,6 +45,15 @@ private class HttpGlobalBusiness(
     override suspend fun deletePasskey(id: String) = call(G.deletePasskey, B.AccessId(id))
     override suspend fun changeAccessPassword(request: ChangeAccessPassword) = call(G.changeAccessPassword, request)
     override suspend fun logoutAllBrowserSessions() = call(G.logoutAllBrowserSessions)
+    override suspend fun updateProfile(request: UpdateProfileRequest) = call(G.updateProfile, request)
+    override suspend fun getTenant() = call(G.getTenant)
+    override suspend fun updateTenantName(request: UpdateTenantNameRequest) = call(G.updateTenantName, request)
+    override suspend fun listTenantMembers() = call(G.listTenantMembers)
+    override suspend fun updateMemberRole(request: UpdateMemberRoleRequest) = call(G.updateMemberRole, request)
+    override suspend fun removeMember(request: RemoveMemberRequest) = call(G.removeMember, request)
+    override suspend fun listTenantInvitations() = call(G.listTenantInvitations)
+    override suspend fun createTenantInvitation(request: CreateTenantInvitationRequest) = call(G.createTenantInvitation, request)
+    override suspend fun revokeTenantInvitation(request: RevokeTenantInvitationRequest) = call(G.revokeTenantInvitation, request)
 
     override suspend fun validateEnvironmentDirectory(environmentId: String, query: DirectoryQuery) =
         http.unary(G.validateEnvironmentDirectory, P.Environment(EnvironmentId(environmentId)), query)
@@ -52,32 +62,40 @@ private class HttpGlobalBusiness(
     override suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery) =
         http.unary(G.openEnvironmentFileLocally, P.Environment(EnvironmentId(environmentId)), query)
 
-    override fun getSettingsFlow() = watch(G.getSettingsFlow)
-    override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
-        call(G.compareAndSetSettings, B.CompareAndSet(expect, update))
+    override suspend fun getSharedSettings() = call(G.getSharedSettings)
+    override fun getSharedSettingsFlow() = watch(G.getSharedSettingsFlow)
+    override suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest) =
+        call(G.compareAndSetUserSettings, request)
+    override suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest) =
+        call(G.compareAndSetTenantSettings, request)
+    override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind) =
+        call(G.listUserNotificationHooks, B.ListHooks(kind))
+    override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) =
+        call(G.saveUserNotificationHook, request)
+    override suspend fun deleteUserNotificationHook(hookId: String) = call(G.deleteUserNotificationHook, B.DeleteHook(hookId))
 
     override fun getProvidersFlow(): Flow<List<ProviderSummary>> = watch(G.getProvidersFlow)
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary =
         call(G.upsertApiKeyProvider, request)
     override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
         call(G.updateProvider, request)
-    override suspend fun deleteProvider(providerId: String): Boolean =
-        call(G.deleteProvider, B.ProviderId(providerId))
-    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
-        call(G.testProviderConnection, B.ProviderId(providerId))
+    override suspend fun deleteProvider(providerId: String, scope: ResourceScope?): Boolean =
+        call(G.deleteProvider, B.ProviderId(providerId, scope))
+    override suspend fun testProviderConnection(providerId: String, scope: ResourceScope?): TestProviderConnectionResult =
+        call(G.testProviderConnection, B.ProviderId(providerId, scope))
     override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> = watch(G.getProviderCatalogsFlow)
-    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
-        call(G.refreshProviderModelCatalog, B.ProviderId(providerId))
+    override suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope?): ModelCatalogRefreshResult =
+        call(G.refreshProviderModelCatalog, B.ProviderId(providerId, scope))
     override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
         http.unary(G.getProviderAccountUsage, P.Provider(providerId), Unit)
-    override suspend fun refreshProviderAccountUsage(providerId: String) =
-        http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), Unit)
+    override suspend fun refreshProviderAccountUsage(providerId: String, scope: ResourceScope?) =
+        http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), B.WriteScope(scope))
     override suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
         http.unary(G.getAcpClientAccountUsage, P.AcpClient(clientId), Unit)
-    override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) =
-        http.unary(G.refreshAcpClientAccountUsage, P.AcpClient(clientId), B.RefreshAcpClientUsage(maxAgeSeconds))
-    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
-        http.unary(G.consumeProviderUsageReset, P.Provider(providerId), B.ConsumeReset(creditId))
+    override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?, scope: ResourceScope?) =
+        http.unary(G.refreshAcpClientAccountUsage, P.AcpClient(clientId), B.RefreshAcpClientUsage(maxAgeSeconds, scope))
+    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String, scope: ResourceScope?): CodexRateLimitResetOutcome =
+        http.unary(G.consumeProviderUsageReset, P.Provider(providerId), B.ConsumeReset(creditId, scope))
 
     override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = call(G.listAcpClientConfigs)
     override suspend fun upsertAcpClientConfig(
@@ -87,14 +105,15 @@ private class HttpGlobalBusiness(
         command: String,
         args: List<String>,
         defaults: Map<String, String>,
-    ): AcpClientConfig = call(G.upsertAcpClientConfig, B.UpsertAcpClientConfig(id, name, environmentId, command, args, defaults))
-    override suspend fun deleteAcpClientConfig(id: String): Boolean =
-        call(G.deleteAcpClientConfig, B.DeleteAcpClientConfig(id))
-    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
-        call(G.probeAcpClientConfigOptions, B.ProbeAcpClientConfig(id, cwd))
+        scope: ResourceScope?,
+    ): AcpClientConfig = call(G.upsertAcpClientConfig, B.UpsertAcpClientConfig(id, name, environmentId, command, args, defaults, scope))
+    override suspend fun deleteAcpClientConfig(id: String, scope: ResourceScope?): Boolean =
+        call(G.deleteAcpClientConfig, B.DeleteAcpClientConfig(id, scope))
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?, scope: ResourceScope?): AcpClientConfig =
+        call(G.probeAcpClientConfigOptions, B.ProbeAcpClientConfig(id, cwd, scope))
 
     override suspend fun getMcpOAuthRedirectUri() = call(G.getMcpOAuthRedirectUri)
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = call(G.startOAuthAttempt, B.StartOAuth(target))
+    override suspend fun startOAuthAttempt(target: OAuthTarget, scope: ResourceScope?) = call(G.startOAuthAttempt, B.StartOAuth(target, scope))
     override fun observeOAuthAttempt(ref: AttemptRef) = http.oauthAttemptStates(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) =
         http.unary(G.releasePendingOAuthAttempt, P.Attempt(ref), Unit)
@@ -103,14 +122,20 @@ private class HttpGlobalBusiness(
     override suspend fun reportFrontendError(message: String?) = call(G.reportFrontendError, B.FrontendError(message))
 
     override fun getMcpServersFlow() = watch(G.getMcpServersFlow)
-    override suspend fun reconnectMcpServer(serverName: String) = call(G.reconnectMcpServer, B.McpServer(serverName))
-    override suspend fun logoutMcpServer(serverName: String) = call(G.logoutMcpServer, B.McpServer(serverName))
+    override suspend fun listMcpServers() = call(G.listMcpServers)
+    override suspend fun saveMcpServer(request: SaveMcpServerRequest) = call(G.saveMcpServer, request)
+    override suspend fun deleteMcpServer(serverName: String, scope: ResourceScope?) = call(G.deleteMcpServer, B.McpServer(serverName, scope))
+    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope?) =
+        call(G.setMcpServerEnabled, B.SetMcpServerEnabled(serverName, enabled, scope))
+    override suspend fun loginMcpServer(serverName: String, scope: ResourceScope?) = call(G.loginMcpServer, B.McpServer(serverName, scope))
+    override suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope?) = call(G.reconnectMcpServer, B.McpServer(serverName, scope))
+    override suspend fun logoutMcpServer(serverName: String, scope: ResourceScope?) = call(G.logoutMcpServer, B.McpServer(serverName, scope))
 
     override fun getEnvironmentsFlow() = watch(G.getEnvironmentsFlow)
-    override suspend fun revokeEnvironment(environmentId: EnvironmentId) =
-        call(G.revokeEnvironment, B.RevokeEnvironment(environmentId))
-    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
-        call(G.renameEnvironment, B.RenameEnvironment(environmentId, displayName))
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope?) =
+        call(G.revokeEnvironment, B.RevokeEnvironment(environmentId, scope))
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope?) =
+        call(G.renameEnvironment, B.RenameEnvironment(environmentId, displayName, scope))
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         call(G.createEnvironmentConnectCommand, request)
     override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
@@ -119,8 +144,8 @@ private class HttpGlobalBusiness(
         call(G.upsertEnvironmentShell, request)
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
         call(G.deleteEnvironmentShell, request)
-    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
-        http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), Unit)
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope?) =
+        http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), B.WriteScope(scope))
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
     override suspend fun readCatalog(query: CatalogReadQuery) = call(G.readCatalog, query)
     override suspend fun readTabs(query: TabsQuery) = call(G.readTabs, query)

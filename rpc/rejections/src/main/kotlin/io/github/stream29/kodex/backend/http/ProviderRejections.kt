@@ -3,6 +3,7 @@ package io.github.stream29.kodex.backend.http
 import io.github.stream29.kodex.provider.catalog.ProviderRejection
 import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
 
+/** Keep the provider's non-disclosing CREDENTIAL_NOT_FOUND even for an owner mismatch. */
 public fun ProviderRejection.toBusinessRejected(): BusinessRejected = BusinessRejected(
     when (reason) {
         ProviderRejectionReason.CREDENTIAL_LABEL_CONFLICT -> BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT

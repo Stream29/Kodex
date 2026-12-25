@@ -36,6 +36,26 @@ import kotlin.time.Instant
 
 class BusinessV015GoldenTest {
     @Test
+    fun layerRevisionsAreDecimalStringsAndDirectoryListsCannotCrossLayers() {
+        val patch = SharedSettingsPatch(defaultEnvironment = SettingChoice.Unset, gitRoot = SettingChoice.Set(false))
+        val wire = """{
+            "newLineKey":{"type":"default"},"defaultEnvironment":{"type":"unset"},
+            "defaultRunner":{"type":"default"},"sessionTitle":{"type":"default"},
+            "webSearchProvider":{"type":"default"},"imageProvider":{"type":"default"},
+            "environmentAgentsHome":{"type":"default"},"gitRoot":{"type":"set","value":false}
+        }"""
+        val user = CompareAndSetUserSettingsRequest.serializer()
+        val tenant = CompareAndSetTenantSettingsRequest.serializer()
+        val userWire = """{"expectedRevision":"9223372036854775807","patch":$wire,"rejectedTenantContextDirs":["/t"],"userCustomContextDirs":["/u"]}"""
+        val tenantWire = """{"expectedRevision":"0","patch":$wire,"tenantContextDirs":["/t"]}"""
+        golden(user, CompareAndSetUserSettingsRequest(Long.MAX_VALUE, patch, listOf("/t"), listOf("/u")), userWire)
+        golden(tenant, CompareAndSetTenantSettingsRequest(0, patch, listOf("/t")), tenantWire)
+        assertFailsWith<IllegalArgumentException> { BusinessJson.decode(user, tenantWire) }
+        assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, userWire) }
+        assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, tenantWire.replace("\"0\"", "0")) }
+    }
+
+    @Test
     fun orthogonalStreamsAndAcceptedReceiptHaveSeparatePayloads() {
         val clock = RevertClock(9_007_199_254_740_993L)
         val stream = TurnStream(clock, TurnClock(6), "flow-1", 8)

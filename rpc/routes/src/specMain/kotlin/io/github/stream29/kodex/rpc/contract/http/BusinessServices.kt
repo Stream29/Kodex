@@ -23,6 +23,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -37,8 +38,8 @@ public interface FrontendBusiness {
 
 /**
  * Application-wide business capabilities. A Flow initially gives the current value, then source
- * updates, not a replayable log. Collection owns only its subscription. CAS false is a known
- * mismatch; acknowledgement loss is never a false return or automatic write retry.
+ * updates, not a replayable log. Collection owns only its subscription. A null CAS result means
+ * a revision mismatch, never acknowledgement loss. Omitted write scopes select User.
  */
 public interface GlobalBusiness {
     public suspend fun listDeviceTokens(): List<AccessDeviceToken>
@@ -48,6 +49,15 @@ public interface GlobalBusiness {
     public suspend fun deletePasskey(id: String): Boolean
     public suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult
     public suspend fun logoutAllBrowserSessions()
+    public suspend fun updateProfile(request: UpdateProfileRequest)
+    public suspend fun getTenant(): TenantInfo
+    public suspend fun updateTenantName(request: UpdateTenantNameRequest)
+    public suspend fun listTenantMembers(): List<TenantMemberInfo>
+    public suspend fun updateMemberRole(request: UpdateMemberRoleRequest)
+    public suspend fun removeMember(request: RemoveMemberRequest)
+    public suspend fun listTenantInvitations(): List<TenantInvitationInfo>
+    public suspend fun createTenantInvitation(request: CreateTenantInvitationRequest): IssuedTenantInvitation
+    public suspend fun revokeTenantInvitation(request: RevokeTenantInvitationRequest): Boolean
     /**
      * Validates the directory independently of listing. For a missing path or an unreadable
      * directory, the device may suggest a directory to try without guaranteeing access.
@@ -64,22 +74,27 @@ public interface GlobalBusiness {
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
     public suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery): EnvironmentFileOpenLocalResult
-    public fun getSettingsFlow(): Flow<BackendSettings>
-    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
+    public suspend fun getSharedSettings(): SharedSettingsSnapshot
+    public fun getSharedSettingsFlow(): Flow<SharedSettingsSnapshot>
+    public suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest): SharedSettingsSnapshot?
+    public suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest): SharedSettingsSnapshot?
+    public suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
+    public suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest): UserNotificationHook
+    public suspend fun deleteUserNotificationHook(hookId: String): Boolean
 
     // --- Providers Registry, Per-Provider Catalog & Per-Provider Account Usage ---
     public fun getProvidersFlow(): Flow<List<ProviderSummary>>
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
-    public suspend fun deleteProvider(providerId: String): Boolean
-    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
+    public suspend fun deleteProvider(providerId: String, scope: ResourceScope? = null): Boolean
+    public suspend fun testProviderConnection(providerId: String, scope: ResourceScope? = null): TestProviderConnectionResult
     public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>>
-    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
+    public suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope? = null): ModelCatalogRefreshResult
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
-    public suspend fun refreshProviderAccountUsage(providerId: String): SettingsAccountUsageState
+    public suspend fun refreshProviderAccountUsage(providerId: String, scope: ResourceScope? = null): SettingsAccountUsageState
     public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState
-    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?): AcpAccountUsageState
-    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?, scope: ResourceScope? = null): AcpAccountUsageState
+    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String, scope: ResourceScope? = null): CodexRateLimitResetOutcome
 
     // --- ACP Client Profiles ---
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
@@ -90,14 +105,15 @@ public interface GlobalBusiness {
         command: String,
         args: List<String> = emptyList(),
         defaults: Map<String, String> = emptyMap(),
+        scope: ResourceScope? = null,
     ): AcpClientConfig
-    public suspend fun deleteAcpClientConfig(id: String): Boolean
-    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
+    public suspend fun deleteAcpClientConfig(id: String, scope: ResourceScope? = null): Boolean
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null, scope: ResourceScope? = null): AcpClientConfig
 
     /** Returns the backend's current authoritative MCP OAuth callback URI for draft defaults. */
     public suspend fun getMcpOAuthRedirectUri(): McpOAuthRedirectUri
     /** One start; a lost reply cannot be recovered by retrying start or looking up the target. */
-    public suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
+    public suspend fun startOAuthAttempt(target: OAuthTarget, scope: ResourceScope? = null): OAuthAttemptStarted
     /** Each subscription starts with the current state of [ref] and ends after a terminal value. */
     public fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState>
     /** Releases only preparation/pending callback; not accepted exchange or persistence. */
@@ -106,16 +122,21 @@ public interface GlobalBusiness {
     public suspend fun cancelOAuthAttempt(ref: AttemptRef)
     public suspend fun reportFrontendError(message: String?)
     public fun getMcpServersFlow(): Flow<List<McpManagedServerState>>
-    public suspend fun reconnectMcpServer(serverName: String)
-    public suspend fun logoutMcpServer(serverName: String)
+    public suspend fun listMcpServers(): List<McpManagedServerState>
+    public suspend fun saveMcpServer(request: SaveMcpServerRequest)
+    public suspend fun deleteMcpServer(serverName: String, scope: ResourceScope? = null)
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope? = null)
+    public suspend fun loginMcpServer(serverName: String, scope: ResourceScope? = null): OAuthAttemptStarted
+    public suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope? = null)
+    public suspend fun logoutMcpServer(serverName: String, scope: ResourceScope? = null)
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>>
-    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
-    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope? = null): Boolean
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope? = null): EnvironmentDescriptor
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
     public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
-    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope? = null): EnvironmentShellCatalog
     /** Best-effort errors from all agents, with no initial value or replay. */
     public fun turnErrors(): Flow<AgentTurnError>
     public fun unifiedSessionCatalogNonce(): Flow<Long>

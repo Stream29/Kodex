@@ -53,7 +53,7 @@ public enum class BusinessBudget(
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),
 }
 
-public enum class BusinessFamily { Global, Agent }
+public enum class BusinessFamily { Global, Agent, Auth }
 public enum class BusinessToken { AgentId, AskId, ProviderId, EnvironmentId, Int, Long, ULong, Opaque128, TerminalRef }
 
 public data class BusinessUrlField(public val name: String, public val token: BusinessToken)
