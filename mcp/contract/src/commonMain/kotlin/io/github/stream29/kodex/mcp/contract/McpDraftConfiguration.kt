@@ -2,13 +2,29 @@
 
 package io.github.stream29.kodex.mcp.contract
 
-public actual fun McpServerDraft.validatedName(): String = serverName.trim().also {
-    require(it.isNotEmpty()) { "An MCP server name must not be blank." }
-    require(!it.startsWith('-')) { "An MCP server name must not start with a dash." }
-    require(it !in ReservedMcpServerNames) {
-        "MCP server name '$it' is reserved by a built-in kodex CLI command."
+public actual fun isMountableMcpServerName(name: String): Boolean =
+    name.isNotBlank() &&
+        !name.startsWith('-') &&
+        '\u0000' !in name &&
+        name !in ReservedMcpServerNames
+
+public actual fun resolveMcpServerName(serverName: String, originalName: String?): String {
+    if (originalName != null && serverName == originalName) return originalName
+    val trimmed = serverName.trim()
+    require(isMountableMcpServerName(trimmed)) {
+        when {
+            trimmed.isBlank() -> "An MCP server name must not be blank."
+            trimmed.startsWith('-') -> "An MCP server name must not start with a dash."
+            '\u0000' in trimmed -> "An MCP server name must not contain NUL characters."
+            trimmed in ReservedMcpServerNames ->
+                "MCP server name '$trimmed' is reserved by a built-in kodex CLI command."
+            else -> "Invalid MCP server name."
+        }
     }
+    return trimmed
 }
+
+public actual fun McpServerDraft.validatedName(): String = resolveMcpServerName(serverName)
 
 public actual fun McpServerDraft.toConfiguration(
     existing: McpServerConfiguration?,

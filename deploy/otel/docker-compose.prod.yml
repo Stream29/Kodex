@@ -1,0 +1,75 @@
+# Production override layered onto docker-compose.yml on the same Docker engine.
+# Always invoke with the Phase A-verified context and explicit project name:
+#   docker --context <CONTEXT> compose -p kodex-otel-prod \
+#     -f docker-compose.yml -f docker-compose.prod.yml <command>
+# Manages only: collector, prometheus, tempo, grafana, probe.
+# Do not run `down -v`, do not attach unrelated containers, and do not publish non-loopback ports.
+name: kodex-otel-prod
+
+services:
+  collector:
+    cpus: "${KODEX_OTEL_COLLECTOR_CPUS:-0.50}"
+    mem_limit: "${KODEX_OTEL_COLLECTOR_MEM_LIMIT:-256m}"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  prometheus:
+    cpus: "${KODEX_OTEL_PROMETHEUS_CPUS:-1.00}"
+    mem_limit: "${KODEX_OTEL_PROMETHEUS_MEM_LIMIT:-768m}"
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${KODEX_PROMETHEUS_RETENTION_TIME:-30d}
+      - --storage.tsdb.retention.size=${KODEX_PROMETHEUS_RETENTION_SIZE:-2GB}
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts:/etc/prometheus/alerts:ro
+      # Fail closed: require the Phase A.2-verified expected JVM count N rule file.
+      - type: bind
+        source: ${KODEX_EXPECTED_JVMS_FILE:?Set KODEX_EXPECTED_JVMS_FILE to the A.2-verified kodex:expected_jvms rule file}
+        target: /etc/prometheus/alerts/kodex-expected-jvms.yml
+        read_only: true
+        bind:
+          create_host_path: false
+      - prometheus-data:/prometheus
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  tempo:
+    cpus: "${KODEX_OTEL_TEMPO_CPUS:-1.00}"
+    mem_limit: "${KODEX_OTEL_TEMPO_MEM_LIMIT:-768m}"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  grafana:
+    cpus: "${KODEX_OTEL_GRAFANA_CPUS:-0.50}"
+    mem_limit: "${KODEX_OTEL_GRAFANA_MEM_LIMIT:-512m}"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  probe:
+    cpus: "${KODEX_OTEL_PROBE_CPUS:-0.25}"
+    mem_limit: "${KODEX_OTEL_PROBE_MEM_LIMIT:-64m}"
+    # Container 127.0.0.1 is not the host; use host.docker.internal (or a reachable private DNS name)
+    # when the backend runs on the same host. Note: a same-host probe cannot detect full host loss.
+    # For a private CA, mount the CA cert read-only and set SSL_CERT_FILE; never disable TLS verification.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"

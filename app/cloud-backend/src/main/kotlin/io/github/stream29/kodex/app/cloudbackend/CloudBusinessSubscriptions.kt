@@ -36,6 +36,7 @@ internal enum class BusinessSubscriptionEnd(val code: BusinessErrorCode) {
     Revoked(BusinessErrorCode.UNAUTHENTICATED),
     Expired(BusinessErrorCode.UNAUTHENTICATED),
     RecheckUnavailable(BusinessErrorCode.UNAVAILABLE),
+    RecheckTimeout(BusinessErrorCode.UNAVAILABLE),
     Stopping(BusinessErrorCode.UNAVAILABLE),
 }
 
@@ -245,7 +246,7 @@ internal class CloudBusinessSubscriptions(
             }
             when (active) {
                 false -> endGroup(group, BusinessSubscriptionEnd.Revoked)
-                null -> endGroup(group, BusinessSubscriptionEnd.RecheckUnavailable,
+                null -> endGroup(group, BusinessSubscriptionEnd.RecheckTimeout,
                     IllegalStateException("Subscription credential verification timed out after 2s."))
                 true -> group.verifiedThrough = through
             }
@@ -272,7 +273,8 @@ internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, 
     Exception(when (reason) {
         BusinessSubscriptionEnd.Revoked -> "Subscription credential was revoked."
         BusinessSubscriptionEnd.Expired -> "Subscription credential expired."
-        BusinessSubscriptionEnd.RecheckUnavailable -> "Subscription credential could not be reverified."
+        BusinessSubscriptionEnd.RecheckUnavailable,
+        BusinessSubscriptionEnd.RecheckTimeout -> "Subscription credential could not be reverified."
         BusinessSubscriptionEnd.Stopping -> "Backend is shutting down."
     }, cause)
 

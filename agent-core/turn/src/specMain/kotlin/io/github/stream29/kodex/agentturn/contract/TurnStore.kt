@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentturn.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
@@ -61,6 +62,7 @@ public interface TurnStore : AutoCloseable {
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long,
+        preserveSealedStream: Boolean = false,
     ): Boolean
 
     public suspend fun releaseAndWake(
@@ -68,14 +70,29 @@ public interface TurnStore : AutoCloseable {
         leaseId: TurnLeaseId,
         stopSettled: Boolean = false,
         wakeEvenIfIdle: Boolean = false,
+        preserveSealedStream: Boolean = false,
     ): TurnReleasePhase
 
     /**
+     * Conditionally revokes the agent's current sealed display stream when all non-null constraints
+     * match, waking its readers. Default is a no-op for stores without sealed streams.
+     */
+    public suspend fun revokeSealedStream(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId? = null,
+        expectedRevertClock: RevertClock? = null,
+        expectedTurnClock: TurnClock? = null,
+        expectedFlowId: String? = null,
+    ): Boolean = false
+
+    /**
      * Compare-and-set of the complete live state, including lease identity, without extending the
-     * lease's TTL. The lease ID must be unchanged. The durable turn clock may bind once, from null
-     * to the value returned by storage's `beginTurn`; it may not be cleared or replaced. A changed
-     * state, cancellation, or loss of the lease returns `false` without writing. Cancellation may
-     * only be set by [signalCancel]; a worker losing the lease must stop accepting callbacks.
+     * lease's TTL. Enforces [canTransitionTurnState]: the lease ID must be unchanged; the durable
+     * turn clock may bind once from null to the value returned by storage's `beginTurn`; once
+     * [TurnState.Active.workBoundary] is set its `(revertClock, mainTrackIndex)` cannot be cleared
+     * or modified (only `revertedHeadIndex` may be updated). A changed state, cancellation, or loss
+     * of the lease returns `false` without writing. Cancellation may only be set by [signalCancel];
+     * a worker losing the lease must stop accepting callbacks.
      */
     public suspend fun transitionTurnState(
         agentId: AgentId,
@@ -124,6 +141,16 @@ public interface TurnStore : AutoCloseable {
         expectedLeaseId: TurnLeaseId?,
         reason: TurnStopReason = TurnStopReason.Cancelled,
     ): StopResult
+
+    /**
+     * True only while the admission for this Agent, scope and command ID matches the
+     * [enqueueControl] fingerprint, even after consumption. Does not renew TTL or wake work.
+     */
+    public suspend fun hasControlAdmission(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): Boolean
 
     public suspend fun enqueueControl(
         agentId: AgentId,

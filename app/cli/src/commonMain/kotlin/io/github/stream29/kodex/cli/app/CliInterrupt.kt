@@ -9,12 +9,23 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /** The forwarded command or TUI startup owns the handler until the next host takes over. */
 internal suspend fun withCliInterrupt(block: suspend () -> Int): Int =
     withStartupInterrupt { block() }
 
 internal class CliStartupInterrupted : CancellationException("Interrupted at the terminal.")
+
+@OptIn(ExperimentalForeignApi::class)
+internal class CliInterruptActive(private val isActive: () -> Boolean) :
+    AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<CliInterruptActive>
+
+    val interrupted: Boolean get() = isActive() && kodex_cli_interrupt_requested() != 0
+}
 
 @OptIn(ExperimentalForeignApi::class)
 internal suspend fun <T> withStartupInterrupt(block: suspend (release: () -> Unit) -> T): T = coroutineScope {
@@ -33,5 +44,9 @@ internal suspend fun <T> withStartupInterrupt(block: suspend (release: () -> Uni
             kodex_cli_interrupt_end()
         }
     }
-    try { block(::release) } finally { release() }
+    try {
+        withContext(CliInterruptActive { !released }) { block(::release) }
+    } finally {
+        release()
+    }
 }

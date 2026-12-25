@@ -7,16 +7,11 @@ private const val triggerChoice = "--delay-seconds SECONDS | --at INSTANT | --cr
 
 public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
 
-/** Static paths known to the server. The client owns the concrete local commands. */
+/** Remote static CLI commands known to the server. Local commands live in [LocalCliCommandId]. */
 public enum class CliCommandId(
     command: String,
     synopsis: String = "",
-    public val namespace: CliNamespace = CliNamespace.RemoteStatic,
 ) {
-    Launcher("launcher", namespace = CliNamespace.Launcher),
-    Tui("tui", namespace = CliNamespace.Local),
-    Config("config", namespace = CliNamespace.Local),
-    Daemon("daemon", namespace = CliNamespace.Local),
     AcpEnvs("acp envs"),
     AcpClientList("acp client list"),
     AcpClientAdd("acp client add", "[--id ID] --name NAME --env ENV_NAME --command CMD [--arg ARG]... [--probe]"),
@@ -104,5 +99,35 @@ public enum class CliCommandId(
     public val commandLine: String = "kodex $command $synopsis".trimEnd()
 }
 
-/** Common forms in help order, excluding client placeholders and dynamically discovered MCP servers. */
-public val remoteCliCommands: List<CliCommandId> = CliCommandId.entries.filter { it.namespace == CliNamespace.RemoteStatic }
+/** Built-in top-level CLI domain ownership derived from [LocalCliCommandId] and [CliCommandId]. */
+public val cliTopLevelNamespaces: Map<String, CliNamespace> = buildCliTopLevelNamespaces(
+    localCommands = LocalCliCommandId.entries,
+    remoteCommands = CliCommandId.entries,
+)
+
+private fun buildCliTopLevelNamespaces(
+    localCommands: List<LocalCliCommandId>,
+    remoteCommands: List<CliCommandId>,
+): Map<String, CliNamespace> = buildMap {
+    val fullPaths = mutableSetOf<List<String>>()
+    fun register(path: List<String>, namespace: CliNamespace, command: Any) {
+        check(path.isNotEmpty() && path.none(String::isBlank)) {
+            "CLI command path must be non-empty and non-blank: $command"
+        }
+        check(fullPaths.add(path)) {
+            "Duplicate CLI command path: ${path.joinToString(" ")}"
+        }
+        val top = path.first()
+        val existing = put(top, namespace)
+        check(existing == null || existing == namespace) {
+            "Conflicting CLI top-level namespace for '$top': $existing vs $namespace"
+        }
+    }
+    for (command in localCommands) {
+        val namespace = if (command == LocalCliCommandId.Launcher) CliNamespace.Launcher else CliNamespace.Local
+        register(command.path, namespace, command)
+    }
+    for (command in remoteCommands) {
+        register(command.path, CliNamespace.RemoteStatic, command)
+    }
+}

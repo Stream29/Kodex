@@ -231,7 +231,7 @@ private class DefaultMcpSettingsViewModel(
         if (!active || current.token !== token || current.saving) return
         val handle = editor ?: return
         val draft = try {
-            current.draft.validatedDraft().also { draft ->
+            current.draft.validatedDraft(current.originalName).also { draft ->
                 require(draft.serverName == current.originalName ||
                     dependencies.servers.value.none { it.serverName == draft.serverName }) {
                     "An MCP server named '${draft.serverName}' already exists."

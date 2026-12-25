@@ -21,17 +21,12 @@ public fun CliHandlers.registerCliAgentSqlCommand(
     schema: suspend () -> AgentSqlSchemaOutcome,
 ): Unit {
     command(CliCommandId.AgentSql) { args ->
-        args.operands(0)
         val inlineQuery = args.option("--query")
-        val useFile = args.hasFile
         val useSchema = args.flag("--schema")
-        val modes = listOf(inlineQuery != null, useFile, useSchema).count { it }
-        if (modes == 0) cliUsage("Specify one of --query, --file, or --schema.")
-        if (modes > 1) cliUsage("--query, --file, and --schema are mutually exclusive.")
         if (inlineQuery != null && inlineQuery.encodeToByteArray().size > AgentSqlInputBytes) {
             cliUsage("--query exceeds $AgentSqlInputBytes UTF-8 bytes.")
         }
-        val sql = if (useSchema) null else inlineQuery ?: args.readFile(AgentSqlInputBytes)!!
+        val sql = if (useSchema) null else inlineQuery ?: checkNotNull(args.readFile(AgentSqlInputBytes))
 
         try {
             if (useSchema) {

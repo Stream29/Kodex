@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessa
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -47,6 +48,37 @@ val turnModelsSerializationTest by testSuite {
             val decoded = TurnControlJson.decodeFromString(TurnState.serializer(), encoded)
             assertEquals(state, decoded)
         }
+    }
+
+    test("TurnWorkBoundary is excluded from TurnState wire format and enforces CAS constraints") {
+        val lease = TurnLeaseId("boundary-turn")
+        val bigEpoch = RevertClock(9_007_199_254_740_993L)
+        val bigIndex = 9_007_199_254_740_995L
+        val bigTail = 9_007_199_254_740_994L
+        assertFailsWith<IllegalArgumentException> {
+            TurnState.Active(lease, workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+        }
+        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigEpoch, -1L) }
+        assertFailsWith<IllegalArgumentException> { TurnWorkBoundary(bigEpoch, 0L, -1L) }
+
+        val unbound = TurnState.Active(lease)
+        val boundClock = TurnState.Active(lease, turnClock = TurnClock(7L))
+        val bounded = boundClock.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail))
+        val encoded = TurnControlJson.encodeToString(TurnState.serializer(), bounded)
+        assertFalse("workBoundary" in TurnControlJson.parseToJsonElement(encoded).jsonObject)
+        assertEquals(boundClock, TurnControlJson.decodeFromString(TurnState.serializer(), encoded))
+
+        assertTrue(canTransitionTurnState(unbound, boundClock))
+        assertTrue(canTransitionTurnState(boundClock, bounded))
+        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, 3L))))
+        assertTrue(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, null))))
+        assertTrue(canTransitionTurnState(bounded, bounded.copy(phase = TurnPhase.ExecuteTool)))
+        assertFalse(canTransitionTurnState(bounded, boundClock))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigEpoch.value + 1L), bigIndex))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex + 1L))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(leaseId = TurnLeaseId("other"))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(turnClock = TurnClock(8L))))
+        assertFalse(canTransitionTurnState(bounded, bounded.copy(phase = TurnPhase.Cancelling())))
     }
 
     test("TurnControl polymorphic serialization round-trip including AgentCommit.Steerable and 64-bit targetEpoch") {

@@ -27,11 +27,11 @@ internal val attemptUrl = BusinessUrl(
     BusinessParameters.Attempt.serializer(), path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
 )
 internal val terminalUrl = BusinessUrl(
-    BusinessParameters.Terminal.serializer(), path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
+    BusinessParameters.Terminal.serializer(), path = listOf(BusinessUrlField("ref", BusinessToken.TerminalRef)),
 )
 internal val terminalFollowUrl = BusinessUrl(
     BusinessParameters.TerminalFollow.serializer(),
-    path = listOf(BusinessUrlField("ref", BusinessToken.Opaque128)),
+    path = listOf(BusinessUrlField("ref", BusinessToken.TerminalRef)),
     query = listOf(BusinessUrlField("offset", BusinessToken.ULong)),
 )
 internal val providerUrl = BusinessUrl(

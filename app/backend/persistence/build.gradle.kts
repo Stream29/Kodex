@@ -38,6 +38,7 @@ dependencies {
     implementation(project(":openai-json-codec"))
     implementation(project(":openai-client"))
     implementation(project(":openai-models"))
+    implementation(project(":rpc-client"))
     implementation(project(":tool-intent-name"))
     implementation(project(":tool-spawn-terminal-contract"))
     implementation(project(":utils-coroutines"))

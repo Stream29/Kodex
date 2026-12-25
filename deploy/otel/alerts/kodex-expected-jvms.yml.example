@@ -1,0 +1,10 @@
+# Copy outside version control (or pass via KODEX_EXPECTED_JVMS_FILE) and set expr
+# to the exact JVM count N verified from the service manager or deployment manifest
+# in Phase A.2 (or N=2 for isolated Phase D). Never guess N from observed metrics.
+groups:
+  - name: kodex-topology
+    rules:
+      - record: kodex:expected_jvms
+        labels:
+          deployment_environment_name: production
+        expr: vector(1)

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentruntime.impl
 
-import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentstorage.cleanmodels.AwaitTimeoutAnchor
+import io.github.stream29.kodex.provider.llm.AcpOutputSealMode
 import io.github.stream29.kodex.provider.llm.ExecutionAdmission
 import io.github.stream29.kodex.provider.llm.ProviderStreamSink
 import io.github.stream29.kodex.provider.llm.RemoteToolWrites
@@ -11,13 +11,16 @@ import io.github.stream29.kodex.provider.llm.hasActiveAcpContinuation
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamInitializationUnavailable
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamWriter
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Resume
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
@@ -26,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableResponsesObservation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -59,8 +63,15 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
+import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
@@ -85,6 +96,8 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
@@ -219,7 +232,10 @@ internal suspend fun KodexAgentStorage.liveSubagentAskSteer(command: TurnControl
     })
 }
 
-internal class TurnOwnershipLost : CancellationException("Turn no longer owns its lease.")
+internal class TurnOwnershipLost private constructor(message: String) : CancellationException(message) {
+    constructor() : this("Turn no longer owns its lease.")
+    constructor(lateMs: Long, callMs: Long) : this("Turn no longer owns its lease. (lateMs=$lateMs callMs=$callMs)")
+}
 internal class TurnStopRequested : CancellationException("Turn is cancelling.")
 
 @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
@@ -232,11 +248,12 @@ internal class TurnOwner(
     private val job: Job,
     val controls: ControlsMirror,
     private val clock: Clock,
-    private val streamPublisher: TurnStreamPublisher?,
-    private val streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
-    private val turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
+    private val turnStreamSink: TurnStreamSink?,
+    private val turnNotificationCallbacks: TurnNotificationCallbacks? = null,
     private val isSubagent: Boolean = false,
     private val admission: ExecutionAdmission,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
+    private val leaseTtlMs: Long = 5_000L,
 ) : RequestWrites, RequestControl, RemoteToolWrites {
     override val storage: KodexAgentStorage get() = mutableStorage
     private val writes = Mutex()
@@ -244,9 +261,11 @@ internal class TurnOwner(
     private var revertClock = initial.revertClock
     private var activeOutput: OutputScope? = null
     @Volatile
-    private var currentStream: TurnStream? = null
+    private var writer: TurnStreamWriter? = null
     @Volatile
     private var commitSource: Pair<String, (AgentCommit) -> Boolean>? = null
+    @Volatile
+    private var acpCommitSealMode: AcpOutputSealMode = AcpOutputSealMode.None
     val turnClock = initial.turnClock
 
     private suspend fun ownState(): TurnState.Active {
@@ -277,10 +296,46 @@ internal class TurnOwner(
 
     private suspend fun ownedFrontier(cleanup: Boolean = false): MainTrackFrontier {
         if (cleanup) ownedLease() else ownState()
-        return mutableStorage.currentMainTrackFrontier().also {
-            if (it.revertClock != revertClock) throw RevertClockMismatchException(revertClock, it.revertClock)
-            if (it.turnClock != turnClock) throw MainTrackFrontierMismatchException(turnClock, null, it)
+        val actual = checkedFrontier()
+        activeOutput?.reconcileFrontier(actual, allowClearPending = !cleanup)
+        return actual
+    }
+
+    private suspend fun checkedFrontier(): MainTrackFrontier =
+        mutableStorage.currentMainTrackFrontier().also {
+            if (it.revertClock != revertClock) {
+                val mismatch = RevertClockMismatchException(revertClock, it.revertClock)
+                activeOutput?.let { output -> withContext(NonCancellable) { output.retire(primary = mismatch) } }
+                throw mismatch
+            }
+            if (it.turnClock != turnClock) {
+                val mismatch = MainTrackFrontierMismatchException(turnClock, null, it)
+                activeOutput?.let { output -> withContext(NonCancellable) { output.retire(primary = mismatch) } }
+                throw mismatch
+            }
         }
+
+    private suspend inline fun <T> runWrite(block: () -> T): T = try {
+        block()
+    } catch (failure: Throwable) {
+        activeOutput?.markAnchorCheckPending()
+        throw failure
+    }
+
+    private suspend fun reconcileAfterWrite() {
+        val output = activeOutput ?: return
+        if (!output.hasAnchor) return
+        val actual = try {
+            mutableStorage.currentMainTrackFrontier()
+        } catch (failure: Throwable) {
+            output.markAnchorCheckPending()
+            if (failure is CancellationException || failure !is Exception) throw failure
+            turnOwnerLogger.warn(failure) {
+                "Failed to verify main-track frontier after durable write for agent $agentId; deferring check."
+            }
+            return
+        }
+        output.reconcileFrontier(actual, allowClearPending = false)
     }
 
     /** Recovery may finish existing calls, but cannot start a request, bind a terminal or ACK controls. */
@@ -335,132 +390,823 @@ internal class TurnOwner(
         }
     }
 
-    suspend fun renewActiveStream() {
-        val active = currentStream ?: return
-        streamSink?.renewStream(agentId, leaseId, active)
-    }
-
     override suspend fun <T> withStreamingOutput(
         block: suspend ProviderStreamSink.() -> T,
-    ): T {
-        val output = OutputScope()
-        writes.withLock {
-            val current = ownedFrontier()
-            check(activeOutput == null) { "A provider output scope is already open." }
-            output.open(current)
-            activeOutput = output
-        }
+    ): T = withStreamingOutput(openOnEntry = true, block = block)
+
+    override suspend fun <T> withStreamingOutput(
+        openOnEntry: Boolean,
+        block: suspend ProviderStreamSink.() -> T,
+    ): T = coroutineScope {
+        val output = OutputScope(this, openOnEntry)
+        var primary: Throwable? = null
+        var ownsScope = false
         try {
-            return ProviderStreamSink { event ->
-                if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) {
-                    return@ProviderStreamSink
-                }
-                writes.withLock {
-                    currentCoroutineContext().ensureActive()
-                    job.ensureActive()
-                    if (activeOutput !== output) throw TurnOwnershipLost()
-                    // ACP commits stable parts before continuing to stream. Only this same
-                    // structured output scope may publish the next display generation.
-                    val stream = output.stream ?: output.open(ownedFrontier())
-                    publishStreamEvent(stream, event)
-                }
-            }.block()
+            writes.withLock {
+                val current = ownedFrontier()
+                check(activeOutput == null) { "A provider output scope is already open." }
+                activeOutput = output
+                ownsScope = true
+                if (openOnEntry) output.open(current)
+            }
+            output.block()
+        } catch (failure: Throwable) {
+            primary = failure
+            throw failure
         } finally {
-            withContext(NonCancellable) {
-                writes.withLock {
-                    activeOutput = null
-                    output.retire()
+            if (ownsScope) {
+                withContext(NonCancellable) {
+                    writes.withLock {
+                        activeOutput = null
+                        output.retire(primary)
+                    }
                 }
             }
         }
     }
 
-    private suspend fun publishStreamEvent(stream: TurnStream, event: AgentStreamEvent) {
-        val sink = streamSink
-        if (sink != null) {
-            when (val result = sink.publish(agentId, leaseId, stream, event)) {
-                TurnStreamPublishResult.NoDelta,
+    override suspend fun settleRecoveredModelResponse(
+        expected: MainTrackFrontier,
+        commitIndex: Long,
+        hasSealableOutput: Boolean,
+    ) {
+        withContext(NonCancellable) {
+            writes.withLock {
+                val active = ownState()
+                val actual = checkedFrontier()
+                val output = activeOutput
+                output?.clearReconcilingCommit()
+                val expectedMain = if (hasSealableOutput) commitIndex else expected.mainTrackIndex
+                if (expected.revertClock != actual.revertClock ||
+                    expected.turnClock != actual.turnClock ||
+                    actual.mainTrackIndex != expectedMain
+                ) {
+                    output?.retire(primary = null)
+                    throw MainTrackFrontierMismatchException(expected.turnClock, expectedMain, actual)
+                }
+                if (active.phase is TurnPhase.Cancelling) throw TurnStopRequested()
+                if (output != null) {
+                    val shouldSeal = hasSealableOutput && commitIndex > expected.mainTrackIndex
+                    output.finalizeTakenWriterLocked(commitIndex, commitIndex, shouldSeal = shouldSeal)
+                }
+            }
+        }
+    }
+
+    override suspend fun discardStreamingOutput() {
+        withContext(NonCancellable) {
+            writes.withLock {
+                activeOutput?.discardSegmentLocked()
+            }
+        }
+    }
+
+    override suspend fun <T> withAcpCommitSeal(
+        mode: AcpOutputSealMode,
+        block: suspend () -> T,
+    ): T {
+        val previous = acpCommitSealMode
+        acpCommitSealMode = mode
+        return try {
+            block()
+        } finally {
+            acpCommitSealMode = previous
+        }
+    }
+
+    override suspend fun confirmAcpRecoveredSeal(
+        expected: MainTrackFrontier,
+        commitIndex: Long,
+        mode: AcpOutputSealMode,
+    ) {
+        withContext(NonCancellable) {
+            writes.withLock {
+                ownState()
+                val actual = checkedFrontier()
+                val output = activeOutput
+                output?.clearReconcilingCommit()
+                if (expected.revertClock != actual.revertClock ||
+                    expected.turnClock != actual.turnClock ||
+                    actual.mainTrackIndex != commitIndex
+                ) {
+                    output?.abortAcpSealLocked()
+                    throw MainTrackFrontierMismatchException(expected.turnClock, commitIndex, actual)
+                }
+                if (output == null) return@withLock
+                when (mode) {
+                    AcpOutputSealMode.SealCommitted ->
+                        output.armPendingAcpSealLocked(commitIndex, actual)
+                    AcpOutputSealMode.DeferReasoning ->
+                        output.armDeferredAcpSealLocked(commitIndex, actual)
+                    AcpOutputSealMode.SealDeferredHandover ->
+                        output.finalizeDeferredAcpHandoverLocked(
+                            expectedBefore = expected,
+                            afterIndex = commitIndex,
+                            isInvalidating = commitIndex > expected.mainTrackIndex,
+                        )
+                    AcpOutputSealMode.None ->
+                        output.abortAcpSealLocked()
+                }
+            }
+        }
+    }
+
+    override suspend fun completeAcpOutputSeal(mode: AcpOutputSealMode) {
+        withContext(NonCancellable) {
+            writes.withLock {
+                val output = activeOutput ?: return@withLock
+                when (mode) {
+                    AcpOutputSealMode.SealCommitted -> output.completePendingAcpSealLocked()
+                    AcpOutputSealMode.SealDeferredHandover -> output.completeDeferredAcpHandoverWithoutWriteLocked()
+                    AcpOutputSealMode.DeferReasoning -> Unit
+                    AcpOutputSealMode.None -> output.abortAcpSealLocked()
+                }
+            }
+        }
+    }
+
+    override suspend fun abortAcpOutputSeal() {
+        withContext(NonCancellable) {
+            writes.withLock {
+                activeOutput?.abortAcpSealLocked()
+            }
+        }
+    }
+
+    private suspend fun revokeSealedStreamBestEffort(
+        expectedRevertClock: RevertClock? = null,
+        expectedTurnClock: io.github.stream29.kodex.agentstorage.contract.TurnClock? = null,
+    ) {
+        if (turnStreamSink == null) return
+        try {
+            store.revokeSealedStream(
+                agentId = agentId,
+                expectedLeaseId = leaseId,
+                expectedRevertClock = expectedRevertClock,
+                expectedTurnClock = expectedTurnClock,
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            turnOwnerLogger.warn(failure) {
+                "Failed to revoke sealed display stream for agent $agentId lease $leaseId."
+            }
+        }
+    }
+
+    private inner class LocalWriter(override val stream: TurnStream) : TurnStreamWriter {
+        override suspend fun publish(event: AgentStreamEvent) = retryPending()
+        override suspend fun retryPending(): TurnStreamPublishResult =
+            if (writer === this) TurnStreamPublishResult.NoDelta else TurnStreamPublishResult.FencedRejected
+        override suspend fun renew(): TurnStreamRenewalResult = TurnStreamRenewalResult.Unconfirmed()
+        override suspend fun close() = Unit
+    }
+
+    private enum class PartState { Pending, Started, HistoryOnly, PrefixLost }
+
+    private enum class PublishStep { Stop, Continue, ReportMissing }
+
+    private fun AgentStreamEvent.isSegmentStart(): Boolean =
+        this is AgentStreamEvent.MessageStarted ||
+            this is AgentStreamEvent.AgentMessageStarted ||
+            this is AgentStreamEvent.ReasoningStarted ||
+            this is AgentStreamEvent.ToolCallStarted
+
+    private inner class OutputScope(
+        private val renewalScope: CoroutineScope,
+        private val openOnEntry: Boolean,
+    ) : ProviderStreamSink {
+        private var part = PartState.Pending
+        private var historyOnlyAnchor: MainTrackFrontier? = null
+        private var pendingAnchorCheck = false
+        private var renewalJob: Job? = null
+        private var segmentGeneration: Long = 0L
+        private var reconcilingCommit: MainTrackFrontier? = null
+        private var pendingAcpSeal: PendingAcpSeal? = null
+        private var deferredAcpSeal: PendingAcpSeal? = null
+
+        val hasAnchor: Boolean
+            get() = writer != null || historyOnlyAnchor != null
+
+        fun markReconcilingCommit(expected: MainTrackFrontier) {
+            if (writer != null) {
+                reconcilingCommit = expected
+                pendingAnchorCheck = true
+            }
+        }
+
+        fun clearReconcilingCommit() {
+            reconcilingCommit = null
+        }
+
+        fun armPendingAcpSealLocked(commitIndex: Long, anchor: MainTrackFrontier) {
+            val active = writer ?: return
+            pendingAcpSeal = PendingAcpSeal(active, commitIndex, anchor)
+            pendingAnchorCheck = false
+        }
+
+        fun armDeferredAcpSealLocked(commitIndex: Long, anchor: MainTrackFrontier) {
+            val active = writer ?: return
+            deferredAcpSeal = PendingAcpSeal(active, commitIndex, anchor)
+            pendingAnchorCheck = false
+        }
+
+        suspend fun completePendingAcpSealLocked() {
+            val pending = pendingAcpSeal ?: return
+            pendingAcpSeal = null
+            finalizeTakenWriterLocked(
+                commitIndex = pending.commitIndex,
+                sealedThrough = pending.commitIndex,
+                shouldSeal = true,
+                taken = pending.handle,
+            )
+        }
+
+        suspend fun completeDeferredAcpHandoverWithoutWriteLocked() {
+            val deferred = deferredAcpSeal ?: return
+            deferredAcpSeal = null
+            finalizeTakenWriterLocked(
+                commitIndex = deferred.commitIndex,
+                sealedThrough = deferred.commitIndex,
+                shouldSeal = true,
+                taken = deferred.handle,
+            )
+        }
+
+        suspend fun finalizeDeferredAcpHandoverLocked(
+            expectedBefore: MainTrackFrontier,
+            afterIndex: Long,
+            isInvalidating: Boolean,
+        ) {
+            val deferred = deferredAcpSeal
+            deferredAcpSeal = null
+            if (deferred != null && deferred.anchor == expectedBefore && writer === deferred.handle) {
+                val through = if (isInvalidating && afterIndex > expectedBefore.mainTrackIndex) {
+                    afterIndex
+                } else {
+                    deferred.commitIndex
+                }
+                finalizeTakenWriterLocked(
+                    commitIndex = deferred.commitIndex,
+                    sealedThrough = through,
+                    shouldSeal = true,
+                    taken = deferred.handle,
+                )
+            } else {
+                abortAcpSealLocked()
+                if (isInvalidating) revokeSealedStreamBestEffort()
+            }
+        }
+
+        suspend fun abortAcpSealLocked() {
+            pendingAcpSeal = null
+            deferredAcpSeal = null
+            reconcilingCommit = null
+            if (writer != null) {
+                retire(primary = null, nextPart = if (part == PartState.PrefixLost) PartState.PrefixLost else PartState.Pending)
+            }
+        }
+
+        suspend fun discardSegmentLocked() {
+            pendingAcpSeal = null
+            deferredAcpSeal = null
+            reconcilingCommit = null
+            if (writer != null) {
+                retire(primary = null, nextPart = PartState.Pending)
+            } else {
+                part = PartState.Pending
+                historyOnlyAnchor = null
+                pendingAnchorCheck = false
+            }
+        }
+
+        private fun currentAnchor(): MainTrackFrontier? =
+            writer?.stream?.let { MainTrackFrontier(it.revertClock, it.turnClock, it.mainTrackIndex) }
+                ?: historyOnlyAnchor
+
+        fun markAnchorCheckPending() {
+            if (hasAnchor) pendingAnchorCheck = true
+        }
+
+        private fun matchesActiveWriter(handle: TurnStreamWriter, expectedGeneration: Long): Boolean =
+            activeOutput === this@OutputScope &&
+                writer === handle &&
+                segmentGeneration == expectedGeneration &&
+                part != PartState.PrefixLost
+
+        private fun abandonMissingLocked(handle: TurnStreamWriter, fromRenewal: Boolean): Boolean {
+            val first = part != PartState.PrefixLost
+            part = PartState.PrefixLost
+            handle.abandonMissing()
+            val activeRenewal = renewalJob
+            renewalJob = null
+            if (!fromRenewal) activeRenewal?.cancel()
+            return first
+        }
+
+        private suspend fun reportStreamNotRetainedBestEffort(flowId: String) {
+            turnOwnerLogger.error {
+                "Streaming output not retained for agent $agentId flow $flowId."
+            }
+            try {
+                val delivered = withTimeoutOrNull(2.seconds) {
+                    store.publishTurnError(
+                        agentId,
+                        TurnError(leaseId.value, "stream", "STREAM_CONFLICT", "stream_not_retained"),
+                    )
+                }
+                if (delivered == null) {
+                    turnOwnerLogger.warn {
+                        "Timed out reporting stream_not_retained for agent $agentId flow $flowId."
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                turnOwnerLogger.warn(failure) {
+                    "Failed to report stream_not_retained for agent $agentId flow $flowId."
+                }
+            }
+        }
+
+        private fun startRenewal(
+            handle: TurnStreamWriter,
+            initialStart: TimeMark,
+            expectedGeneration: Long,
+        ): Job {
+            val intervalMs = (handle.renewalIntervalMs ?: (leaseTtlMs / 3L)).coerceAtLeast(1L)
+            return renewalScope.launch {
+                var lastStart = initialStart
+                while (true) {
+                    val elapsedMs = lastStart.elapsedNow().inWholeMilliseconds.coerceAtLeast(0L)
+                    val remainingMs = (intervalMs - elapsedMs).coerceAtLeast(0L)
+                    if (remainingMs > 0L) delay(remainingMs)
+                    currentCoroutineContext().ensureActive()
+                    lastStart = timeSource.markNow()
+                    val result = try {
+                        withTimeoutOrNull(intervalMs) {
+                            handle.renew()
+                        } ?: TurnStreamRenewalResult.Unconfirmed().also {
+                            turnOwnerLogger.warn {
+                                "Timed out renewing preview stream for agent $agentId flow ${handle.stream.flowId} after ${intervalMs}ms."
+                            }
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        turnOwnerLogger.error(failure) {
+                            "Stopping preview stream renewal after unrecoverable error for agent $agentId flow ${handle.stream.flowId}."
+                        }
+                        return@launch
+                    }
+                    when (result) {
+                        TurnStreamRenewalResult.Renewed -> Unit
+                        is TurnStreamRenewalResult.Unconfirmed -> {
+                            result.cause?.let { cause ->
+                                turnOwnerLogger.warn(cause) {
+                                    "Failed to confirm preview stream renewal for agent $agentId flow ${handle.stream.flowId}; retrying on next interval."
+                                }
+                            }
+                        }
+                        TurnStreamRenewalResult.StreamMissing -> {
+                            val shouldReport = writes.withLock {
+                                if (!matchesActiveWriter(handle, expectedGeneration)) return@withLock false
+                                abandonMissingLocked(handle, fromRenewal = true)
+                            }
+                            if (shouldReport) {
+                                reportStreamNotRetainedBestEffort(handle.stream.flowId)
+                            }
+                            return@launch
+                        }
+                        TurnStreamRenewalResult.Cancelling,
+                        TurnStreamRenewalResult.FencedRejected,
+                        -> {
+                            writes.withLock {
+                                if (!matchesActiveWriter(handle, expectedGeneration)) return@withLock
+                                renewalJob = null
+                                val cancellation = if (result == TurnStreamRenewalResult.Cancelling) {
+                                    TurnStopRequested()
+                                } else {
+                                    TurnOwnershipLost()
+                                }
+                                job.cancel(cancellation)
+                            }
+                            return@launch
+                        }
+                    }
+                }
+            }
+        }
+
+        suspend fun reconcileFrontier(actual: MainTrackFrontier, allowClearPending: Boolean) {
+            val anchor = currentAnchor() ?: return
+            if (actual.revertClock != anchor.revertClock) {
+                val mismatch = RevertClockMismatchException(anchor.revertClock, actual.revertClock)
+                withContext(NonCancellable) { retire(primary = mismatch) }
+                throw mismatch
+            }
+            if (actual.turnClock != anchor.turnClock || actual.mainTrackIndex < anchor.mainTrackIndex) {
+                val mismatch = MainTrackFrontierMismatchException(anchor.turnClock, anchor.mainTrackIndex, actual)
+                withContext(NonCancellable) { retire(primary = mismatch) }
+                throw mismatch
+            }
+            if (actual.mainTrackIndex > anchor.mainTrackIndex) {
+                if (reconcilingCommit != null) return
+                if (pendingAcpSeal?.anchor == actual || deferredAcpSeal?.anchor == actual) {
+                    if (allowClearPending) pendingAnchorCheck = false
+                    return
+                }
+                withContext(NonCancellable) {
+                    retire(
+                        primary = null,
+                        nextPart = if (part == PartState.PrefixLost) PartState.PrefixLost else PartState.Pending,
+                        retryPhaseClearOnce = true,
+                    )
+                }
+            } else if (allowClearPending) {
+                pendingAnchorCheck = false
+            }
+        }
+
+        override suspend fun emit(event: AgentStreamEvent) {
+            emitEvent(event, recovery = null)
+        }
+
+        override suspend fun emit(event: AgentStreamEvent, recovery: () -> List<AgentStreamEvent>) {
+            emitEvent(event, recovery = recovery)
+        }
+
+        private suspend fun emitEvent(
+            event: AgentStreamEvent,
+            recovery: (() -> List<AgentStreamEvent>)?,
+        ) {
+            if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) return
+            var missingFlowId: String? = null
+            writes.withLock {
+                currentCoroutineContext().ensureActive()
+                job.ensureActive()
+                if (activeOutput !== this@OutputScope) throw TurnOwnershipLost()
+                val checked = if (pendingAnchorCheck) {
+                    try {
+                        ownedFrontier()
+                    } catch (failure: Throwable) {
+                        withContext(NonCancellable) {
+                            retire(
+                                primary = failure,
+                                nextPart = if (part == PartState.PrefixLost) PartState.PrefixLost else PartState.Pending,
+                            )
+                        }
+                        throw failure
+                    }
+                } else null
+                if (part == PartState.HistoryOnly) return@withLock
+                val sealHolder = pendingAcpSeal ?: deferredAcpSeal
+                if (sealHolder != null) {
+                    if (event == AgentStreamEvent.PartEnded && !sealHolder.partEndedSent && writer === sealHolder.handle) {
+                        sealHolder.partEndedSent = true
+                        if (sealHolder.handle.publishStreamEvent(event) == PublishStep.ReportMissing) {
+                            missingFlowId = sealHolder.handle.stream.flowId
+                        }
+                    }
+                    return@withLock
+                }
+                val isNewSegmentStart = writer == null && recovery == null && event.isSegmentStart()
+                if (part == PartState.PrefixLost && !isNewSegmentStart) return@withLock
+                if (!openOnEntry && writer == null && event == AgentStreamEvent.PartEnded) return@withLock
+                val isRecovery = writer == null && recovery != null &&
+                    (event is AgentStreamEvent.TextDelta || event is AgentStreamEvent.ReasoningDelta)
+                // A replacement or delta cannot reconstruct the prefix lost at retirement.
+                val nextPart = when {
+                    event.isSegmentStart() -> PartState.Started
+                    event == AgentStreamEvent.PartEnded -> PartState.Pending
+                    part == PartState.Started -> part
+                    isRecovery -> PartState.Started
+                    else -> return@withLock
+                }
+                val active = writer ?: open(checked ?: ownedFrontier(), event) ?: return@withLock
+                part = nextPart
+                val recover = if (isRecovery && turnStreamSink != null) recovery else null
+                if (recover != null) {
+                    for (recoveryEvent in recover()) {
+                        when (active.publishStreamEvent(recoveryEvent)) {
+                            PublishStep.Continue -> Unit
+                            PublishStep.Stop -> break
+                            PublishStep.ReportMissing -> {
+                                missingFlowId = active.stream.flowId
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    if (active.publishStreamEvent(event) == PublishStep.ReportMissing) {
+                        missingFlowId = active.stream.flowId
+                    }
+                }
+            }
+            missingFlowId?.let { reportStreamNotRetainedBestEffort(it) }
+        }
+
+        private suspend fun TurnStreamWriter.publishStreamEvent(event: AgentStreamEvent): PublishStep {
+            when (val result = publish(event)) {
+                TurnStreamPublishResult.NoDelta -> return PublishStep.Stop
                 is TurnStreamPublishResult.Appended,
                 is TurnStreamPublishResult.DuplicateIdempotent,
-                -> Unit
+                -> return PublishStep.Continue
                 TurnStreamPublishResult.FencedRejected -> throw TurnOwnershipLost()
+                TurnStreamPublishResult.StreamNotRetained -> {
+                    return if (abandonMissingLocked(this, fromRenewal = false)) {
+                        PublishStep.ReportMissing
+                    } else {
+                        PublishStep.Stop
+                    }
+                }
                 is TurnStreamPublishResult.GapOrConflict -> {
+                    val anchor = MainTrackFrontier(stream.revertClock, stream.turnClock, stream.mainTrackIndex)
                     turnOwnerLogger.error {
                         "Streaming output gap/conflict for agent $agentId flow ${stream.flowId}: ${result.reason}"
                     }
+                    var primary: Throwable? = null
                     try {
                         store.publishTurnError(
                             agentId,
                             TurnError(leaseId.value, "stream", "STREAM_CONFLICT", result.reason),
                         )
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
                     } catch (failure: Exception) {
+                        if (failure is CancellationException) {
+                            primary = failure
+                            throw failure
+                        }
                         turnOwnerLogger.warn(failure) {
                             "Failed to report streaming conflict for agent $agentId."
                         }
+                    } catch (error: Throwable) {
+                        primary = error
+                        throw error
+                    } finally {
+                        withContext(NonCancellable) {
+                            val keepHistoryOnly = activeOutput === this@OutputScope
+                            retire(
+                                primary = primary,
+                                nextPart = if (keepHistoryOnly) PartState.HistoryOnly else PartState.Pending,
+                                nextAnchor = if (keepHistoryOnly) anchor else null,
+                            )
+                        }
                     }
+                    return PublishStep.Stop
                 }
                 is TurnStreamPublishResult.UnknownTransportFailure -> {
                     turnOwnerLogger.warn(result.cause) {
                         "Streaming output transport failure for agent $agentId flow ${stream.flowId}; frozen batch kept for retry."
                     }
+                    return PublishStep.Continue
                 }
             }
-            return
         }
-        streamPublisher?.publish(agentId, stream, event)
-    }
 
-    private inner class OutputScope {
-        var stream: TurnStream? = null
-
-        suspend fun open(frontier: MainTrackFrontier): TurnStream {
+        suspend fun open(frontier: MainTrackFrontier, event: AgentStreamEvent? = null): TurnStreamWriter? {
             val next = TurnStream(frontier.revertClock, frontier.turnClock, Uuid.random().toString(), frontier.mainTrackIndex)
-            streamSink?.openStream(agentId, leaseId, next)
-            try {
-                phase(TurnPhase.RequestLlm(next))
-            } catch (failure: Throwable) {
-                withContext(NonCancellable) {
-                    try {
-                        streamSink?.closeStream(agentId, leaseId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (closeFailure: Exception) {
-                        failure.addSuppressed(closeFailure)
-                    }
+            val openStartedAt = timeSource.markNow()
+            val candidate = try {
+                turnStreamSink?.openStream(agentId, leaseId, next) ?: LocalWriter(next)
+            } catch (failure: TurnStreamInitializationUnavailable) {
+                checkedFrontier()
+                val phase = ownState().phase
+                currentCoroutineContext().ensureActive()
+                job.ensureActive()
+                if (phase != TurnPhase.RequestLlm()) throw failure
+                // A trailing end belongs to the retired generation, not the next part.
+                if (event != AgentStreamEvent.PartEnded) {
+                    part = PartState.HistoryOnly
+                    historyOnlyAnchor = frontier
                 }
+                turnOwnerLogger.warn(failure) { "Skipping unavailable stream preview for agent $agentId." }
+                return null
+            }
+            try {
+                phase(TurnPhase.RequestLlm(candidate.stream))
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) { candidate.closeAfter(failure) }
                 throw failure
             }
-            stream = next
-            currentStream = next
-            return next
+            writer = candidate
+            val generation = ++segmentGeneration
+            historyOnlyAnchor = null
+            pendingAnchorCheck = false
+            if (turnStreamSink != null && candidate !is LocalWriter) {
+                renewalJob = startRenewal(candidate, openStartedAt, generation)
+            }
+            return candidate
         }
 
-        suspend fun retire() {
-            val retired = stream ?: return
-            stream = null
-            currentStream = null
-            try {
-                val live = store.getTurnState(agentId) as? TurnState.Active
-                if (live?.leaseId == leaseId && (live.phase as? TurnPhase.RequestLlm)?.stream == retired) {
+        private suspend fun clearRetiredPhaseLocked(retired: TurnStreamWriter) {
+            val live = store.getTurnState(agentId) as? TurnState.Active
+            if (live != null && live.leaseId == leaseId && live.turnClock == turnClock &&
+                (live.phase as? TurnPhase.RequestLlm)?.stream == retired.stream
+            ) {
+                try {
                     store.transitionTurnState(agentId, live, live.copy(phase = TurnPhase.RequestLlm()))
+                } catch (transitionFailure: Throwable) {
+                    if (transitionFailure is CancellationException || transitionFailure !is Exception) {
+                        throw transitionFailure
+                    }
+                    val readBack = try {
+                        withTimeoutOrNull(2.seconds) { store.getTurnState(agentId) }
+                    } catch (readBackFailure: CancellationException) {
+                        throw readBackFailure
+                    } catch (readBackFailure: Exception) {
+                        transitionFailure.addSuppressed(readBackFailure)
+                        null
+                    }
+                    val activeAfter = readBack as? TurnState.Active
+                    if (readBack != null &&
+                        (activeAfter?.leaseId != leaseId ||
+                            (activeAfter.phase as? TurnPhase.RequestLlm)?.stream != retired.stream)
+                    ) {
+                        turnOwnerLogger.info {
+                            "Active display stream ${retired.stream.flowId} for agent $agentId was no longer current on read-back after retire transition failure."
+                        }
+                    } else {
+                        throw transitionFailure
+                    }
                 }
-            } finally {
-                withContext(NonCancellable) {
-                    try {
-                        streamSink?.closeStream(agentId, leaseId)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Exception) {
-                        turnOwnerLogger.warn(failure) {
-                            "Failed to close display stream for agent $agentId lease $leaseId."
+            }
+        }
+
+        suspend fun finalizeTakenWriterLocked(
+            commitIndex: Long,
+            sealedThrough: Long,
+            shouldSeal: Boolean,
+            taken: TurnStreamWriter? = null,
+        ) {
+            pendingAcpSeal = null
+            deferredAcpSeal = null
+            reconcilingCommit = null
+            part = if (part == PartState.PrefixLost) PartState.PrefixLost else PartState.Pending
+            historyOnlyAnchor = null
+            pendingAnchorCheck = false
+            val activeRenewal = renewalJob
+            renewalJob = null
+            activeRenewal?.cancel()
+            val retired = taken ?: writer ?: return
+            if (writer === retired) writer = null
+            segmentGeneration++
+            if (turnStreamSink == null || retired is LocalWriter || !shouldSeal) {
+                try {
+                    clearRetiredPhaseLocked(retired)
+                } catch (cleanup: Exception) {
+                    if (cleanup is CancellationException) throw cleanup
+                    turnOwnerLogger.warn(cleanup) {
+                        "Failed to retire unsealed display stream after commit for agent $agentId."
+                    }
+                } finally {
+                    retired.closeAfter(null)
+                }
+                return
+            }
+            var sealed = false
+            var ownershipLost = false
+            try {
+                val live = store.getTurnState(agentId) as? TurnState.Active ?: run {
+                    ownershipLost = true
+                    throw TurnOwnershipLost()
+                }
+                if (live.leaseId != leaseId || live.turnClock != turnClock) {
+                    ownershipLost = true
+                    throw TurnOwnershipLost()
+                }
+                if (live.phase is TurnPhase.Cancelling) {
+                    ownershipLost = true
+                    throw TurnStopRequested()
+                }
+                if ((live.phase as? TurnPhase.RequestLlm)?.stream != retired.stream) {
+                    turnOwnerLogger.info {
+                        "Display stream ${retired.stream.flowId} for agent $agentId was already cleared or replaced before seal."
+                    }
+                    return
+                }
+                val nextState = live.copy(phase = TurnPhase.RequestLlm(null))
+                var result = retired.seal(live, nextState, commitIndex, sealedThrough)
+                if (result is TurnStreamSealResult.Unconfirmed) {
+                    result = retired.seal(live, nextState, commitIndex, sealedThrough)
+                }
+                when (result) {
+                    TurnStreamSealResult.Sealed, TurnStreamSealResult.AlreadySealed -> {
+                        sealed = true
+                    }
+                    TurnStreamSealResult.FencedRejected -> {
+                        ownershipLost = true
+                        val current = store.getTurnState(agentId) as? TurnState.Active
+                        if (current?.leaseId == leaseId && current.phase is TurnPhase.Cancelling) {
+                            throw TurnStopRequested()
+                        }
+                        throw TurnOwnershipLost()
+                    }
+                    TurnStreamSealResult.StreamMissing -> {
+                        turnOwnerLogger.warn {
+                            "Preview stream ${retired.stream.flowId} for agent $agentId was missing before seal."
+                        }
+                    }
+                    is TurnStreamSealResult.Rejected -> {
+                        turnOwnerLogger.warn {
+                            "Preview stream ${retired.stream.flowId} for agent $agentId was not sealed: ${result.reason}"
+                        }
+                    }
+                    is TurnStreamSealResult.Unconfirmed -> {
+                        turnOwnerLogger.warn(result.cause) {
+                            "Could not confirm seal of preview stream ${retired.stream.flowId} for agent $agentId; clearing only if still writable."
                         }
                     }
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (cleanup: Exception) {
+                turnOwnerLogger.warn(cleanup) {
+                    "Preview stream seal failed for agent $agentId flow ${retired.stream.flowId}; preserving durable commit."
+                }
+            } finally {
+                if (!sealed && !ownershipLost) {
+                    try {
+                        clearRetiredPhaseLocked(retired)
+                    } catch (clearFailure: Exception) {
+                        if (clearFailure is CancellationException) throw clearFailure
+                        turnOwnerLogger.warn(clearFailure) {
+                            "Failed to conditionally clear unsealed display stream ${retired.stream.flowId} for agent $agentId."
+                        }
+                    }
+                }
+                retired.closeAfter(null)
+            }
+        }
+
+        suspend fun retire(
+            primary: Throwable?,
+            nextPart: PartState = PartState.Pending,
+            nextAnchor: MainTrackFrontier? = null,
+            retryPhaseClearOnce: Boolean = false,
+        ) {
+            part = nextPart
+            historyOnlyAnchor = nextAnchor
+            pendingAnchorCheck = false
+            reconcilingCommit = null
+            pendingAcpSeal = null
+            deferredAcpSeal = null
+            val activeRenewal = renewalJob
+            renewalJob = null
+            activeRenewal?.cancel()
+            val retired = writer ?: return
+            writer = null
+            segmentGeneration++
+            var failure = primary
+            try {
+                try {
+                    clearRetiredPhaseLocked(retired)
+                } catch (first: Exception) {
+                    if (first is CancellationException ||
+                        !retryPhaseClearOnce || primary != null || activeOutput !== this
+                    ) {
+                        throw first
+                    }
+                    clearRetiredPhaseLocked(retired)
+                }
+            } catch (cleanup: Throwable) {
+                when {
+                    primary != null -> if (primary !== cleanup) primary.addSuppressed(cleanup)
+                    // A durable commit retires only the segment, leaving this scope open.
+                    activeOutput === this && cleanup is Exception && cleanup !is CancellationException -> {
+                        turnOwnerLogger.warn(cleanup) {
+                            "Failed to retire active display stream after durable commit for agent $agentId."
+                        }
+                    }
+                    else -> {
+                        failure = cleanup
+                        throw cleanup
+                    }
+                }
+            } finally {
+                retired.closeAfter(failure)
+            }
+        }
+
+        private suspend fun TurnStreamWriter.closeAfter(primary: Throwable?) {
+            try {
+                close()
+            } catch (cleanup: Throwable) {
+                if (primary != null) {
+                    if (primary !== cleanup) primary.addSuppressed(cleanup)
+                } else {
+                    if (cleanup is CancellationException || cleanup !is Exception) throw cleanup
+                    turnOwnerLogger.warn(cleanup) { "Failed to close display stream for agent $agentId lease $leaseId." }
+                }
             }
         }
     }
+
+    private class PendingAcpSeal(
+        val handle: TurnStreamWriter,
+        val commitIndex: Long,
+        val anchor: MainTrackFrontier,
+        var partEndedSent: Boolean = false,
+    )
 
     suspend fun <T> withSteerSourceEventId(sourceEventId: String?, block: suspend () -> T): T {
         if (sourceEventId == null) return block()
@@ -588,9 +1334,29 @@ internal class TurnOwner(
                 expectedPending = expectedPending,
             )
             // Only a validated model result protects the write itself. Publication is always protected.
-            val committed = if (protectCommit) null else persist()
+            val hasSealableOutput = !pendingDrafts.isNullOrEmpty() ||
+                commits.any { it.commitType !in CommitType.NonMainTrackCommitTypes }
+            val committed = if (protectCommit) null else runWrite { persist() }
             withContext(NonCancellable) {
-                val commitIndex = committed ?: persist()
+                val commitIndex = committed ?: try {
+                    runWrite { persist() }
+                } catch (failure: Throwable) {
+                    if (failure !is CancellationException && failure is Exception) {
+                        activeOutput?.markReconcilingCommit(expected)
+                    }
+                    throw failure
+                }
+                if (protectCommit) {
+                    val shouldSeal = hasSealableOutput && commitIndex > expected.mainTrackIndex
+                    activeOutput?.finalizeTakenWriterLocked(
+                        commitIndex = commitIndex,
+                        sealedThrough = commitIndex,
+                        shouldSeal = shouldSeal,
+                    )
+                } else {
+                    if (hasSealableOutput) revokeSealedStreamBestEffort()
+                    reconcileAfterWrite()
+                }
                 onCommit(expected.revertClock, commitIndex, commits)
                 commitIndex
             }
@@ -604,30 +1370,70 @@ internal class TurnOwner(
     ): Long = writes.withLock {
         val current = ownedFrontier()
         val timestamp = clock.now()
-        val index = when {
-            patchSettings != null -> {
-                require(pendingDrafts == null) { "pendingDrafts cannot be combined with patchSettings." }
-                mutableStorage.patchSettingsIfAt(
-                    expectedRevertClock = current.revertClock,
-                    expectedTurnClock = turnClock,
-                    trailingCommits = commits,
-                    timestamp = timestamp,
-                    expectedLeaseId = leaseId.value,
-                    transform = patchSettings,
-                )
+        val mode = acpCommitSealMode
+        val hasOutput = commits.any { it is AssistantMessage || it is StableReasoning }
+        val isInvalidating = patchSettings != null ||
+            !pendingDrafts.isNullOrEmpty() ||
+            commits.any { it.commitType !in CommitType.NonMainTrackCommitTypes }
+        val index = try {
+            when {
+                patchSettings != null -> {
+                    require(pendingDrafts == null) { "pendingDrafts cannot be combined with patchSettings." }
+                    runWrite {
+                        mutableStorage.patchSettingsIfAt(
+                            expectedRevertClock = current.revertClock,
+                            expectedTurnClock = turnClock,
+                            trailingCommits = commits,
+                            timestamp = timestamp,
+                            expectedLeaseId = leaseId.value,
+                            transform = patchSettings,
+                        )
+                    }
+                }
+                commits.isEmpty() && pendingDrafts == null -> null
+                else -> runWrite {
+                    mutableStorage.commitIfAt(
+                        revertClock = current.revertClock,
+                        turnClock = turnClock,
+                        mainTrackIndex = null,
+                        commits = commits,
+                        timestamp = timestamp,
+                        expectedLeaseId = leaseId.value,
+                        pendingDrafts = pendingDrafts,
+                    )
+                }
             }
-            commits.isEmpty() && pendingDrafts == null -> null
-            else -> mutableStorage.commitIfAt(
-                revertClock = current.revertClock,
-                turnClock = turnClock,
-                mainTrackIndex = null,
-                commits = commits,
-                timestamp = timestamp,
-                expectedLeaseId = leaseId.value,
-                pendingDrafts = pendingDrafts,
-            )
+        } catch (failure: Throwable) {
+            if (mode != AcpOutputSealMode.None && failure !is CancellationException && failure is Exception) {
+                activeOutput?.markReconcilingCommit(current)
+            }
+            throw failure
         }
-        index?.also { commitIndex -> onCommit(current.revertClock, commitIndex, commits) } ?: current.mainTrackIndex
+        if (index != null) {
+            withContext(NonCancellable) {
+                val afterFrontier = if (isInvalidating) current.copy(mainTrackIndex = index) else current
+                when {
+                    mode == AcpOutputSealMode.SealCommitted && hasOutput && isInvalidating &&
+                        index > current.mainTrackIndex ->
+                        activeOutput?.armPendingAcpSealLocked(index, afterFrontier)
+                    mode == AcpOutputSealMode.DeferReasoning && hasOutput && isInvalidating &&
+                        index > current.mainTrackIndex ->
+                        activeOutput?.armDeferredAcpSealLocked(index, afterFrontier)
+                    mode == AcpOutputSealMode.SealDeferredHandover ->
+                        activeOutput?.finalizeDeferredAcpHandoverLocked(current, index, isInvalidating)
+                    isInvalidating -> {
+                        activeOutput?.abortAcpSealLocked()
+                        revokeSealedStreamBestEffort()
+                        reconcileAfterWrite()
+                    }
+                    else -> reconcileAfterWrite()
+                }
+                onCommit(current.revertClock, index, commits)
+            }
+            index
+        } else {
+            current.mainTrackIndex
+        }
     }
 
     override suspend fun recordResponsesObservation(observation: StableResponsesObservation) {
@@ -638,13 +1444,19 @@ internal class TurnOwner(
 
     override suspend fun addPending(pending: PendingRecord): Long = writes.withLock {
         val current = ownedFrontier()
-        mutableStorage.addPendingIfAt(
-            revertClock = current.revertClock,
-            turnClock = turnClock,
-            pending = pending,
-            timestamp = clock.now(),
-            expectedLeaseId = leaseId.value,
-        ).also { notifyLocalWrite() }
+        runWrite {
+            mutableStorage.addPendingIfAt(
+                revertClock = current.revertClock,
+                turnClock = turnClock,
+                pending = pending,
+                timestamp = clock.now(),
+                expectedLeaseId = leaseId.value,
+            )
+        }.also {
+            revokeSealedStreamBestEffort()
+            reconcileAfterWrite()
+            notifyLocalWrite()
+        }
     }
 
     override suspend fun settlePending(
@@ -664,16 +1476,20 @@ internal class TurnOwner(
     ): Long =
         writes.withLock {
             val current = ownedFrontier(cleanup)
-            mutableStorage.settlePendingIfAt(
-                revertClock = current.revertClock,
-                turnClock = turnClock,
-                pending = pending,
-                completed = completed,
-                timestamp = clock.now(),
-                trailingCommits = trailingCommits,
-                expectedLeaseId = writeLeaseId,
-                patchSettings = patchSettings,
-            ).also { commitIndex ->
+            runWrite {
+                mutableStorage.settlePendingIfAt(
+                    revertClock = current.revertClock,
+                    turnClock = turnClock,
+                    pending = pending,
+                    completed = completed,
+                    timestamp = clock.now(),
+                    trailingCommits = trailingCommits,
+                    expectedLeaseId = writeLeaseId,
+                    patchSettings = patchSettings,
+                )
+            }.also { commitIndex ->
+                revokeSealedStreamBestEffort()
+                reconcileAfterWrite()
                 onCommit(current.revertClock, commitIndex, listOfNotNull(completed) + trailingCommits)
             }
         }
@@ -800,23 +1616,13 @@ internal class TurnOwner(
             timestamp = clock.now(),
         )
         withContext(NonCancellable) {
+            revokeSealedStreamBestEffort()
             onCommit(current.revertClock, result.commitIndex, trailingCommits)
         }
         result
     }
 
     private suspend fun onCommit(revertClock: RevertClock, commitIndex: Long, commits: List<AgentCommit>) {
-        if (commits.any { it.commitType in CommitType.DisplayStreamInvalidatingTypes }) {
-            try {
-                activeOutput?.retire()
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                turnOwnerLogger.warn(failure) {
-                    "Failed to retire active display stream after durable commit for agent $agentId."
-                }
-            }
-        }
         notifyLocalWrite()
         notifyCallbacks("commit notification") {
             onCommitsCommitted(agentId, leaseId, revertClock, commitIndex, commits)
@@ -826,22 +1632,44 @@ internal class TurnOwner(
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Long =
         writes.withLock {
             val frontier = ownedFrontier()
-            mutableStorage.replacePendingIfAt(
-                revertClock = frontier.revertClock,
-                turnClock = turnClock,
-                oldPending = oldPending,
-                newPending = newPending,
-                timestamp = clock.now(),
-                expectedLeaseId = leaseId.value,
-            ).also { notifyLocalWrite() }
+            runWrite {
+                mutableStorage.replacePendingIfAt(
+                    revertClock = frontier.revertClock,
+                    turnClock = turnClock,
+                    oldPending = oldPending,
+                    newPending = newPending,
+                    timestamp = clock.now(),
+                    expectedLeaseId = leaseId.value,
+                )
+            }.also {
+                revokeSealedStreamBestEffort()
+                reconcileAfterWrite()
+                notifyLocalWrite()
+            }
         }
 
     suspend fun revert(command: TurnControl.Revert) = writes.withLock {
         val current = ownedFrontier()
+        revokeSealedStreamBestEffort(
+            expectedRevertClock = current.revertClock,
+            expectedTurnClock = turnClock,
+        )
         mutableStorage.revertTo(
             current.revertClock, turnClock, command.untilExclusive - 1,
             expectedLeaseId = leaseId.value, resume = command.resume, commandId = command.commandId,
-            verifyLease = { runBlocking { withTimeout(2_000) { ownState() } } },
+            verifyLease = { retainedTail ->
+                runBlocking {
+                    withTimeout(2_000) {
+                        val active = ownState()
+                        val boundary = active.workBoundary ?: return@withTimeout
+                        val updated = active.copy(workBoundary = boundary.copy(revertedHeadIndex = retainedTail))
+                        if (!store.transitionTurnState(agentId, active, updated)) {
+                            ownState()
+                            throw TurnOwnershipLost()
+                        }
+                    }
+                }
+            },
         ).also {
             revertClock = it.revertClock
             notifyCallbacks("revert notification") { onTurnReverted(agentId, leaseId) }
@@ -930,14 +1758,18 @@ internal class TurnOwner(
             if (frontier.mainTrackIndex == 0L) return@withLock false
             val settings = mutableStorage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return@withLock false
             if (!storage.hasActiveAcpContinuation(settings, frontier, externalSessionId)) return@withLock false
-            mutableStorage.commitIfAt(
-                revertClock = frontier.revertClock,
-                turnClock = turnClock,
-                mainTrackIndex = frontier.mainTrackIndex,
-                commits = listOf(Continuation.Invalid(reason, historyUpperBound)),
-                timestamp = clock.now(),
-                expectedLeaseId = leaseId.value,
-            )
+            runWrite {
+                mutableStorage.commitIfAt(
+                    revertClock = frontier.revertClock,
+                    turnClock = turnClock,
+                    mainTrackIndex = frontier.mainTrackIndex,
+                    commits = listOf(Continuation.Invalid(reason, historyUpperBound)),
+                    timestamp = clock.now(),
+                    expectedLeaseId = leaseId.value,
+                )
+            }
+            revokeSealedStreamBestEffort()
+            reconcileAfterWrite()
             notifyLocalWrite()
             true
         }

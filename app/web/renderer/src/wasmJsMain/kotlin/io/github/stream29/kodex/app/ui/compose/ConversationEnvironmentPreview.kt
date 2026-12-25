@@ -57,7 +57,8 @@ internal fun EnvironmentFileLocation.markdownHtmlBundleRoot(sourceEnvironmentId:
 
 internal val LocalEnvironmentConversationPreview = staticCompositionLocalOf<ConversationEnvironmentPreview?> { null }
 internal val LocalEnvironmentHistoryGeneration = compositionLocalOf<Long?> { null }
-internal val LocalMarkdownLinkOpener = compositionLocalOf<((String) -> Boolean)?> { null }
+/** `null` when no file link action is provided in this composition scope. */
+internal val LocalMarkdownLinkOpener = compositionLocalOf<((String) -> Unit)?> { null }
 internal val LocalMarkdownImageEnvironment = compositionLocalOf<MarkdownImageEnvironment?> { null }
 internal val LocalMarkdownRecordedImages = compositionLocalOf<MarkdownRecordedImages?> { null }
 
@@ -141,16 +142,15 @@ internal fun WithEnvironmentConversationPreview(
     fun committedEnvironmentName(id: String): String? =
         latestEnvironments.value.firstOrNull { it.environmentId == id }?.displayName
             ?: agent.environment.value?.takeIf { it.environmentId.value == id }?.displayName
-    val openReference: (String) -> Boolean = remember(agent, preview) {
+    val openReference: (String) -> Unit = remember(agent, preview) {
         open@{ reference ->
             val captured = agent.settings.value.cwd
             val location = latestEnvironments.value.resolveReference(
                 defaultEnvironmentId = captured.environmentId,
                 baseDirectory = captured.path,
                 reference = reference,
-            ) ?: return@open false
+            ) ?: return@open
             preview.openFile(location, location.markdownHtmlBundleRoot(captured.environmentId, captured.path))
-            true
         }
     }
     val actions = remember(agent, preview, tab.agentId) {

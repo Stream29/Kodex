@@ -4,6 +4,8 @@ package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.agentsession.CreationConditions
+import io.github.stream29.kodex.agentsession.CreationFacts
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -17,7 +19,10 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliAskAddress
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
-import io.github.stream29.kodex.cli.contract.CliNamespace
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.contract.formatCliArg
+import io.github.stream29.kodex.cli.contract.parseKeyValuePair
+import io.github.stream29.kodex.cli.contract.singleLineCliSummary
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.eventbus.contract.*
@@ -45,14 +50,14 @@ public fun CliHandlers.registerCoreSessionAndAgentCommands(backend: CliCoreBacke
 }
 
 private fun CliHandlers.registerToolCommands(backend: CliCoreBackend) {
-    command(CliCommandId.ToolList) { args ->
-        args.operands(0)
+    command(CliCommandId.ToolList) {
         val lines = buildList {
-            CliContract.staticCommands.asSequence()
-                .filter { it.id.namespace == CliNamespace.RemoteStatic }
-                .sortedBy { it.id.path.joinToString(" ") }
-                .forEach { add("kodex ${it.id.path.joinToString(" ")}\t${it.summary}") }
-            backend.discoverCliMcpCommands().forEach { add("kodex ${it.name}\t${it.summary}") }
+            CliContract.staticCommands.forEach {
+                add("kodex ${it.id.path.joinToString(" ", transform = ::formatCliArg)}\t${it.summary.singleLineCliSummary()}")
+            }
+            backend.discoverCliMcpCommands().forEach {
+                add("kodex ${formatCliArg(it.name)}\t${it.summary.singleLineCliSummary()}")
+            }
         }
         CliResult.Text(if (lines.isEmpty()) "" else lines.joinToString("\n", postfix = "\n"))
     }
@@ -60,14 +65,12 @@ private fun CliHandlers.registerToolCommands(backend: CliCoreBackend) {
 
 private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.EnvironmentList) { args ->
-        args.operands(0)
+    command(CliCommandId.EnvironmentList) {
         val rows = projectCliEnvironments(backend.getEnvironments())
         cliJson(ListSerializer(CliEnvironmentListRow.serializer()), rows)
     }
 
     command(CliCommandId.EnvironmentConnect) { args ->
-        args.operands(0)
         val displayName = args.option("--name")?.let { raw ->
             try {
                 requireNotNull(normalizeOptionalEnvironmentDisplayName(raw))
@@ -91,10 +94,9 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.EnvironmentRename) { args ->
-        args.operands(2)
-        val currentName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
+        val currentName = args.positionals[0].also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val newName = try {
-            requireNotNull(normalizeOptionalEnvironmentDisplayName(args.operand(1, "new_name")))
+            requireNotNull(normalizeOptionalEnvironmentDisplayName(args.positionals[1]))
         } catch (invalid: IllegalArgumentException) {
             cliUsage(invalid.message ?: "Invalid environment name.")
         }
@@ -111,8 +113,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.EnvironmentRemove) { args ->
-        args.operands(1)
-        val targetName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
+        val targetName = args.positionals.single().also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val target = try {
             resolveEnvironmentByName(backend.getEnvironments(), targetName)
         } catch (rejected: CliOperationRejected) {
@@ -129,20 +130,8 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
 private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.TerminalSpawn) { args ->
-        args.operands(0, 1)
-        val positional = args.positionals.getOrNull(0)
-        if (positional != null && args.hasFile) cliUsage("Cannot combine positional command with --file.")
-        if (positional == null && !args.hasFile) cliUsage("Provide a command argument or --file.")
-        val timeoutSeconds = args.option("--timeout")?.let {
-            it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("timeout must be non-negative.")
-        } ?: 10L
-        val maxTokens = args.option("--max-output-tokens")?.let {
-            it.toUIntOrNull() ?: cliUsage("Invalid --max-output-tokens value.")
-        }
-        val ttl = args.option("--ttl")?.let {
-            it.toLongOrNull()?.takeIf { v -> v > 0L } ?: cliUsage("ttl must be positive.")
-        }
-        val command = positional ?: args.readFile()!!
+        val parsed = args.requireParsed<ParsedStaticArgs.TerminalSpawn>()
+        val command = args.positionals.firstOrNull() ?: checkNotNull(args.readFile())
         if (command.isBlank()) cliUsage("Command must not be blank.")
         val result = backend.spawnEnvironmentTerminal(
             host,
@@ -151,11 +140,11 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
                 command = command,
                 cwd = args.option("--cwd") ?: "~",
                 shell = args.option("--shell"),
-                timeoutSeconds = timeoutSeconds,
-                maxOutputTokens = maxTokens,
+                timeoutSeconds = parsed.timeoutSeconds,
+                maxOutputTokens = parsed.maxOutputTokens,
                 tty = !args.flag("--no-tty"),
                 login = !args.flag("--no-login"),
-                ttlSeconds = ttl,
+                ttlSeconds = parsed.ttlSeconds,
                 notifyOnExit = !args.flag("--no-notify"),
             ),
         )
@@ -163,23 +152,18 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.TerminalList) { args ->
-        args.operands(0)
         val terminals = backend.listEnvironmentTerminals(args.option("--env"))
         cliJson(ListSerializer(EnvironmentTerminalSummary.serializer()), terminals)
     }
 
     command(CliCommandId.TerminalDetails) { args ->
-        args.operands(1)
-        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
+        val ref = parseTerminalRef(args.positionals.single())
         cliJson(EnvironmentTerminalDetails.serializer(), backend.getEnvironmentTerminalDetails(ref))
     }
 
     command(CliCommandId.TerminalRead) { args ->
-        args.operands(1)
-        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
-        val offset = args.option("--offset")?.let {
-            it.toULongOrNull() ?: cliUsage("Invalid --offset value.")
-        } ?: 0uL
+        val ref = parseTerminalRef(args.positionals.single())
+        val offset = args.parseTerminalOffset()
         val limit = args.option("--limit")?.let {
             it.toUIntOrNull() ?: cliUsage("Invalid --limit value.")
         } ?: UInt.MAX_VALUE
@@ -187,12 +171,9 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.TerminalWrite) { args ->
-        args.operands(1, 2)
-        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
+        val ref = parseTerminalRef(args.positionals[0])
         val chars = args.positionals.getOrNull(1)
         val closeInput = args.flag("--eof")
-        if (chars != null && args.hasFile) cliUsage("Cannot combine positional chars with --file.")
-        if (chars == null && !args.hasFile && !closeInput) cliUsage("Provide positional chars, --file, or --eof.")
         val text = chars ?: args.readFile() ?: ""
         val result = backend.writeEnvironmentTerminal(
             host,
@@ -206,8 +187,7 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.TerminalKill) { args ->
-        args.operands(1)
-        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
+        val ref = parseTerminalRef(args.positionals.single())
         backend.killEnvironmentTerminal(host, ref)
         cliJson(CliEnvironmentTerminalKillOutput.serializer(), CliEnvironmentTerminalKillOutput(ref = ref, terminated = true))
     }
@@ -216,10 +196,7 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
 private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskCreate) { args ->
-        args.operands(0)
         val target = agentOrDefaultTarget(args)
-        if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
-        if (args.option("--json") == null && !args.hasFile) cliUsage("Specify --json or --file.")
         if (host != null && target != host.agentId) {
             rejectBusiness(
                 BusinessErrorCode.FORBIDDEN,
@@ -233,23 +210,24 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AskList) { args ->
-        args.operands(0)
-        val entries = backend.listAskUsers(args.option("--agent")?.let { args.requiredAgentId() })
+        val entries = backend.listAskUsers(args.explicitAgentId?.let(::AgentId))
         cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.revertClock) }))
     }
 
     command(CliCommandId.AskGet) { args ->
-        args.operands(1)
-        val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
+        val address = args.requireParsed<ParsedStaticArgs.Ask>().address
+        val target = AgentId(address.agent)
+        val askId = AskId(address.local)
         val (entry, revertClock) = backend.readAskUserAtCurrentRevertClock(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE)
         cliJson(projectAskUserEntryJson(target, entry, revertClock))
     }
 
     command(CliCommandId.AskAnswer) { args ->
-        args.operands(1)
-        val (target, askId) = parseAskAddress(args.operand(0, "ask-id"))
-        val expectedRevertClock = args.option("--expected-revert-clock")?.let { RevertClock(it.toLong()) }
+        val parsed = args.requireParsed<ParsedStaticArgs.Ask>()
+        val target = AgentId(parsed.address.agent)
+        val askId = AskId(parsed.address.local)
+        val expectedRevertClock = parsed.expectedRevertClock?.let(::RevertClock)
         if (host != null && target == host.agentId) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent cannot answer its own question.")
         }
@@ -295,19 +273,16 @@ private fun projectAskUserEntryJson(
 private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.ScheduleCreate) { args ->
-        args.operands(0)
-        val description = args.scheduleDescription() ?: cliUsage("Missing required --description.")
-        val trigger = parseScheduleTrigger(args) ?: cliUsage("Specify --delay-seconds, --at or --cron.")
+        val description = args.option("--description")!!
+        val trigger = checkNotNull(parseScheduleTrigger(args, args.requireParsed<ParsedStaticArgs.Schedule>().cron))
         val target = agentOrDefaultTarget(args)
-        val message = args.scheduleMessage() ?: cliUsage("Specify --message or --file.")
+        val message = checkNotNull(args.scheduleMessage())
         val created = backend.createSchedule(target, trigger, description, message)
         cliJson(ScheduleRecord.serializer(), created)
     }
 
     command(CliCommandId.ScheduleList) { args ->
-        args.operands(0)
         val all = args.flag("--all")
-        if (all && args.option("--agent") != null) cliUsage("--all and --agent cannot be used together.")
         if (all) {
             val entries = backend.listAllSchedules().map {
                 CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
@@ -321,23 +296,17 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.ScheduleUpdate) { args ->
-        args.operands(1)
-        val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
-        val description = args.scheduleDescription()
-        val enabled = args.option("--enabled")?.let {
-            it.toBooleanStrictOrNull() ?: cliUsage("--enabled must be true or false.")
-        }
-        val trigger = parseScheduleTrigger(args)
+        val scheduleId = args.positionals.single().toLongOrNull() ?: cliUsage("Invalid schedule-id.")
+        val parsed = args.requireParsed<ParsedStaticArgs.Schedule>()
+        val description = args.option("--description")
+        val enabled = parsed.enabled
+        val trigger = parseScheduleTrigger(args, parsed.cron)
         val message = args.scheduleMessage()
-        if (description == null && message == null && enabled == null && trigger == null) {
-            cliUsage("Specify --description, --message, --file, --enabled or a trigger.")
-        }
         cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description, message, enabled))
     }
 
     command(CliCommandId.ScheduleDelete) { args ->
-        args.operands(1)
-        val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
+        val scheduleId = args.positionals.single().toLongOrNull() ?: cliUsage("Invalid schedule-id.")
         val deleted = backend.deleteSchedule(scheduleId)
         if (!deleted) rejectBusiness(BusinessErrorCode.SCHEDULE_NOT_FOUND)
         cliJson(CliScheduleDeleteOutput.serializer(), CliScheduleDeleteOutput(scheduleId = scheduleId, deleted = true))
@@ -353,7 +322,7 @@ private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
             it.toLongOrNull() ?: cliUsage(recencyError)
         }
         val target = optionalAgentTarget(args)
-        val rawPayload = args.textInput("--json", required = false)
+        val rawPayload = args.textInput("--json")
         val commands = if (rawPayload != null) {
             decodeStrictJson(SearchCommands.serializer(), rawPayload, "Invalid SearchCommands JSON.")
         } else {
@@ -385,7 +354,10 @@ internal data class ParsedSpawnArgs(
         get() = acpClientConfigId != null || acpConfigOverrides.isNotEmpty()
 }
 
-internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
+internal fun parseSpawnArguments(
+    args: CliArguments,
+    validatedAcpOverrides: List<Pair<String, String>>? = null,
+): ParsedSpawnArgs {
     val cwd = args.option("--cwd")?.also { raw ->
         if (raw.isBlank()) cliUsage("Working directory must not be blank.")
         if ('\u0000' in raw) cliUsage("Working directory must not contain NUL bytes.")
@@ -397,7 +369,7 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     val acpClientId = args.option("--acp-client")?.trim()?.also {
         if (it.isEmpty()) cliUsage("ACP client profile ID must not be blank.")
     }
-    val acpOverrides = args.values("--acp-config").map(::parseKeyValueOption)
+    val acpOverrides = validatedAcpOverrides ?: args.values("--acp-config").map(::parseKeyValueOption)
     val model = args.option("--model")?.let { raw ->
         if (raw.isBlank()) cliUsage("Model must not be blank.")
         OpenAiModelId(raw)
@@ -422,21 +394,27 @@ internal fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     return ParsedSpawnArgs(cwd, providerId, acpClientId, acpOverrides, model, effort, tier)
 }
 
+internal data class FoldedSpawnOptions(
+    val cwd: AgentCwd?,
+    val provider: AgentProviderSelection?,
+    val conditions: CreationConditions?,
+)
+
 internal suspend fun foldSpawnOptions(
     backend: CliCoreBackend,
     spawn: ParsedSpawnArgs,
     source: SessionSpawnSource?,
     setPhase: (String) -> Unit,
-): Pair<AgentCwd?, AgentProviderSelection?> {
+): FoldedSpawnOptions {
     var environments: List<EnvironmentDescriptor>? = null
     suspend fun loadEnvironments(): List<EnvironmentDescriptor> =
         environments ?: backend.getEnvironments().also { environments = it }
     var defaults: KodexNewSessionSettings? = null
     suspend fun loadDefaults(): KodexNewSessionSettings =
         defaults ?: backend.getSettings().newSession.also { defaults = it }
-    var callerSettings: KodexAgentSettings? = null
-    suspend fun loadCaller(src: SessionSpawnSource): KodexAgentSettings =
-        callerSettings ?: backend.readAgentSnapshot(src.agentId).settings.also { callerSettings = it }
+    var caller: CreationFacts? = null
+    suspend fun loadCaller(src: SessionSpawnSource): CreationFacts =
+        caller ?: backend.readCreationFacts(src.agentId).also { caller = it }
 
     val cwd = spawn.cwd?.let { raw ->
         setPhase("resolve_environment")
@@ -459,33 +437,58 @@ internal suspend fun foldSpawnOptions(
             }
         }
     }
-    if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) return cwd to null
+    // Only a bare path could have loaded the caller before runner selection.
+    val borrowedEnvironment = caller?.cwd?.environmentId
+    if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) {
+        return FoldedSpawnOptions(cwd, null, borrowedEnvironment?.let { CreationConditions(it) })
+    }
 
     setPhase("resolve_configuration")
-    suspend fun baseProvider(): AgentProviderSelection =
-        if (source == null) loadDefaults().providerConfig else when (val config = loadCaller(source).runner.providerConfig) {
-            is AgentProviderConfig.Responses -> config.toSelection()
-            is AgentProviderConfig.Gemini -> config
-            is AgentProviderConfig.Acp -> config
+    val original = source?.let { loadCaller(it).provider }
+    val inherited = original?.asSpawnSelection() ?: loadDefaults().providerConfig
+    val fallback = if (!spawn.hasAcpOptions && inherited is AgentProviderConfig.Acp) {
+        loadDefaults().providerConfig
+    } else null
+    val catalogs = if (spawn.hasAcpOptions) emptyList() else backend.getProviderCatalogs()
+    val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs)
+    val conditions = if (original == null) null else CreationConditions(borrowedEnvironment) { current, default ->
+        current == original || try {
+            selectSpawnProvider(spawn, current.asSpawnSelection(), fallback ?: default, catalogs) == selected
+        } catch (_: CliOperationRejected) {
+            false
         }
+    }
+    return FoldedSpawnOptions(cwd, selected, conditions)
+}
 
-    val provider = if (spawn.hasAcpOptions) {
-        val base = baseProvider() as? AgentProviderConfig.Acp
+private fun AgentProviderConfig.asSpawnSelection(): AgentProviderSelection = when (this) {
+    is AgentProviderConfig.Responses -> toSelection()
+    is AgentProviderConfig.Gemini -> this
+    is AgentProviderConfig.Acp -> this
+}
+
+private fun selectSpawnProvider(
+    spawn: ParsedSpawnArgs,
+    inherited: AgentProviderSelection,
+    fallback: AgentProviderSelection?,
+    catalogs: List<ProviderCatalogEntry>,
+): AgentProviderSelection {
+    return if (spawn.hasAcpOptions) {
+        val base = inherited as? AgentProviderConfig.Acp
         val clientId = spawn.acpClientConfigId ?: base?.clientConfigId ?: throw CliOperationRejected(
             "invalid_configuration",
             "--acp-config requires an inherited ACP profile or --acp-client.",
         )
-        val inherited = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
-        AgentProviderConfig.Acp(clientId, inherited + spawn.acpConfigOverrides.toMap())
+        val overrides = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
+        AgentProviderConfig.Acp(clientId, overrides + spawn.acpConfigOverrides.toMap())
     } else {
-        val inherited = baseProvider()
-        val base = if (inherited is AgentProviderConfig.Acp) loadDefaults().providerConfig else inherited
+        val base = if (inherited is AgentProviderConfig.Acp) checkNotNull(fallback) else inherited
         val providerId = spawn.providerId ?: when (base) {
             is AgentProviderConfig.Acp -> null
             is AgentProviderConfig.Gemini -> base.providerId
             is AgentProviderSelection.Responses -> base.providerId
         }
-        val entry = backend.getProviderCatalogs().firstOrNull {
+        val entry = catalogs.firstOrNull {
             val matches = if (providerId != null) it.provider.id == providerId
                 else base !is AgentProviderSelection.Responses || it.provider.protocol.responsesProtocol != null
             matches && ProviderCapability.Llm in it.provider.capabilities
@@ -524,7 +527,6 @@ internal suspend fun foldSpawnOptions(
                 ?: throw CliOperationRejected("invalid_configuration", "Unsupported model, reasoning effort or service tier for '${entry.provider.id}'.")
         }
     }
-    return cwd to provider
 }
 
 internal fun CliContext.callerSourceOrNull(): SessionSpawnSource? = when (identity) {
@@ -540,26 +542,17 @@ internal fun parseTerminalRef(raw: String): EnvironmentTerminalRef =
     runCatching { EnvironmentTerminalRef(raw) }
         .getOrElse { cliUsage("Invalid terminal-id '$raw': expected AGENT:LOCAL, cli:LOCAL, or an existing opaque reference.") }
 
-internal fun parseAskAddress(raw: String): Pair<AgentId, AskId> {
-    val address = CliAskAddress.parse(raw) ?: cliUsage("ASK-ID must have the form AGENT:LOCAL.")
-    return AgentId(address.agent) to AskId(address.local)
-}
+internal fun CliArguments.parseTerminalOffset(): ULong = option("--offset")?.let {
+    it.toULongOrNull() ?: cliUsage("Invalid --offset value.")
+} ?: 0uL
 
-private fun CliArguments.scheduleDescription(): String? = option("--description")?.also {
-    if (it.isBlank()) cliUsage("--description must not be blank.")
-}
-
-private suspend fun CliArguments.scheduleMessage(): String? = textInput(required = false)?.also {
+private suspend fun CliArguments.scheduleMessage(): String? = textInput()?.also {
     if (it.isBlank()) cliUsage("Schedule message must not be blank.")
 }
 
-private fun parseScheduleTrigger(args: CliArguments): ScheduleTriggerSpec? {
+private fun parseScheduleTrigger(args: CliArguments, normalizedCron: String?): ScheduleTriggerSpec? {
     val delayRaw = args.option("--delay-seconds")
     val atRaw = args.option("--at")
-    val cronRaw = args.option("--cron")
-    if (listOf(delayRaw, atRaw, cronRaw).count { it != null } > 1) {
-        cliUsage("--delay-seconds, --at, and --cron are mutually exclusive.")
-    }
     return when {
         delayRaw != null -> {
             val seconds = delayRaw.toLongOrNull()?.takeIf { it > 0L }
@@ -574,28 +567,16 @@ private fun parseScheduleTrigger(args: CliArguments): ScheduleTriggerSpec? {
             }
             ScheduleTriggerSpec.At(instant)
         }
-        cronRaw != null -> {
-            val parsed = try {
-                parseZonedCron(cronRaw)
-            } catch (invalid: IllegalArgumentException) {
-                cliUsage("Invalid --cron: ${invalid.message}")
-            }
-            ScheduleTriggerSpec.Cron(formatZonedCron(parsed.zoneId, parsed.cron.value))
-        }
+        normalizedCron != null -> ScheduleTriggerSpec.Cron(normalizedCron)
         else -> null
     }
 }
 
-internal fun parseKeyValueOption(raw: String): Pair<String, String> {
-    val separator = raw.indexOf('=')
-    if (separator < 1 || raw.substring(0, separator).isBlank()) {
-        cliUsage("Expected KEY=VALUE with a nonblank key.")
-    }
-    return raw.substring(0, separator) to raw.substring(separator + 1)
-}
+internal fun parseKeyValueOption(raw: String): Pair<String, String> =
+    parseKeyValuePair(raw) ?: cliUsage("Expected KEY=VALUE with a nonblank key.")
 
 internal suspend fun requireJsonObject(args: CliArguments): JsonObject {
-    val element = args.jsonInput(required = true)!!
+    val element = checkNotNull(args.jsonInput())
     return element as? JsonObject ?: cliUsage("Expected a JSON object.")
 }
 

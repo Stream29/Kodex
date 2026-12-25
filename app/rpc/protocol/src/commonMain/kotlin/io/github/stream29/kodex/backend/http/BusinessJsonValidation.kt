@@ -72,17 +72,67 @@ internal fun readBusinessJson(text: String): JsonElement {
 
 private const val HEX_DIGITS: String = "0123456789abcdef"
 
+/** Canonical JSON string escape classification shared by writing and prefix measurement. */
+internal enum class BusinessJsonStringEscape(val escapedBytes: Int) {
+    None(0),
+    Quote(2),
+    Backslash(2),
+    Backspace(2),
+    LineFeed(2),
+    CarriageReturn(2),
+    Tab(2),
+    Control(6),
+}
+
+internal fun businessJsonStringEscape(ch: Char): BusinessJsonStringEscape = when (ch) {
+    '"' -> BusinessJsonStringEscape.Quote
+    '\\' -> BusinessJsonStringEscape.Backslash
+    '\b' -> BusinessJsonStringEscape.Backspace
+    '\n' -> BusinessJsonStringEscape.LineFeed
+    '\r' -> BusinessJsonStringEscape.CarriageReturn
+    '\t' -> BusinessJsonStringEscape.Tab
+    else -> if (ch < ' ') BusinessJsonStringEscape.Control else BusinessJsonStringEscape.None
+}
+
+internal fun businessJsonScalarEnd(text: String, start: Int, field: String? = null): Int {
+    val ch = text[start]
+    if (ch in '\uD800'..'\uDBFF') {
+        if (start + 1 < text.length && text[start + 1] in '\uDC00'..'\uDFFF') return start + 2
+        invalidBusinessWire(
+            "invalid_unicode",
+            "Unpaired Unicode surrogate",
+            field = field,
+            offset = start + 1,
+        )
+    }
+    if (ch in '\uDC00'..'\uDFFF') {
+        invalidBusinessWire(
+            "invalid_unicode",
+            "Unpaired Unicode surrogate",
+            field = field,
+            offset = start,
+        )
+    }
+    return start + 1
+}
+
+internal fun businessJsonScalarEncodedBytes(text: String, start: Int, endExclusive: Int): Int {
+    if (endExclusive - start == 2) return 4
+    val ch = text[start]
+    val escape = businessJsonStringEscape(ch)
+    if (escape != BusinessJsonStringEscape.None) return escape.escapedBytes
+    val code = ch.code
+    return when {
+        code <= 0x7F -> 1
+        code <= 0x7FF -> 2
+        else -> 3
+    }
+}
+
 /** Validates that a string contains only well-formed Unicode scalar values (no unpaired surrogates). */
 internal fun validateBusinessString(text: String, field: String? = null) {
-    var high = false
-    for (index in text.indices) {
-        val ch = text[index]
-        if (high != (ch in '\uDC00'..'\uDFFF')) {
-            invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", field = field, offset = index)
-        }
-        high = ch in '\uD800'..'\uDBFF'
-    }
-    if (high) invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", field = field, offset = text.length)
+    var index = 0
+    while (index < text.length) index = businessJsonScalarEnd(text, index, field)
 }
 
 /** Validates an opaque JSON tree without recursing on the call stack or reinterpreting numbers. */
@@ -164,31 +214,32 @@ private fun validateUnquotedLiteral(raw: String, field: String? = null) {
 
 private fun StringBuilder.appendValidatedJsonString(text: String) {
     append('"')
-    var high = false
-    for (index in text.indices) {
-        val ch = text[index]
-        if (high != (ch in '\uDC00'..'\uDFFF')) {
-            invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", offset = index)
-        }
-        high = ch in '\uD800'..'\uDBFF'
-        when (ch) {
-            '"' -> append("\\\"")
-            '\\' -> append("\\\\")
-            '\b' -> append("\\b")
-            '\n' -> append("\\n")
-            '\r' -> append("\\r")
-            '\t' -> append("\\t")
-            else -> if (ch < ' ') {
-                append("\\u00")
-                val code = ch.code
-                append(HEX_DIGITS[code ushr 4])
-                append(HEX_DIGITS[code and 0x0F])
-            } else {
-                append(ch)
+    var index = 0
+    while (index < text.length) {
+        val scalarEnd = businessJsonScalarEnd(text, index)
+        if (scalarEnd - index == 2) {
+            append(text[index])
+            append(text[index + 1])
+        } else {
+            val ch = text[index]
+            when (businessJsonStringEscape(ch)) {
+                BusinessJsonStringEscape.Quote -> append("\\\"")
+                BusinessJsonStringEscape.Backslash -> append("\\\\")
+                BusinessJsonStringEscape.Backspace -> append("\\b")
+                BusinessJsonStringEscape.LineFeed -> append("\\n")
+                BusinessJsonStringEscape.CarriageReturn -> append("\\r")
+                BusinessJsonStringEscape.Tab -> append("\\t")
+                BusinessJsonStringEscape.Control -> {
+                    append("\\u00")
+                    val code = ch.code
+                    append(HEX_DIGITS[code ushr 4])
+                    append(HEX_DIGITS[code and 0x0F])
+                }
+                BusinessJsonStringEscape.None -> append(ch)
             }
         }
+        index = scalarEnd
     }
-    if (high) invalidBusinessWire("invalid_unicode", "Unpaired Unicode surrogate", offset = text.length)
     append('"')
 }
 

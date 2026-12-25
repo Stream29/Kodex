@@ -33,7 +33,7 @@ processors:
       metric:
         - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
         - >-
-          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration))$")
+          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration))$")
   # Fail closed on transformation errors; never forward raw data via a debug/log exporter.
   transform/allowlist:
     error_mode: propagate
@@ -67,7 +67,7 @@ processors:
         statements: *scope_scrub
       - context: datapoint
         statements:
-          - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal"])
+          - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal", "request_class"])
   batch:
     timeout: 1s
     send_batch_size: 256

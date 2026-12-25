@@ -2,32 +2,32 @@ package io.github.stream29.kodex.utils.redis
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.lettuce.core.RedisChannelHandler
+import io.lettuce.core.RedisCommandExecutionException
+import io.lettuce.core.RedisConnectionException
 import io.lettuce.core.RedisConnectionStateAdapter
 import io.lettuce.core.pubsub.RedisPubSubAdapter
 import io.lettuce.core.pubsub.StatefulRedisPubSubConnection
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.net.SocketAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 private val pubSubLogger = KotlinLogging.logger {}
 
@@ -59,13 +59,9 @@ public interface RedisPubSubConnectionHandle {
 
 /**
  * Single-connection reference-counted Redis Pub/Sub bus owned by [SharedRedisClient].
- *
- * Guarantees:
- * - Netty callbacks only emit non-blocking signals (`trySend`); no blocking/suspending work runs on I/O threads.
- * - Subscribe-before-read: wire `SUBSCRIBE` confirmation completes before the caller's block executes.
- * - Bounded [wireConfirmTimeoutMs] (default `5s`) on first subscribe, last unsubscribe, and reconnect re-confirm.
- * - Generation-based connection rebuild and active subscription reinstall on timeout or wire failure.
- * - Dirty-bit reload semantics via [RedisPubSubEvent.Reconnected] on reconnect/rebuild.
+ * Each channel confirms independently before first read. A lost connection is replaced,
+ * never reused for confirmations; established readers reload on [RedisPubSubEvent.Reconnected].
+ * [wireConfirmTimeoutMs] bounds each open or wire command, not the caller's entire wait.
  */
 public class RedisPubSubBus internal constructor(
     private val openConnection: suspend () -> RedisPubSubConnectionHandle,
@@ -83,16 +79,27 @@ public class RedisPubSubBus internal constructor(
         require(wireConfirmTimeoutMs > 0L) { "wireConfirmTimeoutMs must be positive, got $wireConfirmTimeoutMs." }
     }
 
-    private data class ManagedConnection(
-        val generation: Long,
-        val handle: RedisPubSubConnectionHandle,
-    )
+    private class ManagedConnection(val generation: Long, val handle: RedisPubSubConnectionHandle) {
+        val invalid = AtomicBoolean(false)
+        var retryAfterFailure = false
+
+        fun usable(): Boolean = handle.isOpen && !invalid.get()
+
+        fun retire() {
+            invalid.set(true)
+            runCatching { handle.closeAsync() }.onFailure {
+                pubSubLogger.warn(it) { "RedisPubSubBus failed to close generation $generation." }
+            }
+        }
+    }
 
     private class Subscriber(
         private val onEvent: (RedisPubSubEvent) -> Unit,
         private val onClose: () -> Unit,
     ) {
         private val closed = AtomicBoolean(false)
+        var admitted = false
+        var failure: Throwable? = null
 
         fun deliver(event: RedisPubSubEvent) {
             if (closed.get()) return
@@ -113,11 +120,34 @@ public class RedisPubSubBus internal constructor(
         }
     }
 
-    private val closed = AtomicBoolean(false)
-    private val mutex = Mutex()
-    private val generationCounter = AtomicLong(0L)
-    private val subscribersByChannel = ConcurrentHashMap<String, CopyOnWriteArraySet<Subscriber>>()
-    private val reconnectSignals = Channel<Long>(capacity = Channel.CONFLATED)
+    private enum class Phase { IDLE, SUBSCRIBING, READY, UNSUBSCRIBING }
+
+    private class Slot(val name: String) {
+        val members = CopyOnWriteArraySet<Subscriber>()
+        var phase = Phase.IDLE
+        // A waiter always rechecks membership and generation. This token also identifies
+        // the in-flight command, so a late result cannot settle a newer transition.
+        var changed = CompletableDeferred<Unit>()
+
+        fun reset(next: Phase): CompletableDeferred<Unit> {
+            phase = next
+            val previous = changed
+            changed = CompletableDeferred()
+            return previous
+        }
+
+        fun failPending(error: Throwable) {
+            members.removeIf { member ->
+                if (!member.admitted) member.failure = error
+                !member.admitted
+            }
+        }
+    }
+
+    private val lock = Any()
+    private var closed = false
+    private val slots = ConcurrentHashMap<String, Slot>()
+    private val reconnectSignals = Channel<Unit>(Channel.CONFLATED)
     private val supervisor = SupervisorJob()
     private val supervisorScope = CoroutineScope(supervisor + Dispatchers.IO)
 
@@ -125,30 +155,37 @@ public class RedisPubSubBus internal constructor(
     private var activeConnection: ManagedConnection? = null
 
     init {
+        // This sole opener also retires the old watchdog before starting a new handshake.
         supervisorScope.launch {
-            for (signaledGeneration in reconnectSignals) {
-                if (closed.get()) break
-                try {
-                    handleReconnectSignal(signaledGeneration)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Throwable) {
-                    if (!closed.get()) {
-                        pubSubLogger.warn(e) { "RedisPubSubBus reconnect handling failed for gen=$signaledGeneration" }
-                    }
+            var generation = 0L
+            for (signal in reconnectSignals) {
+                val retired = synchronized(lock) {
+                    val current = activeConnection
+                    if (closed || current?.usable() == true) return@synchronized null
+                    current?.invalid?.set(true)
+                    activeConnection = null
+                    current
+                }
+                if (retired != null) {
+                    retired.retire()
+                    resetSlots()
+                    if (retired.retryAfterFailure && slots.isNotEmpty()) delay(1_000)
+                }
+                if (synchronized(lock) { !closed && activeConnection == null && slots.isNotEmpty() }) {
+                    openAndInstall(++generation)
                 }
             }
         }
     }
 
     public val activeConnectionCount: Int
-        get() = if (activeConnection?.handle?.isOpen == true) 1 else 0
+        get() = if (activeConnection?.usable() == true) 1 else 0
 
     public val activeChannelCount: Int
-        get() = subscribersByChannel.size
+        get() = slots.values.count { it.members.isNotEmpty() }
 
     public val activeSubscriberCount: Int
-        get() = subscribersByChannel.values.sumOf { it.size }
+        get() = slots.values.sumOf { it.members.size }
 
     public val currentGeneration: Long
         get() = activeConnection?.generation ?: 0L
@@ -168,51 +205,16 @@ public class RedisPubSubBus internal constructor(
         until: Job? = null,
         block: suspend () -> T,
     ): T {
-        checkNotClosed()
+        synchronized(lock) { checkNotClosed() }
         val subscriber = Subscriber(onEvent = onEvent, onClose = onClose)
         val stop = until?.invokeOnCompletion { subscriber.close() }
         return try {
-            // Keep wire operations off the collector's dispatcher. Synchronous client shutdown
-            // can then wait for the mutex even when called from a single-threaded owner.
-            withContext(Dispatchers.IO) {
-                mutex.withLock {
-                    checkNotClosed()
-                    val managed = ensureConnectionLocked()
-                    val bucket = subscribersByChannel.computeIfAbsent(channelName) { CopyOnWriteArraySet() }
-                    bucket.add(subscriber)
-                    if (bucket.size == 1) {
-                        try {
-                            withTimeout(wireConfirmTimeoutMs) { managed.handle.subscribe(channelName) }
-                        } catch (error: Throwable) {
-                            subscribersByChannel.remove(channelName, bucket)
-                            withContext(NonCancellable) {
-                                if (error is TimeoutCancellationException || !managed.handle.isOpen) {
-                                    rebuildConnectionLocked(managed.generation)
-                                } else {
-                                    unsubscribeLocked(channelName)
-                                }
-                            }
-                            throw error
-                        }
-                    }
-                }
-            }
-            checkNotClosed()
+            admit(channelName, subscriber)
             block()
         } finally {
             stop?.dispose()
             subscriber.close()
-            if (!closed.get()) {
-                withContext(NonCancellable + Dispatchers.IO) {
-                    mutex.withLock {
-                        val bucket = subscribersByChannel[channelName]
-                        if (bucket != null && bucket.remove(subscriber) && bucket.isEmpty()) {
-                            subscribersByChannel.remove(channelName, bucket)
-                            unsubscribeLocked(channelName)
-                        }
-                    }
-                }
-            }
+            withContext(NonCancellable) { leave(channelName, subscriber) }
         }
     }
 
@@ -239,151 +241,217 @@ public class RedisPubSubBus internal constructor(
         }
     }
 
-    private suspend fun unsubscribeLocked(channelName: String) {
-        val managed = activeConnection ?: return
-        if (closed.get()) return
-        try {
-            withTimeout(wireConfirmTimeoutMs) { managed.handle.unsubscribe(channelName) }
-        } catch (error: Exception) {
-            pubSubLogger.warn(error) { "RedisPubSubBus unsubscribe failed for $channelName; rebuilding" }
-            rebuildConnectionLocked(managed.generation)
+    private suspend fun admit(name: String, member: Subscriber) {
+        val caller = currentCoroutineContext()
+        var registered: Slot? = null
+        while (true) {
+            var start: (() -> Unit)? = null
+            val wait = synchronized(lock) {
+                caller.ensureActive()
+                member.failure?.let { throw it }
+                checkNotClosed()
+                val slot = slots.computeIfAbsent(name) { Slot(it) }
+                if (slot.phase != Phase.UNSUBSCRIBING) {
+                    if (registered == null) {
+                        slot.members.add(member)
+                        registered = slot
+                    } else {
+                        check(registered === slot && member in slot.members)
+                    }
+                    val connection = activeConnection
+                    if (connection == null || !connection.usable()) {
+                        connection?.invalid?.set(true)
+                        start = { reconnectSignals.trySend(Unit) }
+                    } else if (slot.phase == Phase.READY) {
+                        caller.ensureActive()
+                        member.admitted = true
+                        return
+                    } else if (slot.phase == Phase.IDLE) {
+                        start = reserve(connection, slot, Phase.SUBSCRIBING)
+                    }
+                }
+                slot.changed
+            }
+            start?.invoke()
+            wait.await()
         }
     }
 
-    private suspend fun handleReconnectSignal(signaledGeneration: Long) {
-        mutex.withLock {
-            if (closed.get()) return
-            val managed = activeConnection
-            if (managed == null) {
-                if (generationCounter.get() == signaledGeneration) rebuildConnectionLocked(signaledGeneration)
+    private suspend fun leave(name: String, member: Subscriber) {
+        var start: (() -> Unit)? = null
+        val slot = synchronized(lock) {
+            val slot = slots[name] ?: return
+            if (!slot.members.remove(member) || slot.members.isNotEmpty()) return
+            if (slot.phase == Phase.IDLE) {
+                slots.remove(name, slot)
                 return
             }
-            if (managed.generation != signaledGeneration) return
-            val channels = subscribersByChannel.keys.toTypedArray()
-            if (channels.isNotEmpty()) {
-                val reconfirmResult = runCatching {
+            val connection = activeConnection
+            if (connection == null || !connection.usable()) {
+                connection?.invalid?.set(true)
+                start = { reconnectSignals.trySend(Unit) }
+            } else if (slot.phase == Phase.READY) {
+                start = reserve(connection, slot, Phase.UNSUBSCRIBING)
+            }
+            slot
+        }
+        start?.invoke()
+        while (true) {
+            val wait = synchronized(lock) {
+                if (slots[name] !== slot || slot.members.isNotEmpty()) return
+                slot.changed
+            }
+            wait.await()
+        }
+    }
+
+    // Reserve under lock, then dispatch outside it. Only the bus owns wire operations.
+    private fun reserve(connection: ManagedConnection, slot: Slot, phase: Phase): () -> Unit {
+        slot.phase = phase
+        val token = slot.changed
+        val restoring = phase == Phase.SUBSCRIBING && slot.members.any { it.admitted }
+        return {
+            supervisorScope.launch {
+                if (!connection.usable()) {
+                    invalidate(connection)
+                    return@launch
+                }
+                val error = runCatching {
                     withTimeout(wireConfirmTimeoutMs) {
-                        managed.handle.subscribe(*channels)
+                        if (phase == Phase.SUBSCRIBING) connection.handle.subscribe(slot.name)
+                        else connection.handle.unsubscribe(slot.name)
                     }
-                }
-                if (reconfirmResult.isFailure) {
-                    pubSubLogger.warn(reconfirmResult.exceptionOrNull()) {
-                        "RedisPubSubBus reconnect re-confirm failed/timed out on gen=$signaledGeneration; rebuilding"
-                    }
-                    rebuildConnectionLocked(signaledGeneration)
-                    return
-                }
+                }.exceptionOrNull()
+                settle(connection, slot, token, restoring, error)
             }
-            notifyAllSubscribersDirty()
         }
     }
 
-    private suspend fun ensureConnectionLocked(): ManagedConnection {
-        val current = activeConnection
-        if (current != null && current.handle.isOpen) return current
-        retireConnectionLocked()
-        return openAndInstallConnectionLocked()
-    }
-
-    private fun retireConnectionLocked() {
-        val current = activeConnection
-        generationCounter.incrementAndGet() // Fence callbacks before closing the retired handle.
-        activeConnection = null
-        current?.handle?.closeAsync()
-    }
-
-    private suspend fun rebuildConnectionLocked(failedGeneration: Long) {
-        if (closed.get() || generationCounter.get() != failedGeneration) return
-        retireConnectionLocked()
-        if (subscribersByChannel.isEmpty()) return
-        try {
-            openAndInstallConnectionLocked()
-        } catch (e: Exception) {
-            if (e is CancellationException && e !is TimeoutCancellationException) throw e
-            pubSubLogger.warn(e) { "RedisPubSubBus rebuild failed; retrying active subscriptions" }
-        }
-    }
-
-    private suspend fun openAndInstallConnectionLocked(): ManagedConnection {
-        val generation = generationCounter.incrementAndGet()
-        var opened: RedisPubSubConnectionHandle? = null
-        try {
-            // Retain the handle even if the timeout wins after acquisition but before return.
-            withTimeout(wireConfirmTimeoutMs) { opened = openConnection() }
-            checkNotClosed()
-            val handle = checkNotNull(opened)
-            installCallbacks(handle, generation)
-            val existingChannels = subscribersByChannel.keys.toTypedArray()
-            if (existingChannels.isNotEmpty()) {
-                withTimeout(wireConfirmTimeoutMs) { handle.subscribe(*existingChannels) }
+    private fun settle(
+        connection: ManagedConnection,
+        slot: Slot,
+        token: CompletableDeferred<Unit>,
+        restoring: Boolean,
+        error: Throwable?,
+    ) {
+        var notify = emptyList<Subscriber>()
+        var next: (() -> Unit)? = null
+        val settled = synchronized(lock) {
+            if (activeConnection !== connection || slots[slot.name] !== slot || slot.changed !== token) return
+            if (!connection.usable()) {
+                // Retirement owns this token. Do not wake anyone onto an unchanged slot.
+                connection.invalid.set(true)
+                return@synchronized false
             }
-            checkNotClosed()
-            val managed = ManagedConnection(generation, handle)
-            activeConnection = managed
-            if (existingChannels.isNotEmpty()) notifyAllSubscribersDirty()
-            return managed
+            if (error != null) {
+                slot.failPending(error)
+                if (slot.phase == Phase.UNSUBSCRIBING || restoring || error !is RedisCommandExecutionException) {
+                    connection.invalid.set(true)
+                    connection.retryAfterFailure = restoring
+                }
+                slot.reset(Phase.IDLE)
+            } else if (slot.phase == Phase.UNSUBSCRIBING) {
+                slot.reset(Phase.IDLE)
+            } else {
+                slot.reset(Phase.READY)
+                if (slot.members.isEmpty()) next = reserve(connection, slot, Phase.UNSUBSCRIBING)
+                else if (restoring) notify = slot.members.filter { it.admitted }
+            }
+            if (slot.phase == Phase.IDLE && slot.members.isEmpty()) slots.remove(slot.name, slot)
+            true
+        }
+        if (connection.invalid.get()) reconnectSignals.trySend(Unit)
+        if (!settled) return
+        next?.invoke()
+        token.complete(Unit)
+        if (connection.usable()) notify.forEach { it.deliver(RedisPubSubEvent.Reconnected) }
+    }
+
+    private fun resetSlots(openFailure: Throwable? = null) {
+        val wake = synchronized(lock) {
+            slots.values.map { slot ->
+                if (openFailure != null) slot.failPending(openFailure)
+                if (slot.members.isEmpty()) slots.remove(slot.name, slot)
+                slot.reset(Phase.IDLE)
+            }
+        }
+        wake.forEach { it.complete(Unit) }
+    }
+
+    private suspend fun openAndInstall(generation: Long) {
+        var opened: ManagedConnection? = null
+        val connection = try {
+            withTimeout(wireConfirmTimeoutMs) { opened = ManagedConnection(generation, openConnection()) }
+            checkNotNull(opened).also {
+                installCallbacks(it)
+                if (!it.handle.isOpen && !it.invalid.get()) {
+                    throw RedisConnectionException("Pub/Sub connection closed during setup.")
+                }
+            }
         } catch (error: Throwable) {
-            opened?.closeAsync()
-            // A new subscriber can be cancelled during a rebuild. The established subscribers
-            // still need their wire subscriptions restored even if no new requests arrive.
-            if (subscribersByChannel.isNotEmpty() && !closed.get()) {
-                supervisorScope.launch {
-                    delay(1_000)
-                    if (generation == generationCounter.get()) reconnectSignals.trySend(generation)
-                }
+            opened?.retire()
+            resetSlots(error)
+            if (slots.isNotEmpty()) {
+                delay(1_000)
+                reconnectSignals.trySend(Unit)
             }
-            throw error
+            return
+        }
+        val starts = synchronized(lock) {
+            if (closed || slots.isEmpty() || !connection.usable()) null else {
+                activeConnection = connection
+                slots.values.map { reserve(connection, it, Phase.SUBSCRIBING) }
+            }
+        }
+        if (starts == null) {
+            connection.retire()
+            if (slots.isNotEmpty()) {
+                delay(1_000)
+                reconnectSignals.trySend(Unit)
+            }
+        } else {
+            starts.forEach { it() }
         }
     }
 
-    private fun installCallbacks(handle: RedisPubSubConnectionHandle, generation: Long) {
-        // The new generation can receive messages while its subscriptions are being installed.
-        fun acceptsCallbacks(): Boolean = !closed.get() && handle.isOpen && generationCounter.get() == generation
+    private fun invalidate(connection: ManagedConnection) {
+        if (connection.invalid.compareAndSet(false, true)) reconnectSignals.trySend(Unit)
+    }
 
-        // Netty callbacks ONLY emit non-blocking signals; never block or suspend on event-loop threads.
-        handle.setCallbacks(
+    private fun installCallbacks(connection: ManagedConnection) {
+        connection.handle.setCallbacks(
             onMessage = { channel, message ->
-                val listeners = if (acceptsCallbacks()) subscribersByChannel[channel] else null
-                if (listeners != null) {
+                val listeners = slots[channel]?.members?.iterator()
+                if (listeners != null && activeConnection === connection && connection.usable()) {
                     val event = RedisPubSubEvent.Message(message)
-                    for (listener in listeners) {
-                        listener.deliver(event)
-                    }
+                    for (listener in listeners) listener.deliver(event)
                 }
             },
-            onReconnected = {
-                if (acceptsCallbacks()) {
-                    reconnectSignals.trySend(generation)
-                }
-            },
+            onReconnected = { invalidate(connection) },
         )
     }
 
-    private fun notifyAllSubscribersDirty() {
-        for (bucket in subscribersByChannel.values) {
-            for (listener in bucket) {
-                listener.deliver(RedisPubSubEvent.Reconnected)
-            }
-        }
-    }
-
     internal fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        reconnectSignals.close()
-        runBlocking {
-            supervisor.cancelAndJoin()
-            mutex.withLock {
-                for (bucket in subscribersByChannel.values) {
-                    for (subscriber in bucket) subscriber.close()
-                }
-                subscribersByChannel.clear()
-                retireConnectionLocked()
-            }
+        val connection: ManagedConnection?
+        val detached: List<Slot>
+        synchronized(lock) {
+            if (closed) return
+            closed = true
+            connection = activeConnection
+            connection?.invalid?.set(true)
+            activeConnection = null
+            detached = slots.values.toList()
+            slots.clear()
         }
+        reconnectSignals.close()
+        connection?.retire()
+        detached.forEach { it.changed.complete(Unit) }
+        detached.forEach { slot -> slot.members.forEach { it.close() } }
+        runBlocking { supervisor.cancelAndJoin() }
     }
 
     private fun checkNotClosed() {
-        check(!closed.get()) { "RedisPubSubBus is closed." }
+        check(!closed) { "RedisPubSubBus is closed." }
     }
 
     public companion object {
@@ -423,6 +491,10 @@ private class LettucePubSubConnectionHandle(
             }
         }
         val connAdapter = object : RedisConnectionStateAdapter() {
+            override fun onRedisDisconnected(connection: RedisChannelHandler<*, *>) {
+                onReconnected()
+            }
+
             override fun onRedisConnected(connection: RedisChannelHandler<*, *>, socketAddress: SocketAddress) {
                 // This listener was installed after connectPubSubAsync completed.
                 onReconnected()

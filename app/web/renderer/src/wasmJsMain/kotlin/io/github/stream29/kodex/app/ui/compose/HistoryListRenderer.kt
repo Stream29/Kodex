@@ -109,8 +109,22 @@ internal fun HistoryStreamingItem.Output.sameStreamAs(other: HistoryStreamingIte
 private fun AgentHistoryViewModel.currentWindow(): HistoryItemWindow =
     presentation?.value?.window ?: historyItems.value
 
-private fun AgentHistoryViewModel.currentStreaming(): HistoryStreamingItem? =
-    presentation?.value?.streaming ?: streamingItem.value
+private fun AgentHistoryViewModel.sampleWindowAndStreaming(): Pair<HistoryItemWindow, HistoryStreamingItem?> {
+    val frame = presentation?.value
+    return if (frame != null) frame.window to frame.streaming
+    else historyItems.value to streamingItem.value
+}
+
+private fun isCurrentStreamingMessage(
+    generation: Long,
+    item: HistoryStreamingItem.Output,
+    window: HistoryItemWindow,
+    streaming: HistoryStreamingItem?,
+): Boolean {
+    if (window.generation != generation) return false
+    val current = streaming as? HistoryStreamingItem.Output ?: return false
+    return current.hasAssistantMessage() && item.hasAssistantMessage() && current.sameStreamAs(item)
+}
 
 internal fun ComposeHistoryViewState.canToggleStoredMarkdown(
     model: AgentHistoryViewModel, generation: Long, index: Long, item: HistoryItemViewModel,
@@ -125,9 +139,20 @@ internal fun ComposeHistoryViewState.canToggleStoredMarkdown(
 internal fun ComposeHistoryViewState.canToggleStreamingMarkdown(
     model: AgentHistoryViewModel, generation: Long, item: HistoryStreamingItem.Output,
 ): Boolean {
-    if (owner !== model || revokeMountedGesture == null || model.currentWindow().generation != generation) return false
-    val current = model.currentStreaming() as? HistoryStreamingItem.Output ?: return false
-    if (!current.hasAssistantMessage() || !item.hasAssistantMessage() || !current.sameStreamAs(item)) return false
+    if (owner !== model || revokeMountedGesture == null) return false
+    val (window, streaming) = model.sampleWindowAndStreaming()
+    return canToggleStreamingMarkdown(model, generation, item, window, streaming)
+}
+
+internal fun ComposeHistoryViewState.canToggleStreamingMarkdown(
+    model: AgentHistoryViewModel,
+    generation: Long,
+    item: HistoryStreamingItem.Output,
+    window: HistoryItemWindow,
+    streaming: HistoryStreamingItem?,
+): Boolean {
+    if (owner !== model || revokeMountedGesture == null) return false
+    if (!isCurrentStreamingMessage(generation, item, window, streaming)) return false
     return item.typed != null || markdownModes.streamIsEligible(generation, item.streamIdentity())
 }
 
@@ -256,9 +281,16 @@ private class ComposeHistoryListRenderer(
         val entryFocus = remember(model) { mutableMapOf<HistoryItemViewModel, FocusRequester>() }
         val currentWindow by rememberUpdatedState(window)
         val currentFirstCommittedIndex by rememberUpdatedState(firstCommittedIndex)
-        val presentation = model.presentation?.collectAsState()?.value
-        val streaming = (if (presentation != null) presentation.streaming else model.streamingItem.collectAsState().value)
-            as? HistoryStreamingItem.Output
+        val sampled = currentHistoryPresentation(model, window)
+        val presentationFlow = model.presentation
+        val streaming = when {
+            sampled != null -> sampled.streaming
+            presentationFlow != null -> {
+                val currentFrame = presentationFlow.collectAsState().value
+                if (currentFrame.window.generation == window.generation) currentFrame.streaming else null
+            }
+            else -> model.streamingItem.collectAsState().value
+        } as? HistoryStreamingItem.Output
         val effectiveLatestKey = if (firstCommittedIndex == 0 && window.size > 0 && latestKey === window.peek(0)) {
             CommittedRowKey(window.generation, window.keyAt(0))
         } else latestKey
@@ -634,8 +666,16 @@ private class ComposeHistoryListRenderer(
         content: @Composable () -> Unit,
     ) {
         val output = item as? HistoryStreamingItem.Output
+        val inheritedMarkdown = LocalHistoryStreamingMarkdown.current
+        val matchingMarkdown = output?.let {
+            val identity = HistoryStreamingIdentity(it.streamIdentity())
+            inheritedMarkdown?.takeIf { retained -> retained.generation == generation && retained.identity == identity }
+        }
         if (output == null || !output.hasAssistantMessage()) {
-            CompositionLocalProvider(LocalInsideStreamingItem provides (output != null)) {
+            CompositionLocalProvider(
+                LocalInsideStreamingItem provides (output != null),
+                LocalHistoryStreamingMarkdown provides matchingMarkdown,
+            ) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     content()
                 }
@@ -646,9 +686,9 @@ private class ComposeHistoryListRenderer(
         val origin = remember(model, HistoryStreamingIdentity(streamId)) { ComposeMenuOrigin() }
         if (output.typed != null) {
             SideEffect {
-                val current = model.currentStreaming() as? HistoryStreamingItem.Output
-                if ((state.owner == null || state.owner === model) && model.currentWindow().generation == generation &&
-                    current != null && current.sameStreamAs(output)
+                val (window, currentStreaming) = model.sampleWindowAndStreaming()
+                if ((state.owner == null || state.owner === model) &&
+                    isCurrentStreamingMessage(generation, output, window, currentStreaming)
                 ) state.markdownModes.reportStreamEligibility(generation, streamId, true)
             }
         }
@@ -686,12 +726,15 @@ private class ComposeHistoryListRenderer(
         ) {
             CompositionLocalProvider(
                 LocalInsideStreamingItem provides true,
+                LocalHistoryStreamingMarkdown provides matchingMarkdown,
                 LocalAssistantMarkdownRaw provides state.markdownModes.streamIsRaw(generation, streamId),
                 LocalAssistantStreamEligibility provides { isEligible ->
-                    val current = model.currentStreaming() as? HistoryStreamingItem.Output
-                    if (isEligible != null && (state.owner == null || state.owner === model) && model.currentWindow().generation == generation &&
-                        current != null && current.hasAssistantMessage() && current.sameStreamAs(output)
-                    ) state.markdownModes.reportStreamEligibility(generation, streamId, isEligible)
+                    if (isEligible != null && (state.owner == null || state.owner === model)) {
+                        val (window, currentStreaming) = model.sampleWindowAndStreaming()
+                        if (isCurrentStreamingMessage(generation, output, window, currentStreaming)) {
+                            state.markdownModes.reportStreamEligibility(generation, streamId, isEligible)
+                        }
+                    }
                 },
             ) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {

@@ -24,6 +24,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -154,6 +155,10 @@ public object TurnStoreContractTests {
         val otherPayload = steer(command.commandId, command.targetEpoch, text = "different")
         val initial = store.listControlsWithVersion(agent)
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+        assertTrue(store.hasControlAdmission(agent, retry, ControlDeduplicationScope.Client))
+        assertFalse(store.hasControlAdmission(agent, retry, ControlDeduplicationScope.System))
+        assertFalse(store.hasControlAdmission(otherAgent, retry, ControlDeduplicationScope.Client))
+        assertFalse(store.hasControlAdmission(agent, otherPayload, ControlDeduplicationScope.Client))
         val queued = ControlsSnapshot(initial.version + 1, listOf(command))
         assertEquals(queued, store.listControlsWithVersion(agent))
         assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
@@ -165,6 +170,7 @@ public object TurnStoreContractTests {
         val lease = store.startTurn(agent, TurnLeaseId("admission")).leaseId
         assertEquals(command, store.ackHead(agent, lease))
         val empty = ControlsSnapshot(queued.version + 1, emptyList())
+        assertTrue(store.hasControlAdmission(agent, retry, ControlDeduplicationScope.Client))
         assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, otherPayload))
         assertEquals(empty, store.listControlsWithVersion(agent), "admission survives ack but never restores work")
@@ -199,6 +205,8 @@ public object TurnStoreContractTests {
             ControlAdmission.Accepted,
             store.enqueueControl(scopedAgent, sharedSystem, ControlDeduplicationScope.System),
         )
+        assertTrue(store.hasControlAdmission(scopedAgent, sharedSystem, ControlDeduplicationScope.System))
+        assertFalse(store.hasControlAdmission(scopedAgent, sharedClient, ControlDeduplicationScope.System))
         assertEquals(
             ControlAdmission.AlreadyAccepted,
             store.enqueueControl(scopedAgent, sharedClient.copy(traceparent = "tp"), ControlDeduplicationScope.Client),
@@ -232,7 +240,10 @@ public object TurnStoreContractTests {
         assertTrue(store.finishTurnIfIdle(agent, lease, store.listRawControlsWithVersion(agent).version))
         val empty = store.listControlsWithVersion(agent)
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, replacement))
-        advanceDedupMs(dedupTtlMs + 1)
+        advanceDedupMs(dedupTtlMs / 2)
+        assertTrue(store.hasControlAdmission(agent, first, ControlDeduplicationScope.Client))
+        advanceDedupMs(dedupTtlMs - dedupTtlMs / 2 + 1)
+        assertFalse(store.hasControlAdmission(agent, first, ControlDeduplicationScope.Client))
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, replacement))
         assertEquals(ControlsSnapshot(empty.version + 1, listOf(replacement)), store.listControlsWithVersion(agent))
 
@@ -710,6 +721,13 @@ public object TurnStoreContractTests {
         val clock = TurnClock(17)
         val phase = TurnPhase.RequestLlm(TurnStream(RevertClock(3), clock, "stream-a", 4))
         val streaming = running.copy(turnClock = clock, phase = phase)
+        val bigEpoch = RevertClock(9_007_199_254_740_993L)
+        val bigIndex = 9_007_199_254_740_995L
+        val bigTail1 = 9_007_199_254_740_994L
+        val bigTail2 = 9_007_199_254_740_992L
+        assertFailsWith<IllegalArgumentException> {
+            running.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+        }
         store.subscribeTurnState(agent).observe { updates ->
             assertEquals(TurnState.NotActive, updates.receive())
             store.startTurn(agent, lease)
@@ -721,9 +739,21 @@ public object TurnStoreContractTests {
             assertFalse(store.transitionTurnState(agent, streaming, running))
             assertFalse(store.transitionTurnState(agent, streaming, running.copy(turnClock = TurnClock(18))))
             assertFalse(store.transitionTurnState(agent, streaming, running.copy(turnClock = clock, phase = TurnPhase.Cancelling())))
-            assertEquals(streaming, store.getTurnState(agent))
-            val tool = running.copy(turnClock = clock, phase = TurnPhase.ExecuteTool)
-            assertTrue(store.transitionTurnState(agent, streaming, tool))
+            val bounded = streaming.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex))
+            assertTrue(store.transitionTurnState(agent, streaming, bounded))
+            assertEquals(bounded, updates.receive())
+            assertFalse(store.transitionTurnState(agent, bounded, streaming))
+            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(RevertClock(bigEpoch.value + 1), bigIndex))))
+            assertFalse(store.transitionTurnState(agent, bounded, bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex + 1))))
+            val reverted1 = bounded.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail1))
+            assertTrue(store.transitionTurnState(agent, bounded, reverted1))
+            assertEquals(reverted1, updates.receive())
+            val reverted2 = reverted1.copy(workBoundary = TurnWorkBoundary(bigEpoch, bigIndex, bigTail2))
+            assertTrue(store.transitionTurnState(agent, reverted1, reverted2))
+            assertEquals(reverted2, updates.receive())
+            assertEquals(reverted2, store.getTurnState(agent))
+            val tool = reverted2.copy(phase = TurnPhase.ExecuteTool)
+            assertTrue(store.transitionTurnState(agent, reverted2, tool))
             assertEquals(tool, updates.receive())
             assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
             val cancelling = tool.copy(phase = TurnPhase.Cancelling())
@@ -735,6 +765,10 @@ public object TurnStoreContractTests {
             assertEquals(TurnState.NotActive, updates.receive())
             assertFalse(store.transitionTurnState(agent, streaming, tool))
         }
+        val nextLease = TurnLeaseId("cas-next")
+        store.startTurn(agent, nextLease)
+        assertEquals(TurnState.Active(nextLease), store.getTurnState(agent))
+        assertTrue(store.finishTurnIfIdle(agent, nextLease, store.listRawControlsWithVersion(agent).version))
     }
 
     public suspend fun testHeadMerge(store: TurnStore) {
@@ -825,12 +859,17 @@ public object TurnStoreContractTests {
         val lease = store.startTurn(agent, TurnLeaseId("stopped"))
         val state = TurnState.Active(lease.leaseId)
         val clock = TurnClock(Long.MAX_VALUE)
-        assertTrue(store.transitionTurnState(agent, state, state.copy(turnClock = clock)))
+        val boundary = TurnWorkBoundary(
+            revertClock = RevertClock(9_007_199_254_740_993L),
+            mainTrackIndex = 9_007_199_254_740_995L,
+            revertedHeadIndex = 9_007_199_254_740_994L,
+        )
+        assertTrue(store.transitionTurnState(agent, state, state.copy(turnClock = clock, workBoundary = boundary)))
         val reason = TurnStopReason.Failed("interrupted")
         assertEquals(StopResult.Requested, store.signalCancel(agent, lease.leaseId, reason))
         advanceMs(lease.ttlMs + 1)
         val stopped = store.claimExpiredWatchdog().single()
-        val expected = state.copy(turnClock = clock, phase = TurnPhase.Cancelling(reason))
+        val expected = state.copy(turnClock = clock, phase = TurnPhase.Cancelling(reason), workBoundary = boundary)
         assertEquals(expected, stopped.expiredTurn)
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, TurnControl.Resume("recover", RevertClock(0), 3)))
         assertFalse(store.removeWatchdogIfClaimed(stopped))
@@ -845,5 +884,8 @@ public object TurnStoreContractTests {
         assertEquals(TurnReleasePhase.Cancelling, store.releaseAndWake(agent, replacement.leaseId, stopSettled = true))
         assertEquals(listOf(queued), store.listControlsWithVersion(agent).commands)
         assertEquals(null, store.inspectTurnRecoveryState(agent).retainedState)
+        val fresh = store.startTurn(agent, TurnLeaseId("fresh-after-release"))
+        assertEquals(TurnState.Active(fresh.leaseId), store.getTurnState(agent))
+        assertTrue(store.finishTurnIfIdle(agent, fresh.leaseId, store.listRawControlsWithVersion(agent).version))
     }
 }

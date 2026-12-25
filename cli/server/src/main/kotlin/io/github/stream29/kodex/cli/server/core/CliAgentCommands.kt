@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProb
 
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
-import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentsession.toAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -17,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.resolveAgentCwdPrefix
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
@@ -36,13 +36,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentSpawn) { args ->
         val source = callerSourceOrNull()
         if (args.flag("--root") || source == null) return@command spawnRootSession(backend, args, source)
-        args.operands(0)
         val name = args.option("--name") ?: cliUsage("Missing required --name.")
-        val spawn = parseSpawnArguments(args)
-        val message = args.textInput("--message", required = true)!!
+        val spawn = parseSpawnArguments(args, args.requireParsed<ParsedStaticArgs.AcpOverrides>().entries)
+        val message = args.textInput("--message") ?: cliUsage("Specify --message or --file.")
         if (message.isBlank()) cliUsage("Task text must not be blank.")
         executeSessionAgentEnvelope(initialPhase = "spawn") {
-            val (cwd, provider) = foldSpawnOptions(backend, spawn, source) { phase = it }
+            val (cwd, provider, conditions) = foldSpawnOptions(backend, spawn, source) { phase = it }
             phase = "spawn"
             when (val reply = backend.spawnSubagent(
                 SubagentSpawnRequest(
@@ -52,6 +51,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                     cwd = cwd,
                     providerConfig = provider,
                 ),
+                conditions,
             )) {
                 is SubagentSpawnResult.Created -> buildJsonObject {
                     put("root_agent_id", reply.rootAgentId.value)
@@ -68,11 +68,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentList) { args ->
+        val parsed = args.requireParsed<ParsedStaticArgs.AgentList>()
         val query = AgentCatalogQuery(
-            parentAgentId = args.intOption("--parent")?.let(::AgentId),
-            sessionTypes = args.typeFilter(),
-            offset = args.intOption("--offset") ?: 0,
-            limit = args.intOption("--limit") ?: 20,
+            parentAgentId = parsed.parentAgentId?.let(::AgentId),
+            sessionTypes = parsed.sessionTypes,
+            offset = parsed.offset,
+            limit = parsed.limit,
         )
         executeSessionAgentEnvelope(initialPhase = "list") {
             val page = backend.listAgents(query)
@@ -103,12 +104,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentRead) { args ->
         val target = args.requiredAgentId()
-        val types = args.typeFilter()?.mapTo(mutableSetOf(), CommitType::fromWireName) ?: CommitType.entries.toSet()
+        val parsed = args.requireParsed<ParsedStaticArgs.AgentRead>()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "read") {
             val page = backend.readAgentCommits(
-                target, types, from = args.option("--from")?.toLong() ?: 1L, to = args.option("--to")?.toLong(),
-                first = args.intOption("--first"), last = args.intOption("--last"),
-                expectedEpoch = args.option("--expected-epoch")?.let { RevertClock(it.toLong()) },
+                target, parsed.types, from = parsed.from, to = parsed.to,
+                first = parsed.first, last = parsed.last,
+                expectedEpoch = parsed.expectedEpoch?.let(::RevertClock),
             )
             buildJsonObject {
                 put("agent_id", target.value)
@@ -136,8 +137,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentRename) { args ->
         val target = args.requiredAgentId()
-        val rawName = args.option("--name") ?: cliUsage("Missing required --name.")
-        val name = normalizeSingleLineAgentName(rawName) ?: cliUsage("Name must be non-blank single-line text.")
+        val name = args.requireParsed<ParsedStaticArgs.Name>().value
         executeSessionAgentEnvelope(agentId = target, initialPhase = "rename") {
             val writtenName = backend.renameAgent(target, name)
             buildJsonObject {
@@ -148,7 +148,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentStatus) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
             args.option("--compact-command")?.let { commandId ->
@@ -177,7 +176,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentConfigGet) { args ->
-        args.operands(0)
         val target = agentOrDefaultTarget(args)
         val settings = backend.readAgentSnapshot(target).settings
         val cwd = displayAgentCwd(backend.getEnvironmentsForCwdDisplay(), settings.cwd)
@@ -213,7 +211,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         })
     }
     command(CliCommandId.AgentConfigSet) { args ->
-        args.operands(0)
         val target = agentOrDefaultTarget(args)
         val parsed = parseSpawnArguments(args)
         val overrides = buildMap<String, String?> {
@@ -226,7 +223,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         }
         val change = CliAgentConfigChange(parsed.cwd, parsed.providerId, parsed.model, parsed.reasoningEffort,
             parsed.serviceTier, parsed.acpClientConfigId, overrides)
-        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
+        val resume = args.requireParsed<ParsedStaticArgs.Resume>().value
         executeSessionAgentEnvelope(agentId = target, initialPhase = "preflight", successStatus = HttpStatusCode.Accepted) {
             val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change, resume)
             buildJsonObject {
@@ -238,13 +235,12 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentCommit) { args ->
-        args.operands(0)
         val target = agentOrDefaultTarget(args)
         val callerAgentId = agentId
         if (callerAgentId != null && callerAgentId != target.value) {
             rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
         }
-        val message = args.option("--message") ?: cliUsage("Missing required --message TEXT.")
+        val message = args.option("--message")!!
         progressNoteProblem(message)?.let { cliUsage(it) }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "commit", successStatus = HttpStatusCode.Accepted) {
             val accepted = backend.commitProgress(target, Uuid.generateV7().toString(), message)
@@ -257,9 +253,8 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentSubmit) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
-        val message = args.textInput("--message", required = true)!!
+        val message = checkNotNull(args.textInput("--message"))
         if (message.isEmpty()) cliUsage("Message text must not be empty.")
         executeSessionAgentEnvelope(agentId = target, initialPhase = "submit", successStatus = HttpStatusCode.Accepted) {
             val accepted = backend.submitAgentMessage(
@@ -276,7 +271,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentResume) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "resume", successStatus = HttpStatusCode.Accepted) {
             val accepted = backend.resumeAgent(target, Uuid.generateV7().toString())
@@ -289,7 +283,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentStop) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "stop") {
             val lease = backend.getActiveTurnLeaseId(target)
@@ -356,10 +349,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentThrow) { args ->
-        args.operands(0)
         val inlineMessage = args.option("--message")
-        if (inlineMessage != null && args.hasFile) cliUsage("--message and --file are mutually exclusive.")
-        if (inlineMessage == null && !args.hasFile) cliUsage("Specify --message or --file.")
         if (inlineMessage != null && (inlineMessage.isBlank() || '\u0000' in inlineMessage)) {
             cliUsage("Failure message must not be blank or contain NUL.")
         }
@@ -369,7 +359,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                 ?: throw CliOperationRejected("invalid_source", "Throw requires the calling Agent's own invocation.")
             val lease = backend.getActiveTurnLeaseId(caller)
                 ?: throw CliOperationRejected("no_active_turn", "The calling Agent has no active turn.")
-            val message = inlineMessage ?: args.readFile()!!
+            val message = inlineMessage ?: checkNotNull(args.readFile())
             if (message.isBlank() || '\u0000' in message) cliUsage("Failure message must not be blank or contain NUL.")
             val result = backend.throwAgentTurn(caller, lease, message)
             when (result) {
@@ -389,7 +379,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentFork) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "fork") {
             val forked = backend.forkAgent(target)
@@ -398,9 +387,8 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentCompact) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
-        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
+        val resume = args.requireParsed<ParsedStaticArgs.Resume>().value
         executeSessionAgentEnvelope(agentId = target, initialPhase = "compact", successStatus = HttpStatusCode.Accepted) {
             val accepted = backend.compactAgent(target, Uuid.generateV7().toString(), resume)
             buildJsonObject {
@@ -412,15 +400,10 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AgentRevert) { args ->
-        args.operands(0)
         val target = args.requiredAgentId()
-        val resume = args.option("--resume")?.toBooleanStrictOrNull() ?: cliUsage("Specify --resume true or --resume false.")
-        val untilExclusive = args.option("--until-exclusive")?.toLongOrNull()?.takeIf { it > 1L }
-            ?: cliUsage("--until-exclusive must be >= 2 to preserve initialization at commit index 1.")
-        val epoch = args.option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
-            ?: cliUsage("--expected-epoch must be a non-negative integer.")
+        val parsed = args.requireParsed<ParsedStaticArgs.AgentRevert>()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "revert", successStatus = HttpStatusCode.Accepted) {
-            val accepted = backend.revertAgent(target, Uuid.generateV7().toString(), RevertClock(epoch), untilExclusive, resume)
+            val accepted = backend.revertAgent(target, Uuid.generateV7().toString(), RevertClock(parsed.expectedEpoch), parsed.untilExclusive, parsed.resume)
             buildJsonObject {
                 put("agent_id", target.value)
                 put("command_id", accepted.commandId)
@@ -486,8 +469,6 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         contextWindow = contextWindow,
     )
 }
-
-private fun CliArguments.intOption(name: String): Int? = option(name)?.trim()?.toInt()
 
 private fun displayAgentCwd(environments: List<EnvironmentDescriptor>, cwd: AgentCwd): String =
     "${resolveAgentCwdPrefix(environments, cwd.environmentId)}:${cwd.path}"

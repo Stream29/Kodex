@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -30,6 +31,7 @@ private fun urlFields(
             BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
             BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
+            BusinessToken.TerminalRef -> JsonPrimitive(raw.takeIf { EnvironmentTerminalRef.isValid(it) } ?: invalidUrl())
         }
         field.name to scalar
     }

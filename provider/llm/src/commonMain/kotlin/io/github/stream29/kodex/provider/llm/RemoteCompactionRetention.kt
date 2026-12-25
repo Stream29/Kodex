@@ -80,10 +80,7 @@ private inline fun selectItems(
             return
         }
         if (optionalBudget == 0L) return
-        val candidate = when (item) {
-            is IndexEvent.NoSteer.SubagentCreated -> item.copy(prompt = "")
-            else -> item
-        }
+        val candidate = item.checkpointItem()
         val cost = candidate.retainedTokenCount()
         if (cost > optionalBudget) {
             optionalBudget = 0L
@@ -106,7 +103,13 @@ private inline fun selectItems(
 private fun CompactionRetainedItem.retainedTokenCount(): Long =
     estimateHistoryItemsTokens(toCompactionRetainedResponseHistoryItems()).coerceAtLeast(1L)
 
-private fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
+internal fun CompactionRetainedItem.checkpointItem(): CompactionRetainedItem =
+    if (this is IndexEvent.NoSteer.SubagentCreated && prompt.isNotEmpty()) copy(prompt = "") else this
+
+internal fun CompactionPoint.requiredInbound(): List<CompactionRetainedItem> =
+    retainedItems.filter { it.commitType == CommitType.IndexEventSteer }
+
+internal fun CompactionPoint.collectRetainedItems(): List<CompactionRetainedItem> = when (this) {
     is CompactionPoint.Pruned -> items.flatMap {
         when (it) {
             is CompactionRetainedItem -> listOf(it)
@@ -145,7 +148,6 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
             if (rebuild == null && commits.any {
                     it is CompactionPoint &&
                         it !is CompactionPoint.Native &&
-                        it !is CompactionPoint.Summary &&
                         it !is CompactionPoint.Handoff
                 }
             ) throw failure
@@ -154,10 +156,8 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
         batch = rebuild?.invoke(head) ?: commits.map { item ->
             when {
                 item is CompactionPoint -> {
-                    val required = item.retainedItems.filter { it.commitType == CommitType.IndexEventSteer }
-                    val retained = buildCompactionRetainedItems(head, epoch, required)
+                    val retained = buildCompactionRetainedItems(head, epoch, item.requiredInbound())
                     when (item) {
-                        is CompactionPoint.Summary -> item.copy(retainedItems = retained)
                         is CompactionPoint.Native -> item.copy(retainedItems = retained)
                         is CompactionPoint.Handoff -> {
                             val throughPosition = getLastCommitsIn(head..head, limit = 1, expectedRevertClock = epoch)

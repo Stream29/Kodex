@@ -7,12 +7,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.EventDatabase
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.*
@@ -65,7 +65,7 @@ public fun CliHandlers.registerCliEventAwaitCommand(
         val ids = args.values("--event")
         val targets = ids.map { parseDynamicEventIdOrNull(it) ?: rejectBusiness(BusinessErrorCode.INVALID_EVENT_ID) }
         if (ids.distinct().size != ids.size) cliUsage("Specify each --event ID only once.")
-        val timeout = args.option("--timeout")?.toLong()?.seconds
+        val timeout = args.requireParsed<ParsedStaticArgs.EventAwait>().timeout
         val managedAgent = host?.takeIf { it.terminalId == null }?.agentId?.takeIf { agent ->
             database.suspendTransaction { database.agentLocks.isAcpRunner(this, agent) }
                 ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)

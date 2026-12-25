@@ -122,6 +122,7 @@ internal class CloudBusinessRoutes(
         val upload = method == HttpMethod.Put
         endpoint(id, path.removePrefix(BusinessHttpPrefix), method, sse = false, requiresCommandNonce = upload,
             preserveBinaryPreflightRejection = upload,
+            requestClass = HttpRequestClass.FileTransfer,
         ) { observation ->
             observation.beginUnary(businessHttpProtocol())
             val identity = prepareIdentity(observation)
@@ -204,10 +205,12 @@ internal class CloudBusinessRoutes(
         sse: Boolean,
         requiresCommandNonce: Boolean,
         preserveBinaryPreflightRejection: Boolean = false,
+        requestClass: HttpRequestClass = HttpRequestClass.Business,
         serve: suspend RoutingCall.(BusinessObservation) -> Unit,
     ) {
         check(registered.add(id)) { "Duplicate business route: $id" }
         root.route(path, method) {
+            markHttpRequestClass(requestClass)
             install(HttpRequestLifecycle) { cancelCallOnClose = true }
             handle {
                 val requestId = call.callId ?: UUID.randomUUID().toString().also { call.response.header(HttpHeaders.XRequestId, it) }
@@ -463,6 +466,7 @@ internal data class BusinessObservationEvent(
     val writeFailure: String? = null,
     val effect: BusinessEffect? = null,
     val readFailure: String? = null,
+    val subscriptionEnd: BusinessSubscriptionEnd? = null,
 )
 
 private val businessLogger = KotlinLogging.logger {}
@@ -472,6 +476,7 @@ private fun formatBusinessObservation(event: BusinessObservationEvent, slow: Boo
         "stage=${event.stage} outcome=${event.outcome} elapsedMs=${event.elapsedMs} status=${event.status} code=${event.code}" +
         (event.sseLimit?.let { " sseLimit=$it" } ?: "") +
         (event.effect?.let { " effect=${it.wireName()}" } ?: "") +
+        (event.subscriptionEnd?.takeIf { event.stage == BusinessStage.End }?.let { " subscriptionEnd=${it.name}" } ?: "") +
         when {
             event.stage == BusinessStage.RequestRead -> " readFailure=${event.readFailure}"
             event.stage == BusinessStage.ResponseWrite -> " writeFailure=${event.writeFailure}"
@@ -589,7 +594,7 @@ internal class BusinessObservation(
                 observeWriteFailure(failure)
                 // Jetty delivers a reset during a pending write to its callback instead of the
                 // request failure listener. The SSE producer may already be waiting for an update.
-                streamJob?.cancel(CancellationException("Client disconnected", failure))
+                streamJob?.cancelForClientDisconnect()
             }
             observingJettyWrite = true
         }
@@ -675,10 +680,11 @@ internal class BusinessObservation(
         code: BusinessErrorCode? = null,
         sseLimit: BusinessSseLimitReason? = null,
         effect: BusinessEffect? = null,
+        subscriptionEnd: BusinessSubscriptionEnd? = null,
     ) {
         if (!terminal) {
             terminal = true
-            record(BusinessStage.End, outcome, start, status, code, sseLimit, effect)
+            record(BusinessStage.End, outcome, start, status, code, sseLimit, effect, subscriptionEnd = subscriptionEnd)
             status?.let { serverSpan?.setAttribute("http.response.status_code", it.toLong()) }
             if (status != null && status >= 500) serverSpan?.setStatus(StatusCode.ERROR)
             serverSpan?.setAttribute("kodex.outcome", outcome.name.lowercase())
@@ -711,6 +717,7 @@ internal class BusinessObservation(
             error.code,
             (failure as? BusinessRejected)?.sseLimit,
             error.effect,
+            (failure as? BusinessSubscriptionStopped)?.reason,
         )
     }
 
@@ -745,6 +752,7 @@ internal class BusinessObservation(
         effect: BusinessEffect? = null,
         readFailure: Throwable? = null,
         writeFailure: Throwable? = null,
+        subscriptionEnd: BusinessSubscriptionEnd? = null,
     ) {
         if (serverSpan?.isRecording == true) {
             val attributes = io.opentelemetry.api.common.Attributes.builder()
@@ -778,6 +786,7 @@ internal class BusinessObservation(
                 } else null)?.businessDiagnostic()?.singleLineDiagnostic(),
                 effect = effect,
                 readFailure = readFailure?.businessDiagnostic()?.singleLineDiagnostic(),
+                subscriptionEnd = if (stage == BusinessStage.End) subscriptionEnd else null,
         )
         if (telemetry != null && spanContext != null) {
             telemetry.observe(event, spanContext, handshake?.elapsedNow()?.inWholeNanoseconds?.div(1e9))

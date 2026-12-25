@@ -57,7 +57,17 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertFailsWith<IllegalArgumentException> {
             db.revertTo(RevertClock(0), TurnClock(0), 0L, resume = false)
         }
-        assertEquals(1L, db.revertTo(RevertClock(0), TurnClock(0), 1L, resume = false).headIndex)
+        val observedTails = mutableListOf<Long>()
+        assertEquals(
+            1L,
+            db.revertTo(RevertClock(0), TurnClock(0), 5L, resume = false, verifyLease = observedTails::add).headIndex,
+        )
+        assertEquals(listOf(1L), observedTails)
+        assertEquals(
+            1L,
+            db.revertTo(RevertClock(1), TurnClock(0), 1L, resume = false, verifyLease = observedTails::add).headIndex,
+        )
+        assertEquals(listOf(1L, 1L), observedTails)
         assertEquals(CommitType.SnapshotLlmSettings, db.getCommitExact(1L).single().commit.commitType)
     }
 

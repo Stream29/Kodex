@@ -336,11 +336,18 @@ private class InMemoryTimeline(
         return group
     }
 
-    fun revertTo(commitIndex: Long, resume: Boolean, commandId: String?, timestamp: Instant = Clock.System.now()) {
+    fun revertTo(
+        commitIndex: Long,
+        resume: Boolean,
+        commandId: String?,
+        timestamp: Instant = Clock.System.now(),
+        verifyLease: ((Long) -> Unit)? = null,
+    ) {
         require(commitIndex >= 1L) { "Revert boundary $commitIndex must be >= 1." }
-        check(nonce.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
         val end = if (commitIndex == Long.MAX_VALUE) groups.size else positionAtOrAfter(commitIndex + 1)
         val retained = groups.subList(0, end).asReversed()
+        verifyLease?.invoke(retained.firstOrNull()?.index ?: 0L)
+        check(nonce.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
         val hasInitialSettings = groups.firstOrNull { it.index == 1L }?.records?.any { it.commit is KodexAgentSettings } == true
         val retainedPending = retained.firstNotNullOfOrNull { group ->
             group.records.lastOrNull { it.commit is Snapshot.PendingTools }?.commit as? Snapshot.PendingTools
@@ -831,14 +838,13 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
-        expectedTurnClock: TurnClock?,
+        expectedTurnClock: TurnClock,
         trailingCommits: List<AgentCommit>,
         timestamp: Instant,
         expectedLeaseId: String?,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Long? = access {
-        if (expectedTurnClock == null) requireRevertClock(expectedRevertClock)
-        else requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
+        requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
         val commits = listOfNotNull(settingsPatch(transform, trailingCommits)) + trailingCommits
         if (commits.isEmpty()) null else appendNotifying(commits, timestamp)
     }
@@ -864,15 +870,14 @@ public actual class InMemoryKodexAgentStorage private constructor(
         expectedLeaseId: String?,
         resume: Boolean,
         commandId: String?,
-        verifyLease: (() -> Unit)?,
+        verifyLease: ((Long) -> Unit)?,
     ): TimelineHead = access {
         require(commitIndex >= 1L) { "Revert boundary $commitIndex must be >= 1." }
         requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null, expectedLeaseId = expectedLeaseId)
         if (commitIndex > headIndex) {
             throw InvalidHistoryBoundaryException(commitIndex, head())
         }
-        verifyLease?.invoke()
-        revertTo(commitIndex, resume, commandId)
+        revertTo(commitIndex, resume, commandId, verifyLease = verifyLease)
         onUnstableChanged(latestPendingCommit())
         head()
     }

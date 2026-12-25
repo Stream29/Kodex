@@ -38,10 +38,28 @@ public enum class SteerPreflightResult {
 
 public fun interface ProviderStreamSink {
     public suspend fun emit(event: AgentStreamEvent)
+
+    /**
+     * Emits an incremental event, calling [recovery] synchronously only if this emission opens
+     * a fresh stream generation that needs the active part's header and full uncommitted text.
+     */
+    public suspend fun emit(
+        event: AgentStreamEvent,
+        recovery: () -> List<AgentStreamEvent>,
+    ) {
+        emit(event)
+    }
 }
 
 public typealias CheckpointCommit =
     suspend (MainTrackFrontier, List<AgentCommit>, Long?, List<PendingRecord>?) -> Long
+
+public enum class AcpOutputSealMode {
+    None,
+    SealCommitted,
+    DeferReasoning,
+    SealDeferredHandover,
+}
 
 public interface RequestControl {
     public suspend fun requireActiveTurn()
@@ -50,6 +68,50 @@ public interface RequestControl {
     public suspend fun currentControlsVersion(): Long
     public fun observeControlsVersion(): Flow<Long>
     public suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T
+
+    /**
+     * Opens a streaming output scope, optionally deferring stream creation until the first
+     * qualifying event when [openOnEntry] is `false`. The default delegates to
+     * [withStreamingOutput] solely for compatibility with existing [RequestControl]
+     * implementations and does not guarantee deferred opening.
+     */
+    public suspend fun <T> withStreamingOutput(
+        openOnEntry: Boolean,
+        block: suspend ProviderStreamSink.() -> T,
+    ): T = withStreamingOutput(block)
+
+    /**
+     * Recovery-only settlement for a model response commit whose reply was lost. Verifies
+     * lease, generation, turn clock, and actual frontier under the owner's write lock before
+     * sealing [commitIndex] (when [hasSealableOutput] is true and main track advanced) or revoking.
+     */
+    public suspend fun settleRecoveredModelResponse(
+        expected: MainTrackFrontier,
+        commitIndex: Long,
+        hasSealableOutput: Boolean,
+    ) {}
+
+    /** Discards the active unsealed stream segment (e.g. an emitted ACP alert segment). */
+    public suspend fun discardStreamingOutput() {}
+
+    /** Attaches [mode] to ACP output commits executed inside [block]. */
+    public suspend fun <T> withAcpCommitSeal(
+        mode: AcpOutputSealMode,
+        block: suspend () -> T,
+    ): T = block()
+
+    /** Verifies a uniquely recovered ACP commit group under the write lock before sealing. */
+    public suspend fun confirmAcpRecoveredSeal(
+        expected: MainTrackFrontier,
+        commitIndex: Long,
+        mode: AcpOutputSealMode,
+    ) {}
+
+    /** Completes sealing for the pending ACP segment after trailing `PartEnded`. */
+    public suspend fun completeAcpOutputSeal(mode: AcpOutputSealMode) {}
+
+    /** Aborts any pending or deferred ACP seal and revokes its unsealed stream. */
+    public suspend fun abortAcpOutputSeal() {}
 }
 
 public interface RequestWrites {

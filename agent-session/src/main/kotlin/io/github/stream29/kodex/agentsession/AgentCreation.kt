@@ -171,8 +171,16 @@ public class AgentCreationResolver(
         source: KodexAgentSettings?,
         cwd: AgentCwd?,
         provider: AgentProviderSelection?,
+        conditions: CreationConditions? = null,
+        isRoot: Boolean = false,
     ): AgentCreation {
         val defaults = defaults()
+        if (conditions != null) {
+            if (source == null) return AgentCreation.Rejected(Rejection.InvalidSource)
+            conditions.mismatch(source.creationFacts(), defaults.providerConfig)?.let {
+                return AgentCreation.Rejected(if (isRoot) Rejection.InvalidSource else it)
+            }
+        }
         val fallbackEnvironment = if (source == null && defaults.defaultEnvironmentId == null) {
             environments().filter { it.status == EnvironmentStatus.Online }.singleOrNull()?.environmentId?.value
         } else null
@@ -210,10 +218,22 @@ internal suspend fun readCreationSource(agents: AgentReadService, agentId: Agent
     return agents.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE)
 }
 
-internal data class CreationFacts(
-    val cwd: AgentCwd,
-    val provider: AgentProviderConfig,
+public data class CreationFacts(
+    public val cwd: AgentCwd,
+    public val provider: AgentProviderConfig,
 )
+
+/** Only dependencies of the caller's preselection, checked against the first service read. */
+public class CreationConditions(
+    private val borrowedEnvironmentId: String?,
+    private val matchesSelection: ((AgentProviderConfig, AgentProviderSelection) -> Boolean)? = null,
+) {
+    internal fun mismatch(source: CreationFacts, defaultProvider: AgentProviderSelection): Rejection? = when {
+        borrowedEnvironmentId != null && borrowedEnvironmentId != source.cwd.environmentId -> Rejection.InvalidDirectory
+        matchesSelection?.invoke(source.provider, defaultProvider) == false -> Rejection.InvalidConfiguration
+        else -> null
+    }
+}
 
 internal fun KodexAgentSettings.creationFacts(): CreationFacts =
     CreationFacts(cwd, runner.providerConfig)

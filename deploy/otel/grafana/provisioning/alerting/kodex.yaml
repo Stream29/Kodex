@@ -108,3 +108,52 @@ groups:
           - <<: *query
             model: {<<: *instant, expr: "kodex:collector_missing:breach"}
           - *condition
+
+  # Coverage / missing-data alerts must NOT inherit noDataState: OK.
+  - orgId: 1
+    name: Kodex Coverage
+    folder: Kodex
+    interval: 30s
+    rules:
+      - uid: kodex-coverage-instances-missing
+        title: Fresh six-class JVM instances missing
+        condition: B
+        for: 1m
+        noDataState: Alerting
+        execErrState: Error
+        labels: {severity: critical}
+        annotations:
+          summary: "Fewer than expected fresh, six-class-complete JVM instances"
+          description: "Fires when fresh instances with all 6 request_class series are fewer than kodex:expected_jvms (or missing/no data) for 1m. Overlap (> N) and warm-up do not trigger this rule."
+        data:
+          - refId: A
+            datasourceUid: kodex-prometheus
+            relativeTimeRange: {from: 120, to: 0}
+            model:
+              datasource: {type: prometheus, uid: kodex-prometheus}
+              refId: A
+              instant: true
+              range: false
+              expr: kodex:instances_missing:breach
+          - *condition
+      - uid: kodex-coverage-agent-snapshot-missing
+        title: Running agent snapshot missing
+        condition: B
+        for: 1m
+        noDataState: Alerting
+        execErrState: Error
+        labels: {severity: warning}
+        annotations:
+          summary: "No valid paired running-agent snapshot"
+          description: "Fires when no fresh, paired, non-conflicting kodex_agents_running snapshot exists (or missing/no data) for 1m. Recovers immediately when a valid snapshot returns."
+        data:
+          - refId: A
+            datasourceUid: kodex-prometheus
+            relativeTimeRange: {from: 120, to: 0}
+            model:
+              datasource: {type: prometheus, uid: kodex-prometheus}
+              refId: A
+              instant: true
+              range: false
+              expr: kodex:agent_snapshot_missing:breach
+          - *condition

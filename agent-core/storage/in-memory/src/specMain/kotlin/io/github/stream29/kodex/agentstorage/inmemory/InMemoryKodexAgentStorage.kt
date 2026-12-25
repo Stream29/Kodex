@@ -156,7 +156,7 @@ public expect class InMemoryKodexAgentStorage(
     ): Long?
     override suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
-        expectedTurnClock: TurnClock?,
+        expectedTurnClock: TurnClock,
         trailingCommits: List<AgentCommit>,
         timestamp: Instant,
         expectedLeaseId: String?,
@@ -169,7 +169,7 @@ public expect class InMemoryKodexAgentStorage(
         expectedLeaseId: String?,
         resume: Boolean,
         commandId: String?,
-        verifyLease: (() -> Unit)?,
+        verifyLease: ((Long) -> Unit)?,
     ): TimelineHead
     override suspend fun appendProgressNoteIfAt(
         expectedRevertClock: RevertClock,

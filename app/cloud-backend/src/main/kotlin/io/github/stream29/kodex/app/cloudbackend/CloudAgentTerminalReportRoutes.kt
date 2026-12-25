@@ -275,7 +275,7 @@ internal fun Route.installCloudAgentTerminalReportRoutes(
                         CloudErrorResponse("Terminal '${ref.value}' is killed, expired, or no longer registered."),
                     )
                 }
-            }
+            }.markHttpRequestClass(HttpRequestClass.TerminalReport)
         }
     }
 }

@@ -1,8 +1,11 @@
 package io.github.stream29.kodex.cli.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import kotlin.time.Duration
+
 /** Pure remote CLI syntax owned by the cloud backend. Each parse uses a fresh command tree. */
 public object CliContract {
-    public val reservedTopLevelNames: Set<String> = staticTopLevelNames
+    public val reservedTopLevelNames: Set<String> = cliTopLevelNamespaces.keys
     public val staticCommands: List<CliCommandSummary> = staticCommandSummaries
 
     /**
@@ -13,7 +16,7 @@ public object CliContract {
         parseCliContract(args, dynamicCommands)
 
     public fun renderRootHelp(dynamicCommands: List<DynamicMcpCommand>? = null): String =
-        (parse(emptyList(), dynamicCommands) as CliParseResult.Help).text
+        CliSyntax("kodex", RootSummary, epilog = dynamicMcpEpilog(dynamicCommands)).getFormattedHelp().orEmpty()
 
     public fun renderDynamicMcpServerHelp(
         server: String,
@@ -38,26 +41,70 @@ public data class DynamicMcpTool(
 public data class CliCommandSummary(public val id: CliCommandId, public val summary: String)
 
 public sealed interface CliCommand {
-    public val namespace: CliNamespace
+    public data class Static(public val id: CliCommandId) : CliCommand
 
-    public data class Static(public val id: CliCommandId) : CliCommand {
-        override val namespace: CliNamespace get() = id.namespace
-    }
+    public data class DynamicMcp(public val server: String, public val tool: String?) : CliCommand
+}
 
-    public data class DynamicMcp(public val server: String, public val tool: String?) : CliCommand {
-        override val namespace: CliNamespace get() = CliNamespace.DynamicMcp
-    }
+internal sealed interface ParsedStaticArgs {
+    data object None : ParsedStaticArgs
+    data class AcpOverrides(val entries: List<Pair<String, String>>) : ParsedStaticArgs
+    data class AgentList(
+        val parentAgentId: Int?,
+        val sessionTypes: Set<String>?,
+        val offset: Int,
+        val limit: Int,
+    ) : ParsedStaticArgs
+    data class AgentRead(
+        val types: Set<CommitType>,
+        val from: Long,
+        val to: Long?,
+        val first: Int?,
+        val last: Int?,
+        val expectedEpoch: Long?,
+    ) : ParsedStaticArgs
+    data class Name(val value: String) : ParsedStaticArgs
+    data class Resume(val value: Boolean) : ParsedStaticArgs
+    data class AgentRevert(
+        val resume: Boolean,
+        val untilExclusive: Long,
+        val expectedEpoch: Long,
+    ) : ParsedStaticArgs
+    data class Ask(
+        val address: CliAskAddress,
+        val expectedRevertClock: Long? = null,
+    ) : ParsedStaticArgs
+    data class EventAwait(val timeout: Duration?) : ParsedStaticArgs
+    data class Image(
+        val prompt: String,
+        val frameCount: Int?,
+        val frameDurationMs: Int?,
+    ) : ParsedStaticArgs
+    data class Schedule(
+        val cron: String?,
+        val enabled: Boolean? = null,
+    ) : ParsedStaticArgs
+    data class TerminalSpawn(
+        val timeoutSeconds: Long,
+        val maxOutputTokens: UInt?,
+        val ttlSeconds: Long?,
+    ) : ParsedStaticArgs
 }
 
 public class CliArguments internal constructor(
     public val positionals: List<String>,
     private val options: Map<String, List<String>>,
+    internal val explicitAgentId: Int? = null,
+    internal val parsed: ParsedStaticArgs = ParsedStaticArgs.None,
 ) {
     public fun option(name: String): String? = values(name).singleOrNull()
     public fun flag(name: String): Boolean = name in options
     public fun values(name: String): List<String> = options[name].orEmpty()
     public fun typeFilter(): Set<String>? =
         options["--types"]?.flatMap { it.split(',') }?.toSet()
+
+    internal fun withValidated(explicitAgentId: Int?, parsed: ParsedStaticArgs): CliArguments =
+        CliArguments(positionals, options, explicitAgentId, parsed)
 }
 
 public sealed interface CliParseResult {

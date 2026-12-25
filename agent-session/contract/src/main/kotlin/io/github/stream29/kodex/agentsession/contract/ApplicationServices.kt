@@ -80,8 +80,11 @@ public interface AgentReadService : AgentControlTargetPort {
     public suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage?
 }
 
-/** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
+/** Shared budget for waiting for a child's first input and invoking the admission callback. */
 public val DefaultInteractiveControlAdmissionTimeout: Duration = 5.seconds
+
+/** The first-input wait exhausted the budget without invoking the follow-up callback. */
+public class InitialInputWaitTimeout : Exception("Timed out waiting for initial input admission.")
 
 /** Result of a durable root-session archive or unarchive transaction. */
 public data class SessionArchiveResult(
@@ -169,8 +172,10 @@ public interface SessionApplicationService : AgentReadService {
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult?
 
     /**
-     * Admits `submit` / `resume` to the TurnStore within [admitTimeout]. Returns `null` for a
-     * missing Agent. The worker advances execution only when it consumes `:controls`.
+     * Returns `null` for a missing Agent. A child Steer waits while the initial input can still
+     * enter the current epoch's queue for the first time, not for its execution. This wait and
+     * [admit] share [admitTimeout]; blocking JDBC may overrun it. [InitialInputWaitTimeout]
+     * means the budget expired before calling [admit], not an unknown queue outcome.
      *
      * For a child, [admit] runs without database locks or a transaction. For a root, it runs
      * under the tree and root row locks and must not borrow another database connection.
@@ -217,12 +222,18 @@ public interface SessionApplicationService : AgentReadService {
         expectedRevertClock: RevertClock,
     ): Boolean
 
-    /** Persists the child identity, parent anchor and initial wakeup obligation before returning. */
+    /**
+     * Persists the child identity, parent anchor and initial wakeup obligation before returning.
+     * Delivery is asynchronous; [admitInteractiveControl] orders later input behind the initial one.
+     *
+     * @return the created child, or `null` only when the parent source is missing under the tree
+     * lock and this call inserted nothing.
+     */
     public suspend fun spawnSubagent(
         parentAgentId: AgentId,
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
-    ): StoredAgent
+    ): StoredAgent?
 
     /**
      * Copies the exact source as an independent root. A null boundary uses the current head,

@@ -11,11 +11,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
-import io.github.stream29.kodex.cli.contract.GeminiCandidateNotice
+import io.github.stream29.kodex.cli.contract.formatCliArg
+import io.github.stream29.kodex.cli.contract.formatMcpManagementCommand
+import io.github.stream29.kodex.cli.contract.singleLineCliSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
@@ -25,7 +26,6 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.ktor.http.HttpStatusCode
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.*
 
@@ -62,28 +62,23 @@ public fun createCliCoreEngine(
 
 private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.AcpEnvs) { args ->
-        args.operands(0)
+    command(CliCommandId.AcpEnvs) {
         val envs = backend.listAcpEnvironments()
         CliResult.Text(AcpCliJson.encodeToString(ListSerializer(AcpEnvironmentSummary.serializer()), envs) + "\n")
     }
 
-    command(CliCommandId.AcpClientList) { args ->
-        args.operands(0)
+    command(CliCommandId.AcpClientList) {
         val configs = backend.listAcpClientConfigs()
         CliResult.Text(AcpCliJson.encodeToString(ListSerializer(AcpClientConfig.serializer()), configs) + "\n")
     }
 
     command(CliCommandId.AcpClientAdd) { args ->
-        args.operands(0)
         val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
-        val name = args.option("--name")?.also { if (it.isBlank()) cliUsage("Client profile name must not be blank.") }
-            ?: cliUsage("Missing required --name.")
-        val envSelector = args.option("--env")?.also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
-            ?: cliUsage("Missing required --env.")
-        val command = args.option("--command")?.also {
+        val name = args.option("--name")!!.also { if (it.isBlank()) cliUsage("Client profile name must not be blank.") }
+        val envSelector = args.option("--env")!!.also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
+        val command = args.option("--command")!!.also {
             if (it.isBlank() || '\u0000' in it) cliUsage("Command must not be blank or contain NUL bytes.")
-        } ?: cliUsage("Missing required --command.")
+        }
         val execArgs = args.values("--arg").also { list ->
             if (list.any { '\u0000' in it }) cliUsage("Arguments must not contain NUL bytes.")
         }
@@ -133,9 +128,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AcpClientProbe) { args ->
-        args.operands(0)
-        val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
-            ?: cliUsage("Missing required --id.")
+        val id = args.option("--id")!!.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
         val cwd = args.option("--cwd")?.also {
             if (it.isBlank() || '\u0000' in it) cliUsage("Working directory must not be blank or contain NUL bytes.")
         }
@@ -144,11 +137,9 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AcpClientUsage) { args ->
-        args.operands(1)
         val id = args.positionals.single().takeIf(String::isNotBlank) ?: cliUsage("ACP client ID must not be blank.")
         val cached = args.flag("--cached")
         val maxAge = args.option("--max-age")?.let {
-            if (cached) cliUsage("--cached and --max-age are mutually exclusive.")
             it.toLongOrNull()?.takeIf { seconds -> seconds >= 0 } ?: cliUsage("--max-age must be non-negative integer seconds.")
         }
         val state = try {
@@ -162,9 +153,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AcpClientDelete) { args ->
-        args.operands(0)
-        val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
-            ?: cliUsage("Missing required --id.")
+        val id = args.option("--id")!!.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
         val deleted = backend.deleteAcpClientConfig(id)
         cliJson(buildJsonObject {
             put("id", id)
@@ -177,8 +166,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
 
 private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.McpList) { args ->
-        args.operands(0)
+    command(CliCommandId.McpList) {
         val summaries = backend.getMcpServers().map { state ->
             CliMcpServerSummary(state = state, reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames)
         }
@@ -186,11 +174,19 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpStatus) { args ->
-        args.operands(1)
-        val serverName = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("MCP server name must not be blank.") }
+        val serverName = args.mcpServerNameOperand()
         val state = backend.getMcpServers().firstOrNull { it.serverName == serverName }
             ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
-        val tools = backend.listMcpTools(serverName)
+        val tools = backend.mcpClient(serverName)?.listTools().orEmpty().map { tool ->
+            McpCatalogTool(
+                serverName = tool.serverName,
+                serverInstructions = tool.serverInstructions,
+                toolName = tool.toolName,
+                description = tool.description,
+                inputSchema = tool.inputSchema,
+                outputSchema = tool.outputSchema,
+            )
+        }
         cliJson(
             CliMcpServerDetail.serializer(),
             CliMcpServerDetail(
@@ -202,8 +198,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpAdd) { args ->
-        args.operands(1)
-        val rawName = args.operand(0, "server")
+        val rawName = args.positionals.single()
         val url = args.option("--url")
         val envName = args.option("--env")
         val command = args.option("--command")
@@ -211,14 +206,10 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
         val disabled = args.flag("--disabled")
         val headersRaw = args.values("--header")
 
-        val hasUrl = url != null
-        val hasStdio = envName != null || command != null
-        if (hasUrl && hasStdio) cliUsage("Specify either --url (Streamable HTTP) or --env and --command (Stdio), not both.")
-        if (!hasUrl && !hasStdio) cliUsage("Specify --url for a Streamable HTTP server or --env and --command for a Stdio server.")
-        if (!hasUrl && headersRaw.isNotEmpty()) cliUsage("--header is only valid with --url (Streamable HTTP).")
+        if (url == null && headersRaw.isNotEmpty()) cliUsage("--header is only valid with --url (Streamable HTTP).")
 
         var resolvedEnvName: String? = null
-        val draft: McpServerDraft = if (hasUrl) {
+        val draft: McpServerDraft = if (url != null) {
             val headers = parseMcpHeaders(headersRaw)
             McpServerDraft.StreamableHttp(
                 serverName = rawName,
@@ -227,9 +218,8 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
                 configuration = McpStreamableHttpDraft(url = url, headers = headers, oauth = null),
             )
         } else {
-            if (envName == null || command == null) cliUsage("Stdio MCP servers require both --env and --command.")
             val target = try {
-                resolveEnvironmentByName(backend.getEnvironments(), envName)
+                resolveEnvironmentByName(backend.getEnvironments(), envName!!)
             } catch (rejected: CliOperationRejected) {
                 return@command CliResult.Text("${rejected.diagnostic}\n", exitCode = 1)
             }
@@ -238,7 +228,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
                 serverName = rawName,
                 enabled = !disabled,
                 description = description,
-                configuration = McpStdioDraft(command = command, environmentId = target.environmentId.value),
+                configuration = McpStdioDraft(command = command!!, environmentId = target.environmentId.value),
             )
         }
 
@@ -277,8 +267,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpRemove) { args ->
-        args.operands(1)
-        val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
+        val name = args.mcpServerNameOperand()
         val current = backend.getSettings()
         if (name !in current.mcpServers) rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
         val updated = current.copy(mcpServers = current.mcpServers - name)
@@ -289,8 +278,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpReconnect) { args ->
-        args.operands(1)
-        val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
+        val name = args.mcpServerNameOperand()
         backend.reconnectMcpServer(name)
         val state = backend.getMcpServers().firstOrNull { it.serverName == name }
             ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
@@ -298,22 +286,19 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpEnable) { args ->
-        args.operands(1)
-        val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
+        val name = args.mcpServerNameOperand()
         val state = backend.setMcpServerEnabled(name, enabled = true)
         cliJson(McpManagedServerState.serializer(), state)
     }
 
     command(CliCommandId.McpDisable) { args ->
-        args.operands(1)
-        val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
+        val name = args.mcpServerNameOperand()
         val state = backend.setMcpServerEnabled(name, enabled = false)
         cliJson(McpManagedServerState.serializer(), state)
     }
 
     command(CliCommandId.McpLogout) { args ->
-        args.operands(1)
-        val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
+        val name = args.mcpServerNameOperand()
         backend.logoutMcpServer(name)
         cliJson(CliMcpLogoutOutput.serializer(), CliMcpLogoutOutput(name = name, loggedOut = true))
     }
@@ -334,8 +319,7 @@ private fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> 
 
 private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.ProviderList) { args ->
-        args.operands(0)
+    command(CliCommandId.ProviderList) {
         val settings = backend.getSettings()
         val providers = backend.listProviders()
         cliJson(
@@ -353,7 +337,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     }
 
     fun addApiKeyProvider(protocol: ProviderProtocol): CliHandler = { args ->
-        args.operands(0)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
                 "--custom-model has been retired. Use --extra-model <ID> to add catalog model IDs " +
@@ -385,12 +368,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         }
         val secret = when (protocol) {
             ProviderProtocol.CodexApi -> checkNotNull(args.textInput("--api-key")).trim()
-            else -> {
-                if (args.option("--api-key") != null) {
-                    cliUsage("--api-key is not supported for this provider; use --file.")
-                }
-                (args.readFile() ?: cliUsage("Specify --file.")).trim()
-            }
+            else -> checkNotNull(args.readFile()).trim()
         }
         if (secret.isEmpty()) cliUsage("API key must not be blank.")
         val request = try {
@@ -415,10 +393,9 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     command(CliCommandId.ProviderAddCodexApi, addApiKeyProvider(ProviderProtocol.CodexApi))
     command(CliCommandId.ProviderAddDeepSeekResponses, addApiKeyProvider(ProviderProtocol.DeepSeekResponses))
     command(CliCommandId.ProviderAddGeminiInteractions) { args ->
-        args.operands(0)
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val store = args.option("--store")?.let { it.toBooleanStrictOrNull() ?: cliUsage("--store must be true or false.") }
-        val secret = (args.readFile() ?: cliUsage("Specify --file.")).trim().takeIf { it.isNotEmpty() }
+        val secret = checkNotNull(args.readFile()).trim().takeIf { it.isNotEmpty() }
             ?: cliUsage("API key must not be blank.")
         cliJson(ProviderSummary.serializer(), backend.upsertApiKeyProvider(
             UpsertApiKeyProviderRequest(
@@ -428,7 +405,6 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.ProviderUpdate) { args ->
-        args.operands(1)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
                 "--custom-model has been retired. Use --extra-model <ID> to add catalog model IDs " +
@@ -438,25 +414,16 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         if (args.flag("--clear-custom-models")) {
             cliUsage("--clear-custom-models has been retired. Use --clear-extra-models and/or --clear-model-overrides instead.")
         }
-        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val inlineKey = args.option("--api-key")
-        if (inlineKey != null && args.hasFile) cliUsage("--api-key and --file are mutually exclusive.")
         if (inlineKey != null && inlineKey.isBlank()) cliUsage("API key must not be blank.")
         val imageModel = args.option("--image-model")
         val clearImageModel = args.flag("--clear-image-model")
-        if (imageModel != null && clearImageModel) cliUsage("Cannot combine --image-model with --clear-image-model.")
         val extraModelValues = args.values("--extra-model")
         val clearExtraModels = args.flag("--clear-extra-models")
-        if (extraModelValues.isNotEmpty() && clearExtraModels) {
-            cliUsage("Cannot combine --extra-model with --clear-extra-models.")
-        }
         val overrideValues = args.values("--model-override")
         val overrideJson = args.option("--model-override-json")
         val clearModelOverrides = args.flag("--clear-model-overrides")
-        val overrideSources = listOf(overrideValues.isNotEmpty(), overrideJson != null, clearModelOverrides).count { it }
-        if (overrideSources > 1) {
-            cliUsage("Specify at most one of --model-override, --model-override-json, or --clear-model-overrides.")
-        }
         val compactionRaw = args.option("--compaction")
         val strategy = parseCompactionStrategy(compactionRaw, args.option("--summary-model"))
         val label = args.option("--label")?.trim()?.also { if (it.isEmpty()) cliUsage("Provider label must not be blank.") }
@@ -490,7 +457,7 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
         val expectedGeneration = explicitGeneration
             ?: backend.listProviders().firstOrNull { it.id == providerId }?.generation
             ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
-        val secret = args.textInput("--api-key", required = false)?.trim()?.also {
+        val secret = args.textInput("--api-key")?.trim()?.also {
             if (it.isEmpty()) cliUsage("API key must not be blank.")
         }
         val updated = backend.updateProvider(
@@ -512,21 +479,18 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.ProviderDelete) { args ->
-        args.operands(1)
-        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val deleted = backend.deleteProvider(providerId)
         cliJson(CliProviderDeleteOutput.serializer(), CliProviderDeleteOutput(providerId = providerId, deleted = deleted))
     }
 
     command(CliCommandId.ProviderTest) { args ->
-        args.operands(1)
-        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val result = backend.testProviderConnection(providerId)
         cliJson(TestProviderConnectionResult.serializer(), result, exitCode = if (result.ok) 0 else 1)
     }
 
     command(CliCommandId.ProviderRouting) { args ->
-        args.operands(0)
         val webSearch = args.option("--web-search")
         val image = args.option("--image")
         if (webSearch == null && image == null) {
@@ -555,18 +519,14 @@ private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.ProviderModelsList) { args ->
-        args.operands(1)
-        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val entry = backend.getProviderCatalogs().firstOrNull { it.provider.id == providerId }
             ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
-        val result = cliJson(ProviderCatalogEntry.serializer(), entry)
-        if (entry.provider.protocol != ProviderProtocol.GeminiInteractions) return@command result
-        CliResult.Stream(flowOf(CliStreamFrame.TerminalResult(result.body, "$GeminiCandidateNotice\n", result.exitCode)))
+        cliJson(ProviderCatalogEntry.serializer(), entry)
     }
 
     command(CliCommandId.ProviderModelsRefresh) { args ->
-        args.operands(1)
-        val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
+        val providerId = args.positionals.single().trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         cliJson(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId))
     }
 }
@@ -700,14 +660,12 @@ private fun parseModelOverridesJson(rawJson: String): List<ProviderModelOverride
 
 private fun CliHandlers.registerSettingsCommands(backend: CliCoreBackend) {
 
-    command(CliCommandId.SettingsGet) { args ->
-        args.operands(0)
+    command(CliCommandId.SettingsGet) {
         cliJson(BackendSettings.serializer(), backend.getSettings())
     }
 
     command(CliCommandId.SettingsSet) { args ->
-        args.operands(0)
-        val raw = args.textInput("--json", required = true)!!
+        val raw = checkNotNull(args.textInput("--json"))
         val update = decodeStrictJson(BackendSettings.serializer(), raw, "Invalid BackendSettings JSON.")
         val current = backend.getSettings()
         if (!backend.compareAndSetSettings(current, update)) {
@@ -722,7 +680,6 @@ private fun CliHandlers.registerSettingsCommands(backend: CliCoreBackend) {
 private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.HookList) { args ->
-        args.operands(0)
         val scope = args.option("--scope") ?: "all"
         if (scope !in setOf("all", "backend", "frontend")) cliUsage("Choose all, backend, or frontend for --scope.")
         val envsById = backend.getEnvironments().associateBy { it.environmentId.value }
@@ -739,10 +696,9 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.HookAdd) { args ->
-        args.operands(0)
-        val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
-        val envName = args.option("--env")?.takeIf { it.isNotBlank() } ?: cliUsage("Missing required --env.")
-        val command = args.option("--command")?.takeIf { it.isNotBlank() } ?: cliUsage("Hook command must not be blank.")
+        val trimmedName = args.option("--name")!!.trim().takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
+        val envName = args.option("--env")!!.takeIf { it.isNotBlank() } ?: cliUsage("--env must not be blank.")
+        val command = args.option("--command")!!.takeIf { it.isNotBlank() } ?: cliUsage("Hook command must not be blank.")
         val scope = args.option("--scope") ?: "backend"
         if (scope != "backend" && scope != "frontend") cliUsage("Choose backend or frontend for --scope.")
         val parsedTypes = args.values("--type").map(::parseHookType)
@@ -784,8 +740,7 @@ private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.HookRemove) { args ->
-        args.operands(0)
-        val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
+        val trimmedName = args.option("--name")!!.trim().takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val scope = args.option("--scope") ?: "backend"
         if (scope != "backend" && scope != "frontend") cliUsage("Choose backend or frontend for --scope.")
         val current = backend.getSettings()
@@ -833,7 +788,9 @@ private fun NotificationHook.toCliRow(scope: String, environmentsById: Map<Strin
 
 // --- Dynamic MCP discovery and tool invocation ---
 
-internal fun McpManagedServerState.toolListSummary(): String = description.ifBlank {
+internal fun McpManagedServerState.toolListSummary(): String {
+    val cleaned = description.singleLineCliSummary()
+    if (cleaned.isNotBlank()) return cleaned
     val status = if (!enabled) {
         "disabled"
     } else {
@@ -851,7 +808,7 @@ internal fun McpManagedServerState.toolListSummary(): String = description.ifBla
         }
     }
     val target = stdioEnvironmentId?.let { "; ${stdioTargetForCli()}" }.orEmpty()
-    "MCP server ($status$target)."
+    return "MCP server ($status$target).".singleLineCliSummary()
 }
 
 internal fun McpManagedServerState?.isStarting(): Boolean =
@@ -877,44 +834,49 @@ internal fun formatUnavailableMcpServerDiagnostic(
     allServers: List<McpManagedServerState>,
     mcpConnectTimeout: Duration,
 ): String {
+    val formattedName = formatCliArg(serverName)
     if (state == null) {
-        val available = allServers.map { it.serverName }.filter { it !in CliContract.reservedTopLevelNames }.sorted()
+        val available = allServers.map { it.serverName }.filter(::isMountableMcpServerName)
         return if (available.isNotEmpty()) {
-            "MCP server '$serverName' is not configured. Configured MCP servers: ${available.joinToString(", ")}. " +
+            "MCP server $formattedName is not configured. Mountable MCP servers: " +
+                "${available.joinToString(", ", transform = ::formatCliArg)}. " +
                 "Run 'kodex mcp list' or 'kodex --help' for available commands."
         } else {
-            "MCP server '$serverName' is not configured (no MCP servers are configured). " +
-                "Run 'kodex --help' for built-in commands."
+            "MCP server $formattedName is not configured. No mountable MCP servers are available as CLI commands; " +
+                "run 'kodex mcp list' to inspect configured servers or 'kodex --help' for built-in commands."
         }
     }
     if (!state.enabled) {
-        return "MCP server '$serverName' is disabled. Run 'kodex mcp enable $serverName' to enable it."
+        return "MCP server $formattedName is disabled. Enable it with:\n" +
+            formatMcpManagementCommand("enable", serverName)
     }
     return when (val connection = state.connection) {
         McpClientState.AuthenticationBlocked ->
-            "MCP server '$serverName' requires authentication (${state.authentication.describeForCli()}). " +
-                "Run 'kodex mcp status $serverName' to inspect it."
+            "MCP server $formattedName requires authentication (${state.authentication.describeForCli()}). Inspect it with:\n" +
+                formatMcpManagementCommand("status", serverName)
         null, McpClientState.Connecting, McpClientState.Initializing -> {
             val status = if (connection == McpClientState.Initializing) {
                 "still initializing on ${state.stdioTargetForCli()}"
             } else {
                 "still connecting"
             }
-            "MCP server '$serverName' is $status and did not become ready within $mcpConnectTimeout. " +
-                "Run 'kodex mcp status $serverName' to inspect it."
+            "MCP server $formattedName is $status and did not become ready within $mcpConnectTimeout. Inspect it with:\n" +
+                formatMcpManagementCommand("status", serverName)
         }
         is McpClientState.Failed -> when (connection.reason) {
             McpClientFailureReason.EnvironmentOffline ->
-                "MCP server '$serverName' is unavailable: ${state.stdioTargetForCli()} is offline. " +
+                "MCP server $formattedName is unavailable: ${state.stdioTargetForCli()} is offline. " +
                     "Start its daemon with 'kodex daemon run' or select an online environment in backend settings."
             else ->
-                "MCP server '$serverName' failed to connect (${connection.reason}). " +
-                    "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."
+                "MCP server $formattedName failed to connect (${connection.reason}). Inspect or reconnect it with:\n" +
+                    "${formatMcpManagementCommand("status", serverName)}\n" +
+                    formatMcpManagementCommand("reconnect", serverName)
         }
         McpClientState.Closed ->
-            "MCP server '$serverName' is closed and unavailable. " +
-                "Run 'kodex mcp status $serverName' or 'kodex mcp reconnect $serverName'."
+            "MCP server $formattedName is closed and unavailable. Inspect or reconnect it with:\n" +
+                "${formatMcpManagementCommand("status", serverName)}\n" +
+                formatMcpManagementCommand("reconnect", serverName)
         McpClientState.Healthy ->
-            "MCP server '$serverName' is connected but publishes no tools."
+            "MCP server $formattedName is connected but publishes no tools."
     }
 }

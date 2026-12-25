@@ -2,6 +2,14 @@ package io.github.stream29.kodex.provider.llm.acp
 
 import io.github.stream29.kodex.provider.llm.FrozenSwitchWindow
 import io.github.stream29.kodex.provider.llm.SwitchCodec
+import io.github.stream29.kodex.provider.llm.checkpointItem
+import io.github.stream29.kodex.provider.llm.collectRetainedItems
+import io.github.stream29.kodex.provider.llm.buildCompactionRetainedItems
+import io.github.stream29.kodex.provider.llm.commitRetainedView
+import io.github.stream29.kodex.provider.llm.requiredInbound
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -24,6 +32,28 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 
 private const val ManualSummaryCharBudget = 8_000
+
+internal suspend fun KodexAgentStorage.acpSummaryAt(
+    head: Long,
+    epoch: RevertClock,
+    required: List<CompactionRetainedItem> = emptyList(),
+): CompactionPoint.Summary = AcpSwitchCodec.summaryCheckpoint(
+    activeMessageWindowAt(head, epoch),
+    buildCompactionRetainedItems(head, epoch, required),
+)
+
+internal suspend fun KodexAgentStorage.commitAcpSummary(
+    initial: CompactionPoint.Summary,
+    tail: List<AgentCommit>,
+    through: Long,
+    epoch: RevertClock,
+    write: suspend (List<AgentCommit>, Long) -> Long,
+): Long = commitRetainedView(
+    listOf(initial) + tail, through, epoch,
+    // A newer creation can displace a previously retained one back into the transcript.
+    rebuild = { head -> listOf(acpSummaryAt(head, epoch, initial.requiredInbound())) + tail },
+    write = write,
+)
 
 /** ACP reuses the exact bound cursor; otherwise a new session reads the original durable timeline. */
 internal object AcpSwitchCodec : SwitchCodec {
@@ -80,11 +110,12 @@ internal object AcpSwitchCodec : SwitchCodec {
         window: List<AgentCommit>,
         retained: List<CompactionRetainedItem>,
     ): List<AgentCommit> {
-        val remaining = retained.groupingBy { it }.eachCount().toMutableMap()
+        val remaining = retained.groupingBy { it.checkpointItem() }.eachCount().toMutableMap()
         fun retainedElsewhere(item: AgentCommit): Boolean {
             if (item !is CompactionRetainedItem) return false
-            val count = remaining[item] ?: return false
-            if (count == 1) remaining.remove(item) else remaining[item] = count - 1
+            val key = item.checkpointItem()
+            val count = remaining[key] ?: return false
+            if (count == 1) remaining.remove(key) else remaining[key] = count - 1
             return true
         }
         return window.asReversed().asSequence()
@@ -92,7 +123,12 @@ internal object AcpSwitchCodec : SwitchCodec {
                 when {
                     retainedElsewhere(commit) -> emptySequence()
                     commit is CompactionPoint -> {
-                        val items = commit.retainedItems.asReversed().asSequence()
+                        val previous = when (commit) {
+                            is CompactionPoint.Repaired, is CompactionPoint.Pruned ->
+                                commit.collectRetainedItems().filterIsInstance<IndexEvent.NoSteer.SubagentCreated>()
+                            else -> commit.retainedItems
+                        }
+                        val items = previous.asReversed().asSequence()
                             .filterNot(::retainedElsewhere)
                         if (commit is CompactionPoint.Summary) sequenceOf(commit) + items else items
                     }

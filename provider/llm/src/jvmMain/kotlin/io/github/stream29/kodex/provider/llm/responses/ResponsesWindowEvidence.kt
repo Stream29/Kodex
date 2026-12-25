@@ -5,9 +5,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.provider.llm.checkpointItem
 import io.github.stream29.kodex.provider.llm.deepseek.plaintext
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_STORED_DISPATCH
+
+private val DeepSeekEmptyThinkingCallId = Regex("call_[0-9]+_ET_\\S+")
+
+internal fun String.isDeepSeekEmptyThinkingCallId(): Boolean =
+    DeepSeekEmptyThinkingCallId.matches(this)
 
 /** Positions belong to the visible timeline, never to a handoff's read-back range. */
 internal data class ReplaySlot(
@@ -27,7 +33,7 @@ private fun AgentCommit.expandInto(out: MutableList<AgentCommit>, retained: Bool
         is CompactionPoint.Summary -> out += copy(retainedItems = emptyList())
         is CompactionPoint.Native -> out += copy(retainedItems = emptyList())
         is CompactionPoint.Handoff -> out += copy(retainedItems = emptyList())
-        is IndexEvent.NoSteer.SubagentCreated -> out += copy(prompt = "")
+        is IndexEvent.NoSteer.SubagentCreated -> out += checkpointItem()
         is IndexEvent.NoSteer.ProgressNote -> if (retained) out += this
         is IndexEvent.NoSteer.CompactionRejected, is IndexEvent.NoSteer.FailureNotice, is Resume -> Unit
         else -> if (commitType in CommitType.IndexCommitTypes || commitType in CommitType.WorkCommitTypes) out += this
@@ -133,9 +139,12 @@ internal suspend fun KodexAgentStorage.responsesSlots(
     }
     val history = layers.asReversed().flatten()
     val lower = history.firstOrNull()?.commitIndex ?: through.commitIndex
-    val needPending = deepSeek && hasTools && rows.any { row ->
-        row.commit.expanded().any { it is StableReasoning && it.plaintext() != null }
-    }
+    val needPending = deepSeek && hasTools && (rows.any { row ->
+        row.commit.expanded().any {
+            it is StableReasoning && it.plaintext() != null ||
+                it is AgentCommit.CompletedTool && it.callId?.isDeepSeekEmptyThinkingCallId() == true
+        }
+    } || settled.any { it.callId?.isDeepSeekEmptyThinkingCallId() == true })
     val types = if (needPending) ResponsesReceiptTypes + CommitType.SnapshotPendingTools else ResponsesReceiptTypes
     val evidence = getCommitsIn(lower..through.commitIndex, types, epoch)
         .filter { it.position <= through }

@@ -13,10 +13,9 @@ public actual fun validateMcpConfigurationUpdate(
     validateNames(update.keys, "server")
     val addedNames = update.keys - current.keys
     addedNames.forEach { name ->
-        val trimmed = name.trim()
-        require(trimmed !in ReservedMcpServerNames) {
-            "MCP server name '$trimmed' is reserved by a built-in kodex CLI command."
-        }
+        require(name.isNotBlank()) { "An MCP server name must not be blank." }
+        require(name == name.trim()) { "An MCP server name must not have leading or trailing whitespace." }
+        require(resolveMcpServerName(name) == name) { "Invalid MCP server name." }
     }
     update.forEach { (name, configuration) ->
         if (configuration == current[name]) return@forEach

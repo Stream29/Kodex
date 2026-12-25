@@ -3,7 +3,11 @@ package io.github.stream29.kodex.agentturn.redis
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
+import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlinx.coroutines.flow.Flow
@@ -21,11 +25,39 @@ public sealed interface RedisTurnStreamAppendResult {
     /** Lease expired/lost, turn is cancelling, or active `RequestLlm` flow switched away. */
     public data object FencedRejected : RedisTurnStreamAppendResult
 
-    /** Stream log is missing/evicted, offset overflows/has a gap, or overlaps with conflicting data. */
+    /** Authoritative check confirmed the stream key is missing (no longer retained). */
+    public data object StreamNotRetained : RedisTurnStreamAppendResult
+
+    /**
+     * Offset gap, non-empty tail missing retained frame, or conflicting data. Before writing, an
+     * append may also reject the entire batch with `offset_overflow`, `frame_unrepresentable` or
+     * `batch_expansion_limit`.
+     */
     public data class GapOrConflict(public val reason: String) : RedisTurnStreamAppendResult
 
     /** Transport or Redis execution error with unknown server-side outcome; retain frozen batch for retry. */
     public data class UnknownTransportFailure(public val cause: Throwable) : RedisTurnStreamAppendResult
+}
+
+/** Check [stream] against the reader's full identity before inspecting the log. */
+public class RedisTurnStreamBatch internal constructor(
+    public val stream: TurnStream,
+    /** Authoritative log tail offset observed in the same Lua read, or null when missing. */
+    public val tailOffset: ULong? = null,
+    /** Present when reading a valid sealed read-only segment rather than the active writable stream. */
+    public val sealed: Sealed? = null,
+    decodeRows: () -> List<Row>?,
+) {
+    /** Null means the log is missing; an empty list means it is retained but has no new rows. */
+    public val rows: List<Row>? by lazy(decodeRows)
+
+    public data class Sealed(
+        public val finalOffset: ULong,
+        public val commitIndex: Long,
+        public val sealedThrough: Long,
+    )
+
+    public data class Row(public val id: String, public val delta: String)
 }
 
 /**
@@ -36,6 +68,14 @@ public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
 
     /** Best-effort cleanup only after durable deletion. Watchdog remains the crash fallback. */
     public suspend fun clearDeletedAgentWork(agentId: AgentId)
+
+    /** Reads up to 64 rows after [next] consumed deltas, or null without a live matching flow. */
+    public suspend fun readTurnStreamBatch(
+        agentId: AgentId,
+        streamKey: String,
+        flowId: String,
+        next: ULong,
+    ): RedisTurnStreamBatch?
 
     /**
      * Atomically verifies lease ownership (`ownedTurn`, non-cancelling, `request_llm` phase, matching
@@ -55,8 +95,8 @@ public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
     ): RedisTurnStreamAppendResult
 
     /**
-     * Atomically verifies lease ownership and active `RequestLlm(flowId)` and refreshes [streamKey]'s
-     * TTL to [retentionMs] in a single Redis RTT.
+     * Atomically verifies live lease ownership, non-cancelling state, and active
+     * `RequestLlm(flowId)`, then refreshes [streamKey]'s TTL to [retentionMs] in a single Redis RTT.
      */
     public suspend fun renewTurnStream(
         agentId: AgentId,
@@ -64,7 +104,26 @@ public interface RedisTurnStoreHandle : TurnStore, TimelineHeadBus {
         flowId: String,
         streamKey: String,
         retentionMs: Long,
-    ): Boolean
+    ): TurnStreamRenewalResult
+
+    /**
+     * Atomically verifies live lease ownership, non-cancelling state, active `RequestLlm(stream)`,
+     * complete old [expectedState], retained log, and exact tail `1-[confirmedOffset]`, then clears
+     * A51's current stream, registers the sealed segment carrying [commitIndex]/[sealedThrough]
+     * with the log's remaining TTL, and wakes readers.
+     */
+    public suspend fun sealTurnStream(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+        streamKey: String,
+        wakeupChannel: String,
+        expectedState: TurnState.Active,
+        nextState: TurnState.Active,
+        commitIndex: Long,
+        sealedThrough: Long,
+        confirmedOffset: ULong,
+    ): TurnStreamSealResult
 
     /**
      * Lease-fenced stream close signal: wakes readers on [wakeupChannel] if [streamKey] exists and

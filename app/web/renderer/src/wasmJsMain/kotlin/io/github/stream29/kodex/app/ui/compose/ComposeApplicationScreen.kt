@@ -38,7 +38,6 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
-import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
@@ -1041,13 +1040,17 @@ private fun GraphicalApplication(
             if (streamingMenu != null) {
                 val opening = streamingMenu.opening
                 val widget = historyStates.firstOrNull { it.first === opening.agent.history }?.second
-                val presentation = opening.agent.history.presentation?.collectAsState()?.value
-                val window = presentation?.window ?: opening.agent.history.historyItems.collectAsState().value
-                val streaming = presentation?.streaming ?: opening.agent.history.streamingItem.collectAsState().value
+                val presentationFlow = opening.agent.history.presentation
+                val (window, streaming) = if (presentationFlow != null) {
+                    val currentFrame = presentationFlow.collectAsState().value
+                    currentFrame.window to currentFrame.streaming
+                } else {
+                    opening.agent.history.historyItems.collectAsState().value to
+                        opening.agent.history.streamingItem.collectAsState().value
+                }
                 val valid = opening.tab === frame.navigation.selectedTab && opening.agent === frame.selectedAgent &&
-                    window.generation == opening.generation && streaming is HistoryStreamingItem.Output &&
-                    streaming.sameStreamAs(opening.item) && widget != null &&
-                    widget.canToggleStreamingMarkdown(opening.agent.history, opening.generation, opening.item) &&
+                    widget != null &&
+                    widget.canToggleStreamingMarkdown(opening.agent.history, opening.generation, opening.item, window, streaming) &&
                     applicationMenuRenderer.isHistoryPlaced(opening.placement)
                 LaunchedEffect(streamingMenu, valid) { if (!valid) overlays.dismissMenu(streamingMenu) }
                 if (valid) {

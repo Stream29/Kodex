@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.server.core
 
+import com.github.ajalt.clikt.core.PrintHelpMessage
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
@@ -10,9 +11,15 @@ import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.contract.CliArguments as ContractArguments
 import io.github.stream29.kodex.cli.contract.CliCommand
 import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.cli.contract.CliParseResult
+import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.contract.cliTree
+import io.github.stream29.kodex.cli.contract.dynamicMcpEpilog
+import io.github.stream29.kodex.cli.contract.isDynamicCandidate
+import io.github.stream29.kodex.cli.contract.mountDynamicCommands
+import io.github.stream29.kodex.cli.contract.resolveCliParse
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -50,15 +57,11 @@ internal fun CliContext.agentOrDefaultTarget(args: CliArguments): AgentId =
 
 /** Optional target resolution for commands like `search` that do not require an Agent. */
 internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? =
-    args.explicitAgentId() ?: agentId?.let(::AgentId)
+    args.explicitAgentId?.let(::AgentId) ?: agentId?.let(::AgentId)
 
 /** Target resolution for commands requiring an explicit `--agent` flag. */
 internal fun CliArguments.requiredAgentId(): AgentId =
-    explicitAgentId() ?: cliUsage("Missing required --agent ID.")
-
-private fun CliArguments.explicitAgentId(): AgentId? = option("--agent")?.let { raw ->
-    AgentId(raw.toIntOrNull()?.takeIf { it >= 0 } ?: cliUsage("Invalid --agent ID."))
-}
+    AgentId(checkNotNull(explicitAgentId) { "Missing validated --agent ID." })
 
 public sealed interface CliResult {
     public data class Text(public val body: String, public val exitCode: Int = 0, public val status: HttpStatusCode = HttpStatusCode.OK) : CliResult
@@ -96,31 +99,19 @@ internal class CliArguments internal constructor(
     private val read: suspend (path: String, maxBytes: Int) -> String,
 ) {
     val positionals: List<String> get() = parsed.positionals
+    val explicitAgentId: Int? get() = parsed.explicitAgentId
+    val validated: ParsedStaticArgs get() = parsed.parsed
     fun option(name: String): String? = parsed.option(name)
     fun flag(name: String): Boolean = parsed.flag(name)
     fun values(name: String): List<String> = parsed.values(name)
-    fun typeFilter(): Set<String>? = parsed.typeFilter()
-    fun operand(index: Int, name: String): String = positionals.getOrNull(index) ?: cliUsage("Missing $name.")
-
-    fun operands(min: Int, max: Int = min) {
-        if (positionals.size !in min..max) {
-            cliUsage("Expected ${if (min == max) "$min" else "$min–$max"} positional argument(s).")
-        }
-    }
 
     val hasFile: Boolean get() = option("--file") != null
 
     suspend fun readFile(maxBytes: Int = 1024 * 1024): String? = option("--file")?.let { read(it, maxBytes) }
 
-    suspend fun textInput(option: String = "--message", required: Boolean = true, maxBytes: Int = 1024 * 1024): String? {
-        val inline = option(option)
-        if (inline != null && hasFile) cliUsage("$option and --file are mutually exclusive.")
-        val value = inline ?: readFile(maxBytes)
-        if (value == null && required) cliUsage("Specify $option or --file.")
-        return value
-    }
+    suspend fun textInput(option: String = "--message"): String? = option(option) ?: readFile()
 
-    suspend fun jsonInput(required: Boolean = true): JsonElement? = textInput("--json", required)?.let {
+    suspend fun jsonInput(): JsonElement? = textInput("--json")?.let {
         try {
             Json.parseToJsonElement(it)
         } catch (_: IllegalArgumentException) {
@@ -128,6 +119,12 @@ internal class CliArguments internal constructor(
         }
     }
 }
+
+internal inline fun <reified T : ParsedStaticArgs> CliArguments.requireParsed(): T =
+    validated as? T ?: error("Unexpected parsed arguments ${validated::class.simpleName} for ${T::class.simpleName}.")
+
+internal fun CliArguments.mcpServerNameOperand(): String =
+    positionals.single().also { if (it.isBlank()) cliUsage("An MCP server name must not be blank.") }
 
 internal typealias CliHandler = suspend CliContext.(CliArguments) -> CliResult
 
@@ -141,8 +138,8 @@ public class CliHandlers {
     internal var resumeOAuth: (suspend CliContext.(CliResumeCursor.OAuthAttempt) -> CliResult)? = null
 
     internal fun command(id: CliCommandId, handler: CliHandler) {
-        check(id.namespace == CliNamespace.RemoteStatic && commands.putIfAbsent(id, handler) == null) {
-            "Invalid or duplicate remote CLI handler: $id"
+        check(commands.putIfAbsent(id, handler) == null) {
+            "Duplicate remote CLI handler: $id"
         }
     }
 
@@ -204,31 +201,60 @@ public class CliEngine internal constructor(
     }
 
     private suspend fun executeCommand(context: CliContext, invocation: CliInvocation.Command): CliResult {
-        val static = CliContract.parse(invocation.args, dynamicCommands = emptyList())
-        val parsed = when {
-            dynamic != null && (static is CliParseResult.Help && static.isRoot ||
-                static is CliParseResult.UsageError && static.namespace == CliNamespace.DynamicMcp) ->
-                CliContract.parse(invocation.args, dynamicCommands = dynamic.discover())
-            else -> static
+        val args = invocation.args
+        val top = args.firstOrNull()
+        val candidate = top?.takeIf { dynamic != null && isDynamicCandidate(it) }
+        val deferDiscovery = candidate != null && args.size > 1 && candidate[0] in "@+/" && '=' in candidate
+        var discoveredCommands: List<DynamicMcpCommand>? = when {
+            dynamic == null -> emptyList()
+            candidate != null && !deferDiscovery -> dynamic.discover()
+            else -> null
         }
-        return when (parsed) {
-            is CliParseResult.Help -> parsed.dynamicTarget?.let { checkNotNull(dynamic).help(it) }
-                ?: CliResult.Text(parsed.text.withFinalNewline())
-            is CliParseResult.UsageError -> CliResult.Text(parsed.text.withFinalNewline(), exitCode = parsed.exitCode)
-            is CliParseResult.ParsedCommand -> {
-                val args = CliArguments(parsed.arguments) { path, maxBytes ->
-                    val gateway = media ?: throw CliMediaFailure("Daemon file access is unavailable.", HttpStatusCode.ServiceUnavailable)
-                    gateway.readText(context.host?.environmentId, invocation.cwd, path, maxBytes)
-                }
-                when (val command = parsed.command) {
-                    is CliCommand.Static -> {
-                        if (command.namespace != CliNamespace.RemoteStatic) cliUsage("This command runs locally.")
-                        handlers.execute(context, command.id, args)
-                    }
-                    is CliCommand.DynamicMcp -> checkNotNull(dynamic).execute(context, command, args)
-                }
+        val root = cliTree(discoveredCommands.orEmpty())
+
+        suspend fun handleHelp(error: PrintHelpMessage, dynamicTarget: CliCommand.DynamicMcp?): CliResult {
+            if (dynamicTarget != null) return checkNotNull(dynamic).help(dynamicTarget)
+            if (error.context?.command == root) {
+                val commands = discoveredCommands
+                    ?: checkNotNull(dynamic).discover().also { discoveredCommands = it }
+                root.epilog = dynamicMcpEpilog(commands)
+            }
+            return CliResult.Text(root.getFormattedHelp(error).orEmpty().withFinalNewline())
+        }
+
+        suspend fun handleParsed(parsed: CliParseResult.ParsedCommand): CliResult {
+            val arguments = CliArguments(parsed.arguments) { path, maxBytes ->
+                val gateway = media ?: throw CliMediaFailure("Daemon file access is unavailable.", HttpStatusCode.ServiceUnavailable)
+                gateway.readText(context.host?.environmentId, invocation.cwd, path, maxBytes)
+            }
+            return when (val command = parsed.command) {
+                is CliCommand.Static -> handlers.execute(context, command.id, arguments)
+                is CliCommand.DynamicMcp -> checkNotNull(dynamic).execute(context, command, arguments)
             }
         }
+
+        val usageResult = resolveCliParse(
+            root = root,
+            args = args,
+            onHelp = { help, dynamicTarget -> return handleHelp(help, dynamicTarget) },
+            onUsageError = { error -> error },
+            onParsed = { parsed -> return handleParsed(parsed) },
+        )
+        if (deferDiscovery && usageResult.namespace == CliNamespace.DynamicMcp) {
+            val discovered = checkNotNull(dynamic).discover().also { discoveredCommands = it }
+            if (root.mountDynamicCommands(discovered)) {
+                return resolveCliParse(
+                    root = root,
+                    args = args,
+                    onHelp = { help, dynamicTarget -> handleHelp(help, dynamicTarget) },
+                    onUsageError = { retried ->
+                        CliResult.Text(retried.text.withFinalNewline(), exitCode = retried.exitCode)
+                    },
+                    onParsed = { parsed -> handleParsed(parsed) },
+                )
+            }
+        }
+        return CliResult.Text(usageResult.text.withFinalNewline(), exitCode = usageResult.exitCode)
     }
 }
 

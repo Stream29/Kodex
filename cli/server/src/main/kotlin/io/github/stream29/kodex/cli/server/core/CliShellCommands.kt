@@ -29,8 +29,7 @@ internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "update_shell")
     }
     command(CliCommandId.ShellRemove) { args ->
-        args.operands(1)
-        val name = parseShellNameArg(args.operand(0, "name"))
+        val name = parseShellNameArg(args.positionals.single())
         runShellCommand("remove_shell") {
             val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
             backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name))
@@ -44,23 +43,15 @@ private suspend fun CliContext.handleShellUpsert(
     mode: UpsertEnvironmentShellMode,
     phase: String,
 ): CliResult {
-    args.operands(1)
-    val name = parseShellNameArg(args.operand(0, "name"))
+    val name = parseShellNameArg(args.positionals.single())
     val base = args.option("--base")?.let(::parseShellNameArg)
-    if (mode == UpsertEnvironmentShellMode.CreateOnly && base == null) {
-        cliUsage("Specify --base <DIRECT_SHELL>.")
-    }
     val rawEnv = args.option("--env")?.also { if (it.isBlank()) cliUsage("--env must not be blank.") }
     val description = args.option("--description")
-    if (mode == UpsertEnvironmentShellMode.UpdateOnly &&
-        base == null &&
-        args.option("--script") == null &&
-        !args.hasFile &&
-        description == null
-    ) {
-        cliUsage("Specify --base, --script, --file or --description.")
+    val script = if (mode == UpsertEnvironmentShellMode.CreateOnly) {
+        checkNotNull(args.textInput("--script"))
+    } else {
+        args.textInput("--script")
     }
-    val script = args.textInput("--script", required = mode == UpsertEnvironmentShellMode.CreateOnly)
     if (script != null && (script.isBlank() || '\u0000' in script)) {
         cliUsage("Derived shell script must not be blank or contain NUL bytes.")
     }

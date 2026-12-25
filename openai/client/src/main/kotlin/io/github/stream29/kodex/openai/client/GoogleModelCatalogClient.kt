@@ -202,7 +202,7 @@ private class Listing(
         while (json.hasNext()) {
             when (json.nextName()) {
                 "name" -> name = json.identity(name)
-                "version" -> version = json.identity(version)
+                "version" -> version = json.text(version)
                 "baseModelId" -> base = json.identity(base)
                 "supportedGenerationMethods" -> {
                     if (methodsSeen) throw InvalidPage("duplicate_methods")
@@ -288,11 +288,15 @@ private class Listing(
     }
 
     private fun JsonReader.identity(previous: String?): String {
+        val value = text(previous)
+        if (value.any { it.isWhitespace() || it.isISOControl() }) throw InvalidPage("invalid_identity")
+        return value
+    }
+
+    private fun JsonReader.text(previous: String?): String {
         if (previous != null || peek() != JsonToken.STRING) throw InvalidPage("invalid_identity")
         val value = nextString()
-        if (value.isEmpty() || value.any { it.isWhitespace() || it.isISOControl() } ||
-            !Charsets.UTF_8.newEncoder().canEncode(value)
-        ) throw InvalidPage("invalid_identity")
+        if (value.isBlank() || !Charsets.UTF_8.newEncoder().canEncode(value)) throw InvalidPage("invalid_identity")
         return value
     }
 }

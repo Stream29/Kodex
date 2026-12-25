@@ -117,10 +117,35 @@ internal fun runLauncher(
         }
     }
 
+    options.usageError?.let { message ->
+        stderr(message)
+        return 2
+    }
+
     val cache = LauncherCache(options.cacheRoot(platform.windows), platform.coreName)
-    val backend = options.backendUrl()
+    val rootHelp = isRootHelpInvocation(args)
+    val backend = if (!options.force && rootHelp) {
+        try {
+            options.backendUrl()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            stdout(FirstRunHelp)
+            return 0
+        }
+    } else if (!options.force && options.isHelp) {
+        try {
+            options.backendUrl()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+    } else {
+        options.backendUrl()
+    }
     val previous = cache.cached(backend)
-    if (!options.force && previous == null && isRootHelpInvocation(args)) {
+    if (!options.force && previous == null && rootHelp) {
         stdout(FirstRunHelp)
         return 0
     }

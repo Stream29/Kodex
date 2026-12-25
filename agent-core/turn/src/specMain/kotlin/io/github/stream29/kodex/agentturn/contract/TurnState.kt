@@ -6,6 +6,46 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.Transient
+
+/**
+ * Private lower bound for the bound work of one lease, excluded from A51 via [Transient] and
+ * persisted only by the turn store. [revertClock] (E) and [mainTrackIndex] (I) are immutable once
+ * bound; [revertedHeadIndex] (J) stores the retained tail of generation `E + 1` before a revert.
+ */
+public data class TurnWorkBoundary(
+    public val revertClock: RevertClock,
+    public val mainTrackIndex: MainTrackCommitIndex,
+    public val revertedHeadIndex: Long? = null,
+) {
+    init {
+        require(mainTrackIndex >= 0L) { "mainTrackIndex must be non-negative, got $mainTrackIndex." }
+        require(revertedHeadIndex == null || revertedHeadIndex >= 0L) {
+            "revertedHeadIndex must be non-negative, got $revertedHeadIndex."
+        }
+    }
+}
+
+/**
+ * Shared CAS validation for [TurnStore.transitionTurnState] across all store implementations.
+ * Lease identity cannot change, cancellation is reserved for [TurnStore.signalCancel], `turnClock`
+ * binds at most once, and once [TurnState.Active.workBoundary] is bound its `(E, I)` cannot be
+ * modified or cleared (only `J` may be updated).
+ */
+public fun canTransitionTurnState(expected: TurnState.Active, next: TurnState.Active): Boolean {
+    if (expected.leaseId != next.leaseId) return false
+    if (expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling) return false
+    if (expected.turnClock != null && expected.turnClock != next.turnClock) return false
+    if (next.workBoundary != null && next.turnClock == null) return false
+    val priorBoundary = expected.workBoundary
+    if (priorBoundary != null) {
+        val nextBoundary = next.workBoundary ?: return false
+        if (nextBoundary.revertClock != priorBoundary.revertClock ||
+            nextBoundary.mainTrackIndex != priorBoundary.mainTrackIndex
+        ) return false
+    }
+    return true
+}
 
 /** Redis runtime state, distinct from the persisted AgentState projection. */
 @Serializable
@@ -23,9 +63,15 @@ public sealed interface TurnState {
         public val phase: TurnPhase = TurnPhase.Running,
         /** Unbound lease only. Survives exact ACK so recovery need not infer its cause from the remaining queue. */
         public val geminiDrainFrontier: MainTrackFrontier? = null,
+        /** Private work boundary (E, I, optional J), omitted from A51 and persisted in the turn store. */
+        @Transient
+        public val workBoundary: TurnWorkBoundary? = null,
     ) : TurnState {
         init {
             require(turnClock != null || phase == TurnPhase.Running || phase is TurnPhase.Cancelling)
+            require(turnClock != null || workBoundary == null) {
+                "workBoundary requires a bound turnClock."
+            }
             if (phase is TurnPhase.RequestLlm && phase.stream != null) {
                 require(phase.stream.turnClock == turnClock)
             }

@@ -100,7 +100,7 @@ internal suspend fun executeCliConfigCommand(
             httpGlobalBusiness(http).getProvidersFlow().first()
         }
     },
-    writeStdout: (String) -> Unit = ::println,
+    writeStdout: (String) -> Unit,
     login: CliCloudLogin = CliCloudLogin(),
 ): Int {
     val configPath = resolveClientConfigPath(command.arguments.option("--config"), env, defaultHome)
@@ -210,7 +210,7 @@ internal suspend fun executeCliDaemonStatus(command: LocalCliCommand): Int = wit
 
 internal suspend fun executeCliDaemonCommand(
     command: LocalCliCommand,
-    output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
+    output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
     login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
 ): Int {
@@ -251,7 +251,7 @@ internal suspend fun executeCliDaemonCommand(
 
 internal suspend fun executeCliDaemonEnrollCommand(
     command: LocalCliCommand,
-    output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
+    output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)? = null,
 ): Int = executeClientAgentEnroll(
     ClientAgentEnrollOptions(

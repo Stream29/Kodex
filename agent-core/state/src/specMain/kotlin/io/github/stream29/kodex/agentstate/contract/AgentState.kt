@@ -51,7 +51,7 @@ public val AgentState.AwaitPending.hasImmediateOutcome: Boolean
 public val AgentState.canPark: Boolean
     get() = this is AgentState.Completed || (this is AgentState.AwaitPending && !hasImmediateOutcome)
 
-public val AgentState.canCompact: Boolean
+public val AgentState.allowsCompactionPhase: Boolean
     get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
 
 public val AgentState.canResume: Boolean
@@ -60,14 +60,23 @@ public val AgentState.canResume: Boolean
 private fun AgentCommit.isTransparentSwitchCheckpoint(): Boolean =
     this is CompactionPoint.Repaired || this is CompactionPoint.Pruned || this is CompactionPoint.Handoff
 
-/** Reads the selected state-bearing record at or before a fixed history boundary. */
-public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Long): IndexedAgentCommit? {
+/**
+ * Scans [types] in reverse commit-group batches at or before [commitIndex]. Transparent switch
+ * checkpoints are filtered from every group before [select] runs. Every read is fenced to
+ * [revertClock]; read, decode and generation failures propagate.
+ */
+internal suspend fun KodexAgentStorage.findLatestNonTransparentGroupCommitAt(
+    revertClock: RevertClock,
+    commitIndex: Long,
+    types: Set<CommitType>,
+    select: (List<IndexedAgentCommit>) -> IndexedAgentCommit?,
+): IndexedAgentCommit? {
     var upper = commitIndex
     var batchSize = 1
     while (true) {
         val rows = getLastCommitsIn(
             1L..upper,
-            CommitType.StateHistoryCommitTypes,
+            types,
             limit = batchSize,
             expectedRevertClock = revertClock,
         )
@@ -78,9 +87,7 @@ public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertC
         }
         val groupList = groupsByIndex.values.toList()
         for (i in groupList.lastIndex downTo 0) {
-            val selected = groupList[i]
-                .filterNot { it.commit.isTransparentSwitchCheckpoint() }
-                .executionPositionInGroup { it.commit.commitType }
+            val selected = select(groupList[i].filterNot { it.commit.isTransparentSwitchCheckpoint() })
             if (selected != null) return selected
         }
         if (groupList.size < batchSize) return null
@@ -90,6 +97,12 @@ public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertC
         batchSize = 16
     }
 }
+
+/** Reads the selected state-bearing record at or before a fixed history boundary. */
+public suspend fun KodexAgentStorage.getLatestStateCommitAt(revertClock: RevertClock, commitIndex: Long): IndexedAgentCommit? =
+    findLatestNonTransparentGroupCommitAt(revertClock, commitIndex, CommitType.StateHistoryCommitTypes) { group ->
+        group.executionPositionInGroup { it.commit.commitType }
+    }
 
 /**
  * Projects the latest state-bearing group and effective pending snapshot at or before [commitIndex].
@@ -113,6 +126,30 @@ public suspend fun KodexAgentStorage.getStateAndPendingAt(revertClock: RevertClo
     val state = projectAgentState(selected?.commit?.commitType, pending) { checkNotNull(selected).commit }
     return AgentStateAndPending(state, pending, selected)
 }
+
+/**
+ * Returns whether manual compaction is admissible for [position] in [revertClock].
+ *
+ * [position] must be read from this same storage through [getStateAndPendingAt] at the same
+ * [revertClock] generation and history position. Empty, ToolPending and AwaitPending phases
+ * reject. Otherwise a selected non-lifecycle state record passes directly. When the selected
+ * record is a lifecycle decision (`Completed.*` or `Resume`), this checks the seven conversation
+ * commit types at or before the selected group's inclusive index without decoding payloads,
+ * then falls back to a reverse-batched scan for a non-transparent checkpoint in that prefix.
+ * Transparent switch checkpoints neither create nor erase eligibility.
+ *
+ * Reads use the selected group index as an inclusive upper bound, so later appends are not
+ * observed. Every read carries [revertClock] as its expected generation; results are not cached
+ * and failures are never treated as an empty history.
+ *
+ * @throws io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException if the
+ * storage's current revert clock differs from [revertClock].
+ * @throws Exception propagates storage read/decode failures and cancellation.
+ */
+public expect suspend fun KodexAgentStorage.canManuallyCompact(
+    position: AgentStateAndPending,
+    revertClock: RevertClock,
+): Boolean
 
 /** Batch readers need no assistant text, media or tool output to identify those phases. */
 public fun projectAgentState(

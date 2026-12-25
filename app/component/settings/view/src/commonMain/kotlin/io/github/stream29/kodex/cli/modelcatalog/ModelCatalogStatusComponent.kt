@@ -15,9 +15,6 @@ import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import kotlinx.datetime.TimeZone
 
-internal const val GeminiCandidateRisk =
-    "Tool calls and conversation continuation are unverified. Requests may fail, incur charges or return unexpected content."
-
 @Composable
 public actual fun ModelCatalogStatusContent(
     status: ModelCatalogStatus,
@@ -33,7 +30,6 @@ public actual fun ModelCatalogStatusContent(
         val zone = TimeZone.currentSystemDefault()
         if (gemini) {
             UiText("Refresh checks Google's model list, not permission to run a model.", UiTextRole.Supporting)
-            UiProse(GeminiCandidateRisk, UiTextRole.Supporting)
             val last = status.lastSucceededAt?.let { formatPopupTimestamp(it, zone) } ?: "never"
             val next = status.nextAutoRefreshAt?.let { formatPopupTimestamp(it, zone) }
                 ?: if (status.refreshing) "in progress" else "not scheduled"

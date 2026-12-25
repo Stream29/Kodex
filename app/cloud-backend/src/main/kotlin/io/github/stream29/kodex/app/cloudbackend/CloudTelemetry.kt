@@ -1,14 +1,25 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.auth.isLoopbackHost
+import io.ktor.server.application.Application
+import io.ktor.server.application.ApplicationCall
+import io.ktor.server.application.ApplicationCallPipeline
+import io.ktor.server.application.call
+import io.ktor.server.application.createRouteScopedPlugin
+import io.ktor.server.application.install
+import io.ktor.server.routing.Route
+import io.ktor.util.AttributeKey
 import io.opentelemetry.api.OpenTelemetry
-import io.opentelemetry.api.common.AttributeKey
+import io.opentelemetry.api.common.AttributeKey as OtelAttributeKey
 import io.opentelemetry.api.common.Attributes
+import io.opentelemetry.api.metrics.BatchCallback
 import io.opentelemetry.api.metrics.Meter
 import io.opentelemetry.api.metrics.MeterBuilder
 import io.opentelemetry.api.metrics.MeterProvider
 import io.opentelemetry.api.metrics.LongCounter
 import io.opentelemetry.api.metrics.LongCounterBuilder
+import io.opentelemetry.api.metrics.ObservableDoubleGauge
 import io.opentelemetry.api.trace.Tracer
 import io.opentelemetry.api.trace.propagation.W3CTraceContextPropagator
 import io.opentelemetry.context.propagation.ContextPropagators
@@ -28,8 +39,92 @@ import java.net.URI
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.nio.file.Path
+import kotlin.time.Duration as KotlinDuration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineName
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+private val telemetryLogger = KotlinLogging.logger {}
+
+private val HttpRequestClassKey: OtelAttributeKey<String> = OtelAttributeKey.stringKey("request_class")
+
+/** Low-cardinality classification for `kodex.http.server.completions`. */
+internal enum class HttpRequestClass(val wireValue: String) {
+    TerminalReport("terminal_report"),
+    FileTransfer("file_transfer"),
+    Probe("probe"),
+    Static("static"),
+    Business("business"),
+    Other("other");
+
+    val attributes: Attributes = Attributes.of(HttpRequestClassKey, wireValue)
+}
+
+private class ActiveAgentsSnapshot(
+    val runningCount: Long,
+    val observedAtEpochMs: Long,
+)
+
+private class HttpCallCompletion(private val telemetry: CloudTelemetry) {
+    private val requestClass = AtomicReference(HttpRequestClass.Other)
+    private val completed = AtomicBoolean(false)
+
+    fun markClass(value: HttpRequestClass) {
+        requestClass.set(value)
+    }
+
+    fun completeOnce() {
+        if (completed.compareAndSet(false, true)) {
+            telemetry.recordHttpCompletion(requestClass.get())
+        }
+    }
+}
+
+private val HttpCallCompletionKey = AttributeKey<HttpCallCompletion>("kodex-http-call-completion")
+
+/** Wraps plugins and routing so every call entering Ktor completes once, regardless of outcome. */
+internal fun Application.installCloudHttpCompletionTracking() {
+    intercept(ApplicationCallPipeline.Setup) {
+        val telemetry = CloudTelemetry.active() ?: return@intercept proceed()
+        val completion = HttpCallCompletion(telemetry)
+        call.attributes.put(HttpCallCompletionKey, completion)
+        try {
+            proceed()
+        } finally {
+            completion.completeOnce()
+        }
+    }
+}
+
+internal fun ApplicationCall.markHttpRequestClass(requestClass: HttpRequestClass) {
+    attributes.getOrNull(HttpCallCompletionKey)?.markClass(requestClass)
+}
+
+/** Runs on the matched route before downstream handlers/auth so rejections retain classification. */
+internal fun Route.markHttpRequestClass(requestClass: HttpRequestClass) {
+    install(createRouteScopedPlugin("MarkHttpRequestClass-${requestClass.name}") {
+        onCall { call ->
+            call.markHttpRequestClass(requestClass)
+        }
+    })
+}
+
+/** Consumes the call's completion marker once (used on WebSocket upgrade entry). */
+internal fun ApplicationCall.completeHttpRequest() {
+    attributes.getOrNull(HttpCallCompletionKey)?.completeOnce()
+}
 
 /** Process-local, bounded telemetry assembly. Nothing in this class participates in readiness. */
 internal class CloudTelemetry private constructor(
@@ -40,6 +135,31 @@ internal class CloudTelemetry private constructor(
     val tracer: Tracer = sdk.getTracer(SCOPE)
     private val meter = sdk.getMeter(SCOPE)
     private val requests = meter.counterBuilder("kodex.http.server.requests").setUnit("{request}").build()
+    private val httpCompletions = meter.counterBuilder("kodex.http.server.completions").setUnit("{request}").build()
+    private val activeAgentsSnapshot = AtomicReference<ActiveAgentsSnapshot?>(null)
+    private val lastSampleWarnNanos = AtomicLong(System.nanoTime() - SAMPLE_WARN_INTERVAL_NANOS)
+    private val agentsRunningGauge = meter.gaugeBuilder("kodex.agents.running")
+        .ofLongs()
+        .setUnit("{agent}")
+        .buildObserver()
+    private val agentsObservedAtGauge = meter.gaugeBuilder("kodex.agents.observed_at")
+        .setUnit("s")
+        .buildObserver()
+    private val activeAgentsCallback: BatchCallback = meter.batchCallback(
+        {
+            // Read the immutable snapshot once so both gauges always describe the same sample.
+            val snapshot = activeAgentsSnapshot.get() ?: return@batchCallback
+            agentsRunningGauge.record(snapshot.runningCount)
+            agentsObservedAtGauge.record(snapshot.observedAtEpochMs / 1000.0)
+        },
+        agentsRunningGauge,
+        agentsObservedAtGauge,
+    )
+    private val heartbeatGauge: ObservableDoubleGauge = meter.gaugeBuilder("kodex.telemetry.heartbeat")
+        .setUnit("s")
+        .buildWithCallback { measurement ->
+            measurement.record(System.currentTimeMillis() / 1000.0)
+        }
     private val sseFirstFrame = meter.histogramBuilder("kodex.sse.handshake_to_first_business_frame").setUnit("s").build()
     private val sseDuration = meter.histogramBuilder("kodex.sse.connection.duration").setUnit("s").build()
     val providerAttemptCount = meter.counterBuilder("kodex.provider.attempts").setUnit("{attempt}").build()
@@ -53,6 +173,62 @@ internal class CloudTelemetry private constructor(
     val controlObserver = controlEnqueueObserver()
     val turnObserver = turnExecutionObserver()
     val transportObserver = modelTransportObserver()
+
+    init {
+        for (requestClass in HttpRequestClass.entries) {
+            httpCompletions.add(0L, requestClass.attributes, Context.root())
+        }
+    }
+
+    fun recordHttpCompletion(requestClass: HttpRequestClass) {
+        httpCompletions.add(1L, requestClass.attributes, Context.root())
+    }
+
+    /** Samples deduplicated active agents off the request and export callbacks; failures leave the snapshot unchanged. */
+    fun startActiveAgentsSampling(
+        scope: CoroutineScope,
+        interval: KotlinDuration = ACTIVE_AGENTS_SAMPLE_INTERVAL,
+        timeout: KotlinDuration = ACTIVE_AGENTS_SAMPLE_TIMEOUT,
+        sampleActiveAgents: suspend () -> Int,
+    ): Job {
+        require(interval > KotlinDuration.ZERO) { "Active agent sampling interval must be positive, got $interval." }
+        require(timeout > KotlinDuration.ZERO) { "Active agent sampling timeout must be positive, got $timeout." }
+        return scope.launch(CoroutineName("kodex-otel-active-agents-sampler")) {
+            while (currentCoroutineContext().isActive) {
+                val started = TimeSource.Monotonic.markNow()
+                try {
+                    val count = withTimeoutOrNull(timeout) { sampleActiveAgents() }
+                    if (count != null && count >= 0) {
+                        activeAgentsSnapshot.set(ActiveAgentsSnapshot(count.toLong(), System.currentTimeMillis()))
+                    } else if (shouldWarnSampleFailure()) {
+                        telemetryLogger.warn {
+                            if (count == null) "Active agents telemetry sample timed out after $timeout"
+                            else "Active agents telemetry sample returned negative count ($count)"
+                        }
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Throwable) {
+                    if (shouldWarnSampleFailure()) {
+                        telemetryLogger.warn { "Active agents telemetry sample failed (${failure.javaClass.simpleName})" }
+                    }
+                }
+                val remaining = interval - started.elapsedNow()
+                if (remaining > KotlinDuration.ZERO) {
+                    delay(remaining)
+                }
+            }
+        }
+    }
+
+    private fun shouldWarnSampleFailure(): Boolean {
+        val now = System.nanoTime()
+        while (true) {
+            val previous = lastSampleWarnNanos.get()
+            if (now - previous < SAMPLE_WARN_INTERVAL_NANOS) return false
+            if (lastSampleWarnNanos.compareAndSet(previous, now)) return true
+        }
+    }
 
     fun observe(event: BusinessObservationEvent, context: Context, connectionSeconds: Double?) {
         if (event.stage == BusinessStage.FirstSse && connectionSeconds != null) {
@@ -95,11 +271,16 @@ internal class CloudTelemetry private constructor(
         runCleanupIsolated { sdk.sdkTracerProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
         runCleanupIsolated { diagnostics.close() }
         runCleanupIsolated { sdk.sdkMeterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+        runCleanupIsolated { activeAgentsCallback.close() }
+        runCleanupIsolated { heartbeatGauge.close() }
     }
 
     companion object {
         private const val SCOPE = "io.github.stream29.kodex.cloud-backend"
         private const val SHUTDOWN_TIMEOUT_SECONDS = 4L
+        private val ACTIVE_AGENTS_SAMPLE_INTERVAL: KotlinDuration = 10.seconds
+        private val ACTIVE_AGENTS_SAMPLE_TIMEOUT: KotlinDuration = 5.seconds
+        private val SAMPLE_WARN_INTERVAL_NANOS = TimeUnit.SECONDS.toNanos(60)
         private val current = AtomicReference<CloudTelemetry?>(null)
         fun active(): CloudTelemetry? = current.get()
 
@@ -260,7 +441,7 @@ private fun queueDropMeter(provider: MeterProvider, dropped: LongCounter): Meter
                             return object : LongCounter by original {
                                 override fun add(value: Long, attributes: Attributes) {
                                     original.add(value, attributes, Context.root())
-                                    if (attributes[AttributeKey.booleanKey("dropped")] == true) {
+                                    if (attributes[OtelAttributeKey.booleanKey("dropped")] == true) {
                                         dropped.add(value, queueAttrs, Context.root())
                                     }
                                 }

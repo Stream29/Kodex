@@ -8,19 +8,23 @@ import com.zaxxer.hikari.SQLExceptionOverride
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.DatabaseConfig
+import org.jetbrains.exposed.v1.core.Key
 import org.jetbrains.exposed.v1.core.vendors.PostgreSQLDialect
 import org.jetbrains.exposed.v1.jdbc.Database
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.jetbrains.exposed.v1.jdbc.transactions.inTopLevelTransaction
 import org.postgresql.util.PSQLException
+import java.sql.Connection
 import java.sql.SQLException
 import java.util.concurrent.Executors
+import javax.sql.DataSource
 
 /**
  * Dual-pool PostgreSQL database handle backed by HikariCP (`kodex_app` primary pool + optional
@@ -56,13 +60,25 @@ public class PostgresDatabase internal constructor(
     public val hasReadOnlyPool: Boolean
         get() = readOnlyDataSource != null
 
+    private val txCancelKey: Key<JdbcCancelLease> = Key()
+
+    private val exposedDataSource: DataSource = object : DataSource by appDataSource {
+        override fun getConnection(): Connection = borrowForExposed()
+    }
+
     public val exposedDatabase: Database = Database.connect(
-        datasource = appDataSource,
+        datasource = exposedDataSource,
         databaseConfig = DatabaseConfig {
             defaultMaxAttempts = 1
             explicitDialect = PostgreSQLDialect()
         },
     )
+
+    private fun borrowForExposed(): Connection {
+        val tx = TransactionManager.currentOrNull()
+        val lease = if (tx != null && tx.db === exposedDatabase) tx.getUserData(txCancelKey) else null
+        return if (lease != null) lease.acquireConnection() else appDataSource.connection
+    }
 
     /**
      * Runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction] bound to [exposedDatabase],
@@ -106,8 +122,106 @@ public class PostgresDatabase internal constructor(
     ): T {
         currentCoroutineContext().ensureActive()
         return withContext(dispatcher) {
-            transaction(block)
+            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job])
+            try {
+                inTopLevelTransaction(db = exposedDatabase) {
+                    val tx = this
+                    tx.putUserData(txCancelKey, lease)
+                    val result: T
+                    try {
+                        result = block()
+                    } catch (error: Throwable) {
+                        throw lease.finishWithFailure(error)
+                    } finally {
+                        tx.removeUserData(txCancelKey)
+                    }
+                    lease.sealForCommit()
+                    result
+                }
+            } catch (error: Throwable) {
+                rethrowMappedJdbcFailure(error, secrets)
+            }
         }
+    }
+
+    /**
+     * Borrows a connection from the primary pool under this coroutine's cancellation scope for the
+     * non-suspending [prepare] segment, seals the JDBC cancellation window before yielding, and runs
+     * [afterPrepare] while holding the same connection only when unclaimed and still active.
+     */
+    public suspend fun <P, R> withCancelableConnection(
+        dispatcher: CoroutineDispatcher = ioDispatcher,
+        prepare: (Connection) -> P,
+        afterPrepare: suspend (Connection, P) -> R,
+    ): R {
+        currentCoroutineContext().ensureActive()
+        return withContext(dispatcher) {
+            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job])
+            var conn: Connection? = null
+            var primaryError: Throwable? = null
+            try {
+                try {
+                    val prepared: P
+                    try {
+                        val acquired = lease.acquireConnection()
+                        conn = acquired
+                        prepared = prepare(acquired)
+                    } catch (error: Throwable) {
+                        throw lease.finishWithFailure(error)
+                    }
+                    lease.sealForCommit()
+                    afterPrepare(checkNotNull(conn), prepared)
+                } catch (error: Throwable) {
+                    primaryError = error
+                    throw error
+                } finally {
+                    val held = conn
+                    if (held != null) {
+                        val cleanupError = releaseDirectConnection(held, lease, primaryError)
+                        if (primaryError == null && cleanupError != null) {
+                            throw cleanupError
+                        }
+                    }
+                }
+            } catch (error: Throwable) {
+                rethrowMappedJdbcFailure(error, secrets)
+            }
+        }
+    }
+
+    private fun releaseDirectConnection(
+        conn: Connection,
+        lease: JdbcCancelLease,
+        primaryError: Throwable?,
+    ): Throwable? {
+        var firstCleanupError: Throwable? = null
+        fun record(stage: String, error: Throwable) {
+            if (primaryError != null) {
+                attachOrLogCleanupFailure(primaryError, stage, error)
+            } else {
+                val first = firstCleanupError
+                if (first == null) {
+                    firstCleanupError = error
+                } else if (error !== first) {
+                    first.addSuppressed(error)
+                }
+            }
+        }
+        if (primaryError != null && !lease.isRetired) {
+            try {
+                if (!conn.isClosed && !conn.autoCommit) {
+                    conn.rollback()
+                }
+            } catch (rollbackError: Throwable) {
+                record("rollback", rollbackError)
+            }
+        }
+        try {
+            conn.close()
+        } catch (closeError: Throwable) {
+            record("close", closeError)
+        }
+        return firstCleanupError
     }
 
     public override fun close() {
@@ -233,6 +347,8 @@ private fun createDataSource(
             addDataSourceProperty("preferQueryMode", "extended")
             addDataSourceProperty("options", "-c default_transaction_read_only=on")
             exceptionOverride = ReadOnlyExceptionOverride
+        } else {
+            addDataSourceProperty("cancelSignalTimeout", "1")
         }
     }
     return try {

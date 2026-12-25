@@ -4,8 +4,8 @@ import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
+import io.github.stream29.kodex.mcp.contract.resolveMcpServerName
 import io.github.stream29.kodex.mcp.contract.toConfiguration
-import io.github.stream29.kodex.mcp.contract.validatedName
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -33,7 +33,7 @@ internal class RpcMcpSettings(
         draft: McpServerDraft,
     ): Boolean {
         owner.ensureActive()
-        val name = draft.validatedName()
+        val name = resolveMcpServerName(draft.serverName, originalName)
         require(originalName == name || captured[name] == null) { "An MCP server already has this name." }
         val previous = originalName?.let { captured[it] }
         if (originalName != null) requireNotNull(previous)

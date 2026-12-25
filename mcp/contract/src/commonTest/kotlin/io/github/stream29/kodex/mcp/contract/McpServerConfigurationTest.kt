@@ -111,16 +111,47 @@ val mcpServerConfigurationTest by testSuite {
         assertTrue("refresh-private" !in diagnostic, diagnostic)
     }
 
-    test("validatedName trims and allows punctuation while rejecting reserved CLI domain names") {
+    test("isMountableMcpServerName and resolveMcpServerName enforce mountability and raw original-key preservation") {
         assertTrue(ReservedMcpServerNames.isNotEmpty())
+
+        for (invalid in listOf("", "   ", "\t\n", "-", "-demo", "\u0000", "a\u0000b")) {
+            assertFalse(isMountableMcpServerName(invalid), "Expected unmountable: ${invalid.encodeToByteArray().toList()}")
+            assertFailsWith<IllegalArgumentException> {
+                resolveMcpServerName(invalid)
+            }
+        }
         ReservedMcpServerNames.forEach { reserved ->
+            assertFalse(isMountableMcpServerName(reserved))
+            assertTrue(isMountableMcpServerName(" $reserved "))
+            assertTrue(isMountableMcpServerName(reserved.uppercase()))
+            assertFailsWith<IllegalArgumentException> {
+                resolveMcpServerName(" $reserved ")
+            }
             assertFailsWith<IllegalArgumentException> {
                 McpServerDraft.Stdio(
                     serverName = " $reserved ",
                     configuration = McpStdioDraft(command = "example-mcp", environmentId = "dev"),
                 ).validatedName()
             }
+            // Preserving an exact captured legacy key bypasses new-name admission.
+            assertEquals(reserved, resolveMcpServerName(reserved, originalName = reserved))
         }
+
+        val mountableSpecial = listOf("a-b", "a_b", "@a=b", "+a=b", "/a=b", "a=b", "agent list", "文档", " foo ", " -demo", "a\tb", "a\nb")
+        for (name in mountableSpecial) {
+            assertTrue(isMountableMcpServerName(name), "Expected mountable: '$name'")
+        }
+        for (name in listOf("a-b", "a_b", "@a=b", "+a=b", "/a=b", "a=b", "agent list", "文档", "a\tb", "a\nb")) {
+            assertEquals(name, resolveMcpServerName(name))
+            assertEquals(
+                name,
+                McpServerDraft.Stdio(
+                    serverName = name,
+                    configuration = McpStdioDraft(command = "example-mcp", environmentId = "dev"),
+                ).validatedName(),
+            )
+        }
+        assertEquals("a-b", resolveMcpServerName(" a-b "))
         assertEquals(
             "a-b",
             McpServerDraft.Stdio(
@@ -128,13 +159,17 @@ val mcpServerConfigurationTest by testSuite {
                 configuration = McpStdioDraft(command = "example-mcp", environmentId = "dev"),
             ).validatedName(),
         )
-        assertEquals(
-            "a_b",
-            McpServerDraft.Stdio(
-                serverName = "a_b",
-                configuration = McpStdioDraft(command = "example-mcp", environmentId = "dev"),
-            ).validatedName(),
-        )
+
+        // Exact captured legacy keys stay unchanged; any edit goes through the new-name rule.
+        for (legacy in listOf(" foo ", "-demo", "a\u0000b", " config ")) {
+            assertEquals(legacy, resolveMcpServerName(legacy, originalName = legacy))
+        }
+        assertEquals("foo", resolveMcpServerName("foo", originalName = " foo "))
+        assertEquals("foo", resolveMcpServerName(" foo  ", originalName = " foo "))
+        assertEquals("foo", resolveMcpServerName(" foo ", originalName = "foo"))
+        assertFailsWith<IllegalArgumentException> { resolveMcpServerName(" -demo ", originalName = "foo") }
+        assertFailsWith<IllegalArgumentException> { resolveMcpServerName("config", originalName = " config ") }
+        assertFailsWith<IllegalArgumentException> { resolveMcpServerName("a\u0000b ", originalName = "a\u0000b") }
     }
 
     test("legacy OAuth client JSON without redirect_uri retains DefaultMcpOAuthRedirectUri") {

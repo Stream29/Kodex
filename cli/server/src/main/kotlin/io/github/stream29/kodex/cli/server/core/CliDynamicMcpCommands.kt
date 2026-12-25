@@ -7,19 +7,33 @@ import io.github.stream29.kodex.cli.contract.CliCommand
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
 import io.github.stream29.kodex.cli.contract.DynamicMcpTool
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.cli.contract.formatCliArg
+import io.github.stream29.kodex.mcp.contract.McpCatalogSchemaSerializer
+import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.mcp.contract.McpTool
+import io.github.stream29.kodex.mcp.contract.isMountableMcpServerName
 import io.github.stream29.kodex.openai.CallToolResult
 import io.ktor.http.HttpStatusCode
+import kotlin.time.Duration
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.*
 
-internal suspend fun CliCoreBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = getMcpServers().asSequence()
-    .filterNot { it.serverName in CliContract.reservedTopLevelNames }
-    .sortedBy { it.serverName }
+private suspend fun CliCoreBackend.currentMcpServers(): List<McpManagedServerState> {
+    val servers = observeMcpServers()
+    currentCoroutineContext().ensureActive()
+    return servers.value
+}
+
+internal suspend fun CliCoreBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = currentMcpServers().asSequence()
+    .filter { isMountableMcpServerName(it.serverName) }
     .map { DynamicMcpCommand(it.serverName, it.toolListSummary()) }
     .toList()
 
@@ -32,24 +46,24 @@ internal class CliDynamicMcpCommands(
     suspend fun help(command: CliCommand.DynamicMcp): CliResult {
         return when (val resolved = resolveHealthyServer(command.server)) {
             is ResolvedMcpServer.Unavailable -> CliResult.Text("${resolved.diagnostic}\n", exitCode = 1)
-            is ResolvedMcpServer.Ready -> renderMcpHelp(command, resolved.tools)
+            is ResolvedMcpServer.Ready -> renderMcpHelp(command, resolved.client.listTools())
         }
     }
 
-    private fun renderMcpHelp(command: CliCommand.DynamicMcp, tools: List<McpCatalogTool>): CliResult.Text {
+    private fun renderMcpHelp(command: CliCommand.DynamicMcp, tools: List<McpTool>): CliResult.Text {
         val toolName = command.tool
         val text = if (toolName == null) {
             CliContract.renderDynamicMcpServerHelp(
                 command.server,
-                tools.first().serverInstructions.ifBlank { "MCP tools on '${command.server}'." },
+                tools.first().serverInstructions.ifBlank { "MCP tools on ${formatCliArg(command.server)}." },
                 tools.map { DynamicMcpTool(it.toolName, it.description) },
             )
         } else {
             val tool = tools.firstOrNull { it.toolName == toolName }
-                ?: cliUsage("Unknown tool '$toolName' on MCP server '${command.server}'.")
+                ?: cliUsage("Unknown tool '$toolName' on MCP server ${formatCliArg(command.server)}.")
             CliContract.renderDynamicMcpToolHelp(
                 command.server,
-                DynamicMcpTool(tool.toolName, tool.description, CliJson.encodeToString(ObjectPropertyDefinition.serializer(), tool.inputSchema)),
+                DynamicMcpTool(tool.toolName, tool.description, CliJson.encodeToString(McpCatalogSchemaSerializer, tool.inputSchema)),
             )
         }
         return CliResult.Text(text.withFinalNewline())
@@ -59,16 +73,16 @@ internal class CliDynamicMcpCommands(
         if (args.option("--json") != null && args.hasFile) cliUsage("--json and --file are mutually exclusive.")
         val resolved = resolveHealthyServer(command.server)
         if (resolved is ResolvedMcpServer.Unavailable) return CliResult.Text("${resolved.diagnostic}\n", exitCode = 1)
-        val tools = (resolved as ResolvedMcpServer.Ready).tools
-        val toolName = command.tool ?: return renderMcpHelp(command, tools)
-        if (tools.none { it.toolName == toolName }) cliUsage("Unknown tool '$toolName' on MCP server '${command.server}'.")
+        val client = (resolved as ResolvedMcpServer.Ready).client
+        val toolName = command.tool ?: return renderMcpHelp(command, client.listTools())
 
-        val arguments = when (val raw = args.jsonInput(required = false)) {
-            null -> JsonObject(emptyMap())
-            is JsonObject -> raw
-            else -> cliUsage("Tool arguments must be a JSON object.")
-        }
-        val result = backend.callMcpTool(command.server, toolName, arguments)
+        val result = backend.callMcpTool(client, toolName) {
+            when (val raw = args.jsonInput()) {
+                null -> JsonObject(emptyMap())
+                is JsonObject -> raw
+                else -> cliUsage("Tool arguments must be a JSON object.")
+            }
+        } ?: cliUsage("Unknown tool '$toolName' on MCP server ${formatCliArg(command.server)}.")
         val rewritten = transferImages(context, command.server, args.option("--env"), result)
         return cliJson(CallToolResult.serializer(), rewritten)
     }
@@ -107,30 +121,52 @@ internal class CliDynamicMcpCommands(
     }
 
     private sealed interface ResolvedMcpServer {
-        data class Ready(val tools: List<McpCatalogTool>) : ResolvedMcpServer
+        data class Ready(val client: McpClient) : ResolvedMcpServer
         data class Unavailable(val diagnostic: String) : ResolvedMcpServer
     }
 
     private suspend fun resolveHealthyServer(serverName: String): ResolvedMcpServer {
-        var servers = backend.getMcpServers()
+        val timeout = backend.mcpConnectTimeout
+        var servers = backend.currentMcpServers()
         var state = servers.firstOrNull { it.serverName == serverName }
-        if (state.isStarting()) {
-            withTimeoutOrNull(backend.mcpConnectTimeout) {
-                backend.observeMcpServers().firstOrNull { snapshot ->
-                    servers = snapshot
-                    state = snapshot.firstOrNull { it.serverName == serverName }
-                    !state.isStarting()
+        var waitStartedAt: TimeMark? = null
+        var refreshed = false
+
+        while (true) {
+            if (state.isStarting()) {
+                val remaining = waitStartedAt?.let { timeout - it.elapsedNow() } ?: run {
+                    waitStartedAt = TimeSource.Monotonic.markNow()
+                    timeout
+                }
+                if (remaining > Duration.ZERO) {
+                    withTimeoutOrNull(remaining) {
+                        backend.observeMcpServers().firstOrNull { snapshot ->
+                            servers = snapshot
+                            state = snapshot.firstOrNull { it.serverName == serverName }
+                            !state.isStarting()
+                        }
+                    }
                 }
             }
+            if (!refreshed && state.isAuthenticationBlocked()) {
+                refreshed = true
+                servers = backend.getMcpServers()
+                state = servers.firstOrNull { it.serverName == serverName }
+                continue
+            }
+            break
         }
         if (state?.let { it.enabled && it.connection == McpClientState.Healthy } == true) {
-            val tools = backend.listMcpTools(serverName)
-            if (tools.isNotEmpty()) return ResolvedMcpServer.Ready(tools)
+            val client = backend.mcpClient(serverName)
+            if (client != null && client.listTools().isNotEmpty()) return ResolvedMcpServer.Ready(client)
         }
         return ResolvedMcpServer.Unavailable(
-            formatUnavailableMcpServerDiagnostic(serverName, state, servers, backend.mcpConnectTimeout),
+            formatUnavailableMcpServerDiagnostic(serverName, state, servers, timeout),
         )
     }
 }
+
+private fun McpManagedServerState?.isAuthenticationBlocked(): Boolean =
+    this != null && enabled && connection == McpClientState.AuthenticationBlocked
 
 private fun JsonObject.string(name: String): String? = (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content

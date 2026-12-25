@@ -489,7 +489,7 @@ private fun EnvironmentFileBody(
                         val baseDirectory = if (posix && '\\' in parent) "" else parent
                         val sourceId = file.location.environmentId
                         val sourceRoot = file.htmlBundleRoot
-                        val openReference: (String) -> Boolean = remember(
+                        val openReference: (String) -> Unit = remember(
                             viewModel,
                             referenceEnvironments,
                             sourceId,
@@ -685,14 +685,13 @@ internal fun previewMarkdownLinkOpener(
     defaultEnvironmentId: String,
     baseDirectory: String,
     openLocation: (EnvironmentFileLocation) -> Unit,
-): (String) -> Boolean = open@{ reference ->
+): (String) -> Unit = open@{ reference ->
     val resolved = referenceEnvironments.resolveReference(
         defaultEnvironmentId = defaultEnvironmentId,
         baseDirectory = baseDirectory,
         reference = reference,
-    ) ?: return@open false
+    ) ?: return@open
     openLocation(resolved)
-    true
 }
 
 internal fun environmentDirectoryName(path: String, posix: Boolean): String {

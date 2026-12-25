@@ -8,7 +8,7 @@ storage:
     max_exemplars: 10000
 
 rule_files:
-  - /etc/prometheus/alerts/kodex-alerts.yml
+  - /etc/prometheus/alerts/*.yml
 
 scrape_configs:
   - job_name: kodex-otel

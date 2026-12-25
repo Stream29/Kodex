@@ -12,6 +12,7 @@ import com.github.ajalt.clikt.parameters.options.flag
 import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
+import com.github.ajalt.clikt.parsers.flatten
 import io.github.stream29.kodex.cli.contract.LocalCliCommandId
 import io.github.stream29.kodex.cli.contract.LocalCliCommandId.*
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
@@ -36,22 +37,18 @@ internal sealed interface LocalCliParseResult {
 }
 
 internal object LocalCliContract {
-    val localTopLevelNames: Set<String> = setOf("tui", "config", "daemon")
-
     fun parse(args: List<String>): LocalCliParseResult {
         val root = localCliTree()
-        val invoked = mutableListOf<LocalCliSyntax>()
         return try {
-            val parse = CommandLineParser.parseAndRun(root, args) { invoked += it }
-            val node = invoked.last()
+            val lastInvocation = CommandLineParser.parse(root, args).invocation.flatten().use { it.last() }
+            val node = lastInvocation.command
             try {
-                val chain = invocationChain(parse.invocation)
                 if (node.group) {
                     return LocalCliParseResult.Help(
                         root.getFormattedHelp(PrintHelpMessage(node.currentContext)).orEmpty(),
                     )
                 }
-                val arguments = chain.last().projectArguments()
+                val arguments = lastInvocation.projectArguments()
                 val leaf = checkNotNull(node.leaf)
                 leaf.validate(arguments)
                 LocalCliParseResult.ParsedCommand(LocalCliCommand(leaf.id, arguments))
@@ -69,15 +66,12 @@ internal object LocalCliContract {
     fun renderLocalCommands(): String =
         LocalCliCommandId.entries.joinToString("\n", prefix = "Local commands:\n") { "  ${it.commandLine}" }
 
-    fun renderOfflineRootHelp(): String {
-        val root = localCliTree(epilog = OfflineRootHelpEpilog)
-        return try {
-            CommandLineParser.parseAndRun(root, listOf("--help")) {}
-            ""
-        } catch (error: PrintHelpMessage) {
-            root.getFormattedHelp(error).orEmpty()
-        }
-    }
+    fun renderOfflineRootHelp(): String =
+        LocalCliSyntax(
+            name = "kodex",
+            summary = LocalRootSummary,
+            epilog = OfflineRootHelpEpilog,
+        ).getFormattedHelp().orEmpty()
 }
 
 private data class LocalCliOption(
@@ -277,35 +271,46 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     }
 }
 
-private val localLeavesByPath: Map<List<String>, LocalCliLeaf> = localLeaves.associateBy { it.id.path }
-private val localPathPrefixes: List<List<String>> = localLeaves.flatMap { leaf ->
-    leaf.id.path.indices.map { leaf.id.path.take(it + 1) }
-}.distinct()
-private val localRootNames: List<String> = localPathPrefixes.filter { it.size == 1 }.map { it.single() }.sorted()
+private class LocalStaticNode(
+    val name: String,
+    val summary: String,
+    val leaf: LocalCliLeaf?,
+    val children: List<LocalStaticNode>,
+)
 
-private fun localCliTree(epilog: String = ""): LocalCliSyntax {
-    fun node(path: List<String>): LocalCliSyntax {
-        val leaf = localLeavesByPath[path]
-        return LocalCliSyntax(
-            name = path.last(),
-            summary = leaf?.summary ?: checkNotNull(localGroupHelp[path]),
-            leaf = leaf,
-            children = localPathPrefixes
-                .filter { it.size == path.size + 1 && it.dropLast(1) == path }
-                .sortedBy { it.last() }
-                .map(::node),
-        )
-    }
-    return LocalCliSyntax(
-        name = "kodex",
-        summary = LocalRootSummary,
-        children = localRootNames.map { node(listOf(it)) },
-        epilog = epilog,
+private val localLeavesByPath: Map<List<String>, LocalCliLeaf> = localLeaves.associateBy { it.id.path }
+private val localChildrenByParent: Map<List<String>, List<List<String>>> = localLeaves
+    .flatMap { leaf -> leaf.id.path.indices.map { leaf.id.path.take(it + 1) } }
+    .distinct()
+    .groupBy { it.dropLast(1) }
+    .mapValues { (_, paths) -> paths.sortedBy { it.last() } }
+
+private fun localStaticNode(path: List<String>): LocalStaticNode {
+    val leaf = localLeavesByPath[path]
+    return LocalStaticNode(
+        name = path.last(),
+        summary = leaf?.summary ?: checkNotNull(localGroupHelp[path]),
+        leaf = leaf,
+        children = localChildrenByParent[path].orEmpty().map(::localStaticNode),
     )
 }
 
-private fun invocationChain(root: CommandInvocation<LocalCliSyntax>): List<CommandInvocation<LocalCliSyntax>> =
-    generateSequence(root) { it.subcommandInvocations.singleOrNull() }.toList()
+private val localRootNodes: List<LocalStaticNode> =
+    localChildrenByParent[emptyList()].orEmpty().map(::localStaticNode)
+
+private fun localCliTree(): LocalCliSyntax {
+    fun instantiate(spec: LocalStaticNode): LocalCliSyntax = LocalCliSyntax(
+        name = spec.name,
+        summary = spec.summary,
+        leaf = spec.leaf,
+        children = spec.children.map(::instantiate),
+    )
+    return LocalCliSyntax(
+        name = "kodex",
+        summary = LocalRootSummary,
+        children = localRootNodes.map(::instantiate),
+    )
+}
 
 private fun CommandInvocation<LocalCliSyntax>.projectArguments(): LocalCliArguments {
     val byName = optionInvocations.entries.associateBy { (option, _) ->

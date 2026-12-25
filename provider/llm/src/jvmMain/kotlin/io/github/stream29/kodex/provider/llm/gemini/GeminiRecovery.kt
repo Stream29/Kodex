@@ -322,7 +322,7 @@ private suspend fun KodexAgentStorage.geminiFacts(
             when {
                 item is AgentCommit.CompletedTool -> add(GeminiFact(item, checkNotNull(item.geminiRecoveredAction("${row.commitIndex}:${row.partIndex}"))))
                 item is IndexEvent.NoSteer.ProgressNote -> if (!item.systemNotice && item.message != "History reverted.") add(GeminiFact(item))
-                item is IndexEvent.NoSteer.SubagentCreated -> add(GeminiFact(item.copy(prompt = "")))
+                item is IndexEvent.NoSteer.SubagentCreated -> add(GeminiFact(item.checkpointItem()))
                 (item is IndexEvent || item.commitType == CommitType.WorkEvent) && item.toResponseHistoryItems().isNotEmpty() -> add(GeminiFact(item))
                 item is AssistantMessage.Commentary -> add(GeminiFact(item))
             }

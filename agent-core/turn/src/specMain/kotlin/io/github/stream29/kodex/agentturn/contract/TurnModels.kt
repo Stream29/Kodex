@@ -180,3 +180,42 @@ public data class WatchdogEntry(
     public val claimId: String,
     public val expiredTurn: TurnState.Active?,
 )
+
+/** Outcome of attempting to renew an active preview stream's retention. */
+public sealed interface TurnStreamRenewalResult {
+    /** Authoritative check confirmed ownership and active stream, and refreshed retention. */
+    public data object Renewed : TurnStreamRenewalResult
+
+    /** Authoritative check confirmed ownership and active stream, but the stream key is missing. */
+    public data object StreamMissing : TurnStreamRenewalResult
+
+    /** Authoritative check found the same lease in cancelling phase. */
+    public data object Cancelling : TurnStreamRenewalResult
+
+    /** Authoritative check rejected ownership or active stream identity (expired, replaced, wrong phase or flow). */
+    public data object FencedRejected : TurnStreamRenewalResult
+
+    /** Outcome could not be confirmed (transient transport error, timeout, local miss, or ambiguous false). */
+    public data class Unconfirmed(public val cause: Throwable? = null) : TurnStreamRenewalResult
+}
+
+/** Outcome of atomically sealing an active preview stream as a read-only tail segment. */
+public sealed interface TurnStreamSealResult {
+    /** Atomically cleared A51 current stream, registered the sealed segment, and woke readers. */
+    public data object Sealed : TurnStreamSealResult
+
+    /** Idempotently matched an already-registered sealed segment and woke readers without extending TTL. */
+    public data object AlreadySealed : TurnStreamSealResult
+
+    /** Lease expired/lost or turn is cancelling; caller must propagate ownership loss or stop. */
+    public data object FencedRejected : TurnStreamSealResult
+
+    /** Stream log key is missing or expired. */
+    public data object StreamMissing : TurnStreamSealResult
+
+    /** Unsettled frozen batch/unsent tail, state mismatch, abandoned projection, or unexpected log extension. */
+    public data class Rejected(public val reason: String) : TurnStreamSealResult
+
+    /** Transport outcome unknown; caller may retry idempotently or conditionally clear an unsealed writer. */
+    public data class Unconfirmed(public val cause: Throwable? = null) : TurnStreamSealResult
+}

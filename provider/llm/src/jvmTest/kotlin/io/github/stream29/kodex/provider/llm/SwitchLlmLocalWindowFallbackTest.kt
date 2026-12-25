@@ -17,6 +17,37 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val switchLlmLocalWindowFallbackTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("local checkpoints project creations without changing the repair decision or container metadata") {
+        val original = IndexEvent.NoSteer.SubagentCreated(AgentId(81), "worker", "private task")
+        val projected = IndexEvent.NoSteer.SubagentCreated(AgentId(81), "worker")
+        val legacy = IndexEvent.NoSteer.SubagentCreated(AgentId(82))
+        val user = testUserMessage("keep")
+        val through = HistoryPosition(25L, 2)
+        fun containers(item: CompactionRetainedItem) = listOf(
+            CompactionPoint.Summary("prior", listOf(user, item), "summary-id"),
+            CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(item), commandId = "native-id"),
+            CompactionPoint.Handoff(12L, 4, listOf(item, legacy)),
+        )
+        val nested = CompactionPoint.Repaired(listOf(CompactionPoint.Pruned(listOf(original) + containers(original))))
+        val source = listOf(original, legacy, nested)
+        val expected = listOf(projected, legacy, projected) + containers(projected)
+        val local = LocalWindow(source)
+        assertFalse(local.changed)
+        assertEquals(expected, local.items)
+        assertEquals(expected, LocalWindow(local.items).items)
+        assertNull(LocalWindow(listOf(original, legacy)).prune(through))
+        val readable = ResponseItem.Reasoning(summary = listOf(ReasoningItemReasoningSummary.SummaryText("fact")))
+        val mixed = LocalWindow(source + StableReasoning(readable.copy(encryptedContent = "cipher")))
+        assertTrue(mixed.changed)
+        assertEquals(expected + StableReasoning(readable), mixed.items)
+        assertEquals(listOf<AgentCommit>(
+            projected, legacy, projected, CompactionPoint.Summary("prior", listOf(user, projected), "summary-id"),
+            projected, projected, legacy, StableReasoning(readable), CompactionPoint.Handoff(25L, 2),
+        ), assertNotNull(mixed.prune(through)).items)
+        assertEquals("private task", original.prompt)
+        assertEquals(listOf(original) + containers(original), (nested.items.single() as CompactionPoint.Pruned).items)
+    }
+
     test("LocalWindow.prune strips completed tools, opaque checkpoints, and stale Handoffs while appending one fresh Handoff") {
         val through = HistoryPosition(42L, 3)
         val user1 = testUserMessage("initial goal")

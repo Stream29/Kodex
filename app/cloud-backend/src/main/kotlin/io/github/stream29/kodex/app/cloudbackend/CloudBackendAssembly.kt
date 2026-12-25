@@ -160,6 +160,7 @@ internal class CloudBackendAssembly(
     private val streamingReader: StreamingContentReader,
 ) {
     private val owner = scope.supervisorChildScope()
+    private val catalogScope = owner.supervisorChildScope(database.ioDispatcher)
     private var loginClient: LoginClient? = null
     private var client: ModelClient? = null
     private var providerManager: ProviderManager? = null
@@ -169,7 +170,7 @@ internal class CloudBackendAssembly(
     private var cliAssetService: CloudCliAssetService? = null
 
     suspend fun close(failure: Throwable?) {
-        closeBackendResources(failure, { cliAssetService?.close() }, { storage?.closeAndDrain() }, { manager?.close() }, { remoteService?.close() },
+        closeBackendResources(failure, { cliAssetService?.close() }, { catalogScope.cancelAndJoin() }, { storage?.closeAndDrain() }, { manager?.close() }, { remoteService?.close() },
             { providerManager?.close() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() })
     }
 
@@ -264,7 +265,8 @@ internal class CloudBackendAssembly(
                         workspaceMount = environmentBridge::currentMount,
                     ),
                     recoverInterruptedTurns = true,
-                    streamPublisher = turnStreaming,
+                    turnStreamSink = turnStreaming,
+                    turnNotificationCallbacks = turnStreaming,
                     executionReconfigureHooks = executionHooks,
                     isSubagent = isSubagent,
                 )
@@ -285,6 +287,7 @@ internal class CloudBackendAssembly(
             hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness)
         }
         val admission = CloudAdmission(owner, persistence::ensureAdmission)
+        val catalogAdmission = CloudAdmission(catalogScope, persistence::ensureAdmission)
         // Session repository implements AgentControlTargetPort; PostgresDatabase supplies agentLocks.
         val controls = AgentControlSubmission(agents = repository, store = turnStore, checkAdmission = persistence::ensureAdmission)
         val caller = CallerContextPort {
@@ -466,6 +469,7 @@ internal class CloudBackendAssembly(
                     factory = Jetty,
                     configure = configureConnector,
                 ) {
+                    installCloudHttpCompletionTracking()
                     installTrustedForwardedHeaders(trustedProxies)
                     installCloudJsonAndStatusPages()
                     installCloudCallObservabilityAndCompression()
@@ -511,7 +515,7 @@ internal class CloudBackendAssembly(
                                 }
                             }
                             business.registerGlobalDomains(
-                                admission, sessions, persistence.scheduleService, providers, unified, edits,
+                                admission, catalogAdmission, sessions, persistence.scheduleService, providers, unified, edits,
                                 acpClientConfigService, acpUsage, shellCatalog,
                                 mcp, mcpLogin, oauth, environmentConnectStore, environmentBridge,
                                 controls.observeTurnErrors(), { frontendErrorHookDispatcher.enqueue(it) },
@@ -537,6 +541,7 @@ internal class CloudBackendAssembly(
                             })
                             authenticate(AgentBearerAuth) {
                                 webSocket {
+                                    call.completeHttpRequest()
                                     val agentPrincipal = call.principal<AgentPrincipal>()!!
                                     activeHub.channel.runAgentWebSocketSession(
                                         session = KtorEnvironmentFrameSession(this),
@@ -601,7 +606,7 @@ internal class CloudBackendAssembly(
                     backgroundScope.launch(CoroutineName("cloud-environment-directory")) {
                         activeHub.channel.inventory.observeEnvironmentDirectory()
                     }
-                    backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
+                    backgroundScope.launch(Dispatchers.IO + CoroutineName("cloud-auth-reverify")) {
                         monitorAuthRevocations(
                             { onRevocation -> listenForAuthRevocations(bus, namespace, onRevocation) },
                             config.authReverifyIntervalMs,
@@ -632,6 +637,9 @@ internal class CloudBackendAssembly(
                         )
                             .also { turnExecutionScope = it }
                         startCloudTurnWorkers(workerScope, turnScope, repository, activeWakeupWorkerRef, onTurnSettled)
+                    }
+                    CloudTelemetry.active()?.startActiveAgentsSampling(backgroundScope) {
+                        turnStore.listActiveAgents(null).size
                     }
                     CloudBackendHandle(boundPort, config.tls != null, activeHub.channel.backendInstanceId,
                         activeHub, activeTurnWatchdog, effectiveRegistry)

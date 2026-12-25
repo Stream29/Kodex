@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -17,13 +18,6 @@ import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 private val TerminalEvidenceTypes: Set<CommitType> = setOf(
     CommitType.WorkCompletedTool,
     CommitType.WorkEvent,
-)
-
-private data class ClosedNonNotifySpawnFailure(
-    val index: Long,
-    val partIndex: Int,
-    val callId: String,
-    val itemId: ResponseItemId?,
 )
 
 internal fun Iterable<AgentCommit>.terminalExitCandidateRefs(): Set<EnvironmentTerminalRef> =
@@ -54,7 +48,7 @@ internal suspend fun KodexAgentStorage.findAbsorbedTerminalRefs(
     if (upperBound < 0 || candidateRefs.isEmpty()) return emptySet()
     val absorbed = HashSet<EnvironmentTerminalRef>()
     val remaining = candidateRefs.toMutableSet()
-    val closedNonNotifyFailures = mutableListOf<ClosedNonNotifySpawnFailure>()
+    val latestFailPositions = HashMap<Pair<String, ResponseItemId?>, HistoryPosition>()
 
     val evidence = getCommitsIn(1L..upperBound, TerminalEvidenceTypes, revertClock)
     for (indexed in evidence) {
@@ -81,12 +75,12 @@ internal suspend fun KodexAgentStorage.findAbsorbedTerminalRefs(
                     }
                     is StableSpawnTerminalResult.Failure -> {
                         if (!commit.arguments.notifyOnExit) {
-                            closedNonNotifyFailures += ClosedNonNotifySpawnFailure(
-                                index = indexed.commitIndex,
-                                partIndex = indexed.partIndex,
-                                callId = commit.callId,
-                                itemId = commit.itemId,
-                            )
+                            val key = commit.callId to commit.itemId
+                            val position = indexed.position
+                            val previous = latestFailPositions[key]
+                            if (previous == null || position > previous) {
+                                latestFailPositions[key] = position
+                            }
                         }
                     }
                 }
@@ -95,28 +89,20 @@ internal suspend fun KodexAgentStorage.findAbsorbedTerminalRefs(
         }
     }
 
-    if (remaining.isEmpty() || closedNonNotifyFailures.isEmpty()) return absorbed
+    if (remaining.isEmpty() || latestFailPositions.isEmpty()) return absorbed
 
-    val maxFailIndex = closedNonNotifyFailures.maxOf { it.index }
+    val maxFailIndex = latestFailPositions.values.maxOf { it.commitIndex }
     val snapshots = getCommitsIn(1L..maxFailIndex, setOf(CommitType.SnapshotPendingTools), revertClock)
-    for (failure in closedNonNotifyFailures) {
-        if (remaining.isEmpty()) break
-        for (snapshotCommit in snapshots) {
-            if (snapshotCommit.commitIndex > failure.index ||
-                (snapshotCommit.commitIndex == failure.index && snapshotCommit.partIndex >= failure.partIndex)
-            ) {
-                break
-            }
-            val snapshot = snapshotCommit.commit as? Snapshot.PendingTools ?: continue
-            for (record in snapshot.items) {
-                if (record is PendingSpawnTerminalAwait &&
-                    record.callId == failure.callId &&
-                    record.itemId == failure.itemId &&
-                    remaining.remove(record.terminalId)
-                ) {
-                    absorbed += record.terminalId
-                    if (remaining.isEmpty()) return absorbed
-                }
+    for (snapshotCommit in snapshots) {
+        val snapshot = snapshotCommit.commit as? Snapshot.PendingTools ?: continue
+        val snapshotPosition = snapshotCommit.position
+        for (record in snapshot.items) {
+            if (record !is PendingSpawnTerminalAwait || record.terminalId !in remaining) continue
+            val latestFailPosition = latestFailPositions[record.callId to record.itemId] ?: continue
+            if (snapshotPosition < latestFailPosition) {
+                remaining.remove(record.terminalId)
+                absorbed += record.terminalId
+                if (remaining.isEmpty()) return absorbed
             }
         }
     }

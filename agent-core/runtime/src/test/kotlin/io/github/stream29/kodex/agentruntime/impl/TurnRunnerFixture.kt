@@ -83,6 +83,7 @@ internal fun runtimeForTest(
     store: TurnStore,
     provider: LlmProvider,
     turnNotificationCallbacks: TurnNotificationCallbacks,
+    recoverInterruptedTurns: Boolean = false,
 ) = buildMasterAgentRuntime(
     storage = storage,
     dependencies = KodexAgentDependencies(
@@ -93,6 +94,7 @@ internal fun runtimeForTest(
         toolSetFactory = { _, _, _ -> emptyList<Tool>() to NoopSpawnTerminalClient },
     ),
     turnStore = store,
+    recoverInterruptedTurns = recoverInterruptedTurns,
     executionReconfigureHooks = object : ExecutionReconfigureHooks {
         override suspend fun onReconfigured(
             agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,

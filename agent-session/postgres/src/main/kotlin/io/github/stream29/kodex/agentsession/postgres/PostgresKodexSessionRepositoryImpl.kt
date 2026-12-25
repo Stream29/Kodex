@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
 import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
+import io.github.stream29.kodex.agentsession.contract.InitialInputWaitTimeout
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -29,9 +30,7 @@ import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogSummary
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.insertChildWithRevertClock
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.isUnnamedRootEligibleForAutoTitle as isUnnamedRootEligibleForAutoTitleInTx
@@ -66,6 +65,8 @@ import io.github.stream29.kodex.agentstorage.postgres.agentSnapshotStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStoreException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -82,6 +83,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.ensureActive
@@ -99,12 +101,16 @@ import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
-import java.sql.SQLException
+import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 private val RepositoryLogger = KotlinLogging.logger {}
+
+private fun initialCommandId(agentId: AgentId): String = "agent:${agentId.value}:initial"
 
 public class PostgresKodexSessionRepository internal constructor(
     scope: CoroutineScope,
@@ -266,27 +272,90 @@ public class PostgresKodexSessionRepository internal constructor(
     public suspend fun isRootAgent(agentId: AgentId): Boolean =
         getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
 
-    /** Allocates an empty child in the persisted parent's Session without opening it. */
-    public suspend fun createChild(
-        parentAgentId: AgentId,
-        cwd: AgentCwd,
-        providerConfig: AgentProviderConfig,
-    ): StoredAgent =
-        dbTransaction { createChild(parentAgentId, cwd, providerConfig) }
-            .also { publishCatalogChange() }
-
-    /** After failed creation, discard the subtree only if every member is uninitialized and has no commits. */
-    internal suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
-        val removed = dbTransaction { discardUninitializedChild(agentId) != null }
-        if (removed) publishCatalogChange()
-        return removed
-    }
-
     public override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? =
         projections.archiveSession(rootAgentId)
 
     public override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? =
         projections.unarchiveSession(rootAgentId)
+
+    private data class AdmissionTarget(
+        val isRoot: Boolean,
+        val revertClock: Long,
+        val initialPayload: String?,
+        val notAfterMs: Long?,
+    )
+
+    private suspend fun readAdmissionTarget(agentId: AgentId, steer: Boolean): AdmissionTarget? = withContext(dispatcher) {
+        requireOpen()
+        val sql = if (steer) {
+            """
+            SELECT a.parent_agent_id IS NULL, a.revert_clock, o.payload_json, o.not_after_ms
+            FROM agents a
+            LEFT JOIN pg_wakeup_outbox o ON a.parent_agent_id IS NOT NULL
+                AND o.agent_id = a.agent_id AND o.command_id = ?
+            WHERE a.agent_id = ?
+            """.trimIndent()
+        } else {
+            "SELECT parent_agent_id IS NULL, revert_clock, NULL, NULL FROM agents WHERE agent_id = ?"
+        }
+        database.withCancelableConnection(
+            dispatcher = dispatcher,
+            prepare = { jdbc ->
+                jdbc.prepareStatement(sql).use { stmt ->
+                    if (steer) stmt.setString(1, initialCommandId(agentId))
+                    stmt.setInt(if (steer) 2 else 1, agentId.value)
+                    stmt.executeQuery().use { rows ->
+                        if (!rows.next()) null else AdmissionTarget(
+                            rows.getBoolean(1), rows.getLong(2), rows.getString(3),
+                            rows.getLong(4).takeUnless { rows.wasNull() },
+                        )
+                    }
+                }
+            },
+            afterPrepare = { _, target -> target },
+        )
+    }
+
+    private suspend fun AdmissionTarget.initialInputPending(agentId: AgentId): Boolean {
+        val payload = initialPayload ?: return false
+        // The worker can still enqueue at the exact deadline, even after losing its claim.
+        if (notAfterMs != null && turnStore.currentTimeMs() > notAfterMs) return false
+        val initial = try {
+            TurnControlJson.decodeFromString(TurnControl.serializer(), payload)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return true
+        }
+        if (initial !is TurnControl.Steer || initial.commandId != initialCommandId(agentId) || initial.events.isEmpty()) {
+            return true
+        }
+        if (initial.targetEpoch?.let { it.value < revertClock } == true) return false
+        return notAfterMs == null || !turnStore.hasControlAdmission(agentId, initial, ControlDeduplicationScope.System)
+    }
+
+    private suspend fun awaitInitialInput(agentId: AgentId, first: AdmissionTarget, timeout: Duration): Duration? {
+        val start = TimeSource.Monotonic.markNow()
+        val exists = withTimeoutOrNull(timeout) {
+            var target = first
+            var backoffMs = 10L
+            while (target.initialInputPending(agentId)) {
+                val remaining = timeout - start.elapsedNow()
+                if (!remaining.isPositive()) return@withTimeoutOrNull null
+                val pause = Random.nextLong(backoffMs, backoffMs * 2 + 1).milliseconds
+                delay(minOf(pause, remaining))
+                backoffMs = minOf(backoffMs * 2, 100L)
+                target = readAdmissionTarget(agentId, steer = true) ?: return@withTimeoutOrNull false
+            }
+            true
+        }
+        currentCoroutineContext().ensureActive()
+        requireOpen()
+        if (exists == false) return null
+        val remaining = timeout - start.elapsedNow()
+        if (exists == null || !remaining.isPositive()) throw InitialInputWaitTimeout()
+        return remaining
+    }
 
     public override suspend fun admitInteractiveControl(
         agentId: AgentId,
@@ -297,53 +366,52 @@ public class PostgresKodexSessionRepository internal constructor(
         require(admitTimeout.isFinite() && admitTimeout.isPositive()) {
             "admitTimeout must be finite and positive: $admitTimeout"
         }
-        val isRoot = withContext(dispatcher) {
-            requireOpen()
-            try {
-                database.jdbcDataSource.connection.use { jdbc ->
-                    jdbc.prepareStatement("SELECT parent_agent_id IS NULL FROM agents WHERE agent_id = ?").use { stmt ->
-                        stmt.setInt(1, agentId.value)
-                        stmt.executeQuery().use { rows -> if (rows.next()) rows.getBoolean(1) else null }
-                    }
-                }
-            } catch (error: SQLException) {
-                throw database.mapJdbcFailure(error)
-            }
-        } ?: return null
-        if (!isRoot) {
+        val target = readAdmissionTarget(agentId, control is TurnControl.Steer) ?: return null
+        if (!target.isRoot) {
             // Release the pre-read connection before queue I/O. The worker owns child history.
-            val admission = withTimeout(admitTimeout) { admit() }
+            val remaining = if (target.initialPayload == null) {
+                admitTimeout
+            } else {
+                awaitInitialInput(agentId, target, admitTimeout) ?: return null
+            }
+            val admission = withTimeout(remaining) {
+                currentCoroutineContext().ensureActive()
+                admit()
+            }
             return InteractiveControlAdmissionResult(admission = admission, unarchivedSession = false)
         }
 
         val result = withContext(dispatcher) {
             requireOpen()
-            try {
-                database.jdbcDataSource.connection.use { jdbc ->
+            database.withCancelableConnection(
+                dispatcher = dispatcher,
+                prepare = { jdbc ->
                     jdbc.autoCommit = false
-                    var committed = false
-                    try {
-                        jdbc.acquireSessionTreeSharedLock(agentId)
-                        val revertClock = jdbc.prepareStatement(
-                            "SELECT revert_clock FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL FOR NO KEY UPDATE",
-                        ).use { stmt ->
-                            stmt.setInt(1, agentId.value)
-                            stmt.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
-                        } ?: return@use null
+                    jdbc.acquireSessionTreeSharedLock(agentId)
+                    jdbc.prepareStatement(
+                        "SELECT revert_clock FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL FOR NO KEY UPDATE",
+                    ).use { stmt ->
+                        stmt.setInt(1, agentId.value)
+                        stmt.executeQuery().use { rows -> if (rows.next()) rows.getLong(1) else null }
+                    }
+                },
+                afterPrepare = { jdbc, revertClock ->
+                    if (revertClock == null) {
+                        jdbc.rollback()
+                        null
+                    } else {
                         val currentEpoch = control.targetEpoch?.let { it.value == revertClock } ?: true
-                        val admission = withTimeout(admitTimeout) { admit() }
+                        val admission = withTimeout(admitTimeout) {
+                            currentCoroutineContext().ensureActive()
+                            admit()
+                        }
                         val unarchived = admission == ControlAdmission.Accepted && currentEpoch &&
                             jdbc.unarchiveAgentIfArchived(agentId)
                         jdbc.commit()
-                        committed = true
                         InteractiveControlAdmissionResult(admission = admission, unarchivedSession = unarchived)
-                    } finally {
-                        if (!committed) runCatching { jdbc.rollback() }
                     }
-                }
-            } catch (error: SQLException) {
-                throw database.mapJdbcFailure(error)
-            }
+                },
+            )
         }
         if (result?.unarchivedSession == true) publishCatalogChange()
         return result
@@ -353,24 +421,28 @@ public class PostgresKodexSessionRepository internal constructor(
         parentAgentId: AgentId,
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
-    ): StoredAgent {
+    ): StoredAgent? {
         currentCoroutineContext().ensureActive()
         val child = withContext(NonCancellable) {
             val (agent, head) = dbTransaction { insertSubagent(parentAgentId, settings, initialMessage) }
+                ?: return@withContext null
             enqueueHead(parentAgentId, head)
             agent
-        }
+        } ?: return null
         publishCatalogChange()
         return child
     }
 
+    /**
+     * @return the inserted child and parent head, or `null` only before the first write when
+     * [parentAgentId] is missing under the tree lock.
+     */
     private fun JdbcTransaction.insertSubagent(
         parentAgentId: AgentId,
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
-    ): Pair<StoredAgent, TimelineHead> {
-        val (parent, parentClock) = lockAgentForChildInsert(parentAgentId)
-            ?: throw IllegalStateException("Parent Agent $parentAgentId does not exist.")
+    ): Pair<StoredAgent, TimelineHead>? {
+        val (parent, parentClock) = lockAgentForChildInsert(parentAgentId) ?: return null
         val (agent, childRevertClock) = insertChildWithRevertClock(
             parent.agentId,
             parent.rootAgentId,
@@ -400,7 +472,7 @@ public class PostgresKodexSessionRepository internal constructor(
             IndexEvent.NoSteer.SubagentCreated(agent.agentId, settings.name.orEmpty(), initialMessage.content.filterIsInstance<io.github.stream29.kodex.openai.ContentItem.InputText>().joinToString("\n") { it.text }),
         )
         enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
-            "agent:${agent.agentId.value}:initial",
+            initialCommandId(agent.agentId),
             childRevertClock,
             listOf(initialMessage),
         ))
@@ -617,7 +689,7 @@ private fun JdbcTransaction.lockTreeDeletionMembers(agentIds: Set<AgentId>) {
     }
 }
 
-internal fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId, subtree: AgentId? = null): Set<AgentId> {
+private fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId): Set<AgentId> {
     val jdbc = connection.connection as Connection
     val agentIds = LinkedHashSet<AgentId>()
 
@@ -627,7 +699,7 @@ internal fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId, subtree: 
             SELECT agent_id, parent_agent_id IS NULL AS is_root FROM agents WHERE agent_id = ?
         ), descendants(agent_id) AS (
             SELECT a.agent_id FROM agents a JOIN target t ON a.parent_agent_id = t.agent_id
-            WHERE t.is_root OR ?
+            WHERE t.is_root
             UNION ALL
             SELECT a.agent_id FROM agents a JOIN descendants d ON a.parent_agent_id = d.agent_id
         )
@@ -637,12 +709,11 @@ internal fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId, subtree: 
         ORDER BY agent_id ASC
         """.trimIndent(),
     ).use { stmt ->
-        stmt.setInt(1, (subtree ?: rootAgentId).value)
-        stmt.setBoolean(2, subtree != null)
+        stmt.setInt(1, rootAgentId.value)
         stmt.executeQuery().use { rs ->
             while (rs.next()) {
                 val id = AgentId(rs.getInt(1))
-                if (subtree == null && id == rootAgentId) {
+                if (id == rootAgentId) {
                     val isRoot = rs.getBoolean(2)
                     check(!rs.wasNull())
                     if (!isRoot) throw SessionNotFound()
@@ -651,7 +722,7 @@ internal fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId, subtree: 
             }
         }
     }
-    if (subtree == null && agentIds.isNotEmpty()) check(rootAgentId in agentIds)
+    if (agentIds.isNotEmpty()) check(rootAgentId in agentIds)
     return agentIds
 }
 
@@ -672,7 +743,7 @@ private fun JdbcTransaction.collectScheduleIds(rootAgentId: AgentId): Set<Long> 
     return scheduleIds
 }
 
-internal fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
+private fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
     if (agents.isEmpty()) return
     val jdbc = connection.connection as Connection
     val ids = jdbc.createArrayOf("integer", agents.map { it.value }.toTypedArray())

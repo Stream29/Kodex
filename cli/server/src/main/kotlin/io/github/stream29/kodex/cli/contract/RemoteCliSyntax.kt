@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.contract
 
 import com.github.ajalt.clikt.core.UsageError
+import io.github.stream29.kodex.agentschedule.contract.formatZonedCron
 import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.rpc.models.MaxImageReferenceImages
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import kotlinx.serialization.descriptors.elementNames
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 private val timeoutSeconds = Regex("^[1-9][0-9]*$")
@@ -81,10 +83,11 @@ private val resumeChoice = opt(
     "Continue inference after success (false stops the turn immediately).",
 )
 private val agent = opt("agent", "ID", "Target Agent ID (may be in another session); does not change the caller.", "a")
+private val requiredAgent = agent.copy(description = "Required target Agent ID (may be in another session); does not change the caller.")
 private val agentOrCaller = agent.copy(description = "Target Agent ID. Defaults to the calling Agent.")
 private val env = opt("env", "ENV_NAME", "Target environment name.", "e")
 private val id = opt("id", "ID", "ACP client profile ID.")
-private val server = operand("SERVER")
+private val server = listOf(CliOperand("SERVER", help = "Exact MCP server name; place options before -- if it starts with '-'."))
 private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Terminal ref AGENT:LOCAL, cli:LOCAL, or an existing opaque ref; use -- if it starts with '-'."))
 private val askId = operand("ASK-ID")
 private val providerId = operand("ID")
@@ -97,9 +100,7 @@ private val provider = opt("provider", "ID", "Select a Responses or Gemini Inter
 private val acpClient = opt("acp-client", "ID", "Select an ACP client profile ID.")
 private val acpConfig = opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true)
 private val unsetAcpConfig = opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)
-internal const val GeminiCandidateNotice =
-    "The Gemini catalog does not verify tool round trips or conversation continuation. Requests may fail, incur charges or return unexpected content."
-private val model = opt("model", "MODEL", "Exact model slug from provider models list ID. Gemini requires Hydrogen when no model is explicit or inherited. $GeminiCandidateNotice")
+private val model = opt("model", "MODEL", "Exact model slug from provider models list ID. Gemini requires Hydrogen when no model is explicit or inherited.")
 private val effort = opt("reasoning-effort", "EFFORT", "Reasoning effort. Gemini: use a listed level or default; otherwise omission inherits only for the same provider and model.")
 private val tier = opt("service-tier", "TIER", "Set the service tier (Responses only).")
 private val providerOptions = listOf(provider, model, effort, tier)
@@ -162,15 +163,25 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         flag("probe", "Probe the saved profile and return its discovered config options."),
     )) {
         required("--name", "--env", "--command")
+        ParsedStaticArgs.None
     },
     CliLeaf(AcpClientProbe, "Discover and cache an ACP profile's config options.", listOf(
         id, opt("cwd", "DIR", "Working directory on the target environment."),
-    )) { required("--id") },
+    )) {
+        required("--id")
+        ParsedStaticArgs.None
+    },
     CliLeaf(AcpClientUsage, "Read an ACP client's account quota as JSON.", listOf(
         flag("cached", "Read cached usage without starting a refresh."),
         opt("max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
-    ), operand("ID")) { exclusive("--cached", "--max-age") },
-    CliLeaf(AcpClientDelete, "Delete an ACP client profile.", listOf(id)) { required("--id") },
+    ), operand("ID")) {
+        exclusive("--cached", "--max-age")
+        ParsedStaticArgs.None
+    },
+    CliLeaf(AcpClientDelete, "Delete an ACP client profile.", listOf(id)) {
+        required("--id")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentSpawn,
         "Create a child agent or a new session.",
@@ -178,10 +189,12 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             flag("root", "Create an independent root Session instead of a direct child of the calling Agent."),
             opt("name", "NAME", "Required for a child; optional for a root Session."), message, file,
         ) + spawn,
-        epilog = "Inside an Agent, creates a child (--name required); --root creates an independent Session. Outside an Agent, creates a root Session.",
+        epilog = "With a calling Agent invocation (and no --root), creates a child: --name and exactly one of --message or --file are required (task text must not be blank). " +
+            "With --root or no calling Agent invocation, creates a root Session: --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional.",
     ) {
-        validateSpawnOptions()
+        val acpOverrides = validateSpawnOptions()
         exclusive("--message", "--file")
+        ParsedStaticArgs.AcpOverrides(acpOverrides)
     },
     CliLeaf(
         AgentList,
@@ -194,15 +207,18 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ),
         epilog = "Defaults to unarchived root Agents.",
     ) {
-        intRange("--parent", 0..Int.MAX_VALUE)
-        intRange("--offset", 0..Int.MAX_VALUE)
-        intRange("--limit", 1..200)
-        typeFilter()?.forEach { type ->
-            requireSyntax(AgentSessionType.entries.any { it.wireName == type }) { "Invalid session type '$type'." }
+        val parentAgentId = intRange("--parent", 0..Int.MAX_VALUE)
+        val offset = intRange("--offset", 0..Int.MAX_VALUE) ?: 0
+        val limit = intRange("--limit", 1..200) ?: 20
+        val sessionTypes = typeFilter()?.also { types ->
+            types.forEach { type ->
+                requireSyntax(AgentSessionType.entries.any { it.wireName == type }) { "Invalid session type '$type'." }
+            }
         }
+        ParsedStaticArgs.AgentList(parentAgentId, sessionTypes, offset, limit)
     },
     CliLeaf(AgentRead, "Read agent history commit groups.", listOf(
-        agent,
+        requiredAgent,
         opt("types", "TYPE[,TYPE...]", "Repeatable commit types: ${CommitType.entries.joinToString { it.wireName }}.", repeat = true),
         opt("from", "INDEX", "Inclusive first index (default 1)."),
         opt("to", "INDEX", "Inclusive last index (default current head)."),
@@ -212,30 +228,37 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     ), epilog = "Returns whole commit groups ascending; defaults to the last 20.") {
         required("--agent")
         exclusive("--first", "--last")
-        intRange("--first", 1..200)
-        intRange("--last", 1..200)
+        val first = intRange("--first", 1..200)
+        val last = intRange("--last", 1..200)
         val from = option("--from")?.let { it.toLongOrNull() ?: 0L } ?: 1L
         requireSyntax(from > 0L) { "--from must be a positive commit index." }
-        option("--to")?.let { end ->
-            requireSyntax(end.toLongOrNull()?.let { it >= from } == true) { "--to must be an index at or after --from." }
+        val to = option("--to")?.let { end ->
+            end.toLongOrNull()?.takeIf { it >= from }
+                ?: throw UsageError("--to must be an index at or after --from.")
         }
-        option("--expected-epoch")?.let { raw ->
-            requireSyntax(raw.toLongOrNull()?.let { it >= 0 } == true) { "--expected-epoch must be a non-negative integer." }
+        val expectedEpoch = option("--expected-epoch")?.let { raw ->
+            raw.toLongOrNull()?.takeIf { it >= 0L }
+                ?: throw UsageError("--expected-epoch must be a non-negative integer.")
         }
-        typeFilter()?.forEach { type ->
-            requireSyntax(CommitType.entries.any { it.wireName == type }) { "Invalid commit type '$type'." }
-        }
+        val types = typeFilter()?.mapTo(mutableSetOf()) { type ->
+            CommitType.entries.firstOrNull { it.wireName == type }
+                ?: throw UsageError("Invalid commit type '$type'.")
+        } ?: CommitType.entries.toSet()
+        ParsedStaticArgs.AgentRead(types, from, to, first, last, expectedEpoch)
     },
-    CliLeaf(AgentRename, "Rename a root Agent or subagent.", listOf(agent, opt("name", "TEXT", "New Agent name."))) {
+    CliLeaf(AgentRename, "Rename a root Agent or subagent.", listOf(requiredAgent, opt("name", "TEXT", "New Agent name."))) {
         required("--agent", "--name")
-        validateAgentName()
+        ParsedStaticArgs.Name(checkNotNull(validateAgentName()))
     },
     CliLeaf(
         AgentStatus,
         "Show agent status, configuration, and context budget.",
-        listOf(agent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit.")),
+        listOf(requiredAgent, opt("compact-command", "ID", "Read only this compaction result. Unknown does not mean failed; do not resubmit.")),
         epilog = "Remaining tokens measure distance to compaction; the percentage uses the current effective window.",
-    ),
+    ) {
+        required("--agent")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentConfigGet,
         "Show the agent's workspace and runner configuration.",
@@ -252,72 +275,90 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             unsetAcpConfig,
         epilog = "Requires --cwd or a runner option, plus --resume true|false. Accepted means queued, not applied; check agent config get. Gemini --provider selects a complete target; otherwise only supplied fields change (incompatible retained levels are rejected; set a supported level or default). Changes preempt active work and restart ACP when workspace or runner changes; --resume true continues, while --resume false on an unchanged configuration does not interrupt ongoing work.",
     ) {
-        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
+        val resume = requireResume()
         val hasRunner = validateRunnerOptions()
         requireSyntax(flag(cwd.name) || hasRunner) { "Provide at least one execution configuration change." }
+        ParsedStaticArgs.Resume(resume)
     },
     CliLeaf(AgentCommit, "Record a progress note.", listOf(
         agent.copy(description = "Operators must specify a target. Agents may target only themselves (default)."),
         message.copy(aliases = listOf("-m"), description = "Required progress note (maximum 64 KiB UTF-8)."),
     )) {
         required("--message")
+        ParsedStaticArgs.None
     },
     CliLeaf(
         AgentSubmit,
         "Submit a message to an agent.",
-        listOf(agent, message, file),
+        listOf(requiredAgent, message, file),
         epilog = "Returns when accepted; acceptance does not mean completion.",
     ) {
         required("--agent")
         either("--message", "--file")
+        ParsedStaticArgs.None
     },
-    CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(requiredAgent)) {
+        required("--agent")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentStop,
         "Stop a running turn or parked event wait.",
-        listOf(agent),
+        listOf(requiredAgent),
         epilog = "Does not settle pending questions.",
-    ) { required("--agent") },
+    ) {
+        required("--agent")
+        ParsedStaticArgs.None
+    },
     CliLeaf(AgentThrow, "Fail the calling Agent's active turn with the supplied message.", listOf(message, file)) {
         either("--message", "--file")
+        ParsedStaticArgs.None
     },
     CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.",
-        listOf(agent)) { required("--agent") },
+        listOf(requiredAgent)) {
+        required("--agent")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AgentCompact,
         "Enqueue a manual compaction.",
-        listOf(agent, resumeChoice),
+        listOf(requiredAgent, resumeChoice),
         epilog = "Check the receipt with kodex agent status --agent ID --compact-command COMMAND_ID.",
     ) {
         required("--agent")
-        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
+        ParsedStaticArgs.Resume(requireResume())
     },
     CliLeaf(AgentRevert, "Enqueue a history truncation at the observed epoch.", listOf(
-        agent, resumeChoice,
+        requiredAgent, resumeChoice,
         opt("until-exclusive", "INDEX", "First commit index to exclude (must be >= 2)."),
         opt("expected-epoch", "EPOCH", "Use revert_clock from agent status."),
     )) {
         required("--agent", "--until-exclusive", "--expected-epoch")
-        requireSyntax(option("--resume") in listOf("true", "false")) { "Specify --resume true or --resume false." }
-        requireSyntax(option("--until-exclusive")?.toLongOrNull()?.let { it > 1L } == true) {
-            "--until-exclusive must be >= 2 to preserve initialization at commit index 1."
-        }
-        requireSyntax(option("--expected-epoch")?.toLongOrNull()?.let { it >= 0L } == true) {
-            "--expected-epoch must be a non-negative integer."
-        }
+        val resume = requireResume()
+        val untilExclusive = option("--until-exclusive")?.toLongOrNull()?.takeIf { it > 1L }
+            ?: throw UsageError("--until-exclusive must be >= 2 to preserve initialization at commit index 1.")
+        val expectedEpoch = option("--expected-epoch")?.toLongOrNull()?.takeIf { it >= 0L }
+            ?: throw UsageError("--expected-epoch must be a non-negative integer.")
+        ParsedStaticArgs.AgentRevert(resume, untilExclusive, expectedEpoch)
     },
     CliLeaf(AgentSql, "Execute bounded read-only SQL or describe the public query model.", listOf(
         opt("query", "SQL", "Execute one inline UTF-8 SQL statement (maximum 64 KiB)."),
         file.copy(description = "Read one UTF-8 SQL statement from a Daemon file ([<env>:]<path>, maximum 64 KiB)."),
         flag("schema", "Print public relations, functions, and query examples without running a query."),
-    )) { either("--query", "--file", "--schema") },
+    )) {
+        either("--query", "--file", "--schema")
+        ParsedStaticArgs.None
+    },
     CliLeaf(AskCreate, "Ask the user or parent for structured input.", listOf(
         agent.copy(description = "Asking Agent ID. Defaults to the calling Agent; users may only select a root Agent."),
         json, file, flag("wait", "Wait synchronously and return the answer to this call instead " +
             "of notifying the Agent. Disconnecting triggers an attempt to withdraw the unanswered question. " +
             "For durable waits, create without --wait and wait with await_event (Built-in) or " +
             "kodex event await --timeout (managed ACP) using its resolved_event_id."),
-    ), epilog = askCreateHelp) { either("--json", "--file") },
+    ), epilog = askCreateHelp) {
+        either("--json", "--file")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         AskList,
         "List questions for a root or agent.",
@@ -328,7 +369,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(AskGet, "Show one question by AGENT:LOCAL.", operands = askId,
         epilog = "Pending questions target the current revert_clock. Answered questions use answer.resolved_revert_clock, " +
             "which can differ after a revert. If absent on an answered question, resolved_event_id is null.") {
-        validateAskId(positionals.single())
+        ParsedStaticArgs.Ask(validateAskId(positionals.single()))
     },
     CliLeaf(
         AskAnswer,
@@ -341,19 +382,19 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         askId,
         epilog = askAnswerHelp,
     ) {
-        validateAskId(positionals.single())
-        option("--expected-revert-clock")?.let { raw ->
-            requireSyntax(raw.toLongOrNull()?.let { it >= 0L } == true) {
-                "--expected-revert-clock must be a non-negative 64-bit signed integer."
-            }
+        val address = validateAskId(positionals.single())
+        val expectedRevertClock = option("--expected-revert-clock")?.let { raw ->
+            raw.toLongOrNull()?.takeIf { it >= 0L }
+                ?: throw UsageError("--expected-revert-clock must be a non-negative 64-bit signed integer.")
         }
         either("--json", "--file")
+        ParsedStaticArgs.Ask(address, expectedRevertClock)
     },
     CliLeaf(AskWait, "Wait for an existing question's answer.", operands = askId,
         epilog = "Returns only the answer, or ASK_UNAVAILABLE if missing or withdrawn. " +
         "This observer does not take ownership or redirect notifications; disconnecting never cancels the question. " +
         "Use kodex ask create --wait for a new synchronous question.") {
-        validateAskId(positionals.single())
+        ParsedStaticArgs.Ask(validateAskId(positionals.single()))
     },
     CliLeaf(EnvironmentList, "List execution environments and their status."),
     CliLeaf(EnvironmentConnect, "Generate a one-time onboarding command for a new environment.", listOf(
@@ -368,16 +409,16 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("timeout", "SEC", "Positive whole seconds. Required for managed ACP; optional for external scripts."),
         opt("message", "TEXT", "Optional single-line wait description."),
     ), epilog = eventAwaitHelp) {
-        option("--timeout")?.let { raw ->
-            requireSyntax(timeoutSeconds.matches(raw) && raw.toLongOrNull()?.seconds?.isFinite() == true) {
-                "--timeout must be a positive, finite integer number of seconds."
-            }
+        val timeout = option("--timeout")?.let { raw ->
+            raw.takeIf(timeoutSeconds::matches)?.toLongOrNull()?.seconds?.takeIf(Duration::isFinite)
+                ?: throw UsageError("--timeout must be a positive, finite integer number of seconds.")
         }
         option("--message")?.let { text ->
             requireSyntax(text.isNotBlank() && '\n' !in text && '\r' !in text && '\u0000' !in text) {
                 "--message must be a non-blank single line without NUL."
             }
         }
+        ParsedStaticArgs.EventAwait(timeout)
     },
     CliLeaf(HookList, "List notification hooks and their target environments as JSON.", listOf(
         opt("scope", "all|backend|frontend", "Which hook section to list (default: all)."),
@@ -390,11 +431,15 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
     )) {
         required("--name", "--env", "--command")
+        ParsedStaticArgs.None
     },
     CliLeaf(HookRemove, "Remove a configured notification hook by name.", listOf(
         opt("name", "NAME", "Name of the hook to remove."),
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
-    )) { required("--name") },
+    )) {
+        required("--name")
+        ParsedStaticArgs.None
+    },
     CliLeaf(Image, "Generate or edit a PNG or animated GIF image.", listOf(
         opt("prompt", "PROMPT", "Image generation or edit prompt.", "p"),
         opt("image", "PATH", "Daemon file path for a reference image (repeatable, at most $MaxImageReferenceImages; optional ENV:PATH override).", "i", repeat = true),
@@ -404,7 +449,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("frame-duration-ms", "MS", "Animated GIF duration per frame in milliseconds ($MinImageGifFrameDurationMs-$MaxImageGifFrameDurationMs; requires --gif)."),
     )) {
         required("--prompt")
-        nonBlank("--prompt")
+        val prompt = option("--prompt")!!.trim().takeIf(String::isNotEmpty)
+            ?: throw UsageError("--prompt must not be blank.")
         val imageCount = values("--image").size
         requireSyntax(imageCount <= MaxImageReferenceImages) {
             "At most $MaxImageReferenceImages reference images are supported (got $imageCount)."
@@ -412,8 +458,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         requireSyntax(flag("--gif") || !(flag("--frame-count") || flag("--frame-duration-ms"))) {
             "--frame-count and --frame-duration-ms require --gif."
         }
-        intRange("--frame-count", MinImageGifFrameCount..MaxImageGifFrameCount)
-        intRange("--frame-duration-ms", MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs)
+        val frameCount = intRange("--frame-count", MinImageGifFrameCount..MaxImageGifFrameCount)
+        val frameDurationMs = intRange("--frame-duration-ms", MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs)
+        ParsedStaticArgs.Image(prompt, frameCount, frameDurationMs)
     },
     CliLeaf(McpList, "List MCP servers and their connection and auth states."),
     CliLeaf(McpStatus, "Show one MCP server's status and tools.", operands = server),
@@ -431,6 +478,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         if (stdio) required("--env", "--command")
         if (flag("--oauth")) required("--url")
         else requireSyntax(mcpOAuthConfig.none { flag(it.name) }) { "OAuth options require --oauth." }
+        ParsedStaticArgs.None
     },
     CliLeaf(McpRemove, "Remove an MCP server and its stored credentials.", operands = server),
     CliLeaf(McpReconnect, "Reconnect an MCP server and refresh its tools.", operands = server),
@@ -447,6 +495,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     ) {
         required("--label", "--base-url")
         either("--api-key", "--file")
+        ParsedStaticArgs.None
     },
     CliLeaf(ProviderAddDeepSeekResponses, "Create a DeepSeek Responses provider.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
@@ -457,6 +506,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     ) + providerModelOptions) {
         required("--label", "--file")
         nonBlank("--base-url")
+        ParsedStaticArgs.None
     },
     CliLeaf(ProviderAddGeminiInteractions, "Create a Gemini Interactions provider.", listOf(
         opt("label", "LABEL", "Unique Provider label."),
@@ -464,6 +514,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         providerKeyFile,
     ), epilog = "Uses a Google API key from --file; only the fixed Google endpoint is supported (not Vertex AI or proxies).\n\n$GeminiStorageDisclosure") {
         required("--label", "--file")
+        ParsedStaticArgs.None
     },
     CliLeaf(ProviderUpdate, "Update provider settings, capabilities, credentials, or model overrides.", listOf(
         opt("label", "LABEL", "New unique label."),
@@ -481,6 +532,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         exclusive("--image-model", "--clear-image-model")
         exclusive("--extra-model", "--clear-extra-models")
         exclusive("--model-override", "--model-override-json", "--clear-model-overrides")
+        ParsedStaticArgs.None
     },
     CliLeaf(ProviderDelete, "Delete a stored provider.", operands = providerId),
     CliLeaf(
@@ -497,7 +549,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         ProviderModelsList,
         "Read the cached model catalog without refreshing.",
         operands = providerId,
-        epilog = "Gemini lists candidates, not recommendations; choose by exact slug. Without listed reasoning levels, only the server default is available. $GeminiCandidateNotice",
+        epilog = "Gemini lists candidates, not recommendations; choose by exact slug. Without listed reasoning levels, only the server default is available.",
     ),
     CliLeaf(
         ProviderModelsRefresh,
@@ -508,7 +560,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(ProviderLogin, "Add or re-authenticate a ChatGPT OAuth provider.", listOf(
         opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
         opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
-    )) { exclusive("--label", "--relogin") },
+    )) {
+        exclusive("--label", "--relogin")
+        ParsedStaticArgs.None
+    },
     CliLeaf(
         ScheduleCreate,
         "Schedule a one-time or recurring message to a root session.",
@@ -521,24 +576,28 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--description")
         either("--message", "--file")
         either("--delay-seconds", "--at", "--cron")
-        validateScheduleFields()
+        ParsedStaticArgs.Schedule(validateScheduleFields())
     },
     CliLeaf(
         ScheduleList,
         "List persisted schedules.",
         listOf(scheduleTarget, flag("all", "List across all root Agents (Operator only).")),
         epilog = "Enabled schedules first by trigger time and ID, then paused by ID. --all requires Operator access and cannot combine with --agent.",
-    ) { exclusive("--agent", "--all") },
+    ) {
+        exclusive("--agent", "--all")
+        ParsedStaticArgs.None
+    },
     CliLeaf(ScheduleUpdate, "Update a schedule's description, message, state, or trigger.",
         scheduleText + opt("enabled", "true|false", "Resume (true) or pause (false) the schedule.") + scheduleTrigger,
         operand("SCHEDULE-ID")) {
         exclusive("--message", "--file")
         exclusive("--delay-seconds", "--at", "--cron")
-        validateScheduleFields()
-        boolOption("--enabled")
+        val cron = validateScheduleFields()
+        val enabled = boolOption("--enabled")
         requireSyntax(scheduleText.any { flag(it.name) } || flag("--enabled") || scheduleTrigger.any { flag(it.name) }) {
             "Specify --description, --message, --file, --enabled or a trigger."
         }
+        ParsedStaticArgs.Schedule(cron, enabled)
     },
     CliLeaf(ScheduleDelete, "Delete a schedule by ID.", operands = operand("SCHEDULE-ID")),
     CliLeaf(Search, "Search the web or inspect pages.", listOf(
@@ -558,37 +617,50 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     }) {
         either("--query", "--json", "--file")
         requireSyntax(flag("--query") || !(flag("--domain") || flag("--recency"))) { "--domain and --recency require --query." }
+        ParsedStaticArgs.None
     },
     CliLeaf(SessionList, "List the backend's session catalog.", listOf(flag("include-archived", "Include archived Sessions."))),
-    CliLeaf(SessionSpawn, "Create an independent session, optionally with a first message.",
-        spawn + listOf(opt("name", "NAME", "Optional Session title."), message, file)) {
-        validateSpawnOptions()
+    CliLeaf(
+        SessionSpawn,
+        "Create an independent session, optionally with a first message.",
+        spawn + listOf(opt("name", "NAME", "Optional Session title."), message, file),
+        epilog = "Creates an independent root Session. --name and initial input (--message or --file, mutually exclusive; empty string rejected when provided) are optional.",
+    ) {
+        val acpOverrides = validateSpawnOptions()
         exclusive("--message", "--file")
+        ParsedStaticArgs.AcpOverrides(acpOverrides)
     },
-    CliLeaf(SessionRename, "Rename a session.", listOf(agent, legacySession, opt("name", "TEXT", "New Session title."))) {
+    CliLeaf(SessionRename, "Rename a session.", listOf(requiredAgent, legacySession, opt("name", "TEXT", "New Session title."))) {
         rejectLegacySession()
         required("--agent", "--name")
-        validateAgentName()
+        ParsedStaticArgs.Name(checkNotNull(validateAgentName()))
     },
     CliLeaf(SessionArchive, "Archive a root session without stopping its turn.",
-        listOf(agent, legacySession)) {
+        listOf(requiredAgent, legacySession)) {
         rejectLegacySession()
         required("--agent")
+        ParsedStaticArgs.None
     },
     CliLeaf(SessionUnarchive, "Restore an archived root session.",
-        listOf(agent, legacySession)) {
+        listOf(requiredAgent, legacySession)) {
         rejectLegacySession()
         required("--agent")
+        ParsedStaticArgs.None
     },
-    CliLeaf(SessionDelete, "Permanently delete a root session.", listOf(agent, legacySession)) {
+    CliLeaf(SessionDelete, "Permanently delete a root session.",
+        listOf(requiredAgent, legacySession)) {
         rejectLegacySession()
         required("--agent")
+        ParsedStaticArgs.None
     },
     CliLeaf(SettingsGet, "Print backend settings."),
     CliLeaf(SettingsSet, "Replace the full backend settings snapshot if it has not changed since read.", listOf(
         opt("json", "JSON", "Complete BackendSettings JSON, not a partial update."),
         file.copy(description = "Read complete BackendSettings JSON from a Daemon file ([<env>:]<path>)."),
-    )) { either("--json", "--file") },
+    )) {
+        either("--json", "--file")
+        ParsedStaticArgs.None
+    },
     CliLeaf(ShellList, "List auto-detected and registered shells for an execution environment.", listOf(shellEnv)),
     CliLeaf(ShellRefresh, "Re-probe built-in shells on a live execution environment and update its catalog.", listOf(shellEnv)),
     CliLeaf(ShellAdd, "Register a derived shell with --base and either --script or --file.", shellUpsert, shellName) {
@@ -596,6 +668,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         either("--script", "--file")
         nonBlank("--base")
         nonBlank("--script")
+        ParsedStaticArgs.None
     },
     CliLeaf(ShellUpdate, "Update a derived shell, preserving omitted fields.", shellUpsert, shellName) {
         exclusive("--script", "--file")
@@ -604,6 +677,7 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         }
         nonBlank("--base")
         nonBlank("--script")
+        ParsedStaticArgs.None
     },
     CliLeaf(ShellRemove, "Remove a derived shell from an execution environment.", listOf(shellEnv), shellName),
     CliLeaf(TerminalSpawn, "Execute a shell command on an environment and track its terminal.", listOf(
@@ -611,16 +685,24 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("timeout", "SECONDS", "Seconds to wait for initial output (default 10; 0 returns immediately)."),
         opt("max-output-tokens", "TOKENS", "Optional output token cap for initial response."),
         opt("shell", "SHELL", "Shell name from the target environment's shell catalog (see 'kodex shell list')."),
-        file.copy(description = "Read the shell command from a Daemon file ([<env>:]<path>)."),
+        file.copy(description = "Read the shell command from a Daemon file ([<env>:]<path>; mutually exclusive with COMMAND)."),
         flag("no-tty", "Disable PTY allocation and run with piped stdio."),
         flag("no-login", "Disable login shell initialization."),
         flag("no-notify", "Do not notify the owning agent when the terminal exits."),
         opt("ttl", "SECONDS", "Optional maximum runtime lease before automatic termination."),
-    ), operand("COMMAND", optional = true)) {
+    ), listOf(CliOperand("COMMAND", optional = true, help = "Shell command to run (mutually exclusive with --file).")),
+        epilog = "Specify either COMMAND or --file.") {
         requireSyntax(positionals.isNotEmpty() != flag("--file")) { "Specify either COMMAND or --file." }
-        option("--timeout")?.let { raw -> requireSyntax(raw.toLongOrNull()?.let { it >= 0 } == true) { "--timeout must be non-negative." } }
-        option("--ttl")?.let { raw -> requireSyntax(raw.toLongOrNull()?.let { it > 0 } == true) { "--ttl must be positive." } }
-        option("--max-output-tokens")?.let { raw -> requireSyntax(raw.toUIntOrNull() != null) { "--max-output-tokens must be non-negative." } }
+        val timeoutSeconds = option("--timeout")?.let { raw ->
+            raw.toLongOrNull()?.takeIf { it >= 0L } ?: throw UsageError("--timeout must be non-negative.")
+        } ?: 10L
+        val ttlSeconds = option("--ttl")?.let { raw ->
+            raw.toLongOrNull()?.takeIf { it > 0L } ?: throw UsageError("--ttl must be positive.")
+        }
+        val maxOutputTokens = option("--max-output-tokens")?.let { raw ->
+            raw.toUIntOrNull() ?: throw UsageError("--max-output-tokens must be non-negative.")
+        }
+        ParsedStaticArgs.TerminalSpawn(timeoutSeconds, maxOutputTokens, ttlSeconds)
     },
     CliLeaf(TerminalList, "List active and recent terminals.", listOf(env)),
     CliLeaf(TerminalDetails, "Show one terminal's metadata and lifecycle state.", operands = terminalId),
@@ -628,17 +710,29 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         opt("offset", "BYTES", "Zero-based byte offset."),
         opt("limit", "BYTES", "Maximum bytes to return."),
         flag("follow", "Stream incremental UTF-8 chunks via SSE until the terminal exits or disconnects.", "f"),
-    ), terminalId) { exclusive("--limit", "--follow") },
+    ), terminalId) {
+        exclusive("--limit", "--follow")
+        ParsedStaticArgs.None
+    },
     CliLeaf(TerminalWrite, "Write text or file contents to a terminal.", listOf(
-        file.copy(description = "Read UTF-8 text to write from a Daemon file ([<env>:]<path>)."),
+        file.copy(description = "Read UTF-8 text to write from a Daemon file ([<env>:]<path>; mutually exclusive with CHARS)."),
         flag("eof", "Close process stdin after writing."),
-    ), terminalId + CliOperand("CHARS", optional = true)) {
+    ), terminalId + CliOperand("CHARS", optional = true, help = "Text to write (mutually exclusive with --file)."),
+        epilog = "Provide CHARS or --file (mutually exclusive), optionally with --eof; or pass --eof alone.") {
         val chars = positionals.size == 2
         requireSyntax(!(chars && flag("--file"))) { "Cannot combine positional CHARS with --file." }
         requireSyntax(chars || flag("--file") || flag("--eof")) { "Provide CHARS, --file, or --eof." }
+        ParsedStaticArgs.None
     },
     CliLeaf(TerminalKill, "Request termination of a background environment terminal.", operands = terminalId),
-    CliLeaf(ToolList, "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers."),
+    CliLeaf(
+        ToolList,
+        "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers.",
+        epilog = "Each line contains one TAB and one LF: remote static commands sorted by path, then mountable MCP servers sorted by raw name (local commands are omitted). " +
+            "Command arguments use Bash syntax: tokens matching [A-Za-z0-9_./:@%+=,-]+ stay unquoted; all others use Bash \$'...' quoting (escaping \\\\, ', ISO controls, and U+2028/U+2029 as UTF-8 byte octal escapes). " +
+            "Summaries are single-line display text (ISO controls and U+2028/U+2029 become spaces). " +
+            "Non-Bash callers must pass the raw server name as a single argv element instead of evaluating the quoted text, and must never execute summaries.",
+    ),
 )
 
 internal inline fun requireSyntax(condition: Boolean, message: () -> String) {
@@ -661,29 +755,34 @@ internal fun CliArguments.nonBlank(option: String) {
     requireSyntax(this.option(option)?.isNotBlank() != false) { "$option must not be blank." }
 }
 
-private fun CliArguments.boolOption(name: String) {
-    option(name)?.let { requireSyntax(it.toBooleanStrictOrNull() != null) { "$name must be true or false." } }
-}
+private fun CliArguments.boolOption(name: String): Boolean? =
+    option(name)?.let { it.toBooleanStrictOrNull() ?: throw UsageError("$name must be true or false.") }
 
-private fun CliArguments.validateScheduleFields() {
+private fun CliArguments.requireResume(): Boolean =
+    when (option("--resume")) {
+        "true" -> true
+        "false" -> false
+        else -> throw UsageError("Specify --resume true or --resume false.")
+    }
+
+private fun CliArguments.validateScheduleFields(): String? {
     nonBlank("--description")
     nonBlank("--message")
-    option("--cron")?.let { raw ->
+    return option("--cron")?.let { raw ->
         try {
-            parseZonedCron(raw)
+            val parsed = parseZonedCron(raw)
+            formatZonedCron(parsed.zoneId, parsed.cron.value)
         } catch (invalid: IllegalArgumentException) {
             throw UsageError("Invalid --cron: ${invalid.message}")
         }
     }
 }
 
-private fun CliArguments.intRange(option: String, range: IntRange) {
+private fun CliArguments.intRange(option: String, range: IntRange): Int? =
     this.option(option)?.let { raw ->
-        requireSyntax(raw.trim().toIntOrNull()?.let { it in range } == true) {
-            "$option must be an integer between ${range.first} and ${range.last}."
-        }
+        raw.trim().toIntOrNull()?.takeIf { it in range }
+            ?: throw UsageError("$option must be an integer between ${range.first} and ${range.last}.")
     }
-}
 
 private fun CliArguments.rejectLegacySession() {
     requireSyntax(!flag("--session")) {
@@ -691,13 +790,10 @@ private fun CliArguments.rejectLegacySession() {
     }
 }
 
-private fun CliArguments.validateAgentName() {
+private fun CliArguments.validateAgentName(): String? =
     option("--name")?.let { text ->
-        requireSyntax(normalizeSingleLineAgentName(text) != null) {
-            "Name must be non-blank single-line text."
-        }
+        normalizeSingleLineAgentName(text) ?: throw UsageError("Name must be non-blank single-line text.")
     }
-}
 
 private fun CliArguments.validateRunnerOptions(): Boolean {
     val hasProvider = providerOptions.any { flag(it.name) }
@@ -706,17 +802,22 @@ private fun CliArguments.validateRunnerOptions(): Boolean {
     return hasProvider || hasAcp
 }
 
-private fun CliArguments.validateSpawnOptions() {
+internal fun parseKeyValuePair(raw: String): Pair<String, String>? {
+    val separator = raw.indexOf('=')
+    if (separator < 1 || raw.substring(0, separator).isBlank()) return null
+    return raw.substring(0, separator) to raw.substring(separator + 1)
+}
+
+private fun CliArguments.validateSpawnOptions(): List<Pair<String, String>> {
     validateAgentName()
     validateRunnerOptions()
     nonBlank(cwd.name)
     providerOptions.forEach { nonBlank(it.name) }
     nonBlank(acpClient.name)
-    values(acpConfig.name).forEach { value ->
-        requireSyntax(value.contains('=') && value.substringBefore('=').isNotBlank()) { "--acp-config requires KEY=VALUE." }
+    return values(acpConfig.name).map { value ->
+        parseKeyValuePair(value) ?: throw UsageError("--acp-config requires KEY=VALUE.")
     }
 }
 
-private fun validateAskId(raw: String) {
-    requireSyntax(CliAskAddress.parse(raw) != null) { "ASK-ID must have the form AGENT:LOCAL." }
-}
+private fun validateAskId(raw: String): CliAskAddress =
+    CliAskAddress.parse(raw) ?: throw UsageError("ASK-ID must have the form AGENT:LOCAL.")

@@ -22,14 +22,8 @@ public fun CliHandlers.registerCliTerminalFollowCommand(backend: TerminalStore):
     }
     resumeTerminal = { cursor -> open(parseTerminalRef(cursor.terminalId), cursor.offset) }
     followTerminal = { args ->
-        args.operands(1)
-        val ref = parseTerminalRef(args.operand(0, "terminal-id"))
-        if (args.option("--limit") != null) {
-            cliUsage("--limit cannot be used with --follow.")
-        }
-        val startOffset = args.option("--offset")?.let {
-            it.toULongOrNull() ?: cliUsage("Invalid --offset value.")
-        } ?: 0uL
+        val ref = parseTerminalRef(args.positionals.single())
+        val startOffset = args.parseTerminalOffset()
 
         open(ref, startOffset)
     }

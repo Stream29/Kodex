@@ -100,7 +100,7 @@ internal fun Routing.installCloudHealthRoutes(
                 logger = httpRoutesLogger,
                 payload = payload,
             )
-        }
+        }.markHttpRequestClass(HttpRequestClass.Probe)
     }
 
     route("/readyz") {
@@ -138,7 +138,7 @@ internal fun Routing.installCloudHealthRoutes(
                 logger = httpRoutesLogger,
                 payload = payload,
             )
-        }
+        }.markHttpRequestClass(HttpRequestClass.Probe)
     }
 }
 

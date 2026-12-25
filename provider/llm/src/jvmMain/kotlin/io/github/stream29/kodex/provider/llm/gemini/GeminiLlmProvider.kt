@@ -238,7 +238,6 @@ internal class GeminiLlmProvider(
                     ),
                 )
 
-                var response: GeminiInteractionsResponse? = null
                 var retryOuterLoop = false
                 while (true) {
                     if (isPreempted() || host.hasValidPreemptingControl()) {
@@ -261,10 +260,10 @@ internal class GeminiLlmProvider(
                     attempted = true
                     var exposedText = false
                     try {
-                        response = preemptable {
+                        return preemptable {
                             host.withStreamingOutput {
                                 host.requireActiveTurn()
-                                val result = client.create(
+                                val completedResponse = client.create(
                                     apiKey = binding.target.apiKey, model = binding.config.model.value,
                                     input = input, previousInteractionId = previous, store = binding.target.store,
                                     systemInstruction = context.system, tools = tools, generationConfig = context.generation,
@@ -275,10 +274,107 @@ internal class GeminiLlmProvider(
                                     emit(AgentStreamEvent.TextDelta(delta = delta))
                                 }
                                 if (exposedText) emit(AgentStreamEvent.PartEnded)
-                                result
+                                if (isPreempted() || host.hasValidPreemptingControl()) {
+                                    currentCoroutineContext().ensureActive()
+                                    host.requireActiveTurn()
+                                    return@withStreamingOutput preemptedFinish()
+                                }
+                                // Serialize preemption win vs closed-batch commit win on the single request gate.
+                                if (!tryWinCommit()) {
+                                    currentCoroutineContext().ensureActive()
+                                    host.requireActiveTurn()
+                                    return@withStreamingOutput preemptedFinish()
+                                }
+                                val requiresTools = completedResponse.status == GeminiInteractionsStatus.REQUIRES_ACTION
+                                val projected = projectGeminiResponse(completedResponse.steps, scope, requiresTools)
+                                val drafts = projected.calls.map { call ->
+                                    // Never dispatch an unadvertised local action from a provider response.
+                                    require(when (call) {
+                                        is ResponseItem.FunctionCall -> call.name in toolNames
+                                        is ResponseItem.CustomToolCall -> call.name == ApplyPatchTools.Name && call.name in toolNames
+                                        is ResponseItem.ClientToolSearchCall -> false
+                                    }) { "Gemini returned an unadvertised local tool." }
+                                    val draft = call.toPendingToolDraft()
+                                    if (call is ResponseItem.FunctionCall &&
+                                        call.namespace == null &&
+                                        call.name == ApplyPatchTools.Name
+                                    ) {
+                                        val invalid = (draft as? PendingToolDraft.Ready)?.record as? PendingInvalidToolCall
+                                        if (invalid != null) {
+                                            PendingToolDraft.Ready(
+                                                invalid.copy(
+                                                    message = "Gemini apply_patch: expected exactly {\"patch\":\"<multiline patch text>\"}. This call was not executed. For another environment, use the grammar's environment_id line and absolute paths.",
+                                                ),
+                                            )
+                                        } else {
+                                            draft
+                                        }
+                                    } else {
+                                        draft
+                                    }
+                                }
+                                val cursor = completedResponse.id?.takeIf { binding.target.store }?.let {
+                                    Continuation.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } +
+                                        projected.commits.filterNot { item -> item is Completed }))
+                                } ?: Continuation.Invalid("gemini_local_replay")
+                                val usage = completedResponse.usage
+                                val reportedTotalTokens = usage?.totalTokens
+                                val reportedInputTokens = usage?.totalInputTokens
+                                val reportedOutputTokens = usage?.totalOutputTokens
+                                val cachedTokens = usage?.totalCachedTokens
+                                val thoughtTokens = usage?.totalThoughtTokens
+                                val visible = reportedOutputTokens ?: if (usage?.missing("total_output_tokens") != false) {
+                                    estimateGeminiOutputTokens(completedResponse.steps, projected.calls)
+                                } else null
+                                val outputTokens = when {
+                                    visible == null -> null
+                                    thoughtTokens == null -> visible.takeIf { usage?.missing("total_thought_tokens") != false }
+                                    visible > Long.MAX_VALUE - thoughtTokens -> null
+                                    else -> visible + thoughtTokens
+                                }
+                                val tokenUsage = if (reportedInputTokens != null && reportedOutputTokens != null &&
+                                    thoughtTokens != null && outputTokens != null && reportedTotalTokens != null
+                                ) {
+                                    TokenUsage(
+                                        inputTokens = reportedInputTokens,
+                                        outputTokens = outputTokens,
+                                        totalTokens = reportedTotalTokens,
+                                        inputTokensDetails = cachedTokens?.let { TokenUsageInputDetails(cachedTokens = it) },
+                                        outputTokensDetails = TokenUsageOutputDetails(reasoningTokens = thoughtTokens),
+                                    )
+                                } else {
+                                    null
+                                }
+                                val contextWindowTokens = binding.effectiveWindow?.takeIf { it > 0L }
+                                val successDiagnostics = receipt(logicalId, startedAt, mark, "Success")
+                                val meta = geminiRequestMeta(
+                                    completedResponse.elapsedNanoseconds, outputTokens, reportedTotalTokens, tokenUsage,
+                                    contextWindowTokens, initialRetries, successDiagnostics,
+                                )
+                                val batch = projected.commits + samplingRecords(meta, successDiagnostics) + cursor
+                                val hasSealableOutput = drafts.isNotEmpty() ||
+                                    batch.any { it.commitType !in CommitType.NonMainTrackCommitTypes }
+                                try {
+                                    host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = replayThrough)
+                                } catch (failure: Exception) {
+                                    if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
+                                    val observed = try {
+                                        storage.successAfter(frontier, replayThrough, logicalId, "Gemini:Success")
+                                            ?: error("No matching durable Gemini response receipt is visible.")
+                                    } catch (readFailure: Exception) {
+                                        if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
+                                        failure.addSuppressed(readFailure)
+                                        throw RecoverableTurnInterruptionException(
+                                            "Gemini request $logicalId completed remotely but its local commit could not be confirmed.",
+                                            failure,
+                                        )
+                                    }
+                                    host.settleRecoveredModelResponse(frontier, observed, hasSealableOutput)
+                                    host.confirmModelResponse(frontier, observed, drafts)
+                                }
+                                if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
                             }
                         }
-                        break
                     } catch (failure: GeminiInteractionsException) {
                         if (failure.kind == GeminiInteractionsErrorKind.PREVIOUS_INTERACTION_REJECTED &&
                             previous != null && !exposedText
@@ -331,107 +427,7 @@ internal class GeminiLlmProvider(
                     }
                 }
                 if (retryOuterLoop) continue
-                val completedResponse = checkNotNull(response)
-                if (isPreempted() || host.hasValidPreemptingControl()) {
-                    currentCoroutineContext().ensureActive()
-                    host.requireActiveTurn()
-                    return preemptedFinish()
-                }
-                // Serialize preemption win vs closed-batch commit win on the single request gate.
-                if (!tryWinCommit()) {
-                    currentCoroutineContext().ensureActive()
-                    host.requireActiveTurn()
-                    return preemptedFinish()
-                }
-                val requiresTools = completedResponse.status == GeminiInteractionsStatus.REQUIRES_ACTION
-                val projected = projectGeminiResponse(completedResponse.steps, scope, requiresTools)
-                val drafts = projected.calls.map { call ->
-                    // Never dispatch an unadvertised local action from a provider response.
-                    require(when (call) {
-                        is ResponseItem.FunctionCall -> call.name in toolNames
-                        is ResponseItem.CustomToolCall -> call.name == ApplyPatchTools.Name && call.name in toolNames
-                        is ResponseItem.ClientToolSearchCall -> false
-                    }) { "Gemini returned an unadvertised local tool." }
-                    val draft = call.toPendingToolDraft()
-                    if (call is ResponseItem.FunctionCall &&
-                        call.namespace == null &&
-                        call.name == ApplyPatchTools.Name
-                    ) {
-                        val invalid = (draft as? PendingToolDraft.Ready)?.record as? PendingInvalidToolCall
-                        if (invalid != null) {
-                            PendingToolDraft.Ready(
-                                invalid.copy(
-                                    message = "Gemini apply_patch: expected exactly {\"patch\":\"<multiline patch text>\"}. This call was not executed. For another environment, use the grammar's environment_id line and absolute paths.",
-                                ),
-                            )
-                        } else {
-                            draft
-                        }
-                    } else {
-                        draft
-                    }
-                }
-                val cursor = completedResponse.id?.takeIf { binding.target.store }?.let {
-                    Continuation.Gemini(it, scope, geminiHistoryDigest(rows.map { row -> row.commit } +
-                        projected.commits.filterNot { item -> item is Completed }))
-                } ?: Continuation.Invalid("gemini_local_replay")
-                val usage = completedResponse.usage
-                val reportedTotalTokens = usage?.totalTokens
-                val reportedInputTokens = usage?.totalInputTokens
-                val reportedOutputTokens = usage?.totalOutputTokens
-                val cachedTokens = usage?.totalCachedTokens
-                val thoughtTokens = usage?.totalThoughtTokens
-                val visible = reportedOutputTokens ?: if (usage?.missing("total_output_tokens") != false) {
-                    estimateGeminiOutputTokens(completedResponse.steps, projected.calls)
-                } else null
-                val outputTokens = when {
-                    visible == null -> null
-                    thoughtTokens == null -> visible.takeIf { usage?.missing("total_thought_tokens") != false }
-                    visible > Long.MAX_VALUE - thoughtTokens -> null
-                    else -> visible + thoughtTokens
-                }
-                val tokenUsage = if (reportedInputTokens != null && reportedOutputTokens != null &&
-                    thoughtTokens != null && outputTokens != null && reportedTotalTokens != null
-                ) {
-                    TokenUsage(
-                        inputTokens = reportedInputTokens,
-                        outputTokens = outputTokens,
-                        totalTokens = reportedTotalTokens,
-                        inputTokensDetails = cachedTokens?.let { TokenUsageInputDetails(cachedTokens = it) },
-                        outputTokensDetails = TokenUsageOutputDetails(reasoningTokens = thoughtTokens),
-                    )
-                } else {
-                    null
-                }
-                val contextWindowTokens = binding.effectiveWindow?.takeIf { it > 0L }
-                val successDiagnostics = receipt(logicalId, startedAt, mark, "Success")
-                val meta = geminiRequestMeta(
-                    completedResponse.elapsedNanoseconds, outputTokens, reportedTotalTokens, tokenUsage,
-                    contextWindowTokens, initialRetries, successDiagnostics,
-                )
-                val batch = projected.commits + samplingRecords(meta, successDiagnostics) + cursor
-                try {
-                    host.commitModelResponse(frontier, batch, drafts.takeIf { it.isNotEmpty() }, replayThrough = replayThrough)
-                } catch (failure: Exception) {
-                    if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
-                    val observed = try {
-                        storage.successAfter(frontier, replayThrough, logicalId, "Gemini:Success")
-                            ?: error("No matching durable Gemini response receipt is visible.")
-                    } catch (readFailure: Exception) {
-                        if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
-                        failure.addSuppressed(readFailure)
-                        throw RecoverableTurnInterruptionException(
-                            "Gemini request $logicalId completed remotely but its local commit could not be confirmed.",
-                            failure,
-                        )
-                    }
-                    val actual = host.currentFrontier()
-                    if (actual != frontier.copy(mainTrackIndex = observed)) {
-                        throw MainTrackFrontierMismatchException(frontier.turnClock, observed, actual)
-                    }
-                    host.confirmModelResponse(frontier, observed, drafts)
-                }
-                return if (requiresTools) RequestFinish.Continue else RequestFinish.Finish
+                error("Unreachable Gemini attempt exit.")
             }
         } catch (failure: ProviderUnavailableException) {
             currentCoroutineContext().ensureActive()

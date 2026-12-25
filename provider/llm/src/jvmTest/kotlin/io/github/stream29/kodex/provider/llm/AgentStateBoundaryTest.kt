@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.provider.llm
 
+import io.github.stream29.kodex.agentstate.contract.allowsCompactionPhase
+import io.github.stream29.kodex.agentstate.contract.canManuallyCompact
 import io.github.stream29.kodex.agentstate.contract.canResume
-import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -79,7 +81,7 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         assertEquals(AgentState.UserMessage, source.getStateAt(clock, userAt))
         assertEquals(AgentState.Resuming, source.getStateAt(clock, compactedAt))
 
-        assertTrue(source.testState().canResume && source.testState().canCompact)
+        assertTrue(source.testState().canResume && source.testState().allowsCompactionPhase)
         assertFailsWith<RevertClockMismatchException> { source.getStateAt(RevertClock(clock.value + 1L), compactedAt) }
     }
 
@@ -234,4 +236,162 @@ val agentStateBoundaryTest by testSuite(compartment = { TestCompartment.Concurre
         val rewound = revertStorage.revertTo(f.revertClock, f.turnClock, cut, resume = false)
         assertEquals(AgentState.Completed.Success, revertStorage.getStateAt(rewound.revertClock, rewound.headIndex))
     }
+
+    test("manual compaction prefix truth table covers negative markers and positive history bases") {
+        val storage = testStateStorage()
+        val emptyClock = storage.currentHead().revertClock
+        assertFalse(storage.canManuallyCompact(storage.getStateAndPendingAt(emptyClock, 0L), emptyClock))
+        assertFalse(storage.manualCompactionEligibleAt(1L))
+        val prefixTable: List<Pair<List<AgentCommit>, Boolean>> = listOf(
+            listOf<AgentCommit>(
+                IndexEvent.NoSteer.ProgressNote("note"),
+                IndexEvent.NoSteer.LegacyDeveloperMessage(listOf(ContentItem.InputText("developer"))),
+            ) to false,
+            listOf(StableRetry(1, "retry"), LlmRequestMeta.Usage(42)) to false,
+            listOf(Continuation.Invalid("cursor_only")) to false,
+            listOf(Completed.Failure("first")) to false,
+            listOf(Completed.Failure("second")) to false,
+            listOf(testResponsesSettings(name = "settings-only")) to false,
+            listOf(Completed.Success) to false,
+            listOf(Resume()) to false,
+            listOf(testUserMessage("steer")) to true,
+            listOf(Completed.Failure("after steer")) to true,
+        )
+        for ((batch, expected) in prefixTable) {
+            val at = storage.appendTestCommits(*batch.toTypedArray())
+            assertEquals(expected, storage.manualCompactionEligibleAt(at))
+        }
+
+        val tool = testCompletedTool(testFunctionCall("lookup", "call-tool"), "done")
+        val positiveBatches: List<List<AgentCommit>> = listOf(
+            listOf(testUserMessage("hello")),
+            listOf(IndexEvent.Steer.TurnAborted(TurnAbortReason.Failed), Completed.Failure("aborted")),
+            listOf(AssistantMessage.Commentary(listOf(ContentItem.OutputText("commentary")))),
+            listOf(testAssistantMessage("answer")),
+            listOf(testAssistantMessage("answer"), Completed.Failure("after answer")),
+            listOf(Work.Event.AwaitTimedOut()),
+            listOf(tool, Completed.Failure("after tool")),
+            listOf(CompactionPoint.Native(encryptedContent = "native"), Completed.Failure("after native")),
+            listOf(CompactionPoint.Summary("summary"), Completed.Failure("after summary")),
+        )
+        for (batch in positiveBatches) {
+            val s = testStateStorage()
+            assertFalse(s.manualCompactionEligibleAt(s.appendTestCommits(Completed.Failure("failed"))))
+            assertTrue(s.manualCompactionEligibleAt(s.appendTestCommits(*batch.toTypedArray())))
+        }
+
+        val transparentPoints = listOf<CompactionPoint>(
+            CompactionPoint.Repaired(listOf(testUserMessage("repaired"))),
+            CompactionPoint.Pruned(listOf(testUserMessage("pruned"))),
+            CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0),
+        )
+        for (point in transparentPoints) {
+            val rejected = testStateStorage()
+            val rejectedAt = rejected.appendTestCommits(point, Completed.Failure("after transparent"))
+            assertFalse(rejected.manualCompactionEligibleAt(rejectedAt))
+            val retained = testStateStorage()
+            retained.appendTestCommits(testUserMessage("steer"))
+            val retainedAt = retained.appendTestCommits(point, Completed.Failure("after transparent"))
+            assertTrue(retained.manualCompactionEligibleAt(retainedAt))
+        }
+    }
+
+    test("manual compaction checkpoint fallback crosses reverse batches") {
+        val transparent = listOf<CompactionPoint>(
+            CompactionPoint.Repaired(emptyList()),
+            CompactionPoint.Pruned(emptyList()),
+            CompactionPoint.Handoff(throughCommitIndex = 1L, throughPartIndex = 0),
+        )
+        val cases: List<Pair<CompactionPoint?, Boolean>> = listOf(
+            null to false,
+            CompactionPoint.Native(encryptedContent = "native") to true,
+            CompactionPoint.Summary("summary") to true,
+        )
+        for ((ordinary, expected) in cases) {
+            val storage = testStateStorage()
+            if (ordinary != null) storage.appendTestCommits(ordinary)
+            repeat(18) { index -> storage.appendTestCommits(transparent[index % transparent.size]) }
+            val at = storage.appendTestCommits(Completed.Failure("failed"))
+            assertEquals(expected, storage.manualCompactionEligibleAt(at))
+        }
+    }
+
+    test("manual compaction keeps upper bound, pending, generation and fork boundaries") {
+        val oldStorage = testStateStorage()
+        val oldClock = oldStorage.currentHead().revertClock
+        val failureAt = oldStorage.appendTestCommits(Completed.Failure("failed"))
+        val oldPosition = oldStorage.getStateAndPendingAt(oldClock, failureAt)
+        assertFalse(oldStorage.canManuallyCompact(oldPosition, oldClock))
+        oldStorage.appendTestCommits(testUserMessage("future input"))
+        assertFalse(oldStorage.canManuallyCompact(oldPosition, oldClock))
+        assertFalse(oldStorage.canManuallyCompact(oldStorage.getStateAndPendingAt(oldClock, failureAt), oldClock))
+        assertTrue(oldStorage.manualCompactionEligibleAt(oldStorage.currentHead().headIndex))
+
+        val pendingStorage = testStateStorage()
+        val ordinary = PendingReadMedia("call-1", arguments = ReadMediaToolArguments("a.png"))
+        val await = PendingAwait(
+            callId = "await-1",
+            arguments = AwaitEventArguments("wait", 5),
+            timeoutAt = Instant.parse("2026-12-13T10:05:00Z"),
+        )
+        suspend fun pendingStep(vararg commits: AgentCommit): Boolean =
+            pendingStorage.manualCompactionEligibleAt(pendingStorage.appendTestCommits(*commits))
+        assertFalse(pendingStep(Completed.Failure("failed")))
+        assertFalse(pendingStep(Snapshot.PendingTools(listOf(ordinary))))
+        assertFalse(pendingStep(Snapshot.PendingTools(emptyList())))
+        assertTrue(pendingStep(testUserMessage("hello")))
+        assertFalse(pendingStep(Snapshot.PendingTools(listOf(await))))
+        assertTrue(pendingStep(Snapshot.PendingTools(emptyList())))
+        assertFalse(pendingStep(Snapshot.PendingTools(listOf(await, ordinary))))
+        assertTrue(pendingStep(Snapshot.PendingTools(emptyList())))
+
+        val revertStorage = testStateStorage()
+        val preRewindClock = revertStorage.currentHead().revertClock
+        revertStorage.appendTestCommits(Completed.Failure("failed"))
+        revertStorage.appendTestCommits(testUserMessage("steer"))
+        val (_, f) = revertStorage.beginTurn()
+        revertStorage.appendTestCommits(Completed.Failure("after steer"))
+        val beforeRewind = revertStorage.getStateAndPendingAt(f.revertClock, revertStorage.currentHead().headIndex)
+        assertTrue(revertStorage.canManuallyCompact(beforeRewind, f.revertClock))
+        val rewoundToSteer = revertStorage.revertTo(f.revertClock, f.turnClock, 3L, resume = false)
+        assertFailsWith<RevertClockMismatchException> {
+            revertStorage.canManuallyCompact(beforeRewind, preRewindClock)
+        }
+        assertTrue(revertStorage.manualCompactionEligibleAt(rewoundToSteer.headIndex))
+        val (_, f2) = revertStorage.beginTurn()
+        val rewoundToFailure = revertStorage.revertTo(f2.revertClock, f2.turnClock, 2L, resume = false)
+        assertTrue(rewoundToFailure.revertClock != rewoundToSteer.revertClock)
+        assertFalse(revertStorage.manualCompactionEligibleAt(rewoundToFailure.headIndex))
+
+        val settings: List<AgentCommit> = listOf(testResponsesSettings())
+        val forkCases: List<Pair<List<List<AgentCommit>>, Boolean>> = listOf(
+            listOf(settings, listOf(Completed.Failure("failed"))) to false,
+            listOf(settings, listOf(Completed.Failure("failed")), listOf(testUserMessage("steer"))) to true,
+            listOf(
+                settings,
+                listOf(CompactionPoint.Native(encryptedContent = "native")),
+                listOf(Completed.Failure("failed")),
+            ) to true,
+            listOf(
+                settings,
+                listOf(CompactionPoint.Repaired(emptyList())),
+                listOf(Completed.Failure("failed")),
+            ) to false,
+        )
+        for ((groups, expected) in forkCases) {
+            val rows = groups.flatMapIndexed { groupIndex, group ->
+                group.map { commit -> IndexedAgentCommit(groupIndex + 1L, commit, Instant.DISTANT_PAST) }
+            }
+            val fork = InMemoryKodexAgentStorage.importCommits(null, rows)
+            val head = fork.currentHead()
+            val position = fork.getStateAndPendingAt(head.revertClock, head.headIndex)
+            assertEquals(expected, fork.canManuallyCompact(position, head.revertClock))
+        }
+    }
+}
+
+private suspend fun InMemoryKodexAgentStorage.manualCompactionEligibleAt(index: Long): Boolean {
+    val clock = currentHead().revertClock
+    val position = getStateAndPendingAt(clock, index)
+    return canManuallyCompact(position, clock)
 }

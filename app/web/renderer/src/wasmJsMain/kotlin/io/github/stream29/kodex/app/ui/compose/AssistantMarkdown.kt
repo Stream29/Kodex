@@ -125,9 +125,10 @@ internal fun isSafeAssistantMarkdownUrl(value: String): Boolean {
 // The upstream renderer passes the angle-bracket delimiters through LINK_DESTINATION.
 private fun String.markdownDestination(): String = removeSurrounding("<", ">")
 
+/** @property environmentReference `null` when no file link action is provided. */
 internal class AssistantMarkdownUriHandler(
     private val delegate: UriHandler,
-    private val environmentReference: ((String) -> Boolean)? = null,
+    private val environmentReference: ((String) -> Unit)? = null,
 ) : UriHandler {
     override fun openUri(uri: String) {
         val destination = uri.markdownDestination()

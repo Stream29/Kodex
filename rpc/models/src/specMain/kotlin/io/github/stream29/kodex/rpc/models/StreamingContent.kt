@@ -4,6 +4,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Duration
@@ -36,7 +38,12 @@ public sealed interface StreamingDelta {
     public val partIndex: UInt
 
     @Serializable @SerialName("part_started")
-    public data class PartStarted(override val partIndex: UInt) : StreamingDelta
+    public data class PartStarted(
+        override val partIndex: UInt,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val pendingTool: Boolean = false,
+    ) : StreamingDelta
 
     @Serializable @SerialName("reasoning_delta")
     public data class ReasoningDelta(override val partIndex: UInt, public val text: String) : StreamingDelta
@@ -72,6 +79,20 @@ public sealed interface StreamingContentFrame {
     ) : StreamingContentFrame {
         init {
             require(deltas.isNotEmpty() && cursor.offset <= ULong.MAX_VALUE - deltas.size.toULong())
+        }
+    }
+
+    /** Terminal frame emitted once after draining a sealed segment at [cursor] (`F@N`). */
+    @Serializable @SerialName("finished")
+    public data class Finished(
+        override val cursor: StreamingCursor,
+        public val commitIndex: Long,
+        public val sealedThrough: Long,
+    ) : StreamingContentFrame {
+        init {
+            require(commitIndex > 0L && sealedThrough >= commitIndex) {
+                "Finished requires 0 < commitIndex <= sealedThrough, got commitIndex=$commitIndex, sealedThrough=$sealedThrough."
+            }
         }
     }
 }

@@ -551,7 +551,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
 
     public suspend fun patchSettingsIfAt(
         expectedRevertClock: RevertClock,
-        expectedTurnClock: TurnClock? = null,
+        expectedTurnClock: TurnClock,
         trailingCommits: List<AgentCommit> = emptyList(),
         timestamp: Instant,
         expectedLeaseId: String? = null,
@@ -562,6 +562,8 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
      * Reverts history to retain commit groups at or before [commitIndex], which must lie in
      * `1L..headIndex` and preserve initialization `Snapshot.LlmSettings` at `commitIndex = 1L`
      * (empty-history watermark `0L` and read-only boundary semantics remain unchanged).
+     * When supplied, [verifyLease] runs under the write lock before the destructive update and
+     * receives the actual retained tail index at or below [commitIndex].
      */
     public suspend fun revertTo(
         expectedRevertClock: RevertClock,
@@ -570,7 +572,7 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         expectedLeaseId: String? = null,
         resume: Boolean,
         commandId: String? = null,
-        verifyLease: (() -> Unit)? = null,
+        verifyLease: ((Long) -> Unit)? = null,
     ): TimelineHead
 
     /**

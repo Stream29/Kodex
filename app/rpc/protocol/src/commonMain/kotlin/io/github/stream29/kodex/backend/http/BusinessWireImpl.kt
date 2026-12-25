@@ -68,6 +68,23 @@ public actual object BusinessJson {
 
     public actual fun <T> decode(deserializer: DeserializationStrategy<T>, bytes: ByteArray): T =
         decode(deserializer, decodeWireUtf8(bytes))
+
+    public actual fun stringPrefix(text: String, start: Int, byteBudget: Long): BusinessStringPrefix {
+        require(start in 0..text.length) { "UTF-16 offset out of range" }
+        val splitsSurrogatePair = start > 0 && start < text.length &&
+            text[start - 1] in '\uD800'..'\uDBFF' && text[start] in '\uDC00'..'\uDFFF'
+        require(!splitsSurrogatePair) { "UTF-16 offset must be on a Unicode scalar boundary" }
+        var end = start
+        var bytes = 0L
+        while (end < text.length) {
+            val next = businessJsonScalarEnd(text, end)
+            val encodedBytes = businessJsonScalarEncodedBytes(text, end, next)
+            if (encodedBytes.toLong() > byteBudget - bytes) break
+            bytes += encodedBytes
+            end = next
+        }
+        return BusinessStringPrefix(end, bytes)
+    }
 }
 
 private data class CauseFact(

@@ -127,7 +127,15 @@ public class SessionOperations(
         return repository.listAgents(query)
     }
 
-    public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
+    public suspend fun readCreationFacts(agentId: AgentId): CreationFacts? {
+        checkAdmission()
+        return readCreationSource(repository, agentId)?.creationFacts()
+    }
+
+    public suspend fun spawnSession(
+        request: SessionSpawnRequest,
+        conditions: CreationConditions? = null,
+    ): SessionSpawnResult {
         checkAdmission()
         val name = request.name?.let {
             normalizeSingleLineAgentName(it)
@@ -139,7 +147,7 @@ public class SessionOperations(
             readCreationSource(repository, it.agentId) ?: return invalidSource
         }
         val settings = when (val resolved = creation.resolve(
-            inherited, request.cwd, request.providerConfig,
+            inherited, request.cwd, request.providerConfig, conditions, isRoot = true,
         )) {
             is AgentCreation.Ready -> resolved.settings
             is AgentCreation.Rejected -> return SessionSpawnResult.Rejected(resolved.reason)
@@ -166,7 +174,10 @@ public class SessionOperations(
         }
     }
 
-    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+    public suspend fun spawnSubagent(
+        request: SubagentSpawnRequest,
+        conditions: CreationConditions? = null,
+    ): SubagentSpawnResult {
         checkAdmission()
         val parentId = request.source.agentId
         val invocation = request.source.invocationId
@@ -180,7 +191,7 @@ public class SessionOperations(
             return reject(SubagentSpawnRejection.CreationRejected)
         }
         val settings = when (val decision = creation.resolve(
-            parent, request.cwd, request.providerConfig,
+            parent, request.cwd, request.providerConfig, conditions,
         )) {
             is AgentCreation.Ready -> decision.settings
             is AgentCreation.Rejected -> return reject(decision.reason.toSubagentRejection())
@@ -194,12 +205,13 @@ public class SessionOperations(
         if (current.creationFacts() != parent.creationFacts()) return reject(SubagentSpawnRejection.InvalidConfiguration)
         creation.allocationRejection(settings)?.let { return reject(it.toSubagentRejection()) }
         checkAdmission()
-        // The repository writes the child, parent anchor and first-input obligation in one transaction.
+        // The repository writes the child, parent anchor and first-input obligation in one transaction,
+        // or inserts nothing and reports null when the parent source is missing under the tree lock.
         val child = repository.spawnSubagent(
             parentId,
             settings.copy(name = name, instructions = "").withFreshHistoryIdentity(),
             StableUserMessage(listOf(ContentItem.InputText(request.message))),
-        )
+        ) ?: return reject(SubagentSpawnRejection.InvalidSource)
         return SubagentSpawnResult.Created(
             rootAgentId = child.rootAgentId,
             parentAgentId = parentId,

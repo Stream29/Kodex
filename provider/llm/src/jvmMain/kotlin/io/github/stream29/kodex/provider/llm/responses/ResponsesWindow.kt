@@ -35,7 +35,7 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     ), headIndex, frontier.revertClock) { batch, head -> commit(frontier, batch, replayThrough = head) }
 }
 
-private class Segments(val slots: List<ReplaySlot>) {
+private class Segments(val slots: List<ReplaySlot>, private val deepSeek: Boolean) {
     val boundaries = mutableSetOf<Int>()
     val tools = mutableListOf<IntRange>()
     val missing = mutableSetOf<Int>()
@@ -50,13 +50,20 @@ private class Segments(val slots: List<ReplaySlot>) {
                 val range = start..pairs.last()
                 tools += range
                 val expected = slots[pairs.first()].expected
+                val calls = pairs.map { i ->
+                    slots[i].item.toResponseHistoryItems().firstOrNull() as? ResponseItem.ToolCall
+                }
                 val reasoning = owner != null && range.any {
                     slots[it].generation == owner && (slots[it].item as? StableReasoning)?.plaintext() != null
                 }
-                if (pairs.last() > user && (!reasoning || expected == null || expected.size != pairs.size ||
-                        pairs.any { i ->
-                            val call = slots[i].item.toResponseHistoryItems().firstOrNull() as? ResponseItem.ToolCall
-                            slots[i].generation != owner || call == null || expected.none { it.matches(call) }
+                val emptyThinking = deepSeek && owner != null && pairs.indices.any { i ->
+                    slots[pairs[i]].generation == owner &&
+                        calls[i]?.callId?.isDeepSeekEmptyThinkingCallId() == true
+                }
+                if (pairs.last() > user && (!(reasoning || emptyThinking) || expected == null ||
+                        expected.size != pairs.size || pairs.indices.any { i ->
+                            val call = calls[i]
+                            slots[pairs[i]].generation != owner || call == null || expected.none { it.matches(call) }
                         })) missing += pairs
             }
             pairs.clear()
@@ -104,7 +111,7 @@ internal class ResponsesWindow(
         val items = slots.map { it.item }
         if (items.hasUnreplayableRecord(opaque)) throw ReplayProjectionFailure(0, "Incompatible Responses history.")
         val input = if (deepSeek) {
-            val segments = beforeCut ?: Segments(slots)
+            val segments = beforeCut ?: Segments(slots, deepSeek)
             val projected = projectDeepSeekHistory(items.renderHandoffs(agent, epoch), runner.providerConfig.model,
                 segments.boundaries, retainedProgress = true)
             for ((index, item) in projected.withIndex()) {
@@ -136,7 +143,7 @@ internal class ResponsesWindow(
     fun select(
         slots: List<ReplaySlot>, pointer: CompactionPoint.Handoff, limit: Long?, cause: HandoffCause, capacity: Long?,
     ): CompactionPoint? {
-        val segments = Segments(slots)
+        val segments = Segments(slots, deepSeek)
         val cuts = if (deepSeek) segments.missing else emptySet()
         val cipher = cause == HandoffCause.Cipher
         val rejected = cause == HandoffCause.Rejected

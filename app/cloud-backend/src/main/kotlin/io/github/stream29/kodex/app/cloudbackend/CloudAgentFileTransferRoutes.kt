@@ -66,12 +66,12 @@ internal fun Route.installCloudAgentFileTransferRoutes(transfers: FileTransferHu
                 call.trackBusinessDisconnect()
                 val endpoint = call.claimOrReject(transfers, FileTransferDirection.AgentPush) ?: return@put
                 call.handleFileUpload(endpoint)
-            }
+            }.markHttpRequestClass(HttpRequestClass.FileTransfer)
             get {
                 call.trackBusinessDisconnect()
                 val endpoint = call.claimOrReject(transfers, FileTransferDirection.AgentPull) ?: return@get
                 call.handleFileDownload(endpoint)
-            }
+            }.markHttpRequestClass(HttpRequestClass.FileTransfer)
         }
     }
 }

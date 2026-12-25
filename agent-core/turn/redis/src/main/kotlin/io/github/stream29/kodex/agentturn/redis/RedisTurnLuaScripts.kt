@@ -57,13 +57,26 @@ internal fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     """
     $CLOCK
     local turn, controls, version, watchdog, states, claims = unpack(KEYS, 1, 6)
-    local stream, queued, turnEvents, controlEvents, admission, activeTurnsEvents = unpack(KEYS, 7, 12)
+    local stream, queued, turnEvents, controlEvents, admission, activeTurnsEvents, sealedStream = unpack(KEYS, 7, 13)
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
 
     $LEASE_HELPERS
     $COMPARE_CLOCKS
     local nowText = ARGV[1] ~= '' and ARGV[1] or string.format('%.0f', now)
+
+    local function revokeSealed(expectedFlowId, expectedLeaseId, expectedRevertClock, expectedTurnClock)
+      if not sealedStream or sealedStream == '' then return 0 end
+      local f = redis.call('HMGET', sealedStream, 'wakeupChannel', 'flowId', 'leaseId', 'revertClock', 'turnClock')
+      if not f[1] then return 0 end
+      if expectedFlowId and expectedFlowId ~= '' and f[2] ~= expectedFlowId then return 0 end
+      if expectedLeaseId and expectedLeaseId ~= '' and f[3] ~= expectedLeaseId then return 0 end
+      if expectedRevertClock and expectedRevertClock ~= '' and f[4] ~= expectedRevertClock then return 0 end
+      if expectedTurnClock and expectedTurnClock ~= '' and f[5] ~= expectedTurnClock then return 0 end
+      redis.call('DEL', sealedStream)
+      redis.call('PUBLISH', f[1], '')
+      return 1
+    end
 
     local function tryDecodeRoutingControl(raw)
       local ok, control = pcall(cjson.decode, raw)
@@ -149,6 +162,7 @@ internal val LUA_START_TURN = turnScript("""
       state.leaseId = decodeLease(raw, turn).leaseId
       raw = cjson.encode(state)
     end
+    revokeSealed()
     local deadline = now + tonumber(leaseTtl)
     redis.call('SET', turn, raw, 'PX', leaseTtl)
     redis.call('HSET', states, member, raw)
@@ -172,6 +186,7 @@ internal val LUA_ACQUIRE_PARKED_STOP_LEASE = turnScript("""
     elseif redis.call('LLEN', controls) > 0 then
       return 0
     end
+    revokeSealed()
     local raw = ARGV[7]
     local deadline = now + tonumber(leaseTtl)
     redis.call('SET', turn, raw, 'PX', leaseTtl)
@@ -221,7 +236,14 @@ internal val LUA_LIST_ACTIVE_AGENTS = RedisLuaScript("""
 internal val LUA_TRANSITION_TURN = turnScript("""
     local current = liveTurn()
     if not current or current ~= ARGV[7] then return 0 end
-    if current ~= ARGV[8] then saveState(ARGV[8]) end
+    if current ~= ARGV[8] then
+      local nextState = decodeLease(ARGV[8], turn)
+      if nextState.phase.type == 'compacting'
+          or (nextState.phase.type == 'request_llm' and type(nextState.phase.stream) == 'table') then
+        revokeSealed()
+      end
+      saveState(ARGV[8])
+    end
     return 1
 """)
 
@@ -236,6 +258,7 @@ internal val LUA_SIGNAL_CANCEL = turnScript("""
     -- Stop supersedes silent drain. Do not round the frontier through cjson.
     state.geminiDrainFrontier = nil
     state.phase = {type = 'cancelling', reason = decodeRecord(ARGV[8], turn)}
+    revokeSealed()
     saveState(cjson.encode(state))
     return 'Requested'
 """)
@@ -244,9 +267,19 @@ internal val LUA_RELEASE_TURN = turnScript("""
     local state = ownedTurn(ARGV[7])
     if not state then return 'INVALID_TURN' end
     local cancelling = state.phase.type == 'cancelling'
+    local function finishSealed(preserve)
+      if preserve and not cancelling then
+        if sealedStream and sealedStream ~= '' and redis.call('HGET', sealedStream, 'leaseId') == ARGV[7] then
+          redis.call('HDEL', sealedStream, 'leaseId')
+        end
+      else
+        revokeSealed('', ARGV[7])
+      end
+    end
     if ARGV[8] == 'idle' then
       if cancelling then return 'CANCELLING' end
       if (redis.call('GET', version) or '0') ~= ARGV[9] then return 'PENDING_WORK' end
+      finishSealed(ARGV[10] == '1')
       redis.call('DEL', turn)
       disarm()
       redis.call('PUBLISH', turnEvents, 'changed')
@@ -256,6 +289,7 @@ internal val LUA_RELEASE_TURN = turnScript("""
       return 'CANCELLING_UNSETTLED'
     end
     local pending = redis.call('LLEN', controls) > 0 or (not cancelling and ARGV[10] == '1')
+    finishSealed(ARGV[11] == '1')
     redis.call('DEL', turn)
     disarm()
     if pending then
@@ -378,6 +412,12 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
       redis.call('HSET', claims, member, ARGV[5])
       if previous and firstEviction then
         evicted = true
+        local sealedKey = base .. ':sealed_stream'
+        local sealedWake = redis.call('HGET', sealedKey, 'wakeupChannel')
+        if sealedWake then
+          redis.call('DEL', sealedKey)
+          redis.call('PUBLISH', sealedWake, '')
+        end
         redis.call('PUBLISH', base .. ':events:turn', 'changed')
       end
       result[#result + 1] = member
@@ -431,6 +471,7 @@ internal val LUA_RESOLVE_WATCHDOG = turnScript("""
 
 internal val LUA_CLEAR_DELETED_AGENT_WORK = turnScript("""
     local wasLive = liveTurn() ~= nil
+    revokeSealed()
     if redis.call('DEL', controls) == 1 then controlsChanged() end
     redis.call('DEL', turn)
     disarm()
@@ -443,6 +484,136 @@ internal val LUA_CLEAR_DELETED_AGENT_WORK = turnScript("""
 
 // Single-RTT stream fence scripts: reuse liveTurn()/ownedTurn() and compare only string fields
 // (leaseId, phase.type, phase.stream.flowId). Never compare 64-bit numeric clocks in Lua.
+private val STREAM_MATCH = """
+    local function matchesStream(state, flowId)
+      local stream = state.phase.stream
+      return state.phase.type == 'request_llm' and type(stream) == 'table'
+          and type(stream.flowId) == 'string' and stream.flowId == flowId
+    end
+""".trimIndent()
+
+internal val LUA_READ_TURN_STREAM_BATCH = RedisLuaScript("""
+    $CLOCK
+    local turn, watchdog, streamKey, sealedStream = unpack(KEYS, 1, 4)
+    local now = nowMs(ARGV[1])
+    local member, flowId, firstId = ARGV[2], ARGV[3], ARGV[4]
+    $LEASE_HELPERS
+    $STREAM_MATCH
+
+    local raw = liveTurn()
+    if raw then
+      local state = decodeLease(raw, turn)
+      if matchesStream(state, flowId) then
+        local tail = redis.call('XREVRANGE', streamKey, '+', '-', 'COUNT', 1)[1]
+        if not tail then return {'ACTIVE', raw, 'MISSING'} end
+        local rows = {}
+        if firstId ~= '' then
+          rows = redis.call('XRANGE', streamKey, firstId, '+', 'COUNT', 64)
+        end
+        return {'ACTIVE', raw, tail[1], rows}
+      end
+    end
+    local f = redis.call('HMGET', sealedStream, 'revertClock', 'turnClock', 'flowId', 'mainTrackIndex', 'commitIndex', 'sealedThrough', 'leaseId')
+    if not f[1] or f[3] ~= flowId then return {} end
+    if raw then
+      local state = decodeLease(raw, turn)
+      if not f[7]
+          or state.leaseId ~= f[7]
+          or state.phase.type == 'cancelling'
+          or state.phase.type == 'compacting'
+          or (state.phase.type == 'request_llm' and type(state.phase.stream) == 'table') then
+        return {}
+      end
+    elseif f[7] then
+      return {}
+    end
+    local tail = redis.call('XREVRANGE', streamKey, '+', '-', 'COUNT', 1)[1]
+    if not tail then return {'SEALED', f[1], f[2], f[3], f[4], f[5], f[6], 'MISSING'} end
+    local rows = {}
+    if firstId ~= '' then
+      rows = redis.call('XRANGE', streamKey, firstId, '+', 'COUNT', 64)
+    end
+    return {'SEALED', f[1], f[2], f[3], f[4], f[5], f[6], tail[1], rows}
+""".trimIndent())
+
+internal val LUA_SEAL_TURN_STREAM = RedisLuaScript("""
+    $CLOCK
+    local turn, watchdog, states, turnEvents, streamKey, wakeupChannel, sealedStream = unpack(KEYS, 1, 7)
+    local now = nowMs(ARGV[1])
+    local member, expectedLeaseId, expectedStateRaw, nextStateRaw = ARGV[2], ARGV[3], ARGV[4], ARGV[5]
+    local revertClock, turnClock, flowId, mainTrackIndex = ARGV[6], ARGV[7], ARGV[8], ARGV[9]
+    local commitIndex, sealedThrough, confirmedOffset = ARGV[10], ARGV[11], ARGV[12]
+    $LEASE_HELPERS
+    $STREAM_MATCH
+
+    local function saveState(raw)
+      redis.call('SET', turn, raw, 'KEEPTTL')
+      redis.call('HSET', states, member, raw)
+      redis.call('PUBLISH', turnEvents, 'changed')
+    end
+
+    local expectedTail = '1-' .. confirmedOffset
+    local current = liveTurn()
+    if current == expectedStateRaw then
+      local state = decodeLease(current, turn)
+      if state.leaseId ~= expectedLeaseId or state.phase.type == 'cancelling' then return 'FENCED' end
+      if not matchesStream(state, flowId) then return 'CHANGED' end
+      local tail = redis.call('XREVRANGE', streamKey, '+', '-', 'COUNT', 1)[1]
+      local pttl = redis.call('PTTL', streamKey)
+      if not tail or pttl == -2 then return 'MISSING' end
+      if tail[1] ~= expectedTail then return 'CONFLICT' end
+      local oldWakeup = redis.call('HGET', sealedStream, 'wakeupChannel')
+      saveState(nextStateRaw)
+      redis.call('DEL', sealedStream)
+      redis.call(
+        'HSET', sealedStream,
+        'revertClock', revertClock,
+        'turnClock', turnClock,
+        'flowId', flowId,
+        'mainTrackIndex', mainTrackIndex,
+        'commitIndex', commitIndex,
+        'sealedThrough', sealedThrough,
+        'wakeupChannel', wakeupChannel,
+        'leaseId', expectedLeaseId
+      )
+      if pttl > 0 then redis.call('PEXPIRE', sealedStream, pttl) end
+      if oldWakeup and oldWakeup ~= wakeupChannel then redis.call('PUBLISH', oldWakeup, '') end
+      redis.call('PUBLISH', wakeupChannel, '')
+      return 'SEALED'
+    end
+
+    local f = redis.call('HMGET', sealedStream, 'revertClock', 'turnClock', 'flowId', 'mainTrackIndex', 'commitIndex', 'sealedThrough', 'wakeupChannel', 'leaseId')
+    if f[1] and f[1] == revertClock and f[2] == turnClock and f[3] == flowId and f[4] == mainTrackIndex
+        and f[5] == commitIndex and f[6] == sealedThrough and f[7] == wakeupChannel then
+      local tail = redis.call('XREVRANGE', streamKey, '+', '-', 'COUNT', 1)[1]
+      if not tail or redis.call('PTTL', streamKey) == -2 then return 'MISSING' end
+      if tail[1] ~= expectedTail then return 'CONFLICT' end
+      if not f[8] or f[8] ~= expectedLeaseId then return 'FENCED' end
+      local st = ownedTurn(expectedLeaseId)
+      if not st or st.phase.type == 'cancelling' then return 'FENCED' end
+      redis.call('PUBLISH', wakeupChannel, '')
+      return 'ALREADY_SEALED'
+    end
+    if not current then return 'FENCED' end
+    local state = decodeLease(current, turn)
+    if state.leaseId ~= expectedLeaseId or state.phase.type == 'cancelling' then return 'FENCED' end
+    return 'CHANGED'
+""".trimIndent())
+
+internal val LUA_REVOKE_SEALED_STREAM = RedisLuaScript("""
+    local sealedStream = KEYS[1]
+    local expectedFlowId, expectedLeaseId, expectedRevertClock, expectedTurnClock = ARGV[1], ARGV[2], ARGV[3], ARGV[4]
+    local f = redis.call('HMGET', sealedStream, 'wakeupChannel', 'flowId', 'leaseId', 'revertClock', 'turnClock')
+    if not f[1] then return 0 end
+    if expectedFlowId ~= '' and f[2] ~= expectedFlowId then return 0 end
+    if expectedLeaseId ~= '' and f[3] ~= expectedLeaseId then return 0 end
+    if expectedRevertClock ~= '' and f[4] ~= expectedRevertClock then return 0 end
+    if expectedTurnClock ~= '' and f[5] ~= expectedTurnClock then return 0 end
+    redis.call('DEL', sealedStream)
+    redis.call('PUBLISH', f[1], '')
+    return 1
+""".trimIndent())
+
 private fun streamScript(body: String): RedisLuaScript = RedisLuaScript(
     """
     $CLOCK
@@ -452,14 +623,10 @@ private fun streamScript(body: String): RedisLuaScript = RedisLuaScript(
 
     $LEASE_HELPERS
 
+    $STREAM_MATCH
     local function ownedStreamingTurn()
       local state = ownedTurn(expectedLeaseId)
-      if not state then return nil end
-      if state.phase.type ~= 'request_llm' then return nil end
-      local stream = state.phase.stream
-      if type(stream) ~= 'table' or type(stream.flowId) ~= 'string' or stream.flowId ~= expectedFlowId then
-        return nil
-      end
+      if not state or not matchesStream(state, expectedFlowId) then return nil end
       return state
     end
 
@@ -536,12 +703,21 @@ internal val LUA_APPEND_TURN_STREAM_BATCH = streamScript("""
         return {'CONFLICT', 'payload_mismatch'}
       end
     end
+    redis.call('PEXPIRE', streamKey, retentionMs)
     return {'DUPLICATE'}
 """)
 
 internal val LUA_RENEW_TURN_STREAM = streamScript("""
-    if not ownedStreamingTurn() then return 0 end
-    return redis.call('PEXPIRE', streamKey, ARGV[5])
+    local raw = liveTurn()
+    if not raw then return 'FENCED' end
+    local state = decodeLease(raw, turn)
+    if state.leaseId ~= expectedLeaseId then return 'FENCED' end
+    if state.phase.type == 'cancelling' then return 'CANCELLING' end
+    if not matchesStream(state, expectedFlowId) then return 'FENCED' end
+    local renewed = redis.call('PEXPIRE', streamKey, ARGV[5])
+    if renewed == 1 then return 'RENEWED' end
+    if renewed == 0 then return 'MISSING' end
+    error('Unexpected PEXPIRE result: ' .. tostring(renewed))
 """)
 
 internal val LUA_CLOSE_TURN_STREAM = streamScript("""

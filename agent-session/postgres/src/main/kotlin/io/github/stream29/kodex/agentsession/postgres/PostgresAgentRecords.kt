@@ -11,12 +11,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.eventbus.postgres.LockOrderDriftException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
-import io.github.stream29.kodex.eventbus.postgres.TreeLockMode
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
@@ -31,14 +29,11 @@ import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.core.VarCharColumnType
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.intLiteral
-import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.stringLiteral
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
@@ -239,7 +234,7 @@ internal object PostgresAgentRecords {
         parentRootId: AgentId,
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
-        agentName: String? = null,
+        agentName: String?,
     ): Pair<StoredAgent, RevertClock> {
         val row = AgentsTable.insertReturning(
             listOf(
@@ -257,12 +252,6 @@ internal object PostgresAgentRecords {
         }.single()
         val child = row.toStoredAgent(parentRootId)
         return child to RevertClock(row[AgentsTable.revertClock])
-    }
-
-    fun JdbcTransaction.createChild(parentAgentId: AgentId, cwd: AgentCwd, providerConfig: AgentProviderConfig): StoredAgent {
-        val (parent, _) = lockAgentForChildInsert(parentAgentId)
-            ?: throw IllegalArgumentException("Parent Agent $parentAgentId does not exist.")
-        return insertChildWithRevertClock(parent.agentId, parent.rootAgentId, cwd, providerConfig).first
     }
 
     fun JdbcTransaction.archiveRootSession(rootAgentId: AgentId, now: Instant): SessionArchiveResult? {
@@ -320,22 +309,6 @@ internal object PostgresAgentRecords {
         return SessionArchiveResult(SessionLifecycle.Active, changed = true)
     }
 
-    fun JdbcTransaction.discardUninitializedChild(
-        agentId: AgentId,
-    ): AgentId? {
-        val preRoot = lookupRootAgentId(agentId) ?: return null
-        val agentIds = collectTreeAgentIds(preRoot, subtree = agentId)
-        if (agentId !in agentIds || agentId == preRoot) return null
-        acquireSessionTreeLocks(mapOf(preRoot to TreeLockMode.Exclusive))
-        val locked = lockAgentsAscending(agentIds.associateWith { RowLockMode.Update })
-        if (collectTreeAgentIds(preRoot, subtree = agentId) != agentIds) throw LockOrderDriftException("Subtree changed.")
-        if (agentIds.any { id -> locked[id]?.let { it.parentAgentId != null && it.turnClock.value == 0L } != true }) return null
-        if (AgentCommitsTable.select(intLiteral(1)).where { AgentCommitsTable.agentId inList agentIds.map { it.value } }
-                .limit(1).firstOrNull() != null) return null
-        removeEventListeners(agentIds)
-        val deleted = AgentsTable.deleteWhere { AgentsTable.agentId eq agentId.value }
-        return if (deleted != 0) preRoot else null
-    }
 }
 
 private fun ResultRow.toStoredAgent(rootId: AgentId): StoredAgent = StoredAgent(

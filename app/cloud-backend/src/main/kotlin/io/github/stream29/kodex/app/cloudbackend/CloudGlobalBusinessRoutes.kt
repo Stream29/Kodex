@@ -55,6 +55,7 @@ import kotlinx.coroutines.withContext
  */
 internal fun CloudBusinessRoutes.registerGlobalDomains(
     admission: CloudAdmission,
+    catalogAdmission: CloudAdmission,
     sessions: SessionOperations,
     schedules: ScheduleService,
     providers: ProviderManager,
@@ -86,33 +87,33 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         requireProjectionOperator()
         admission.read { catalogNonce }
     }
-    unary(G.readCatalog) { _, query ->
+    suspend fun <T> CloudBusinessCall.catalogRead(block: suspend () -> T): T {
         requireProjectionOperator()
-        globalOutcome { admission.run(cancelWithCaller = true) {
+        return globalOutcome { catalogAdmission.run(cancelWithCaller = true, block) }
+    }
+    unary(G.readCatalog) { _, query ->
+        catalogRead {
             if (!query.isValid()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session catalog query.")
             catalog.readCatalog(query)
-        } }
+        }
     }
     unary(G.readTabs) { _, query ->
-        requireProjectionOperator()
-        globalOutcome { admission.run(cancelWithCaller = true) {
+        catalogRead {
             if (!query.isValid()) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Expected at most 32 unique agent IDs.")
             catalog.readTabs(query)
-        } }
+        }
     }
     unary(G.listTaskSessions) { _, b ->
-        requireProjectionOperator()
-        globalOutcome { admission.run(cancelWithCaller = true) {
+        catalogRead {
             requireIdleLimit(b.idleLimit)
             catalog.tasks(b)
-        } }
+        }
     }
     unary(G.listSubagents) { p, query ->
-        requireProjectionOperator()
-        globalOutcome { admission.run(cancelWithCaller = true) {
+        catalogRead {
             requireIdleLimit(query.idleLimit)
             catalog.subagents(p.agentId, query) ?: throw AgentNotFound()
-        } }
+        }
     }
 
     stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }

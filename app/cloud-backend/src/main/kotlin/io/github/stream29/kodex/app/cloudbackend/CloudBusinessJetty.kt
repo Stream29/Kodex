@@ -26,6 +26,8 @@ import io.ktor.util.pipeline.PipelineContext
 import io.ktor.utils.io.InternalAPI
 import io.ktor.utils.io.ReaderJob
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.job
 import org.eclipse.jetty.http.MetaData
@@ -359,6 +361,9 @@ internal suspend inline fun <reified T : Any> ApplicationCall.respondWithPureWri
     }
 }
 
+// Omit the inbound transport cause because Ktor HttpClient unwraps CancellationException causes.
+internal fun Job.cancelForClientDisconnect() = cancel("Client disconnected")
+
 internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
     block: suspend () -> T,
 ): T = coroutineScope {
@@ -366,8 +371,8 @@ internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
     val response = jettyResponseOrNull()
     if (response == null) return@coroutineScope block()
     val request = response.request
-    request.addFailureListener { failure ->
-        scopeJob.cancel(CancellationException("Client disconnected", failure))
+    request.addFailureListener { _ ->
+        scopeJob.cancelForClientDisconnect()
     }
     if (request.connectionMetaData.httpVersion == HttpVersion.HTTP_2) {
         return@coroutineScope block()
@@ -390,7 +395,7 @@ internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
             }
             if (read < 0 || endPoint.isInputShutdown || !endPoint.isOpen) {
                 armed.set(false)
-                scopeJob.cancel(CancellationException("Client disconnected"))
+                scopeJob.cancelForClientDisconnect()
             } else if (armed.get() && scopeJob.isActive) {
                 if (endPoint.tryFillInterested(this)) {
                     watcherPending.set(true)
@@ -401,7 +406,7 @@ internal suspend fun <T> ApplicationCall.withClientDisconnectCancellation(
         override fun failed(x: Throwable) {
             watcherPending.set(false)
             if (armed.compareAndSet(true, false) && scopeJob.isActive) {
-                scopeJob.cancel(CancellationException("Client disconnected", x))
+                scopeJob.cancelForClientDisconnect()
             }
         }
     }

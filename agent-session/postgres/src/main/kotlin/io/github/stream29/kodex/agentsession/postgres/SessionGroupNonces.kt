@@ -51,7 +51,7 @@ public class SessionGroupNonces(private val redis: SharedRedisClient? = null) : 
                 } while (withTimeoutOrNull(30_000L) { events.receiveCatching() }?.isClosed != true)
             }
         }.retryWhen { cause, attempt ->
-            // Lettuce handles an established subscription's reconnect; retry transient setup failures.
+            // The bus restores established subscriptions; retry transient setup failures here.
             currentCoroutineContext().ensureActive()
             if (client.isClosed || (cause !is RedisConnectionException && cause !is RedisCommandTimeoutException &&
                     cause !is TimeoutCancellationException)) {

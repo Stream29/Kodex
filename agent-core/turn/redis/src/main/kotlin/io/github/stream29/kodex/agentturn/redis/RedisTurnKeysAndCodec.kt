@@ -8,12 +8,15 @@ import io.github.stream29.kodex.agentturn.contract.QueuedControlEntry
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.UUID
@@ -39,6 +42,7 @@ internal class RedisTurnKeys(
     fun turnChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:turn"
     fun headChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:head"
     fun headKey(agentId: AgentId): String = "${agentPrefix(agentId)}:head"
+    fun sealedStreamKey(agentId: AgentId): String = "${agentPrefix(agentId)}:sealed_stream"
     val errorChannel: String = "$prefix:events:error"
     val activeTurnsChannel: String = "$prefix:events:active_turns"
     val watchdogKey: String = "$prefix:watchdog:active_turns"
@@ -50,19 +54,44 @@ internal class RedisTurnKeys(
 private fun JsonObject.mapInt64Field(field: String, convert: (String) -> JsonPrimitive): JsonObject =
     get(field)?.let { JsonObject(this + (field to convert(it.jsonPrimitive.content))) } ?: this
 
-internal fun encodeTurn(state: TurnState.Active): String =
-    TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject
+private const val WORK_BOUNDARY_FIELD = "workBoundary"
+
+private fun JsonObject.decimalLong(field: String): Long {
+    val primitive = getValue(field).jsonPrimitive
+    if (!primitive.isString) {
+        throw SerializationException("Expected decimal string for '$WORK_BOUNDARY_FIELD.$field'.")
+    }
+    return primitive.content.toLong()
+}
+
+internal fun encodeTurn(state: TurnState.Active): String {
+    val base = TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject
         .mapInt64Field("turnClock", ::JsonPrimitive)
-        .toString()
+    val boundary = state.workBoundary ?: return base.toString()
+    val encodedBoundary = buildJsonObject {
+        put("revertClock", boundary.revertClock.value.toString())
+        put("mainTrackIndex", boundary.mainTrackIndex.toString())
+        boundary.revertedHeadIndex?.let { put("revertedHeadIndex", it.toString()) }
+    }
+    return JsonObject(base + (WORK_BOUNDARY_FIELD to encodedBoundary)).toString()
+}
 
 internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.Active =
     decodeStoredRecord("turn lease", agentId, key) {
+        val obj = TurnControlJson.parseToJsonElement(raw).jsonObject
         val state = TurnControlJson.decodeFromJsonElement(
             TurnState.serializer(),
-            TurnControlJson.parseToJsonElement(raw).jsonObject
-                .mapInt64Field("turnClock") { JsonPrimitive(it.toLong()) },
-        )
-        state as? TurnState.Active ?: throw SerializationException("Expected an active turn lease.")
+            obj.mapInt64Field("turnClock") { JsonPrimitive(it.toLong()) },
+        ) as? TurnState.Active ?: throw SerializationException("Expected an active turn lease.")
+        val boundary = obj[WORK_BOUNDARY_FIELD]?.let { element ->
+            val fields = element.jsonObject
+            TurnWorkBoundary(
+                revertClock = RevertClock(fields.decimalLong("revertClock")),
+                mainTrackIndex = fields.decimalLong("mainTrackIndex"),
+                revertedHeadIndex = fields["revertedHeadIndex"]?.let { fields.decimalLong("revertedHeadIndex") },
+            )
+        }
+        if (boundary == null) state else state.copy(workBoundary = boundary)
     }
 
 internal fun encodeControl(control: TurnControl): String =

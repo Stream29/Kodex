@@ -344,9 +344,13 @@ earlier position while a turn runs still shows the state and pending work then.
   remain, `AwaitPending` lets the runtime release the turn. When all tools settle,
   `ToolCompleted` allows inference to continue.
 - A final reply yields `Completed.Success`. A terminal error, `agent throw`, or cancellation yields
-  `Completed.Failure` with the reason and a cancellation flag. Continue existing work with `agent resume`, or give new input with `agent submit`.
+  `Completed.Failure` with the reason and a cancellation flag. Once a turn commits a valid success
+  (final reply, explicit or compaction `Completed.Success`) past its bound work boundary, a late
+  active Stop or `agent throw` only ends execution without writing an opposite `Completed.Failure`.
+  Continue existing work with `agent resume`, or give new input with `agent submit`.
   Continuing execution preserves prior results.
 - A subagent's direct parent receives one notification per new result commit.
   Two successive successes have different commit IDs. Redelivery of the same
-  commit, replaying history, or restoring success after compaction produces no
-  extra notification. A root Agent delivers its result to the user.
+  commit, replaying history, restoring success after compaction, or a late active Stop after an
+  already committed success produces no extra or opposite notification. A root Agent delivers its
+  result to the user.

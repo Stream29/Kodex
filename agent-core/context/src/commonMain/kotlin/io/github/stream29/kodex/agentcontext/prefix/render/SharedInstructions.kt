@@ -1,12 +1,12 @@
 package io.github.stream29.kodex.agentcontext.prefix.render
 
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.LocalCliCommandId
-import io.github.stream29.kodex.cli.contract.remoteCliCommands
 
 internal val KodexCliInstructions: String = buildString {
     appendLine("<tool_cli_instructions>")
-    for (command in remoteCliCommands) appendLine(command.commandLine)
+    for (command in CliCommandId.entries) appendLine(command.commandLine)
     for (command in LocalCliCommandId.entries) appendLine(command.commandLine)
     append("</tool_cli_instructions>")
 }

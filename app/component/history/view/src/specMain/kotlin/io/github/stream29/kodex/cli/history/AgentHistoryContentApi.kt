@@ -45,6 +45,13 @@ public interface HistoryListRenderer : HistoryContentRenderer {
     public fun streamingContentChanged(model: AgentHistoryViewModel)
 }
 
+/** Returns the frame sampled for [model] and the exact [window] instance, or null when unmatched. */
+@Composable
+public expect fun currentHistoryPresentation(
+    model: AgentHistoryViewModel,
+    window: HistoryItemWindow,
+): HistoryPresentation?
+
 /** Shared row order, stable keys, structural markers and pending/streaming/committed content wiring. */
 @Composable
 public expect fun AgentHistoryContent(

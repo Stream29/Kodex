@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentControlOperations
 import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
 import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentsession.CreationConditions
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -60,11 +61,12 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClient
+import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -202,8 +204,8 @@ internal class CloudCliBackend(
 
     override suspend fun listSessionSummaries(includeArchived: Boolean) = sessions.listSessionSummaries(includeArchived)
     override suspend fun isRootAgent(agentId: AgentId) = sessions.isRootAgent(agentId)
-    override suspend fun spawnSession(request: SessionSpawnRequest) =
-        globalMarkerOutcome { sessions.spawnSession(request) }
+    override suspend fun spawnSession(request: SessionSpawnRequest, conditions: CreationConditions?) =
+        globalMarkerOutcome { sessions.spawnSession(request, conditions) }
     override suspend fun renameSession(rootAgentId: AgentId, name: String): String = sessions.renameSession(rootAgentId, name)
     override suspend fun archiveSession(rootAgentId: AgentId) =
         globalMarkerOutcome { sessions.archiveSession(rootAgentId) }
@@ -221,6 +223,9 @@ internal class CloudCliBackend(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
     ) = globalOutcome { admission.read { repository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
+
+    override suspend fun readCreationFacts(agentId: AgentId) =
+        sessions.readCreationFacts(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
         val storage = storage(agentId)
@@ -316,7 +321,8 @@ internal class CloudCliBackend(
         return agent.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.revertClock, intent, resume))
     }
 
-    override suspend fun spawnSubagent(request: SubagentSpawnRequest) = sessions.spawnSubagent(request)
+    override suspend fun spawnSubagent(request: SubagentSpawnRequest, conditions: CreationConditions?) =
+        sessions.spawnSubagent(request, conditions)
     override suspend fun submitAgentMessage(
         agentId: AgentId, commandId: String, content: List<ContentItem>, expectedInvocationId: String?,
     ) = agent.submit(agentId, TurnControlRequests.Submit(commandId, content, expectedInvocationId = expectedInvocationId))
@@ -371,14 +377,22 @@ internal class CloudCliBackend(
         globalOutcome { admission.run { mcp.reconnect(serverName) } }
     override suspend fun logoutMcpServer(serverName: String) =
         globalOutcome { admission.run { login.logout(serverName, oauthStore) } }
-    override suspend fun listMcpTools(serverName: String): List<McpCatalogTool> = admission.read {
-        projectMcpCatalogTools(remote.clients.value, serverName)
+    override suspend fun mcpClient(serverName: String): McpClient? = admission.read {
+        remote.clients.value[serverName]
     }
 
-    override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) = globalOutcome {
-        admission.run(cancelWithCaller = true) {
-            val client = remote.clients.value[serverName]
-                ?: run {
+    override suspend fun callMcpTool(
+        client: McpClient,
+        toolName: String,
+        arguments: suspend () -> JsonObject,
+    ): CallToolResult? {
+        val tool = client.listTools().firstOrNull { it.toolName == toolName } ?: return null
+        val parsedArguments = arguments()
+        return globalOutcome {
+            admission.run(cancelWithCaller = true) {
+                val serverName = client.serverName
+                val current = remote.clients.value[serverName]
+                if (current == null) {
                     val code = when (unified.settings.value.mcpServers[serverName]?.enabled) {
                         null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
                         false -> BusinessErrorCode.MCP_SERVER_DISABLED
@@ -386,13 +400,22 @@ internal class CloudCliBackend(
                     }
                     throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
                 }
-            val tool = client.listTools().firstOrNull { it.toolName == toolName }
-                ?: throw globalRejection(
-                    BusinessErrorCode.MCP_TOOL_NOT_FOUND, "MCP server '$serverName' has no tool named '$toolName'.",
-                )
-            val raw = tool.call(arguments)
-            raw.validateImagePayloadBudget()
-            raw
+                if (current !== client) {
+                    if (current.state.value == McpClientState.Healthy && current.listTools().none { it.toolName == toolName }) {
+                        throw globalRejection(
+                            BusinessErrorCode.MCP_TOOL_NOT_FOUND,
+                            "MCP server '$serverName' has no tool named '$toolName'.",
+                        )
+                    }
+                    throw globalRejection(
+                        BusinessErrorCode.UNAVAILABLE,
+                        "MCP server '$serverName' was replaced before tool '$toolName' was invoked.",
+                    )
+                }
+                val raw = tool.call(parsedArguments)
+                raw.validateImagePayloadBudget()
+                raw
+            }
         }
     }
 
@@ -481,18 +504,4 @@ internal class CloudCliBackend(
     override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.readAttempt(ref)
     override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observeAttempt(ref)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.releasePending(ref)
-}
-
-internal fun projectMcpCatalogTools(
-    clients: Map<String, McpClient>,
-    serverName: String,
-): List<McpCatalogTool> = clients[serverName]?.listTools().orEmpty().map { tool ->
-    McpCatalogTool(
-        serverName = tool.serverName,
-        serverInstructions = tool.serverInstructions,
-        toolName = tool.toolName,
-        description = tool.description,
-        inputSchema = tool.inputSchema,
-        outputSchema = tool.outputSchema,
-    )
 }

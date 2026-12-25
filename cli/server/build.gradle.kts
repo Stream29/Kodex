@@ -23,7 +23,6 @@ dependencies {
     implementation(project(":utils-rpc-exception"))
     implementation(project(":openai-model-catalog"))
     api(libs.ktor.http)
-    implementation(libs.kotlinx.schema.json)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlin.logging)
 }

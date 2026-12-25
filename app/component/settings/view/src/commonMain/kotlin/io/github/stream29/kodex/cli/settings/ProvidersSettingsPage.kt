@@ -497,15 +497,11 @@ private fun ProviderDetailContent(
             }
         }
 
-        // 3. Compaction (visible only when LLM is enabled)
-        if (llmEnabled) {
+        val kinds = if (llmEnabled) provider.protocol.compactionKinds() else emptyList()
+        if (kinds.size > 1) {
             renderer.Section("Compaction") {
-                if (gemini) UiText(
-                    "Disabled applies only to provider compaction. Local compaction and recovery remain available.",
-                    UiTextRole.Supporting,
-                )
                 renderer.CompactionChoice(
-                    protocol = provider.protocol,
+                    kinds = kinds,
                     selected = provider.compactionStrategy.toKind(),
                     enabled = !state.detailUpdating,
                 ) { kind -> viewModel.setProviderCompactionKind(provider.id, kind) }
@@ -623,8 +619,7 @@ private fun ProviderDetailContent(
                 val showingAll = state.showAllEffectiveModels || (changedProjections.size == projections.size && projections.isNotEmpty())
                 val visibleProjections = if (showingAll) projections else changedProjections
 
-                val projectionTitle = if (gemini) "Candidate budgets" else "Effective models"
-                renderer.SectionHeader("$projectionTitle (${projections.size})") {
+                renderer.SectionHeader("Effective models (${projections.size})") {
                     if (projections.isNotEmpty() && changedProjections.size < projections.size) {
                         renderer.Action(
                             label = if (state.showAllEffectiveModels) "Show overridden only" else "Show all ${projections.size}",
@@ -636,10 +631,7 @@ private fun ProviderDetailContent(
                     }
                 }
                 if (projections.isEmpty()) {
-                    UiText(
-                        if (gemini) "No candidates in this catalog. Refresh or choose another provider."
-                        else "No models in catalog.", UiTextRole.Supporting,
-                    )
+                    UiText("No models in catalog.", UiTextRole.Supporting)
                 } else if (visibleProjections.isEmpty()) {
                     UiText(
                         "No models changed by override rules. Choose Show all ${projections.size} to inspect every model.",
@@ -810,12 +802,11 @@ public actual fun ProvidersSettingsDialogHost(
 
 @Composable
 private fun SettingsRenderer.CompactionChoice(
-    protocol: ProviderProtocol,
+    kinds: List<CompactionStrategyKind>,
     selected: CompactionStrategyKind,
     enabled: Boolean,
     onSelect: (CompactionStrategyKind) -> Unit,
 ) {
-    val kinds = protocol.compactionKinds()
     Choice(
         fieldKey = ProvidersChoiceField.CompactionStrategy.name,
         label = "Compaction strategy",
@@ -938,12 +929,9 @@ private fun AddApiKeyModal(
                     )
                 }
             }
-            if (ProviderCapability.Llm in draft.capabilities) {
-                if (gemini) UiText(
-                    "Disabled applies only to provider compaction. Local compaction and recovery remain available.",
-                    UiTextRole.Supporting,
-                )
-                renderer.CompactionChoice(draft.protocol, draft.compactionKind, editable) { kind ->
+            val kinds = if (ProviderCapability.Llm in draft.capabilities) draft.protocol.compactionKinds() else emptyList()
+            if (kinds.size > 1) {
+                renderer.CompactionChoice(kinds, draft.compactionKind, editable) { kind ->
                     viewModel.updateAddApiKeyDraft(dialog.token) { it.copy(compactionKind = kind) }
                 }
             }

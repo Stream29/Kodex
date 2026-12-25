@@ -77,7 +77,11 @@ All histogram units are seconds; Prometheus exposes classic `_bucket`, `_sum` an
 | `kodex.model.calls` (`{call}`) | `kodex_model_calls_total` | `operation`, `outcome`; `failure` is the logical-call failure selector |
 | `kodex.turns` (`{turn}`) | `kodex_turns_total` | `outcome`; `failure` is the final-turn failure selector, not a failed attempt |
 | `kodex.telemetry.dropped` (`{item}`) | `kodex_telemetry_dropped_total` | `signal` |
-| `kodex.http.server.requests` (`{request}`) | `kodex_http_server_requests_total` | `route` (template), `method`, `status_code`, `outcome` (`success`, `client_error`, `server_error`, `cancelled`) |
+| `kodex.http.server.completions` (`{request}`) | `kodex_http_server_completions_total` | `request_class` (`terminal_report`, `file_transfer`, `probe`, `static`, `business`, `other`); zero-initialized at startup for all six classes, authoritative source for HTTP completion rates |
+| `kodex.agents.running` (`{agent}`) | `kodex_agents_running` | Resource labels only; paired snapshot from `TurnStore.listActiveAgents(null)` via `Meter.batchCallback` (omitted until first successful read) |
+| `kodex.agents.observed_at` (`s`) | `kodex_agents_observed_at_seconds` | Resource labels only; Unix seconds (`epochMs / 1000.0`) of the paired `kodex.agents.running` snapshot |
+| `kodex.telemetry.heartbeat` (`s`) | `kodex_telemetry_heartbeat_seconds` | Resource labels only; JVM Unix seconds recorded every SDK collection cycle, independent of agent sampling |
+| `kodex.http.server.requests` (`{request}`) | `kodex_http_server_requests_total` | `route` (template), `method`, `status_code`, `outcome` (`success`, `client_error`, `server_error`, `cancelled`); business-route diagnostics only, excluded from HTTP completion totals |
 | `kodex.sse.handshake_to_first_business_frame` (`s`) | `kodex_sse_handshake_to_first_business_frame_seconds` | `route`, `outcome` (`first_frame`, `terminated_before_first_frame`) |
 | `kodex.sse.connection.duration` (`s`) | `kodex_sse_connection_duration_seconds` | `route`, `termination_reason` (`completed`, `error`, `cancelled`, `revoked`, `expired`, `timeout`, `unknown`) |
 | `kodex.turn.enqueue.wait` (`s`) | `kodex_turn_enqueue_wait_seconds` | `outcome` (`claimed`, `cancelled`, `expired`, `unknown`) |
@@ -118,6 +122,8 @@ A fresh 503 is `kodex_probe_up=0`, with status and TTFB; a fresh network failure
    | Probe unavailable | Return 503 from `/readyz` for at least 45s while `/healthz` remains 200. Unreachable app with a live probe is another valid trigger. | Return a fresh HTTP 2xx from the affected endpoint. |
    | Probe missing | `docker compose stop probe` for at least 45s; do not mistake missing endpoint samples for fresh failures. | `docker compose start probe`; confirm the scrape and both endpoint samples return, regardless of HTTP status. |
    | Collector scrape missing | Stop only the isolated Collector until either scrape has been absent or failing for 1m. | Restart it and confirm both scrapes are `up=1`. |
+   | Instances missing | Fewer than `kodex:expected_jvms` fresh (`0 ≤ now - heartbeat < 60s`) six-class-complete UUIDs for 1m (or `kodex:expected_jvms` absent). Overlap (`> N`) and window warm-up do not trigger this alert. Grafana sets `noDataState: Alerting`. | Restore all `N` instances with fresh heartbeats and all six `request_class` series. |
+   | Agent snapshot missing | No valid, fresh, paired, non-conflicting `kodex_agents_running` snapshot for 1m (or `kodex:expected_jvms` absent). Grafana sets `noDataState: Alerting`. | Restore a fresh paired snapshot whose `observed_at` is within `[0, 60s)`. |
 
    Allow one or two additional evaluation intervals for scrape and scheduler lag. For counters, let Prometheus scrape a baseline before generating the burst, and generate comfortably more than the minimum to account for scrape alignment. For loss, inspect the source in `kodex:telemetry_loss_per_second:rate5m` and queue pressure (`otelcol_exporter_queue_size` / `otelcol_exporter_queue_capacity`). Do not add rates across boundaries. If telemetry cannot be sent at all, the SDK drop metric cannot report that outage until a path returns; consult the local diagnostic and independent probe.
 
@@ -133,3 +139,27 @@ A fresh 503 is `kodex_probe_up=0`, with status and TTFB; a fresh network failure
 1. Set **`KODEX_OTEL_ENABLED=false`** (or unset it) in the **authorized** app service environment. Use the existing graceful restart mechanism only for affected instances; settings are read at process startup. Leave the app routing, Postgres/Redis wiring, `/healthz`, `/readyz`, local logs and daily report collector/job unchanged. Roll one isolated instance at a time if others are still serving verification work.
 2. Confirm business traffic, SSE, both health checks, existing structured logs and the scheduled daily report still work. Verify the restarted app stops sending new OTLP; earlier points/spans can remain until retention. Empty dashboards after disabling export are expected, not evidence of zero failures. Remove the app's OTLP credentials/tunnel only after confirming the app is on the disabled configuration.
 3. If no longer needed, stop the isolated telemetry services with `docker compose down` (preserves stored data). Keep the independent probe running if it is still the active health monitor; `down` stops it too. Do not use `down -v`, delete the Tempo data, unmount shared storage, or change production without separate authorization. For a disposable isolated validation project you own, remove its volumes and temporary files after confirming nothing uses them.
+
+## Production override (same Docker engine)
+
+For production deployments sharing the existing Docker engine, layer `docker-compose.prod.yml` onto `docker-compose.yml` with the Phase A-verified Docker context and explicit project name `-p kodex-otel-prod`. This stack manages only `collector`, `prometheus`, `tempo`, `grafana`, and `probe` with CPU, memory, and log limits (`local`, `max-size: 10m`, `max-file: 3`), a dedicated bridge network, and loopback-only query ports (access remotely via an authorized tunnel). When `probe` shares the backend host, it cannot detect whole-host loss; container `127.0.0.1` is not the host, so point `KODEX_PROBE_BASE_URL` at a reachable private host/gateway name (e.g. `host.docker.internal`) with valid TLS verification (if a private CA is required, mount it read-only and set `SSL_CERT_FILE`).
+
+Required production setup before starting (after Phase D passes and Phase E authorization is granted):
+
+1. Copy `alerts/kodex-expected-jvms.yml.example` outside version control and set `kodex:expected_jvms` for `deployment_environment_name="production"` to the exact JVM count `N` verified from the service manager or deployment manifest in Phase A.2. Export `KODEX_EXPECTED_JVMS_FILE` to that path (the override fails closed if unset).
+2. Export `KODEX_TEMPO_DATA_DIR`, `KODEX_PROBE_BASE_URL`, `KODEX_OTEL_SECRET_DIR`, and any Phase D-adjusted `KODEX_OTEL_*_CPUS` / `KODEX_OTEL_*_MEM_LIMIT` / `KODEX_PROMETHEUS_RETENTION_*` values. Check config before starting:
+
+   ```sh
+   docker --context <CONTEXT> compose -p kodex-otel-prod \
+     -f docker-compose.yml -f docker-compose.prod.yml config --quiet
+   ```
+
+3. On the target JVM(s) (controlled switch in Phase E only, after confirming the TLS chain/SAN against the JVM truststore without disabling verification or overwriting global truststores), inject:
+   - `KODEX_OTEL_ENABLED=true`
+   - `KODEX_OTEL_EXPORTER_OTLP_ENDPOINT=https://<verified-host>:4318` (base URL without `/v1/*`)
+   - `KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN` (from protected deployment secret storage)
+   - `KODEX_DEPLOYMENT_ENVIRONMENT=production`
+   - `KODEX_OTEL_ROOT_SAMPLE_RATIO=<approved-ratio>`
+4. **Expected Prometheus names** (`UnderscoreEscapingWithSuffixes`, to be confirmed against Phase D real samples): `kodex_http_server_completions_total`, `kodex_agents_running`, `kodex_agents_observed_at_seconds`, and `kodex_telemetry_heartbeat_seconds`. All coverage and window-validity rules run in the `kodex-coverage` group of `alerts/kodex-alerts.yml`; both `KodexInstancesMissing` and `KodexAgentSnapshotMissing` are separated from Collector/drop alerts, handle empty vectors explicitly, and use `noDataState: Alerting` in Grafana (only Grafana dispatches notifications to approved recipients).
+5. **Executor coverage note**: `kodex_provider_attempts_total`, `kodex_provider_attempt_duration_seconds`, and `kodex_model_calls_total` cover JVM `OpenAiClient` HTTP / WS v2 Responses and compaction calls; external ACP subprocess executions are not covered by provider attempt metrics.
+6. **Rollback**: restore the backend's disabled OTel config and restart only the affected backend service using its normal service manager; stop only the five services in `-p kodex-otel-prod` without `-v` and never touch or rebuild unrelated containers.

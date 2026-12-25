@@ -272,6 +272,7 @@ private suspend fun handleCloudStaticWebRequest(
         available = asset.availableEncodings,
     )
     if (encoding == null) {
+        call.markHttpRequestClass(HttpRequestClass.Static)
         call.respondStaticStatus(HttpStatusCode.NotAcceptable, varyAcceptEncoding = true)
         return
     }
@@ -281,6 +282,7 @@ private suspend fun handleCloudStaticWebRequest(
         call.respondStaticStatus(HttpStatusCode.NotFound, varyAcceptEncoding = false)
         return
     }
+    call.markHttpRequestClass(HttpRequestClass.Static)
 
     if (decision.allowConditional304 &&
         ifNoneMatchMatches(call.request.headers.getAll(HttpHeaders.IfNoneMatch), representation.strongEtag)

@@ -16,7 +16,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.ResponsesCompactionMode
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.allowsCompactionPhase
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
@@ -266,7 +266,7 @@ internal class ResponsesLlmProvider(
                 val latestGroup = if (usageStart <= frontier.mainTrackIndex) {
                     storage.getLastCommitsIn(
                         usageStart..frontier.mainTrackIndex,
-                        setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint),
+                        setOf(CommitType.LogProviderRequest),
                         1,
                         frontier.revertClock,
                     )
@@ -314,7 +314,21 @@ internal class ResponsesLlmProvider(
                     resolved
                 }
                 val hasRemoteWorkspace = prefix.hasRemoteWorkspace
-                val rows = storage.modelWindowAt(headIndex, frontier.revertClock)
+                val tail = storage.getFirstCommitsIn(
+                    usageStart..headIndex,
+                    ResponsesWindowNonCheckpointTypes,
+                    expectedRevertClock = frontier.revertClock,
+                )
+                val rows = if (checkpoint == null) {
+                    tail
+                } else {
+                    buildList(tail.size + 1) {
+                        add(checkpoint)
+                        for (row in tail) {
+                            if (row.position > checkpoint.position) add(row)
+                        }
+                    }
+                }
                 if (compactionFallback.handoffWrites > 0) {
                     val point = rows.firstOrNull()
                     check(point != null && point.commitIndex == settingsEntry.commitIndex &&
@@ -439,31 +453,116 @@ internal class ResponsesLlmProvider(
                         continue
                     }
                 }
-                val result = try {
+                val finish = try {
                     preemptable { withContext(trace) {
-                        sample(
-                            host = host,
-                            frontier = frontier,
-                            settings = settings,
-                            runner = runner,
-                            executionTarget = target,
-                            scopeIdentity = scopeIdentity,
-                            request = request,
-                            turnSession = turnSession,
-                            beforeCreateResponse = {
-                                currentCoroutineContext().ensureActive()
+                        host.withStreamingOutput {
+                            val result = sample(
+                                sink = this,
+                                host = host,
+                                frontier = frontier,
+                                settings = settings,
+                                runner = runner,
+                                executionTarget = target,
+                                scopeIdentity = scopeIdentity,
+                                request = request,
+                                turnSession = turnSession,
+                                beforeCreateResponse = {
+                                    currentCoroutineContext().ensureActive()
+                                    if (isPreempted() || host.hasValidPreemptingControl()) {
+                                        throw PreemptedCancellation()
+                                    }
+                                    // This non-main-track receipt survives a crash without changing the sampled frontier.
+                                    host.commit(frontier, listOf(standalone(pendingDispatch(logicalId, providerId, startedAt, trace.durationNs()))),
+                                        replayThrough = headIndex)
+                                    everAttempted = true
+                                    lastAttemptRejected = false
+                                    host.requireActiveTurn()
+                                    if (isPreempted()) throw PreemptedCancellation()
+                                },
+                            )
+                            var tokenSettled = false
+                            var usageCommit: ResponsesTurnUsageCommit? = null
+                            val hasPendingTools = try {
                                 if (isPreempted() || host.hasValidPreemptingControl()) {
-                                    throw PreemptedCancellation()
+                                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                    tokenSettled = true
+                                    return@withStreamingOutput preemptedFinish()
                                 }
-                                // This non-main-track receipt survives a crash without changing the sampled frontier.
-                                host.commit(frontier, listOf(standalone(pendingDispatch(logicalId, providerId, startedAt, trace.durationNs()))),
-                                    replayThrough = headIndex)
-                                everAttempted = true
-                                lastAttemptRejected = false
-                                host.requireActiveTurn()
-                                if (isPreempted()) throw PreemptedCancellation()
-                            },
-                        )
+                                // Serialize preemption win vs closed-batch commit win on the single request gate.
+                                if (!tryWinCommit()) {
+                                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                    tokenSettled = true
+                                    currentCoroutineContext().ensureActive()
+                                    return@withStreamingOutput preemptedFinish()
+                                }
+                                // Publish the closed call set, model output, cursor and observations in one fenced batch.
+                                // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
+                                val (stableCommits, drafts) = responseCommits(
+                                    result.items, protocol, toolSpecs, endsTurn = result.response.endTurn != false,
+                                )
+                                val summary = observations("Success")
+                                val diagnostics = result.diagnostics(settings, runner, summary)
+                                val meta = result.requestMeta(retries, diagnostics)
+                                val batch = stableCommits + samplingRecords(meta, diagnostics)
+                                val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
+                                val hasSealableOutput = pendingDrafts != null ||
+                                    batch.any { it.commitType !in CommitType.NonMainTrackCommitTypes }
+                                submitted = true
+                                var recoveredFromLostReceipt = false
+                                val committedIndex = try {
+                                    host.commitModelResponse(frontier, batch, pendingDrafts, replayThrough = headIndex)
+                                } catch (failure: Exception) {
+                                    if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
+                                    val recovered = try {
+                                        storage.successAfter(frontier, headIndex, logicalId, "Success")
+                                            ?: error("No matching durable response receipt is visible.")
+                                    } catch (readFailure: Exception) {
+                                        if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
+                                        failure.addSuppressed(readFailure)
+                                        // Recovery resolves the durable window before deciding whether to resample.
+                                        throw RecoverableTurnInterruptionException(
+                                            "Responses request $logicalId completed remotely but its local commit could not be confirmed.",
+                                            failure,
+                                        )
+                                    }
+                                    recoveredFromLostReceipt = true
+                                    host.settleRecoveredModelResponse(frontier, recovered, hasSealableOutput)
+                                    host.confirmModelResponse(frontier, recovered, pendingDrafts)
+                                    recovered
+                                }
+                                if (!recoveredFromLostReceipt) {
+                                    val committedMain = if (hasSealableOutput) committedIndex else frontier.mainTrackIndex
+                                    val actual = host.currentFrontier()
+                                    if (actual != frontier.copy(mainTrackIndex = committedMain)) {
+                                        throw MainTrackFrontierMismatchException(frontier.turnClock, committedMain, actual)
+                                    }
+                                }
+                                if (hasRemoteWorkspace && meta?.totalTokens != null) {
+                                    usageCommit = ResponsesTurnUsageCommit(
+                                        commitIndex = committedIndex,
+                                        revertClock = frontier.revertClock.value,
+                                        instructions = request.instructions,
+                                    )
+                                }
+                                pendingDrafts != null
+                            } catch (failure: Throwable) {
+                                if (!tokenSettled) {
+                                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
+                                }
+                                throw failure
+                            }
+                            result.requestToken?.let {
+                                turnSession?.confirmRequest(
+                                    it, frontier, result.stagedCandidate, result.confirmedTurnState,
+                                )
+                            }
+                            confirmedUsage = usageCommit?.let { scopeIdentity to it }
+                            if (result.response.endTurn == false || hasPendingTools) {
+                                RequestFinish.Continue
+                            } else {
+                                RequestFinish.Finish
+                            }
+                        }
                     } }
                 } catch (failure: ResponsesAttemptFailure) {
                     if (!failure.rejected && !failure.retryable) {
@@ -531,78 +630,7 @@ internal class ResponsesLlmProvider(
                     if (failure.retryable) throw ResponsesRetriesExhausted(retries, failure)
                     throw failure
                 }
-                if (isPreempted() || host.hasValidPreemptingControl()) {
-                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
-                    return preemptedFinish()
-                }
-                // Serialize preemption win vs closed-batch commit win on the single request gate.
-                if (!tryWinCommit()) {
-                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
-                    currentCoroutineContext().ensureActive()
-                    return preemptedFinish()
-                }
-                // Publish the closed call set, model output, cursor and observations in one fenced batch.
-                // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
-                var usageCommit: ResponsesTurnUsageCommit? = null
-                val hasPendingTools = try {
-                    val (stableCommits, drafts) = responseCommits(
-                        result.items, protocol, toolSpecs, endsTurn = result.response.endTurn != false,
-                    )
-                    val summary = observations("Success")
-                    val diagnostics = result.diagnostics(settings, runner, summary)
-                    val meta = result.requestMeta(retries, diagnostics)
-                    val batch = stableCommits + samplingRecords(meta, diagnostics)
-                    val pendingDrafts = drafts.takeIf { it.isNotEmpty() }
-                    submitted = true
-                    val committedIndex = try {
-                        host.commitModelResponse(frontier, batch, pendingDrafts, replayThrough = headIndex)
-                    } catch (failure: Exception) {
-                        if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) throw failure
-                        val recovered = try {
-                            storage.successAfter(frontier, headIndex, logicalId, "Success")
-                                ?: error("No matching durable response receipt is visible.")
-                        } catch (readFailure: Exception) {
-                            if (readFailure.isProviderWriteOwnershipLost()) throw readFailure
-                            failure.addSuppressed(readFailure)
-                            // Recovery resolves the durable window before deciding whether to resample.
-                            throw RecoverableTurnInterruptionException(
-                                "Responses request $logicalId completed remotely but its local commit could not be confirmed.",
-                                failure,
-                            )
-                        }
-                        host.confirmModelResponse(frontier, recovered, pendingDrafts)
-                        recovered
-                    }
-                    val committedMain = if (pendingDrafts != null || batch.any { it.commitType !in CommitType.NonMainTrackCommitTypes }) {
-                        committedIndex
-                    } else frontier.mainTrackIndex
-                    val actual = host.currentFrontier()
-                    if (actual != frontier.copy(mainTrackIndex = committedMain)) {
-                        throw MainTrackFrontierMismatchException(frontier.turnClock, committedMain, actual)
-                    }
-                    if (hasRemoteWorkspace && meta?.totalTokens != null) {
-                        usageCommit = ResponsesTurnUsageCommit(
-                            commitIndex = committedIndex,
-                            revertClock = frontier.revertClock.value,
-                            instructions = request.instructions,
-                        )
-                    }
-                    pendingDrafts != null
-                } catch (failure: Throwable) {
-                    result.requestToken?.let { turnSession?.finishWithoutBaseline(it) }
-                    throw failure
-                }
-                result.requestToken?.let {
-                    turnSession?.confirmRequest(
-                        it, frontier, result.stagedCandidate, result.confirmedTurnState,
-                    )
-                }
-                confirmedUsage = usageCommit?.let { scopeIdentity to it }
-                return if (result.response.endTurn == false || hasPendingTools) {
-                    RequestFinish.Continue
-                } else {
-                    RequestFinish.Finish
-                }
+                return finish
             }
         } catch (_: PreemptedCancellation) {
             currentCoroutineContext().ensureActive()
@@ -651,6 +679,7 @@ internal class ResponsesLlmProvider(
         )
 
     private suspend fun sample(
+        sink: ProviderStreamSink,
         host: ModelRequest,
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
@@ -660,8 +689,7 @@ internal class ResponsesLlmProvider(
         request: ResponsesRequestInput,
         turnSession: ResponsesTurnSession?,
         beforeCreateResponse: suspend () -> Unit,
-    ): CompletedAttempt = host.withStreamingOutput {
-        val sink = this
+    ): CompletedAttempt {
         val mapper = ResponsesStreamEventMapper()
         val outputEstimate = ResponseOutputEstimate()
         val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
@@ -849,8 +877,24 @@ internal class ResponsesLlmProvider(
         }
         val finished = evidence.terminal
         val completionFailure = (finished?.event as? ResponsesStreamEvent.Completed)?.toFailureDiagnostic()
-        when (val event = finished?.event) {
+        return when (val event = finished?.event) {
             is ResponsesStreamEvent.Completed if completionFailure == null -> {
+                if (mapper.hasOpenItems()) {
+                    try {
+                        sink.emit(AgentStreamEvent.PartEnded)
+                    } catch (failure: CancellationException) {
+                        requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                        throw failure
+                    } catch (failure: Exception) {
+                        if (failure.isProviderWriteOwnershipLost() || failure is MainTrackFrontierMismatchException) {
+                            requestToken?.let { turnSession.finishWithoutBaseline(it) }
+                            throw failure
+                        }
+                        ResponsesStreamLogger.warn(failure) {
+                            "Failed to emit trailing PartEnded after completed Responses attempt."
+                        }
+                    }
+                }
                 val history = event.response.output.filterIsInstance<ResponseItem.HistoryItem>()
                 val dispatch = lastDispatch
                 val connectionGeneration = dispatch?.connectionGeneration
@@ -982,7 +1026,7 @@ internal class ResponsesLlmProvider(
     ): Long? {
         val storage = host.storage
         val runner = settings.responsesRunner()
-        check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
+        check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).allowsCompactionPhase) {
             "Cannot compact empty history or history with pending tools."
         }
         suspend fun handoff(reason: HandoffCause): Long? = fallback.historyHandoff {
@@ -1043,6 +1087,7 @@ internal class ResponsesLlmProvider(
 }
 
 private val ResponsesCompactionLogger = KotlinLogging.logger {}
+private val ResponsesStreamLogger = KotlinLogging.logger {}
 
 internal const val MAX_RETRIES = SAMPLING_MAX_RECOVERY_RETRIES
 
@@ -1373,6 +1418,9 @@ private suspend fun KodexAgentStorage.estimatedContextTokensAt(
     val total = if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
     return EstimatedContextUsage(total, resolved.commitIndex)
 }
+
+private val ResponsesWindowNonCheckpointTypes: Set<CommitType> =
+    CommitType.IndexCommitTypes + CommitType.WorkCommitTypes - CommitType.CompactionPoint
 
 internal val ResponsesReceiptTypes = setOf(CommitType.LogOther, CommitType.LogProviderRequest)
 

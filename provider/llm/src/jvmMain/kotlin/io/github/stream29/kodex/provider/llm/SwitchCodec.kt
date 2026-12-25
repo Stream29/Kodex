@@ -104,6 +104,10 @@ internal class LocalWindow(window: List<AgentCommit>) {
             when (record) {
                 is CompactionPoint.Repaired -> record.items.forEach(::expand)
                 is CompactionPoint.Pruned -> record.items.forEach(::expand)
+                is CompactionPoint.Summary -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
+                is CompactionPoint.Native -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
+                is CompactionPoint.Handoff -> add(record.copy(retainedItems = record.retainedItems.map { it.checkpointItem() }))
+                is CompactionRetainedItem -> add(record.checkpointItem())
                 is StableReasoning -> {
                     val item = record.item
                     val readable = item.summary.isNotEmpty() || !item.content.isNullOrEmpty()

@@ -26,7 +26,16 @@ import kotlin.system.exitProcess
 public actual fun main(args: Array<String>) {
     initializeCliLogging()
     var daemonAutoUpdateHandoff = false
-    val status = args.take(2) == LocalCliCommandId.DaemonStatus.path
+    var outputFailed = false
+    fun writeResult(text: String, error: Boolean): Boolean {
+        val written = writeCliText(text, error)
+        if (!written) outputFailed = true
+        return written
+    }
+    fun writeResultLine(message: String, error: Boolean) {
+        writeResult(if (message.endsWith('\n')) message else "$message\n", error)
+    }
+    val status = isDaemonStatusInvocation(args)
     val context = if (status) {
         CoroutineExceptionHandler { _, _ -> printCliMessage("Unable to query daemon status.", true) }
     } else CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())
@@ -34,17 +43,15 @@ public actual fun main(args: Array<String>) {
         runCliSafely(reportFailure = { if (!status) logCliFailure(it, KodexHome) }, output = { printCliMessage(it, true) }) {
             dispatchCli(
                 arguments = args.asList(),
-                output = if (status) ::printDaemonStatus else { message, error ->
-                    writeCliText(if (message.endsWith('\n')) message else "$message\n", error)
-                },
-                remoteOutput = ::writeCliText,
+                output = if (status) ::printDaemonStatus else ::writeResultLine,
+                remoteOutput = ::writeResult,
                 remote = CliRemote(
                     protocolVersion = GeneratedKodexApplicationVersion,
                     env = ::environmentVariable,
                     withInterrupt = ::withCliInterrupt,
                 ),
             ) { command ->
-                val exit = runLocalCommand(command)
+                val exit = runLocalCommand(command, ::writeResult)
                 if (command.id == LocalCliCommandId.DaemonRun &&
                     command.arguments.flag(DaemonAutoUpdateHandoffFlag) &&
                     exit == DaemonAutoUpdateRestartExitCode
@@ -54,7 +61,7 @@ public actual fun main(args: Array<String>) {
                 exit
             }
         }
-    }
+    }.let { if (it == 0 && outputFailed) 1 else it }
     if (daemonAutoUpdateHandoff && result == DaemonAutoUpdateRestartExitCode) {
         if (Platform.osFamily == OsFamily.WINDOWS) {
             exitProcess(DaemonAutoUpdateRestartExitCode)
@@ -92,6 +99,13 @@ public actual fun main(args: Array<String>) {
     if (result != 0) exitProcess(result)
 }
 
+private fun isDaemonStatusInvocation(args: Array<String>): Boolean {
+    val path = LocalCliCommandId.DaemonStatus.path
+    if (args.size < path.size || args[0] != path[0]) return false
+    val subcommandIndex = if (args[1] == "--") 2 else 1
+    return args.getOrNull(subcommandIndex) == path[1]
+}
+
 internal fun initializeCliLogging() {
     KotlinLoggingConfiguration.logStartupMessage = false
     // macOS defaults to DarwinLoggerFactory, which warns on direct configuration.
@@ -99,14 +113,27 @@ internal fun initializeCliLogging() {
     KotlinLoggingConfiguration.direct.logLevel = Level.OFF
 }
 
-private suspend fun runLocalCommand(command: LocalCliCommand): Int = when (command.id) {
-    LocalCliCommandId.Tui -> runLocalTui(KodexHome)
-    LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
-        executeCliConfigCommand(command)
-    LocalCliCommandId.DaemonStatus -> executeCliDaemonStatus(command)
-    LocalCliCommandId.DaemonRegister, LocalCliCommandId.DaemonRun -> executeCliDaemonCommand(command)
-    LocalCliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
-    else -> error("Not a local CLI command: ${command.id}")
+private suspend fun runLocalCommand(
+    command: LocalCliCommand,
+    writeResult: (String, Boolean) -> Boolean,
+): Int {
+    val daemonOutput: (String, Boolean) -> Unit = { message, error ->
+        if (error) {
+            printCliMessage(message, true)
+        } else {
+            writeResult("$message\n", false)
+        }
+    }
+    return when (command.id) {
+        LocalCliCommandId.Tui -> runLocalTui(KodexHome)
+        LocalCliCommandId.ConfigLogin, LocalCliCommandId.ConfigStatus, LocalCliCommandId.ConfigLogout ->
+            executeCliConfigCommand(command, writeStdout = { writeResult("$it\n", false) })
+        LocalCliCommandId.DaemonStatus -> executeCliDaemonStatus(command)
+        LocalCliCommandId.DaemonRegister -> executeCliDaemonCommand(command, output = daemonOutput)
+        LocalCliCommandId.DaemonRun -> executeCliDaemonCommand(command, output = ::printCliMessage)
+        LocalCliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command, output = daemonOutput)
+        else -> error("Not a local CLI command: ${command.id}")
+    }
 }
 
 private suspend fun runLocalTui(home: Path): Int {

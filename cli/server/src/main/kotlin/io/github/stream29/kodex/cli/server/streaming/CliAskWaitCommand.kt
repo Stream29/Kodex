@@ -2,11 +2,14 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.AskOperations
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -22,7 +25,6 @@ private fun AskUserEntry.answerOutput(): CliResult.Text =
 
 public fun CliHandlers.registerCliAskWaitCommands(asks: AskOperations): Unit {
     createAskAndWait = { args ->
-        args.operands(0)
         val target = agentOrDefaultTarget(args)
         if (host != null && target != host.agentId) rejectBusiness(BusinessErrorCode.FORBIDDEN)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), requireJsonObject(args), "Invalid AskUser question JSON.")
@@ -50,8 +52,9 @@ public fun CliHandlers.registerCliAskWaitCommands(asks: AskOperations): Unit {
         }
     }
     command(CliCommandId.AskWait) { args ->
-        args.operands(1)
-        val (target, ask) = parseAskAddress(args.operand(0, "ask-id"))
+        val address = args.requireParsed<ParsedStaticArgs.Ask>().address
+        val target = AgentId(address.agent)
+        val ask = AskId(address.local)
         waitStream {
             asks.awaitAskUserAnswer(target, ask).answerOutput()
         }

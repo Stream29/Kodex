@@ -5,6 +5,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -25,7 +26,7 @@ public actual fun AgentHistoryContent(
     val frame = model.presentation?.collectAsState()?.value
     val window = if (frame != null) frame.window else model.historyItems.collectAsState().value
     val load = model.loadState.collectAsState().value
-    val pendingTools = model.pendingTools.collectAsState().value
+    val pendingTools = frame?.pendingTools ?: model.pendingTools.collectAsState().value
     val pendingFailure = model.pendingToolsFailure?.collectAsState()?.value
     val streaming = if (frame != null) frame.streaming else model.streamingItem.collectAsState().value
     val collapsedStreamingWorkGroups = model.collapsedStreamingWorkGroups?.collectAsState()?.value ?: emptySet()
@@ -64,63 +65,102 @@ public actual fun AgentHistoryContent(
         ?: pending.firstOrNull()?.let { PendingHistoryKey(window.generation, it.historyIdentity(0)) }
         ?: window.takeIf { it.size > 0 }?.peek(0)
         ?: markerKey
-    renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
-        visibleStreamingRows.forEach { row ->
-            list.Row(row.key, row.contentType) {
-                when (row) {
-                    is ProjectedStreamingRow.WorkGroupHeading -> renderer.StreamingWorkGroupHeading(
-                        title = row.title,
-                        expanded = row.expanded,
-                        onToggle = { model.setStreamingWorkGroupCollapsed(row.groupKey, collapsed = row.expanded) },
-                    )
-                    is ProjectedStreamingRow.Segment -> renderer.NestedRow(row.depth) {
-                        renderer.StreamingItem(model, window.generation, row.item) {
-                            HistoryStreamingSegmentContent(row.segment, row.item, renderer) {
-                                renderer.streamingContentChanged(model)
+    val boundPresentation = BoundHistoryPresentation(
+        model = model,
+        presentation = frame ?: HistoryPresentation(window, streaming, pendingTools),
+    )
+    CompositionLocalProvider(LocalHistoryPresentation provides boundPresentation) {
+        renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
+            visibleStreamingRows.forEach { row ->
+                list.Row(row.key, row.contentType) {
+                    when (row) {
+                        is ProjectedStreamingRow.WorkGroupHeading -> renderer.StreamingWorkGroupHeading(
+                            title = row.title,
+                            expanded = row.expanded,
+                            onToggle = { model.setStreamingWorkGroupCollapsed(row.groupKey, collapsed = row.expanded) },
+                        )
+                        is ProjectedStreamingRow.Segment -> renderer.NestedRow(row.depth) {
+                            renderer.StreamingItem(model, window.generation, row.item) {
+                                HistoryStreamingSegmentContent(row.segment, row.item, renderer) {
+                                    renderer.streamingContentChanged(model)
+                                }
                             }
                         }
                     }
                 }
             }
-        }
-        if (visiblePendingFailure != null && pendingFailureKey != null) {
-            list.Row(pendingFailureKey, HistoryContentType.Marker) {
-                renderer.Marker("Could not read pending tools: ${visiblePendingFailure.message}", true, model::retry)
+            if (visiblePendingFailure != null && pendingFailureKey != null) {
+                list.Row(pendingFailureKey, HistoryContentType.Marker) {
+                    renderer.Marker("Could not read pending tools: ${visiblePendingFailure.message}", true, model::retry)
+                }
             }
-        }
-        pending.forEachIndexed { position, event ->
-            list.Row(PendingHistoryKey(window.generation, event.historyIdentity(position)), event.historyContentType()) {
-                val pendingExpansion = model.pendingAcpExpansion
-                val disclosure = if (event is PendingAcpToolCall && pendingExpansion != null) {
-                    val expanded = event.toolCallId in pendingExpansion.collectAsState().value
-                    PendingAcpDisclosure(expanded) { model.setPendingAcpExpanded(window.generation, event.toolCallId, !expanded) }
-                } else null
-                renderer.NestedRow(liveTailDepth) {
-                    CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
-                        HistoryEventContent(event, renderer)
+            pending.forEachIndexed { position, event ->
+                list.Row(PendingHistoryKey(window.generation, event.historyIdentity(position)), event.historyContentType()) {
+                    val pendingExpansion = model.pendingAcpExpansion
+                    val disclosure = if (event is PendingAcpToolCall && pendingExpansion != null) {
+                        val expanded = event.toolCallId in pendingExpansion.collectAsState().value
+                        PendingAcpDisclosure(expanded) { model.setPendingAcpExpanded(window.generation, event.toolCallId, !expanded) }
+                    } else null
+                    renderer.NestedRow(liveTailDepth) {
+                        CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
+                            HistoryEventContent(event, renderer)
+                        }
+                    }
+                }
+            }
+            list.Committed(window, { it.historyContentType() }) { item ->
+                renderer.StoredItem(item, window.generation)
+            }
+            when (load) {
+                AgentHistoryLoadState.LoadingOlder, AgentHistoryLoadState.LoadingNewer -> Unit
+                AgentHistoryLoadState.Initializing -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                    renderer.Marker("Loading history…", false)
+                }
+                is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                    renderer.Marker("History error: ${load.message}", true, model::retry)
+                }
+                AgentHistoryLoadState.Ready -> if (visibleStreamingRows.isEmpty() && pending.isEmpty() && visiblePendingFailure == null &&
+                    marker == HistoryMarker.Empty
+                ) {
+                    list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                        renderer.Marker("No conversation history items", false)
                     }
                 }
             }
         }
-        list.Committed(window, { it.historyContentType() }) { item ->
-            renderer.StoredItem(item, window.generation)
-        }
-        when (load) {
-            AgentHistoryLoadState.LoadingOlder, AgentHistoryLoadState.LoadingNewer -> Unit
-            AgentHistoryLoadState.Initializing -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                renderer.Marker("Loading history…", false)
-            }
-            is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                renderer.Marker("History error: ${load.message}", true, model::retry)
-            }
-            AgentHistoryLoadState.Ready -> if (visibleStreamingRows.isEmpty() && pending.isEmpty() && visiblePendingFailure == null &&
-                marker == HistoryMarker.Empty
-            ) {
-                list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                    renderer.Marker("No conversation history items", false)
-                }
-            }
-        }
+    }
+}
+
+private class BoundHistoryPresentation(
+    val model: AgentHistoryViewModel,
+    val presentation: HistoryPresentation,
+) {
+    override fun equals(other: Any?): Boolean =
+        other is BoundHistoryPresentation &&
+            model === other.model &&
+            presentation.window === other.presentation.window &&
+            presentation == other.presentation
+
+    override fun hashCode(): Int {
+        var result = model.hashCode()
+        result = 31 * result + presentation.window.hashCode()
+        result = 31 * result + presentation.hashCode()
+        return result
+    }
+}
+
+private val LocalHistoryPresentation = compositionLocalOf<BoundHistoryPresentation?> { null }
+
+@Composable
+public actual fun currentHistoryPresentation(
+    model: AgentHistoryViewModel,
+    window: HistoryItemWindow,
+): HistoryPresentation? {
+    val bound = LocalHistoryPresentation.current ?: return null
+    return if (bound.model === model && bound.presentation.window === window) {
+        bound.presentation
+    } else {
+        null
     }
 }
 
@@ -280,15 +320,11 @@ private fun HistoryStreamingItem.Output.forWorkSegment(
     segment: HistoryStreamingSegment.Work,
 ): HistoryStreamingItem.Output {
     val currentTyped = typed ?: return this
-    val segmentKind = when (segment.parts.lastOrNull()) {
-        is HistoryStreamingPart.Reasoning -> HistoryStreamingKind.Reasoning
-        is HistoryStreamingPart.ToolCall -> HistoryStreamingKind.ToolCall
-        else -> HistoryStreamingKind.Unknown
-    }
+    val segmentTyped = currentTyped.copy(parts = segment.parts)
     return HistoryStreamingItem.Output(
-        kind = segmentKind,
+        kind = segmentTyped.kind,
         events = events,
-        typed = currentTyped.copy(parts = segment.parts),
+        typed = segmentTyped,
     )
 }
 
@@ -297,10 +333,11 @@ private fun HistoryStreamingItem.Output.forMessageSegment(
 ): HistoryStreamingItem.Output {
     val part = segment.part ?: return this
     val currentTyped = typed ?: return this
+    val segmentTyped = currentTyped.copy(parts = listOf(part))
     return HistoryStreamingItem.Output(
-        kind = HistoryStreamingKind.Message,
+        kind = segmentTyped.kind,
         events = events,
-        typed = currentTyped.copy(parts = listOf(part)),
+        typed = segmentTyped,
     )
 }
 

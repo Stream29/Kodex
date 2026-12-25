@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.progressNoteProb
 
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentSnapshotReadScope
+import io.github.stream29.kodex.agentsession.contract.InitialInputWaitTimeout
 import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -14,7 +15,7 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStateAndPending
-import io.github.stream29.kodex.agentstate.contract.canCompact
+import io.github.stream29.kodex.agentstate.contract.canManuallyCompact
 import io.github.stream29.kodex.agentstate.contract.canResume
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -239,7 +240,7 @@ public class AgentControlOperations(
             if (commitIndex > head.headIndex) {
                 throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
             }
-            storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot()
+            storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock)
         }
 
     public fun observeHead(agentId: AgentId): Flow<TimelineHead> = streams.head(agentId, acp)
@@ -521,10 +522,14 @@ public class AgentControlOperations(
     private suspend fun admitValidatedInteractive(
         agentId: AgentId,
         control: TurnControl,
-    ): InteractiveControlAdmissionResult =
+    ): InteractiveControlAdmissionResult = try {
         sessions.admitInteractiveControl(agentId, control) {
             controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
+    } catch (failure: InitialInputWaitTimeout) {
+        throw AgentOperationRejected(BusinessErrorCode.UNAVAILABLE, "Initial input admission is still pending.")
+            .apply { initCause(failure) }
+    }
 
     private suspend fun acceptNonInteractive(agentId: AgentId, control: TurnControl): TurnControlAccepted {
         access.record(agentId)
@@ -617,7 +622,12 @@ private suspend fun KodexAgentStorage.readCore(
     }
     val pendingSnapshotIndex = stoppablePendingSnapshotIndexAt(head, frontier, hasPendingAsk)
     val checkpoint = latest(setOf(CommitType.CompactionPoint))
-    val latestMeta = latest(setOf(CommitType.LogProviderRequest, CommitType.CompactionPoint))?.commit as? LlmRequestMeta
+    val latestMeta = getLastCommitsIn(
+        (checkpoint?.commitIndex ?: 1L)..index,
+        setOf(CommitType.LogProviderRequest),
+        limit = 1,
+        expectedRevertClock = clock,
+    ).lastOrNull { checkpoint == null || it.position > checkpoint.position }?.commit as? LlmRequestMeta
     val meta: LlmRequestMeta? = when {
         latestMeta == null -> null
         latestMeta.totalTokens != null -> latestMeta
@@ -673,7 +683,7 @@ private suspend fun KodexAgentStorage.readCore(
         }
         found
     }
-    val state = frontier.toSnapshot()
+    val state = frontier.toSnapshot(this, clock)
     return AgentCoreView(
         state = if (running) state.copy(value = AgentStateValue.Running(state.value)) else state,
         settings = current.commit as KodexAgentSettings,
@@ -719,8 +729,15 @@ public fun AgentState.toAgentStateValue(): AgentStateValue = when (this) {
     AgentState.Resuming -> AgentStateValue.Resuming
 }
 
-private fun AgentStateAndPending.toSnapshot(): AgentStateSnapshot =
-    AgentStateSnapshot(state.toAgentStateValue(), pending, state.canResume, state.canCompact)
+private suspend fun AgentStateAndPending.toSnapshot(
+    storage: KodexAgentStorage,
+    revertClock: RevertClock,
+): AgentStateSnapshot = AgentStateSnapshot(
+    value = state.toAgentStateValue(),
+    pending = pending,
+    canResume = state.canResume,
+    canCompact = storage.canManuallyCompact(this, revertClock),
+)
 
 public suspend fun SessionApplicationService.readAgentCommits(
     agentId: AgentId,

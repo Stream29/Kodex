@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.images.InvalidImageException
@@ -44,12 +45,11 @@ public fun interface CliImageBackend {
 
 public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: CliImageBackend): Unit {
     command(CliCommandId.Image) { args ->
-        val prompt = args.option("--prompt")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: cliUsage("Missing or blank --prompt.")
+        val parsed = args.requireParsed<ParsedStaticArgs.Image>()
         val gif = if (args.flag("--gif")) {
             ImageGifOptions(
-                frameCount = args.option("--frame-count")?.trim()?.toInt(),
-                frameDurationMs = args.option("--frame-duration-ms")?.trim()?.toInt(),
+                frameCount = parsed.frameCount,
+                frameDurationMs = parsed.frameDurationMs,
             )
         } else {
             null
@@ -84,7 +84,7 @@ public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: 
             )
         }
         val arguments = ImageGenToolArguments(
-            prompt = prompt,
+            prompt = parsed.prompt,
             referencedImages = referencedImages,
             gif = gif,
         )

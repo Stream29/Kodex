@@ -6,6 +6,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
@@ -73,17 +74,20 @@ private class TurnWatchdogImpl(
                 snapshot.phase != WatchdogAgentPhase.Parked
             ) snapshot.recoveryResume() else null
             if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery, wakeEvenIfIdle = wakeContinuation)) {
-                watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
+                watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}${expired.diagnosticSuffix()}" }
                 return true
             }
             if (recovery != null || wakeContinuation) return false
             turnStore.removeWatchdogIfClaimed(entry)
         }
         if (removed) {
-            watchdogLogger.info { "Watchdog removed idle agent=${entry.agentId.value}" }
+            watchdogLogger.info { "Watchdog removed idle agent=${entry.agentId.value}${entry.expiredTurn.diagnosticSuffix()}" }
         }
         return removed
     }
+
+    private fun TurnState.Active?.diagnosticSuffix(): String =
+        if (this == null) "" else " leaseId=${leaseId.value} turnClock=${turnClock?.value}"
 
     private fun TurnAgentSnapshot.recoveryResume(): TurnControl.Resume = TurnControl.Resume(
         commandId = Uuid.generateV7().toString(),

@@ -43,6 +43,15 @@ public class BusinessWireException internal constructor(
     public val details: JsonObject,
 ) : SerializationException(message)
 
+/**
+ * Result of [BusinessJson.stringPrefix]: an exclusive UTF-16 end index for the measured range
+ * and the exact escaped UTF-8 byte count of that range's JSON string content, excluding quotes.
+ */
+public data class BusinessStringPrefix(
+    public val endExclusive: Int,
+    public val bytes: Long,
+)
+
 /** UTF-8 JSON, typed 64-bit decimal strings and padded Base64 bytes, without modifying legacy JSON. */
 public expect object BusinessJson {
     /** @throws kotlinx.serialization.SerializationException for invalid wire JSON or a value that cannot be encoded. */
@@ -53,6 +62,20 @@ public expect object BusinessJson {
 
     /** @throws kotlinx.serialization.SerializationException for invalid UTF-8 or a typed wire violation. */
     public fun <T> decode(deserializer: DeserializationStrategy<T>, bytes: ByteArray): T
+
+    /**
+     * Returns the longest prefix of [text] starting at UTF-16 scalar boundary [start] whose
+     * JSON-escaped content fits in [byteBudget] UTF-8 bytes, excluding the surrounding quotes.
+     * The returned [BusinessStringPrefix.endExclusive] is that prefix's UTF-16 end index, and
+     * [BusinessStringPrefix.bytes] is its exact escaped UTF-8 byte count.
+     *
+     * A non-positive budget fits no scalar, returning [start] with zero bytes for valid text.
+     * Unpaired surrogates encountered while scanning are rejected rather than split or replaced.
+     *
+     * @throws IllegalArgumentException if [start] is outside `0..text.length` or splits a surrogate pair.
+     * @throws kotlinx.serialization.SerializationException if scanning reaches an unpaired surrogate.
+     */
+    public fun stringPrefix(text: String, start: Int, byteBudget: Long): BusinessStringPrefix
 }
 
 /** Absolute next byte position of one field, never an event id or UTF-16 index. */

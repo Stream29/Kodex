@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublishResult
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamWriter
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -17,16 +18,52 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.executionPositionInGroup
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.contract.TurnStreamRenewalResult
+import io.github.stream29.kodex.agentturn.contract.TurnStreamSealResult
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStreamAppendResult
-import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.rpc.models.streamingCursor
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.util.concurrent.ConcurrentHashMap
 
 private val streamingLogger = KotlinLogging.logger {}
 private val TerminalErrorKinds: Set<String> = setOf("turn", "stop")
 private const val MaxCompletionDedupEntries: Int = 4096
+private const val MaxUnsentDeltas: Int = 64
+private const val MaxUnsentCodeUnits: Long = 8_388_608L
+private val PendingToolStreamKinds: Set<String> = setOf("function", "custom", "client_tool_search")
+
+private fun canBufferUnsent(existing: List<StreamingDelta>, incoming: List<StreamingDelta>): Boolean {
+    if (incoming.size > MaxUnsentDeltas - existing.size) return false
+    var codeUnits = 0L
+    fun add(delta: StreamingDelta): Boolean {
+        val remaining = MaxUnsentCodeUnits - codeUnits
+        val deltaUnits = when (delta) {
+            is StreamingDelta.PartStarted, is StreamingDelta.PartEnded -> 0L
+            is StreamingDelta.ReasoningDelta -> delta.text.length.toLong()
+            is StreamingDelta.MessageDelta -> delta.text.length.toLong()
+            is StreamingDelta.ToolCallDelta ->
+                delta.callId.length.toLong() + delta.toolName.length.toLong() + delta.argsDelta.length.toLong()
+        }
+        if (deltaUnits > remaining) return false
+        codeUnits += deltaUnits
+        return true
+    }
+    for (delta in existing) {
+        if (!add(delta)) return false
+    }
+    for (delta in incoming) {
+        if (!add(delta)) return false
+    }
+    return true
+}
+
+private fun TurnStreamPublishResult.isConfirmed(): Boolean =
+    this is TurnStreamPublishResult.Appended || this is TurnStreamPublishResult.DuplicateIdempotent
 
 /**
  * Explicit [TurnStreamSink] and [TurnNotificationCallbacks] adapter for Cloud Backend.
@@ -39,7 +76,6 @@ public class CloudTurnStreaming(
     private val streams: StreamingLogBackend,
     initialHookSink: ((CloudNotificationHookEvent) -> Unit)? = null,
 ) : TurnStreamSink, TurnNotificationCallbacks, AutoCloseable {
-    private val active = ConcurrentHashMap<Pair<AgentId, TurnLeaseId>, Output>()
     private val finalMessages = ConcurrentHashMap<Pair<AgentId, TurnLeaseId>, PendingCompletion>()
     private val dedupLock = Any()
     private val emittedCompletions = LinkedHashSet<CompletionDedupKey>()
@@ -50,109 +86,11 @@ public class CloudTurnStreaming(
         hookSink = sink
     }
 
-    public fun activeStreamCount(): Int = active.size
-
     public fun pendingCompletionCount(): Int = finalMessages.size
 
-    override suspend fun openStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream) {
+    override suspend fun openStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): TurnStreamWriter {
         check(streams.initialize(agentId, stream)) { "Streaming flow ID was already used." }
-        active[agentId to leaseId] = Output(leaseId, stream)
-    }
-
-    override suspend fun publish(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        stream: TurnStream,
-        event: AgentStreamEvent,
-    ): TurnStreamPublishResult {
-        if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) {
-            return TurnStreamPublishResult.NoDelta
-        }
-        val key = agentId to leaseId
-        val output = active[key]?.takeIf { it.stream == stream }
-            ?: return TurnStreamPublishResult.FencedRejected
-        // Flush any frozen batch from a prior unknown transport failure before projecting new deltas.
-        output.pendingBatch?.let { frozen ->
-            val retryResult = appendBatchToStore(key, output, frozen)
-            if (retryResult !is TurnStreamPublishResult.Appended &&
-                retryResult !is TurnStreamPublishResult.DuplicateIdempotent
-            ) {
-                output.noteSkipped(event)
-                return retryResult
-            }
-            output.pendingBatch = null
-        }
-        val deltas = output.project(event)
-        if (deltas.isEmpty()) return TurnStreamPublishResult.NoDelta
-        val payloads = deltas.map { BusinessJson.encode(StreamingDelta.serializer(), it) }
-        val batch = FrozenBatch(startOffset = output.confirmedOffset, payloads = payloads)
-        val result = appendBatchToStore(key, output, batch)
-        if (result is TurnStreamPublishResult.UnknownTransportFailure) {
-            output.pendingBatch = batch
-        }
-        return result
-    }
-
-    /** Retries the frozen batch retained after [TurnStreamPublishResult.UnknownTransportFailure] without re-projecting. */
-    public suspend fun retryPending(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        stream: TurnStream,
-    ): TurnStreamPublishResult {
-        val key = agentId to leaseId
-        val output = active[key]?.takeIf { it.stream == stream }
-            ?: return TurnStreamPublishResult.FencedRejected
-        val frozen = output.pendingBatch ?: return TurnStreamPublishResult.NoDelta
-        val result = appendBatchToStore(key, output, frozen)
-        if (result is TurnStreamPublishResult.Appended || result is TurnStreamPublishResult.DuplicateIdempotent) {
-            output.pendingBatch = null
-        }
-        return result
-    }
-
-    private suspend fun appendBatchToStore(
-        key: Pair<AgentId, TurnLeaseId>,
-        output: Output,
-        batch: FrozenBatch,
-    ): TurnStreamPublishResult = when (
-        val result = streams.appendBatch(key.first, output.leaseId, output.stream, batch.startOffset, batch.payloads)
-    ) {
-        is RedisTurnStreamAppendResult.Appended -> {
-            output.confirmedOffset = result.nextOffset
-            TurnStreamPublishResult.Appended(result.nextOffset)
-        }
-        is RedisTurnStreamAppendResult.DuplicateIdempotent -> {
-            output.confirmedOffset = result.nextOffset
-            TurnStreamPublishResult.DuplicateIdempotent(result.nextOffset)
-        }
-        RedisTurnStreamAppendResult.FencedRejected -> {
-            active.remove(key, output)
-            TurnStreamPublishResult.FencedRejected
-        }
-        is RedisTurnStreamAppendResult.GapOrConflict -> {
-            streamingLogger.error {
-                "Streaming output gap/conflict for agent=${key.first.value} lease=${output.leaseId.value} " +
-                    "flow=${output.stream.flowId} offset=${batch.startOffset}: ${result.reason}"
-            }
-            TurnStreamPublishResult.GapOrConflict(result.reason)
-        }
-        is RedisTurnStreamAppendResult.UnknownTransportFailure -> {
-            streamingLogger.warn(result.cause) {
-                "Streaming output transport failure for agent=${key.first.value} lease=${output.leaseId.value} " +
-                    "flow=${output.stream.flowId} offset=${batch.startOffset}; batch frozen for retry."
-            }
-            TurnStreamPublishResult.UnknownTransportFailure(result.cause)
-        }
-    }
-
-    override suspend fun renewStream(agentId: AgentId, leaseId: TurnLeaseId, stream: TurnStream): Boolean {
-        val output = active[agentId to leaseId]?.takeIf { it.stream == stream } ?: return false
-        return streams.renew(agentId, leaseId, output.stream)
-    }
-
-    override suspend fun closeStream(agentId: AgentId, leaseId: TurnLeaseId) {
-        val output = active.remove(agentId to leaseId) ?: return
-        streams.closeStream(agentId, leaseId, output.stream)
+        return Output(streams, agentId, leaseId, stream)
     }
 
     override fun onCommitsCommitted(
@@ -241,11 +179,9 @@ public class CloudTurnStreaming(
 
     override fun onTurnTerminated(agentId: AgentId, leaseId: TurnLeaseId) {
         finalMessages.remove(agentId to leaseId)
-        active.remove(agentId to leaseId)
     }
 
     override fun close() {
-        active.clear()
         finalMessages.clear()
         synchronized(dedupLock) { emittedCompletions.clear() }
     }
@@ -276,99 +212,383 @@ public class CloudTurnStreaming(
         val headIndex: Long,
     )
 
-    private data class FrozenBatch(
-        val startOffset: ULong,
-        val payloads: List<String>,
-    )
+    private class FrozenBatch(val startOffset: ULong, val payloads: List<String>)
 
-    // TurnRunner serializes callbacks. Source events may yield zero or several append-only frames.
+    // Only renewal can race with the serialized writer. It never touches projection or batch state.
     private class Output(
-        val leaseId: TurnLeaseId,
-        val stream: TurnStream,
-    ) {
-        var confirmedOffset: ULong = 0uL
-        var pendingBatch: FrozenBatch? = null
+        @Volatile private var backend: StreamingLogBackend?,
+        private val agentId: AgentId,
+        private val leaseId: TurnLeaseId,
+        override val stream: TurnStream,
+    ) : TurnStreamWriter {
+        override val renewalIntervalMs: Long? = backend?.renewalIntervalMs
+        @Volatile private var missing: Boolean = false
+        @Volatile private var renewalStopped: Boolean = false
+        private var confirmedOffset: ULong = 0uL
+        private var frozenBatch: FrozenBatch? = null
+        private val unsentDeltas = mutableListOf<StreamingDelta>()
+        private var acceptsProjection: Boolean = true
         private var nextPart = 0u
-        private var part: UInt? = null
-        private var phase: MessagePhase? = null
-        private val slotLengths = mutableMapOf<String, Int>()
-        private val openTools = mutableListOf<OpenTool>()
-        private val skippedToolSlots = mutableSetOf<String>()
+        private val keyedParts = linkedMapOf<Long, OpenPart>()
+        private var unkeyedPart: OpenPart.Text? = null
+        private val unkeyedTools = mutableListOf<OpenPart.Tool>()
 
-        private class OpenTool(
-            val partIndex: UInt,
-            val callId: String?,
-            val name: String,
-        ) {
-            fun frame(input: String): StreamingDelta.ToolCallDelta =
-                StreamingDelta.ToolCallDelta(partIndex, callId ?: "part-$partIndex", name, input)
+        override suspend fun publish(event: AgentStreamEvent): TurnStreamPublishResult {
+            val store = backend ?: return TurnStreamPublishResult.FencedRejected
+            if (missing) return TurnStreamPublishResult.StreamNotRetained
+            if (event is AgentStreamEvent.ToolStatusChanged || event is AgentStreamEvent.UnknownItem) {
+                return TurnStreamPublishResult.NoDelta
+            }
+            frozenBatch?.let { frozen ->
+                val retry = appendBatch(store, frozen)
+                if (!retry.isConfirmed()) {
+                    if (retry is TurnStreamPublishResult.UnknownTransportFailure && acceptsProjection) {
+                        bufferProjection(event, frozen.startOffset)
+                    }
+                    return retry
+                }
+            }
+            val deltas = if (acceptsProjection) stopAndClearOnFailure { project(event) } else emptyList()
+            val candidate = takeCandidateBatch(deltas) ?: return TurnStreamPublishResult.NoDelta
+            val result = sendCandidateBatch(store, candidate)
+            return if (deltas.isNotEmpty() || !result.isConfirmed()) result else TurnStreamPublishResult.NoDelta
         }
 
-        fun noteSkipped(event: AgentStreamEvent) {
-            // A skipped start can share an open tool's ID, making that slot ambiguous for this stream.
-            if (event is AgentStreamEvent.ToolCallStarted) {
-                event.callId?.let(skippedToolSlots::add)
+        override suspend fun retryPending(): TurnStreamPublishResult {
+            val store = backend ?: return TurnStreamPublishResult.FencedRejected
+            if (missing) return TurnStreamPublishResult.StreamNotRetained
+            frozenBatch?.let { return appendBatch(store, it) }
+            val candidate = takeCandidateBatch(emptyList()) ?: return TurnStreamPublishResult.NoDelta
+            return sendCandidateBatch(store, candidate)
+        }
+
+        override fun abandonMissing() {
+            missing = true
+            renewalStopped = true
+            stopAndClear()
+        }
+
+        private fun bufferProjection(event: AgentStreamEvent, frozenStartOffset: ULong) {
+            val deltas = stopAndClearOnFailure { project(event) }
+            if (deltas.isEmpty()) return
+            if (canBufferUnsent(unsentDeltas, deltas)) {
+                unsentDeltas.addAll(deltas)
+                return
+            }
+            abandonProjection()
+            streamingLogger.warn {
+                "Streaming output unsent buffer limit exceeded for agent=${agentId.value} " +
+                    "lease=${leaseId.value} flow=${stream.flowId} offset=$frozenStartOffset " +
+                    "buffered=${unsentDeltas.size} incoming=${deltas.size}; abandoning new projections."
             }
         }
 
-        fun project(event: AgentStreamEvent): List<StreamingDelta> = buildList {
-            fun endActivePart() {
-                val index = part ?: return
-                add(StreamingDelta.PartEnded(index))
-                part = null
-                phase = null
-                slotLengths.clear()
+        private fun takeCandidateBatch(current: List<StreamingDelta>): List<StreamingDelta>? {
+            if (unsentDeltas.isEmpty()) return current.takeIf(List<StreamingDelta>::isNotEmpty)
+            val combined = if (current.isEmpty()) {
+                unsentDeltas.toList()
+            } else {
+                ArrayList<StreamingDelta>(unsentDeltas.size + current.size).apply {
+                    addAll(unsentDeltas)
+                    addAll(current)
+                }
+            }
+            unsentDeltas.clear()
+            return combined
+        }
+
+        private suspend fun sendCandidateBatch(
+            store: StreamingLogBackend,
+            deltas: List<StreamingDelta>,
+        ): TurnStreamPublishResult = when (
+            val batch = stopAndClearOnFailure { prepareStreamingBatch(stream.streamingCursor(confirmedOffset), deltas) }
+        ) {
+            is StreamingBatch.Ready -> appendBatch(store, FrozenBatch(confirmedOffset, batch.payloads))
+            is StreamingBatch.Rejected -> {
+                // The owner reports this once. Never project past a gap in this segment.
+                stopAndClear()
+                TurnStreamPublishResult.GapOrConflict(batch.reason)
+            }
+        }
+
+        private fun abandonProjection() {
+            acceptsProjection = false
+            keyedParts.clear()
+            unkeyedPart = null
+            unkeyedTools.clear()
+        }
+
+        private fun stopAndClear() {
+            abandonProjection()
+            frozenBatch = null
+            unsentDeltas.clear()
+        }
+
+        private inline fun <T> stopAndClearOnFailure(block: () -> T): T = try {
+            block()
+        } catch (failure: Throwable) {
+            stopAndClear()
+            throw failure
+        }
+
+        private suspend fun appendBatch(store: StreamingLogBackend, batch: FrozenBatch): TurnStreamPublishResult = when (
+            val result = stopAndClearOnFailure {
+                store.appendBatch(agentId, leaseId, stream, batch.startOffset, batch.payloads)
+            }
+        ) {
+            is RedisTurnStreamAppendResult.Appended -> {
+                confirmedOffset = result.nextOffset
+                frozenBatch = null
+                TurnStreamPublishResult.Appended(result.nextOffset)
+            }
+            is RedisTurnStreamAppendResult.DuplicateIdempotent -> {
+                confirmedOffset = result.nextOffset
+                frozenBatch = null
+                TurnStreamPublishResult.DuplicateIdempotent(result.nextOffset)
+            }
+            RedisTurnStreamAppendResult.FencedRejected -> {
+                backend = null
+                stopAndClear()
+                TurnStreamPublishResult.FencedRejected
+            }
+            RedisTurnStreamAppendResult.StreamNotRetained -> {
+                abandonMissing()
+                streamingLogger.error {
+                    "Streaming output not retained for agent=${agentId.value} lease=${leaseId.value} " +
+                        "flow=${stream.flowId} offset=${batch.startOffset}."
+                }
+                TurnStreamPublishResult.StreamNotRetained
+            }
+            is RedisTurnStreamAppendResult.GapOrConflict -> {
+                stopAndClear()
+                streamingLogger.error {
+                    "Streaming output gap/conflict for agent=${agentId.value} lease=${leaseId.value} " +
+                        "flow=${stream.flowId} offset=${batch.startOffset}: ${result.reason}"
+                }
+                TurnStreamPublishResult.GapOrConflict(result.reason)
+            }
+            is RedisTurnStreamAppendResult.UnknownTransportFailure -> {
+                frozenBatch = batch
+                streamingLogger.warn(result.cause) {
+                    "Streaming output transport failure for agent=${agentId.value} lease=${leaseId.value} " +
+                        "flow=${stream.flowId} offset=${batch.startOffset}; batch frozen for retry."
+                }
+                TurnStreamPublishResult.UnknownTransportFailure(result.cause)
+            }
+        }
+
+        override suspend fun renew(): TurnStreamRenewalResult {
+            val store = backend ?: return TurnStreamRenewalResult.Unconfirmed()
+            if (renewalStopped) return TurnStreamRenewalResult.StreamMissing
+            val result = store.renew(agentId, leaseId, stream)
+            if (result == TurnStreamRenewalResult.StreamMissing) {
+                renewalStopped = true
+            }
+            return result
+        }
+
+        override suspend fun seal(
+            expectedState: TurnState.Active,
+            nextState: TurnState.Active,
+            commitIndex: Long,
+            sealedThrough: Long,
+        ): TurnStreamSealResult {
+            val store = backend ?: return TurnStreamSealResult.FencedRejected
+            if (missing) return TurnStreamSealResult.StreamMissing
+            if (!acceptsProjection) return TurnStreamSealResult.Rejected("projection_abandoned")
+            while (frozenBatch != null || unsentDeltas.isNotEmpty()) {
+                val hadFrozen = frozenBatch != null
+                val unsentSize = unsentDeltas.size
+                when (val retry = retryPending()) {
+                    TurnStreamPublishResult.NoDelta -> break
+                    is TurnStreamPublishResult.Appended,
+                    is TurnStreamPublishResult.DuplicateIdempotent,
+                    -> {
+                        if (!hadFrozen && unsentDeltas.size == unsentSize) break
+                    }
+                    TurnStreamPublishResult.FencedRejected -> return TurnStreamSealResult.FencedRejected
+                    TurnStreamPublishResult.StreamNotRetained -> return TurnStreamSealResult.StreamMissing
+                    is TurnStreamPublishResult.GapOrConflict -> return TurnStreamSealResult.Rejected(retry.reason)
+                    is TurnStreamPublishResult.UnknownTransportFailure ->
+                        return TurnStreamSealResult.Rejected("unsettled_pending_batch")
+                }
+            }
+            if (!acceptsProjection) return TurnStreamSealResult.Rejected("projection_abandoned")
+            val result = store.sealStream(
+                agentId = agentId,
+                leaseId = leaseId,
+                stream = stream,
+                expectedState = expectedState,
+                nextState = nextState,
+                commitIndex = commitIndex,
+                sealedThrough = sealedThrough,
+                confirmedOffset = confirmedOffset,
+            )
+            if (result == TurnStreamSealResult.Sealed || result == TurnStreamSealResult.AlreadySealed) {
+                backend = null
+                renewalStopped = true
+                stopAndClear()
+            } else if (result == TurnStreamSealResult.StreamMissing) {
+                abandonMissing()
+            } else if (result == TurnStreamSealResult.FencedRejected) {
+                backend = null
+                stopAndClear()
+            }
+            return result
+        }
+
+        override suspend fun close() {
+            val store = backend ?: return
+            backend = null
+            stopAndClear()
+            store.closeStream(agentId, leaseId, stream)
+        }
+
+        private sealed class OpenPart(val partIndex: UInt) {
+            sealed class Text(partIndex: UInt) : OpenPart(partIndex) {
+                private val slotLengths = mutableMapOf<String, Int>()
+
+                fun append(slot: String, text: String, replacement: Boolean): String? {
+                    val length = slotLengths[slot] ?: 0
+                    val suffix = if (replacement) text.drop(length) else text
+                    slotLengths[slot] = length + suffix.length
+                    return suffix.takeIf(String::isNotEmpty)
+                }
+            }
+
+            class Message(partIndex: UInt, val phase: MessagePhase) : Text(partIndex)
+            class Reasoning(partIndex: UInt) : Text(partIndex)
+
+            class Tool(
+                partIndex: UInt,
+                val callId: String?,
+                val name: String,
+            ) : OpenPart(partIndex) {
+                fun frame(input: String): StreamingDelta.ToolCallDelta =
+                    StreamingDelta.ToolCallDelta(partIndex, callId ?: "part-$partIndex", name, input)
+            }
+        }
+
+        private fun project(event: AgentStreamEvent): List<StreamingDelta> = buildList {
+            fun endUnkeyedText() {
+                val active = unkeyedPart ?: return
+                add(StreamingDelta.PartEnded(active.partIndex))
+                unkeyedPart = null
+            }
+            fun endUnkeyed() {
+                val remaining = buildList<OpenPart> {
+                    unkeyedPart?.let(::add)
+                    addAll(unkeyedTools)
+                }.sortedBy { it.partIndex }
+                remaining.forEach { add(StreamingDelta.PartEnded(it.partIndex)) }
+                unkeyedPart = null
+                unkeyedTools.clear()
             }
             fun endAll() {
-                endActivePart()
-                openTools.forEach { add(StreamingDelta.PartEnded(it.partIndex)) }
-                openTools.clear()
+                val remaining = buildList<OpenPart> {
+                    addAll(keyedParts.values)
+                    unkeyedPart?.let(::add)
+                    addAll(unkeyedTools)
+                }.sortedBy { it.partIndex }
+                remaining.forEach { add(StreamingDelta.PartEnded(it.partIndex)) }
+                keyedParts.clear()
+                unkeyedPart = null
+                unkeyedTools.clear()
             }
-            fun startPart(): UInt {
-                endAll()
-                return nextPart++.also { part = it; add(StreamingDelta.PartStarted(it)) }
+            fun startKeyed(outputIndex: Long, create: (UInt) -> OpenPart): OpenPart? {
+                if (outputIndex in keyedParts) return null
+                return create(nextPart++).also {
+                    keyedParts[outputIndex] = it
+                    add(StreamingDelta.PartStarted(it.partIndex))
+                }
             }
-            fun append(slot: String, text: String, replacement: Boolean, frame: (UInt, String) -> StreamingDelta) {
-                val index = part ?: return
-                val length = slotLengths[slot] ?: 0
-                val suffix = if (replacement) text.drop(length) else text
-                slotLengths[slot] = length + suffix.length
-                if (suffix.isNotEmpty()) add(frame(index, suffix))
+            fun startUnkeyedText(create: (UInt) -> OpenPart.Text): OpenPart.Text {
+                endUnkeyed()
+                return create(nextPart++).also {
+                    unkeyedPart = it
+                    add(StreamingDelta.PartStarted(it.partIndex))
+                }
             }
+            fun startMessage(outputIndex: Long?, phase: MessagePhase) {
+                if (outputIndex != null) {
+                    startKeyed(outputIndex) { OpenPart.Message(it, phase) }
+                } else {
+                    startUnkeyedText { OpenPart.Message(it, phase) }
+                }
+            }
+            fun messageTarget(outputIndex: Long?): OpenPart.Message? =
+                if (outputIndex != null) keyedParts[outputIndex] as? OpenPart.Message
+                else unkeyedPart as? OpenPart.Message
+            fun reasoningTarget(outputIndex: Long?): OpenPart.Reasoning? =
+                if (outputIndex != null) keyedParts[outputIndex] as? OpenPart.Reasoning
+                else unkeyedPart as? OpenPart.Reasoning
             when (event) {
-                is AgentStreamEvent.MessageStarted -> {
-                    startPart()
-                    phase = event.phase ?: MessagePhase.FinalAnswer
-                }
-                is AgentStreamEvent.AgentMessageStarted -> {
-                    startPart()
-                    phase = MessagePhase.Commentary
-                }
+                is AgentStreamEvent.MessageStarted ->
+                    startMessage(event.outputIndex, event.phase ?: MessagePhase.FinalAnswer)
+                is AgentStreamEvent.AgentMessageStarted ->
+                    startMessage(event.outputIndex, MessagePhase.Commentary)
                 is AgentStreamEvent.ReasoningStarted -> {
-                    val index = startPart()
-                    event.initialSummary?.takeIf(String::isNotEmpty)?.let { add(StreamingDelta.ReasoningDelta(index, it)) }
+                    val outputIndex = event.outputIndex
+                    val reasoning = if (outputIndex != null) {
+                        startKeyed(outputIndex) { OpenPart.Reasoning(it) }
+                    } else {
+                        startUnkeyedText { OpenPart.Reasoning(it) }
+                    } ?: return@buildList
+                    event.initialSummary?.takeIf(String::isNotEmpty)?.let {
+                        add(StreamingDelta.ReasoningDelta(reasoning.partIndex, it))
+                    }
                 }
                 is AgentStreamEvent.ToolCallStarted -> {
-                    endActivePart()
-                    val tool = OpenTool(nextPart++, event.callId, event.name)
-                    openTools.add(tool)
-                    add(StreamingDelta.PartStarted(tool.partIndex))
+                    val isPendingTool = event.kind in PendingToolStreamKinds && !event.callId.isNullOrBlank()
+                    val outputIndex = event.outputIndex
+                    val tool = if (outputIndex != null) {
+                        if (outputIndex in keyedParts) return@buildList
+                        OpenPart.Tool(nextPart++, event.callId, event.name).also {
+                            keyedParts[outputIndex] = it
+                            add(StreamingDelta.PartStarted(it.partIndex, pendingTool = isPendingTool))
+                        }
+                    } else {
+                        endUnkeyedText()
+                        OpenPart.Tool(nextPart++, event.callId, event.name).also {
+                            unkeyedTools.add(it)
+                            add(StreamingDelta.PartStarted(it.partIndex, pendingTool = isPendingTool))
+                        }
+                    }
                     add(tool.frame(event.initialInput.orEmpty()))
                 }
-                is AgentStreamEvent.TextDelta -> phase?.let { phase ->
-                    append(event.slot, event.delta, false) { index, text -> StreamingDelta.MessageDelta(index, phase, text) }
+                is AgentStreamEvent.TextDelta -> messageTarget(event.outputIndex)?.let { target ->
+                    target.append(event.slot, event.delta, replacement = false)?.let { text ->
+                        add(StreamingDelta.MessageDelta(target.partIndex, target.phase, text))
+                    }
                 }
-                is AgentStreamEvent.TextReplace -> phase?.let { phase ->
-                    append(event.slot, event.text, true) { index, text -> StreamingDelta.MessageDelta(index, phase, text) }
+                is AgentStreamEvent.TextReplace -> messageTarget(event.outputIndex)?.let { target ->
+                    target.append(event.slot, event.text, replacement = true)?.let { text ->
+                        add(StreamingDelta.MessageDelta(target.partIndex, target.phase, text))
+                    }
                 }
-                is AgentStreamEvent.ReasoningDelta -> append(event.slot, event.delta, false) { index, text ->
-                    StreamingDelta.ReasoningDelta(index, text)
+                is AgentStreamEvent.ReasoningDelta -> reasoningTarget(event.outputIndex)?.let { target ->
+                    target.append(event.slot, event.delta, replacement = false)?.let { text ->
+                        add(StreamingDelta.ReasoningDelta(target.partIndex, text))
+                    }
                 }
-                is AgentStreamEvent.ReasoningReplace -> append(event.slot, event.text, true) { index, text ->
-                    StreamingDelta.ReasoningDelta(index, text)
+                is AgentStreamEvent.ReasoningReplace -> reasoningTarget(event.outputIndex)?.let { target ->
+                    target.append(event.slot, event.text, replacement = true)?.let { text ->
+                        add(StreamingDelta.ReasoningDelta(target.partIndex, text))
+                    }
                 }
-                is AgentStreamEvent.ToolInputDelta -> if (event.slot !in skippedToolSlots) {
-                    openTools.singleOrNull { it.callId == event.slot }?.let { add(it.frame(event.delta)) }
+                is AgentStreamEvent.ToolInputDelta -> {
+                    val outputIndex = event.outputIndex
+                    val tool = if (outputIndex != null) {
+                        (keyedParts[outputIndex] as? OpenPart.Tool)?.takeIf { it.callId == event.slot }
+                    } else {
+                        unkeyedTools.singleOrNull { it.callId == event.slot }
+                    }
+                    tool?.let { add(it.frame(event.delta)) }
+                }
+                is AgentStreamEvent.ItemEnded -> {
+                    keyedParts.remove(event.outputIndex)?.let { ended ->
+                        add(StreamingDelta.PartEnded(ended.partIndex))
+                    }
                 }
                 AgentStreamEvent.PartEnded -> endAll()
                 is AgentStreamEvent.ToolStatusChanged, is AgentStreamEvent.UnknownItem -> Unit

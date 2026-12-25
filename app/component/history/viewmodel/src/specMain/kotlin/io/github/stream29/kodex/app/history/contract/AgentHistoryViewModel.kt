@@ -272,6 +272,9 @@ public expect fun HistoryStreamingItem.hasLeadingOpenWork(): Boolean
 /** Complete accumulated parts of one flow, in part-index order. */
 public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)
 
+/** Semantic kind derived from the last part in [parts], or [HistoryStreamingKind.Unknown] when empty. */
+public expect val HistoryStreamingOutput.kind: HistoryStreamingKind
+
 public sealed interface HistoryStreamingPart {
     public val partIndex: UInt
 
@@ -280,12 +283,20 @@ public sealed interface HistoryStreamingPart {
         override val partIndex: UInt, public val phase: MessagePhase, public val text: String,
     ) : HistoryStreamingPart
     public data class ToolCall(
-        override val partIndex: UInt, public val callId: String, public val toolName: String, public val args: String,
+        override val partIndex: UInt,
+        public val callId: String,
+        public val toolName: String,
+        public val args: String,
+        public val pendingTool: Boolean = false,
     ) : HistoryStreamingPart
 }
 
 /** Committed and transient rows are replaced in the same renderer-facing publication. */
-public data class HistoryPresentation(public val window: HistoryItemWindow, public val streaming: HistoryStreamingItem?)
+public data class HistoryPresentation(
+    public val window: HistoryItemWindow,
+    public val streaming: HistoryStreamingItem?,
+    public val pendingTools: List<PendingRecord>? = null,
+)
 
 /** Portable destination; it carries no widget offset, transient-prefix count or storage resolver. */
 public sealed interface HistoryScrollTarget {

@@ -6,11 +6,11 @@ import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpStdioDraft
 import io.github.stream29.kodex.mcp.contract.McpStreamableHttpDraft
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.mcp.contract.resolveMcpServerName
 
 /** Baseline renderer parsers moved intact to the business owner; no secret resolution occurs here. */
-internal fun McpEditorDraft.validatedDraft(): McpServerDraft {
-    val serverName = name.trim()
-    require(serverName.isNotEmpty()) { "Server name is required." }
+internal fun McpEditorDraft.validatedDraft(originalName: String? = null): McpServerDraft {
+    val serverName = resolveMcpServerName(name, originalName)
     val endpointValue = when (transport) {
         McpTransportKind.StreamableHttp -> httpUrl.trim()
         McpTransportKind.Stdio -> command

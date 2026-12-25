@@ -4,6 +4,8 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.formatCliArg
+import io.github.stream29.kodex.cli.contract.formatMcpManagementCommand
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.rpc.models.*
@@ -70,8 +72,8 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             backend = backend,
             target = oauthTarget,
             existingRef = existingRef,
-            subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for '$mcpName'",
-            unconfirmedHint = if (mcpName == null) "check 'kodex provider list'" else "check 'kodex mcp status $mcpName'",
+            subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for ${formatCliArg(mcpName)}",
+            unconfirmedHint = if (mcpName == null) "check 'kodex provider list'." else "check:\n${formatMcpManagementCommand("status", mcpName)}",
             resumeTarget = target,
             committedStdout = {
                 when (target) {
@@ -109,20 +111,12 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         stream(CliOAuthResumeTarget.ProviderLogin(reloginId), label)
     }
     command(CliCommandId.McpLogin) { args ->
-        val name = args.operand(0, "server").trim()
-        if (name.isEmpty()) cliUsage("An MCP server name must not be blank.")
+        val name = args.mcpServerNameOperand()
         stream(CliOAuthResumeTarget.McpLogin(name))
     }
     addMcpWithOAuth = add@ { args ->
-        val rawName = args.operand(0, "server")
-        val url = args.option("--url")
-        val hasStdio = args.option("--env") != null || args.option("--command") != null
-        if (hasStdio) {
-            cliUsage("OAuth options cannot be used with a Stdio MCP server.")
-        }
-        if (url == null) {
-            cliUsage("Specify --url for an OAuth Streamable HTTP MCP server.")
-        }
+        val rawName = args.positionals.single()
+        val url = args.option("--url")!!
 
         val description = args.option("--description") ?: ""
         val disabled = args.flag("--disabled")
@@ -246,8 +240,9 @@ private fun streamOAuthAttempt(
         fun failure(message: String) = CliStreamFrame.TerminalResult("", "$message\n", 1)
 
         val savedMcpAddHint = if (existingRef == null && resumeTarget is CliOAuthResumeTarget.McpAdd) {
-            " MCP server '${resumeTarget.serverName}' has already been saved; check 'kodex mcp status ${resumeTarget.serverName}' " +
-                "and run 'kodex mcp login ${resumeTarget.serverName}' instead of repeating 'kodex mcp add'."
+            " MCP server ${formatCliArg(resumeTarget.serverName)} has already been saved; inspect and sign in instead of repeating 'kodex mcp add':\n" +
+                "${formatMcpManagementCommand("status", resumeTarget.serverName)}\n" +
+                formatMcpManagementCommand("login", resumeTarget.serverName)
         } else {
             ""
         }
@@ -280,11 +275,11 @@ private fun streamOAuthAttempt(
             throw cancelled
         } catch (rejected: BusinessRejected) {
             if (shouldReleaseOnFailure(rejected.code)) releasePendingSafely(backend, ref)
-            emit(failure("$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint."))
+            emit(failure("$subjectLabel outcome could not be confirmed (${rejected.code.name}); $unconfirmedHint"))
             return@flow
         } catch (_: Exception) {
             releasePendingSafely(backend, ref)
-            emit(failure("$subjectLabel failed; $unconfirmedHint."))
+            emit(failure("$subjectLabel failed; $unconfirmedHint"))
             return@flow
         }
         emit(
@@ -294,7 +289,7 @@ private fun streamOAuthAttempt(
                 OAuthAttemptState.Expired -> failure("$subjectLabel expired before completion.")
                 is OAuthAttemptState.Failed -> failure("$subjectLabel failed (${terminal.reason}).")
                 OAuthAttemptState.OutcomeUnknown ->
-                    failure("$subjectLabel outcome could not be confirmed; $unconfirmedHint.")
+                    failure("$subjectLabel outcome could not be confirmed; $unconfirmedHint")
             },
         )
     },
@@ -328,17 +323,17 @@ private fun formatOAuthStartRejection(
     return when (code) {
         BusinessErrorCode.OAUTH_BUSY -> when (target) {
             is OAuthTarget.Mcp ->
-                "An OAuth authorization attempt is already active for MCP server '${target.serverName}'."
+                "An OAuth authorization attempt is already active for MCP server ${formatCliArg(target.serverName)}."
             is OAuthTarget.OpenAi ->
                 "Another sign-in for this target is already in progress."
         }
         BusinessErrorCode.MCP_SERVER_NOT_FOUND -> when (target) {
-            is OAuthTarget.Mcp -> "MCP server '${target.serverName}' is not configured."
+            is OAuthTarget.Mcp -> "MCP server ${formatCliArg(target.serverName)} is not configured."
             is OAuthTarget.OpenAi -> "OAuth target was not found."
         }
         BusinessErrorCode.INVALID_OAUTH_TARGET -> cleanDetail ?: when (target) {
             is OAuthTarget.Mcp ->
-                "MCP server '${target.serverName}' cannot start OAuth login (ensure it is a Streamable HTTP server configured with --oauth and a matching callback URI)."
+                "MCP server ${formatCliArg(target.serverName)} cannot start OAuth login (ensure it is a Streamable HTTP server configured with --oauth and a matching callback URI)."
             is OAuthTarget.OpenAi ->
                 "OAuth is not configured for this provider target."
         }

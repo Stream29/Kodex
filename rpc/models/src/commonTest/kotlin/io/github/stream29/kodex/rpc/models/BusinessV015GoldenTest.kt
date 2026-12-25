@@ -86,6 +86,7 @@ class BusinessV015GoldenTest {
         )
         for ((delta, payload) in listOf(
             StreamingDelta.PartStarted(2u) to """{"type":"part_started","partIndex":2}""",
+            StreamingDelta.PartStarted(2u, pendingTool = true) to """{"type":"part_started","partIndex":2,"pendingTool":true}""",
             StreamingDelta.ReasoningDelta(2u, "思考") to """{"type":"reasoning_delta","partIndex":2,"text":"思考"}""",
             StreamingDelta.MessageDelta(2u, MessagePhase.Commentary, "Update") to
                 """{"type":"message_delta","partIndex":2,"phase":"commentary","text":"Update"}""",
@@ -107,6 +108,30 @@ class BusinessV015GoldenTest {
             assertEquals(Json.parseToJsonElement(body), Json.parseToJsonElement(lines[1].removePrefix("data: ")))
             assertEquals(BusinessSseFrame.Value(value), BusinessSse.decodeFrame(frame.encodeToByteArray(), BusinessSseEvent.Snapshot, ser))
         }
+        assertEquals(
+            StreamingContentFrame.Deltas(cursor, listOf(StreamingDelta.PartStarted(2u, pendingTool = false))),
+            BusinessJson.decode(
+                ser,
+                """{"type":"deltas","cursor":$cursorJson,"deltas":[{"type":"part_started","partIndex":2}]}""",
+            ),
+        )
+        val finished = StreamingContentFrame.Finished(cursor, 9_007_199_254_740_993L, 9_007_199_254_740_995L)
+        val finishedWire = """{"type":"finished","cursor":$cursorJson,"commitIndex":"9007199254740993","sealedThrough":"9007199254740995"}"""
+        golden(ser, finished, finishedWire)
+        val finishedSse = BusinessSse.frame(BusinessSseEvent.Snapshot, ser, finished)
+        assertEquals(
+            BusinessSseFrame.Value(finished),
+            BusinessSse.decodeFrame(finishedSse.encodeToByteArray(), BusinessSseEvent.Snapshot, ser),
+        )
+        val maxCursor = cursor.copy(offset = ULong.MAX_VALUE)
+        val maxFinished = StreamingContentFrame.Finished(maxCursor, 1L, 1L)
+        golden(
+            ser,
+            maxFinished,
+            """{"type":"finished","cursor":{"epoch":"7","turnClock":"6","flowId":"flow-1","offset":"${ULong.MAX_VALUE}"},"commitIndex":"1","sealedThrough":"1"}""",
+        )
+        assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Finished(cursor, 0L, 1L) }
+        assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Finished(cursor, 5L, 4L) }
         assertFailsWith<IllegalArgumentException> { StreamingContentFrame.Deltas(cursor, emptyList()) }
         assertFailsWith<IllegalArgumentException> {
             StreamingContentFrame.Deltas(cursor.copy(offset = ULong.MAX_VALUE - 1uL),

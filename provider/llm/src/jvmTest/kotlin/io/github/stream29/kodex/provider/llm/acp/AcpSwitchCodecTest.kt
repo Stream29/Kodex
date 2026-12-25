@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.provider.llm.acp
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -8,6 +11,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.provider.llm.switchCommits
+import io.github.stream29.kodex.provider.llm.commitRetainedView
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -25,6 +29,7 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.test.assertNull
 import kotlin.test.assertIs
@@ -34,6 +39,110 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 
 class AcpSwitchCodecTest {
+    @Test
+    fun creationSlotsAreSpentNewestFirstAcrossCheckpointsAndDirectRows() {
+        val key = IndexEvent.NoSteer.SubagentCreated(AgentId(3101), "worker-X")
+        val first = key.copy(prompt = "private-first")
+        val second = key.copy(prompt = "private-second")
+        val third = key.copy(prompt = "private-third")
+        val otherId = key.copy(childAgentId = AgentId(3102))
+        val renamed = key.copy(childName = "worker-Y")
+        val left = user("left")
+        val right = user("right")
+        val prior = CompactionPoint.Native(encryptedContent = "opaque", retainedItems = listOf(first, left, second))
+        val window = listOf(prior, right, third, otherId, renamed)
+        fun remaining(vararg retained: CompactionRetainedItem) = AcpSwitchCodec.transcriptItems(window, retained.toList())
+        assertEquals(listOf(first, left, second, right, third, otherId, renamed), remaining())
+        assertEquals(listOf(first, left, right, otherId, renamed), remaining(key, key))
+        assertEquals(listOf(left, right, otherId, renamed), remaining(key, key, key))
+        assertEquals(listOf(first, right, otherId, renamed), remaining(first, key, left))
+
+        val hidden = CompactionPoint.Summary("hidden-body", listOf(left, second))
+        val nested = CompactionPoint.Pruned(listOf(CompactionPoint.Repaired(listOf(first, hidden, right))))
+        val history = listOf(nested, right, third)
+        assertEquals(listOf(first, second, right, third), AcpSwitchCodec.transcriptItems(history, emptyList()))
+        assertEquals(listOf(first, right), AcpSwitchCodec.transcriptItems(history, listOf(key, key)))
+        val point = AcpSwitchCodec.summaryCheckpoint(history, listOf(key, key))
+        assertEquals(listOf(key, key), point.retainedItems)
+        assertEquals(1, Regex("3101").findAll(point.summary).count())
+        assertTrue("right" in point.summary)
+        assertFalse(listOf(first.prompt, second.prompt, third.prompt, "left", hidden.summary).any { it in point.summary })
+    }
+
+    @Test
+    fun summaryPartitionsCreationsAtTheLastAcceptedHead() = runTest {
+        val a = IndexEvent.NoSteer.SubagentCreated(AgentId(7101), "worker", "task-A")
+        val b = IndexEvent.NoSteer.SubagentCreated(AgentId(7102), "worker", "task-B")
+        val c = IndexEvent.NoSteer.SubagentCreated(AgentId(7103), "worker", "task-C")
+        // Size the input by the token contract, not the wording of notices.
+        fun cost(item: CompactionRetainedItem) = estimateHistoryItemsTokens(item.toCompactionRetainedResponseHistoryItems())
+        val notes = List(4) { IndexEvent.NoSteer.ProgressNote(it.toString().repeat(53_000)) }
+        val inboundBudget = 64_000L - notes.sumOf(::cost) - cost(a)
+        // One text message costs 8 + ceil(3 * bytes / 10). Leave exactly one creation slot.
+        val inbound = user("u".repeat(((inboundBudget - 8) * 10 / 3).toInt()))
+        assertEquals(inboundBudget, cost(inbound))
+        for (drift in listOf(emptyList(), listOf(b), listOf(b, c))) {
+            val settings = acpSettings()
+            val storage = InMemoryKodexAgentStorage(settings)
+            val (_, turn) = storage.beginTurn()
+            val epoch = turn.revertClock
+            val main = storage.commitIfAt(epoch, turn.turnClock, turn.mainTrackIndex, listOf(inbound))
+            storage.commitIfAt(epoch, turn.turnClock, main, listOf(a))
+            val through = storage.commitIfAt(epoch, turn.turnClock, main, notes)
+            val initial = storage.acpSummaryAt(through, epoch)
+            assertEquals(listOf(inbound, a.copy(prompt = "")) + notes, initial.retainedItems)
+            assertTrue(initial.summary.isEmpty())
+            val tail = listOf(settings.copy(windowNumber = 1L), LlmRequestMeta.Usage(123L, 1000L),
+                Continuation.Acp("acp", settings.cwd, "session", main), Resume())
+            val arrivals = drift.iterator()
+            val end = storage.commitAcpSummary(initial, tail, through, epoch) { batch, head ->
+                if (arrivals.hasNext()) storage.commitIfAt(epoch, turn.turnClock, main, listOf(arrivals.next()))
+                storage.commitIfAt(epoch, turn.turnClock, main, batch, replayThrough = head)
+            }
+            val saved = storage.getFirstCommitsIn(end..end).map { it.commit }
+            val point = assertIs<CompactionPoint.Summary>(saved.first())
+            assertEquals(tail, saved.drop(1))
+            val expected = when (drift.size) {
+                0 -> listOf(inbound, a.copy(prompt = "")) + notes
+                1 -> listOf(inbound) + notes + b.copy(prompt = "")
+                else -> listOf(inbound) + notes.drop(1) + listOf(b.copy(prompt = ""), c.copy(prompt = ""))
+            }
+            assertEquals(expected, point.retainedItems)
+            assertEquals(if (drift.isEmpty()) 0 else 1, Regex("7101").findAll(point.summary).count())
+            assertFalse(listOf("7102", "7103", a.prompt, b.prompt, c.prompt).any { it in point.summary })
+            assertEquals(listOf(a) + drift, storage.getFirstCommitsIn(main + 1 until end)
+                .map { it.commit }.filterIsInstance<IndexEvent.NoSteer.SubagentCreated>())
+        }
+    }
+
+    @Test
+    fun summaryRejectsDriftOutsideTheCurrentForwardReplayBoundary() = runTest {
+        for (case in listOf("conflict", "epoch", "expected", "equal", "backward", "missing")) {
+            val storage = InMemoryKodexAgentStorage(acpSettings())
+            val (_, turn) = storage.beginTurn()
+            val through = storage.currentHead().headIndex
+            val initial = storage.acpSummaryAt(through, turn.revertClock)
+            val failure = MainTrackFrontierMismatchException(
+                turn.turnClock, turn.mainTrackIndex,
+                if (case == "epoch") turn.copy(revertClock = RevertClock(turn.revertClock.value + 1)) else turn,
+                expectedReplayThrough = if (case == "expected") through - 1 else through,
+                actualHeadIndex = when (case) {
+                    "equal" -> through
+                    "backward" -> through - 1
+                    "missing" -> null
+                    else -> through + 1
+                },
+                progressDrift = case != "conflict",
+            )
+            assertFailsWith<MainTrackFrontierMismatchException>(case) {
+                storage.commitRetainedView(listOf(initial), through, turn.revertClock,
+                    rebuild = { error("Unexpected rebuild: $case") },
+                ) { _, _ -> throw failure }
+            }
+            assertEquals(through, storage.currentHead().headIndex)
+        }
+    }
+
     private fun frame(json: String) = Json.parseToJsonElement(json).jsonObject
 
     @Test

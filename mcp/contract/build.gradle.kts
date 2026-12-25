@@ -10,6 +10,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
+            implementation(project(":cli-usage"))
             api(project(":openai-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.schema.json)

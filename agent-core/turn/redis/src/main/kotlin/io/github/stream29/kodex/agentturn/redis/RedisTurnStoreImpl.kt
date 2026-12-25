@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -30,9 +31,12 @@ import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.RedisBusyException
 import io.lettuce.core.RedisCommandExecutionException
 import io.lettuce.core.RedisCommandTimeoutException
 import io.lettuce.core.RedisConnectionException
+import io.lettuce.core.RedisException
+import io.lettuce.core.RedisLoadingException
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
@@ -47,7 +51,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.BindException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.nio.channels.ClosedByInterruptException
+import java.nio.channels.ClosedChannelException
 import java.util.UUID
+import java.util.concurrent.CompletionException
+import java.util.concurrent.ExecutionException
 
 private const val TURN_ERROR_CHANNEL_CAPACITY: Int = 16
 
@@ -114,10 +125,11 @@ internal class RedisTurnStoreImpl(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long,
+        preserveSealedStream: Boolean,
     ): Boolean =
         when (val result = runTurnScript<String>(
             agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
-            leaseId.value, "idle", expectedControlsVersion.toString(),
+            leaseId.value, "idle", expectedControlsVersion.toString(), if (preserveSealedStream) "1" else "0",
         )) {
             "OK_ACTIVE" -> true
             "PENDING_WORK" -> false
@@ -131,10 +143,12 @@ internal class RedisTurnStoreImpl(
         leaseId: TurnLeaseId,
         stopSettled: Boolean,
         wakeEvenIfIdle: Boolean,
+        preserveSealedStream: Boolean,
     ): TurnReleasePhase =
         when (val result = runTurnScript<String>(
             agentId, LUA_RELEASE_TURN, ScriptOutputType.VALUE,
             leaseId.value, "wake", if (stopSettled) "1" else "0", if (wakeEvenIfIdle) "1" else "0",
+            if (preserveSealedStream) "1" else "0",
         )) {
             "OK_ACTIVE" -> TurnReleasePhase.Active
             "OK_CANCELLING" -> TurnReleasePhase.Cancelling
@@ -143,12 +157,32 @@ internal class RedisTurnStoreImpl(
             else -> error("Unexpected releaseAndWake result: $result")
         }
 
+    override suspend fun revokeSealedStream(
+        agentId: AgentId,
+        expectedLeaseId: TurnLeaseId?,
+        expectedRevertClock: RevertClock?,
+        expectedTurnClock: TurnClock?,
+        expectedFlowId: String?,
+    ): Boolean {
+        checkOpen()
+        return requireNotNull(
+            getConnection().evalLuaScript<String, String, Long>(
+                LUA_REVOKE_SEALED_STREAM,
+                ScriptOutputType.INTEGER,
+                arrayOf(keys.sealedStreamKey(agentId)),
+                arrayOf(
+                    expectedFlowId.orEmpty(),
+                    expectedLeaseId?.value.orEmpty(),
+                    expectedRevertClock?.value?.toString().orEmpty(),
+                    expectedTurnClock?.value?.toString().orEmpty(),
+                ),
+            ),
+        ) == 1L
+    }
+
     override suspend fun transitionTurnState(agentId: AgentId, expected: TurnState.Active, next: TurnState.Active): Boolean {
         checkOpen()
-        if (expected.leaseId != next.leaseId ||
-            expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling ||
-            (expected.turnClock != null && expected.turnClock != next.turnClock)
-        ) return false
+        if (!canTransitionTurnState(expected, next)) return false
         return runTurnScript<Long>(
             agentId, LUA_TRANSITION_TURN, ScriptOutputType.INTEGER, encodeTurn(expected), encodeTurn(next),
         ) == 1L
@@ -157,6 +191,78 @@ internal class RedisTurnStoreImpl(
     override suspend fun getTurnState(agentId: AgentId): TurnState {
         val result = runTurnScript<List<String>>(agentId, LUA_GET_TURN, ScriptOutputType.MULTI)
         return if (result.isEmpty()) TurnState.NotActive else decodeTurn(result.single(), agentId, keys.turnKey(agentId))
+    }
+
+    override suspend fun readTurnStreamBatch(
+        agentId: AgentId,
+        streamKey: String,
+        flowId: String,
+        next: ULong,
+    ): RedisTurnStreamBatch? {
+        val turnKey = keys.turnKey(agentId)
+        val firstId = if (next == ULong.MAX_VALUE) "" else "1-${next + 1uL}"
+        val result = requireNotNull(
+            getConnection().evalLuaScript<String, String, List<*>>(
+                LUA_READ_TURN_STREAM_BATCH, ScriptOutputType.MULTI,
+                arrayOf(turnKey, keys.watchdogKey, streamKey, keys.sealedStreamKey(agentId)),
+                arrayOf(clockOverride(), agentId.value.toString(), flowId, firstId),
+            ),
+        )
+        if (result.isEmpty()) return null
+        fun decodeRows(rawRows: Any?): List<RedisTurnStreamBatch.Row> = (rawRows as List<*>).map { entry ->
+            val row = entry as List<*>
+            check(row.size == 2)
+            val fields = row[1] as List<*>
+            check(fields.size % 2 == 0)
+            val index = (fields.indices step 2).first { fields[it] == "delta" }
+            RedisTurnStreamBatch.Row(row[0] as String, fields[index + 1] as String)
+        }
+        return when (val kind = result[0] as String) {
+            "ACTIVE" -> {
+                val active = decodeTurn(result[1] as String, agentId, turnKey)
+                val stream = (active.phase as? TurnPhase.RequestLlm)?.stream ?: return null
+                if (stream.flowId != flowId) return null
+                val tail = result[2] as String
+                if (tail == "MISSING") {
+                    RedisTurnStreamBatch(stream, tailOffset = null, sealed = null) { null }
+                } else {
+                    val tailOffset = parseStreamSequence(tail)
+                    RedisTurnStreamBatch(stream, tailOffset = tailOffset, sealed = null) {
+                        check(result.size == 4)
+                        decodeRows(result[3])
+                    }
+                }
+            }
+            "SEALED" -> {
+                val stream = TurnStream(
+                    revertClock = RevertClock((result[1] as String).toLong()),
+                    turnClock = TurnClock((result[2] as String).toLong()),
+                    flowId = result[3] as String,
+                    mainTrackIndex = (result[4] as String).toLong(),
+                )
+                if (stream.flowId != flowId) return null
+                val commitIndex = (result[5] as String).toLong()
+                val sealedThrough = (result[6] as String).toLong()
+                val tail = result[7] as String
+                if (tail == "MISSING") {
+                    RedisTurnStreamBatch(stream, tailOffset = null, sealed = null) { null }
+                } else {
+                    val tailOffset = parseStreamSequence(tail)
+                    val proof = RedisTurnStreamBatch.Sealed(tailOffset, commitIndex, sealedThrough)
+                    RedisTurnStreamBatch(stream, tailOffset = tailOffset, sealed = proof) {
+                        check(result.size == 9)
+                        decodeRows(result[8])
+                    }
+                }
+            }
+            else -> throw IllegalStateException("Unexpected stream batch kind: $kind")
+        }
+    }
+
+    private fun parseStreamSequence(id: String): ULong {
+        val value = id.removePrefix("1-").toULong()
+        check(id == "1-$value") { "Invalid streaming log ID: $id" }
+        return value
     }
 
     override fun activeAgentInvalidations(): Flow<Unit> = flow {
@@ -224,6 +330,16 @@ internal class RedisTurnStoreImpl(
         )
         if (count < 0) throw TurnInvalidException()
         return count.toInt()
+    }
+
+    override suspend fun hasControlAdmission(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): Boolean {
+        val fingerprint = controlFingerprint(control)
+        val key = keys.admissionKey(agentId, deduplicationScope, control.commandId)
+        return commands().get(key).awaitRedisCancellable() == fingerprint
     }
 
     override suspend fun enqueueControl(
@@ -466,7 +582,10 @@ internal class RedisTurnStoreImpl(
             "APPENDED" -> RedisTurnStreamAppendResult.Appended(nextOffset)
             "DUPLICATE" -> RedisTurnStreamAppendResult.DuplicateIdempotent(nextOffset)
             "FENCED" -> RedisTurnStreamAppendResult.FencedRejected
-            "CONFLICT" -> RedisTurnStreamAppendResult.GapOrConflict(response.getOrNull(1) ?: "conflict")
+            "CONFLICT" -> when (val reason = response.getOrNull(1) ?: "conflict") {
+                "stream_not_retained" -> RedisTurnStreamAppendResult.StreamNotRetained
+                else -> RedisTurnStreamAppendResult.GapOrConflict(reason)
+            }
             else -> error("Unexpected stream append result: $response")
         }
     }
@@ -477,24 +596,152 @@ internal class RedisTurnStoreImpl(
         flowId: String,
         streamKey: String,
         retentionMs: Long,
-    ): Boolean {
+    ): TurnStreamRenewalResult {
         checkOpen()
         require(flowId.isNotBlank()) { "flowId must not be blank." }
         require(streamKey.isNotBlank()) { "streamKey must not be blank." }
         require(retentionMs > 0L) { "retentionMs must be positive, got $retentionMs." }
-        return try {
-            requireNotNull(
-                getConnection().evalLuaScript<String, String, Long>(
-                    LUA_RENEW_TURN_STREAM,
-                    ScriptOutputType.INTEGER,
-                    arrayOf(keys.turnKey(agentId), keys.watchdogKey, streamKey),
-                    arrayOf(clockOverride(), agentId.value.toString(), leaseId.value, flowId, retentionMs.toString()),
+        val response = try {
+            getConnection().evalLuaScript<String, String, String>(
+                LUA_RENEW_TURN_STREAM,
+                ScriptOutputType.VALUE,
+                arrayOf(keys.turnKey(agentId), keys.watchdogKey, streamKey),
+                arrayOf(clockOverride(), agentId.value.toString(), leaseId.value, flowId, retentionMs.toString()),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (cause: Exception) {
+            if (cause is RedisCommandExecutionException) {
+                val message = cause.message
+                if (message != null && STORED_JSON_DECODE_ERROR in message) {
+                    throw IllegalStateException(
+                        "Cannot decode Redis turn data for agentId=${agentId.value}: $message",
+                        cause,
+                    )
+                }
+            }
+            if (cause.isUnknownRenewalTransportFailure()) {
+                return TurnStreamRenewalResult.Unconfirmed(cause)
+            }
+            throw cause
+        }
+        return when (response) {
+            "RENEWED" -> TurnStreamRenewalResult.Renewed
+            "MISSING" -> TurnStreamRenewalResult.StreamMissing
+            "CANCELLING" -> TurnStreamRenewalResult.Cancelling
+            "FENCED" -> TurnStreamRenewalResult.FencedRejected
+            else -> throw IllegalStateException("Unexpected stream renew result: $response")
+        }
+    }
+
+    private fun Throwable.isUnknownRenewalTransportFailure(): Boolean {
+        val seen = HashSet<Throwable>()
+        var current: Throwable? = this
+        while (current != null && seen.add(current)) {
+            when (current) {
+                is ClosedByInterruptException -> return false
+                is RedisCommandTimeoutException,
+                is RedisBusyException,
+                is RedisLoadingException,
+                is ClosedChannelException,
+                is SocketTimeoutException,
+                -> return true
+                is SocketException -> return current !is BindException
+                is RedisConnectionException -> {
+                    val inner = current.cause?.let { if (it is CompletionException) it.cause else it }
+                    current = inner ?: return false
+                }
+                is CompletionException, is ExecutionException -> current = current.cause
+                is RedisException -> current = if (current::class == RedisException::class) current.cause else return false
+                else -> return false
+            }
+        }
+        return false
+    }
+
+    override suspend fun sealTurnStream(
+        agentId: AgentId,
+        leaseId: TurnLeaseId,
+        stream: TurnStream,
+        streamKey: String,
+        wakeupChannel: String,
+        expectedState: TurnState.Active,
+        nextState: TurnState.Active,
+        commitIndex: Long,
+        sealedThrough: Long,
+        confirmedOffset: ULong,
+    ): TurnStreamSealResult {
+        checkOpen()
+        require(streamKey.isNotBlank()) { "streamKey must not be blank." }
+        require(wakeupChannel.isNotBlank()) { "wakeupChannel must not be blank." }
+        require(commitIndex > stream.mainTrackIndex && sealedThrough >= commitIndex) {
+            "Invalid seal range: anchor=${stream.mainTrackIndex}, commitIndex=$commitIndex, sealedThrough=$sealedThrough."
+        }
+        require(expectedState.leaseId == leaseId && nextState.leaseId == leaseId) {
+            "Seal states must match lease $leaseId."
+        }
+        require(expectedState.turnClock == stream.turnClock && nextState.turnClock == stream.turnClock) {
+            "Seal states must match turnClock ${stream.turnClock}."
+        }
+        require((expectedState.phase as? TurnPhase.RequestLlm)?.stream == stream) {
+            "Expected state must point to stream ${stream.flowId}."
+        }
+        require(nextState.phase == TurnPhase.RequestLlm(null) && canTransitionTurnState(expectedState, nextState)) {
+            "Next state must clear only the active RequestLlm stream."
+        }
+        val response = try {
+            getConnection().evalLuaScript<String, String, String>(
+                LUA_SEAL_TURN_STREAM,
+                ScriptOutputType.VALUE,
+                arrayOf(
+                    keys.turnKey(agentId),
+                    keys.watchdogKey,
+                    keys.watchdogStatesKey,
+                    keys.turnChannel(agentId),
+                    streamKey,
+                    wakeupChannel,
+                    keys.sealedStreamKey(agentId),
                 ),
-            ) == 1L
-        } catch (cause: RedisCommandExecutionException) {
-            val message = cause.message
-            if (message == null || STORED_JSON_DECODE_ERROR !in message) throw cause
-            throw IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
+                arrayOf(
+                    clockOverride(),
+                    agentId.value.toString(),
+                    leaseId.value,
+                    encodeTurn(expectedState),
+                    encodeTurn(nextState),
+                    stream.revertClock.value.toString(),
+                    stream.turnClock.value.toString(),
+                    stream.flowId,
+                    stream.mainTrackIndex.toString(),
+                    commitIndex.toString(),
+                    sealedThrough.toString(),
+                    confirmedOffset.toString(),
+                ),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (cause: Exception) {
+            if (cause is RedisCommandExecutionException) {
+                val message = cause.message
+                if (message != null && STORED_JSON_DECODE_ERROR in message) {
+                    throw IllegalStateException(
+                        "Cannot decode Redis turn data for agentId=${agentId.value}: $message",
+                        cause,
+                    )
+                }
+            }
+            if (cause.isUnknownRenewalTransportFailure()) {
+                return TurnStreamSealResult.Unconfirmed(cause)
+            }
+            throw cause
+        }
+        return when (response) {
+            "SEALED" -> TurnStreamSealResult.Sealed
+            "ALREADY_SEALED" -> TurnStreamSealResult.AlreadySealed
+            "FENCED" -> TurnStreamSealResult.FencedRejected
+            "MISSING" -> TurnStreamSealResult.StreamMissing
+            "CONFLICT" -> TurnStreamSealResult.Rejected("tail_mismatch")
+            "CHANGED" -> TurnStreamSealResult.Rejected("state_changed")
+            else -> throw IllegalStateException("Unexpected stream seal result: $response")
         }
     }
 
@@ -543,6 +790,7 @@ internal class RedisTurnStoreImpl(
                 keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
                 keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
                 keys.activeTurnsChannel,
+                keys.sealedStreamKey(agentId),
             ),
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),

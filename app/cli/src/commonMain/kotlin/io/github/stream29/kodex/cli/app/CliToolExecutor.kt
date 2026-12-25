@@ -50,7 +50,7 @@ internal class CliRemote(
     private val newHttpClient: () -> HttpClient = ::newCliHttpClient,
     private val withInterrupt: suspend (suspend () -> Int) -> Int = { it() },
 ) {
-    suspend fun execute(args: List<String>, output: (text: String, error: Boolean) -> Unit): Int {
+    suspend fun execute(args: List<String>, output: (text: String, error: Boolean) -> Boolean): Int {
         val config = resolveBackend()
         val request = CliInvocation.Command(args, cliCurrentWorkingDirectory())
         return try {
@@ -104,16 +104,20 @@ internal suspend fun postCli(
     request: CliInvocation.Command,
     context: CliContextHeaders,
     protocolVersion: String,
-    output: (text: String, error: Boolean) -> Unit,
+    output: (text: String, error: Boolean) -> Boolean,
     clock: TimeSource = TimeSource.Monotonic,
 ): Int {
     var cursor: CliResumeCursor? = null
     var retryUntil: TimeMark? = null
     var backoff = InitialResumeDelay
-    fun publish(text: String, error: Boolean) {
-        if (text.isNotEmpty()) withCliCredentialDiagnostics("Could not write CLI output.", config.token) {
+    val interruptActive = currentCoroutineContext()[CliInterruptActive]
+    fun publish(text: String, error: Boolean): Boolean {
+        if (text.isEmpty()) return true
+        val written = withCliCredentialDiagnostics("Could not write CLI output.", config.token) {
             output(text, error)
         }
+        if (!written && interruptActive?.interrupted == true) throw CliStartupInterrupted()
+        return written
     }
     while (true) {
         val resume = cursor?.let { CliInvocation.Resume(it) }
@@ -182,6 +186,7 @@ internal suspend fun postCli(
             backoff = minOf(backoff * 2, 2.seconds)
             continue
         }
+        if (result == null) return 1
         publish(result.stdout, false)
         publish(result.stderr, true)
         return result.exitCode
@@ -196,8 +201,8 @@ private fun Exception.isCliDisconnect(): Boolean = this is IOException && this !
 // Bound connection establishment and the first checkpoint, not the resumed business wait.
 private suspend fun receiveUntilAttached(
     deadline: TimeMark?,
-    receive: suspend (onAttached: () -> Unit) -> CliStreamFrame.TerminalResult,
-): CliStreamFrame.TerminalResult {
+    receive: suspend (onAttached: () -> Unit) -> CliStreamFrame.TerminalResult?,
+): CliStreamFrame.TerminalResult? {
     if (deadline == null) return receive {}
     return coroutineScope {
         val timeout = launch {
@@ -257,9 +262,9 @@ internal class CliOutcomeUnknown(cause: Exception, credential: String? = null, r
 // A partial final event must not be accepted as a receipt.
 private suspend fun HttpResponse.readCliStream(
     resume: CliResumeCursor?,
-    output: (text: String, error: Boolean) -> Unit,
+    output: (text: String, error: Boolean) -> Boolean,
     checkpoint: (CliResumeCursor) -> Unit,
-): CliStreamFrame.TerminalResult {
+): CliStreamFrame.TerminalResult? {
     val channel = bodyAsChannel()
     var cursor = resume
     while (true) {
@@ -268,19 +273,19 @@ private suspend fun HttpResponse.readCliStream(
             is CliStreamFrame.Exit -> return CliStreamFrame.TerminalResult("", "", frame.code)
             is CliStreamFrame.Cursor -> {
                 require(cursor == null || cursor == frame.cursor) { "Unexpected CLI resume cursor." }
-                if (cursor == null && frame.stderr.isNotEmpty()) output(frame.stderr, true)
+                if (cursor == null && frame.stderr.isNotEmpty() && !output(frame.stderr, true)) return null
                 cursor = frame.cursor
                 checkpoint(frame.cursor)
             }
             is CliStreamFrame.TerminalOutput -> {
                 val follow = requireNotNull(cursor as? CliResumeCursor.TerminalFollow) { "Missing terminal cursor." }
                 require(frame.nextOffset >= follow.offset) { "Terminal offset moved backwards." }
-                output(frame.text, false)
+                if (!output(frame.text, false)) return null
                 cursor = follow.copy(offset = frame.nextOffset)
                 checkpoint(cursor)
             }
-            is CliStreamFrame.Stdout -> output(frame.text, false)
-            is CliStreamFrame.Stderr -> output(frame.text, true)
+            is CliStreamFrame.Stdout -> if (!output(frame.text, false)) return null
+            is CliStreamFrame.Stderr -> if (!output(frame.text, true)) return null
         }
     }
 }

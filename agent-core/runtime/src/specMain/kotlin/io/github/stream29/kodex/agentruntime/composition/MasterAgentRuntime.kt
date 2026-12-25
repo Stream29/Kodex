@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentruntime.composition
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
-import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentruntime.impl.TurnRunner
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -16,14 +15,13 @@ public fun buildMasterAgentRuntime(
     dependencies: KodexAgentDependencies,
     turnStore: TurnStore = checkNotNull(dependencies.turnStore),
     recoverInterruptedTurns: Boolean = false,
-    streamPublisher: TurnStreamPublisher? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks,
     isSubagent: Boolean = false,
-    streamSink: TurnStreamSink? = streamPublisher as? TurnStreamSink,
-    turnNotificationCallbacks: TurnNotificationCallbacks? = streamPublisher as? TurnNotificationCallbacks,
+    turnStreamSink: TurnStreamSink? = null,
+    turnNotificationCallbacks: TurnNotificationCallbacks? = null,
     timeSource: TimeSource = TimeSource.Monotonic,
 ): AgentRuntime = TurnRunner(
     storage, dependencies, turnStore, recoverInterruptedTurns,
-    streamPublisher, streamSink, turnNotificationCallbacks,
+    turnStreamSink, turnNotificationCallbacks,
     executionReconfigureHooks, isSubagent, timeSource,
 )

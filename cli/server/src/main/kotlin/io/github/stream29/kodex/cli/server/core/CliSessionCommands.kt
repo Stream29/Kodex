@@ -2,10 +2,10 @@
 
 package io.github.stream29.kodex.cli.server.core
 
-import io.github.stream29.kodex.agentsession.contract.normalizeSingleLineAgentName
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.openai.ContentItem
@@ -20,7 +20,6 @@ import kotlinx.serialization.json.put
 internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.SessionList) { args ->
-        args.operands(0)
         executeSessionAgentEnvelope(initialPhase = "list") {
             val rows = backend.listSessionSummaries(args.flag("--include-archived")).map { summary ->
                 CliSessionCatalogRow(
@@ -43,10 +42,8 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.SessionRename) { args ->
-        args.operands(0)
         val rootId = args.requiredAgentId()
-        val rawName = args.option("--name") ?: cliUsage("Missing required --name.")
-        val name = normalizeSingleLineAgentName(rawName) ?: cliUsage("Name must be non-blank single-line text.")
+        val name = args.requireParsed<ParsedStaticArgs.Name>().value
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "rename") {
             if (!backend.isRootAgent(rootId)) throw CliOperationRejected("target_not_found", "The target does not exist.")
             val writtenName = backend.renameSession(rootId, name)
@@ -58,7 +55,6 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.SessionArchive) { args ->
-        args.operands(0)
         val rootId = args.requiredAgentId()
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "archive") {
             val receipt = backend.archiveSession(rootId)
@@ -71,7 +67,6 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.SessionUnarchive) { args ->
-        args.operands(0)
         val rootId = args.requiredAgentId()
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "unarchive") {
             val receipt = backend.unarchiveSession(rootId)
@@ -84,7 +79,6 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.SessionDelete) { args ->
-        args.operands(0)
         val rootId = args.requiredAgentId()
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "delete") {
             val deleted = backend.deleteSession(rootId)
@@ -97,16 +91,15 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
 }
 
 internal suspend fun CliContext.spawnRootSession(backend: CliCoreBackend, args: CliArguments, source: SessionSpawnSource?): CliResult.Text {
-    args.operands(0)
-    val spawn = parseSpawnArguments(args)
-    val initialMessage = args.textInput("--message", required = false)?.also {
+    val spawn = parseSpawnArguments(args, args.requireParsed<ParsedStaticArgs.AcpOverrides>().entries)
+    val initialMessage = args.textInput("--message")?.also {
         if (it.isEmpty()) cliUsage("Initial message must not be empty.")
     }
     return executeSessionAgentEnvelope(initialPhase = "spawn") {
-        val (cwd, provider) = foldSpawnOptions(backend, spawn, source) { phase = it }
+        val (cwd, provider, conditions) = foldSpawnOptions(backend, spawn, source) { phase = it }
         phase = "spawn"
         val request = SessionSpawnRequest(cwd, provider, source, name = args.option("--name"))
-        val reply = when (val result = backend.spawnSession(request)) {
+        val reply = when (val result = backend.spawnSession(request, conditions)) {
             is SessionSpawnResult.Created -> result
             is SessionSpawnResult.Rejected -> throw mapSessionSpawnRejection(result.reason)
         }

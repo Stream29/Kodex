@@ -53,7 +53,7 @@ public sealed interface IndexEvent : IndexCommit, HistoryIndexEvent {
             @SerialName("child_name") public val childName: String = "",
             public val prompt: String = "",
         ) : NoSteer, CompactionRetainedItem, SubagentHistoryCommit {
-            public val notice: String get() = if (childName.isEmpty()) modelNotice else "Subagent $childName created"
+            public val notice: String get() = if (childName.isEmpty()) modelNotice else "$modelNotice ($childName)"
             private val modelNotice: String get() = "Subagent #$childAgentId created"
 
             public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =

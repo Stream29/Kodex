@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentcontext.prefix.render.renderAcp
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
+import io.github.stream29.kodex.provider.llm.AcpOutputSealMode
 import io.github.stream29.kodex.provider.llm.LlmProtocol
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.provider.llm.ContinuationObligation
@@ -57,11 +58,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.filterPendingAcpNativeAsks
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
-import io.github.stream29.kodex.provider.llm.buildCompactionRetainedItems
-import io.github.stream29.kodex.provider.llm.commitRetainedView
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
@@ -714,7 +713,7 @@ internal class AcpLlmProvider(
                     var executionResult: PromptExecutionOutcome
                     while (true) {
                         val priorAlert = resumeAfterAlert
-                        executionResult = host.withStreamingOutput {
+                        executionResult = host.withStreamingOutput(openOnEntry = false) {
                             PromptOutput(
                                 agentId = agentId,
                                 host = host,
@@ -842,6 +841,8 @@ internal class AcpLlmProvider(
         private var handoverConfirmed = false
         private val text = StringBuilder()
         private var part: Part? = null
+        private var partEmittedToSink = false
+        private var hasDeferredReasoningSeal = false
         private var pendingAlert: PendingAlert? = null
         private var latestUsage: AcpContextUsage? = null
         private var lastInvalidNativeAskReason: String? = null
@@ -1473,7 +1474,7 @@ internal class AcpLlmProvider(
                 "Tool call did not complete before ACP turn ended (stopReason=$stopReason).",
             )
             if (part == Part.Reasoning) {
-                flush(finalMessage = false, duringNormalPhase = false)
+                flush(finalMessage = false, duringNormalPhase = false, deferReasoningSeal = true)
             }
             outputWriteMutex.withLock {
                 host.drainDeferredProgressNotes()
@@ -1483,9 +1484,12 @@ internal class AcpLlmProvider(
             val segmentAlert = when {
                 !isAgy -> null
                 hasFinalText && isAgyAlertSegment(text) -> text.toString().trim().also {
+                    val wasEmitted = partEmittedToSink
                     part = null
                     text.clear()
+                    partEmittedToSink = false
                     hasFinalText = false
+                    if (wasEmitted) host.discardStreamingOutput()
                 }
                 pending is PendingAlert.InCurrentMessage -> pending.raw.trim()
                 !hasFinalText && pending is PendingAlert.BeforeBoundary -> pending.message
@@ -1537,6 +1541,7 @@ internal class AcpLlmProvider(
                 patchSettings = observedConfigPatch(),
                 duringNormalPhase = false,
                 isHandover = isHandover,
+                sealDeferredHandover = isHandover && hasDeferredReasoningSeal && part == null,
             )
             return when (decision) {
                 AcpPromptTerminationDecision.CompleteFinal -> FinishPromptOutcome.Completed
@@ -1577,22 +1582,33 @@ internal class AcpLlmProvider(
             appendText(next, delta)
         }
 
+        private fun Part.startedEvent(): AgentStreamEvent = when (this) {
+            Part.Message -> AgentStreamEvent.MessageStarted()
+            Part.Reasoning -> AgentStreamEvent.ReasoningStarted()
+        }
+
+        private fun Part.deltaEvent(delta: String): AgentStreamEvent = when (this) {
+            Part.Message -> AgentStreamEvent.TextDelta(delta = delta)
+            Part.Reasoning -> AgentStreamEvent.ReasoningDelta(delta = delta)
+        }
+
         private suspend fun appendText(next: Part, delta: String) {
             if (part != next) {
                 flush(finalMessage = false, duringNormalPhase = true)
                 part = next
                 text.append(delta)
-                sink.emit(when (next) {
-                    Part.Message -> AgentStreamEvent.MessageStarted()
-                    Part.Reasoning -> AgentStreamEvent.ReasoningStarted()
-                })
+                partEmittedToSink = true
+                sink.emit(next.startedEvent())
             } else {
                 text.append(delta)
+                partEmittedToSink = true
             }
-            sink.emit(when (next) {
-                Part.Message -> AgentStreamEvent.TextDelta(delta = delta)
-                Part.Reasoning -> AgentStreamEvent.ReasoningDelta(delta = delta)
-            })
+            sink.emit(next.deltaEvent(delta)) {
+                val current = part ?: return@emit emptyList()
+                val full = text.toString()
+                if (full.isEmpty()) emptyList()
+                else listOf(current.startedEvent(), current.deltaEvent(full))
+            }
         }
 
         private suspend fun flush(
@@ -1603,21 +1619,30 @@ internal class AcpLlmProvider(
             patchSettings: SettingsPatch? = null,
             duringNormalPhase: Boolean = true,
             isHandover: Boolean = false,
+            deferReasoningSeal: Boolean = false,
+            sealDeferredHandover: Boolean = false,
         ) {
             val endingPart = part
+            var discardedEmittedAlert = false
             if (isAgy && !finalMessage) {
                 val pending = pendingAlert
                 if (part == Part.Message && isAgyAlertSegment(text)) {
                     pendingAlert = PendingAlert.BeforeBoundary(text.toString().trim())
+                    discardedEmittedAlert = partEmittedToSink
                     part = null
                     text.clear()
+                    partEmittedToSink = false
                 } else if (pending is PendingAlert.InCurrentMessage) {
                     pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
                 }
             }
+            if (discardedEmittedAlert) {
+                host.discardStreamingOutput()
+            }
             if (discardBlankMessage && part == Part.Message && text.isBlank()) {
                 part = null
                 text.clear()
+                partEmittedToSink = false
             }
             val output = when (part) {
                 Part.Reasoning -> StableReasoning(ResponseItem.Reasoning(
@@ -1641,7 +1666,30 @@ internal class AcpLlmProvider(
                 StableRetry(0, AcpRecoveryRealProgressMessage, recoveryScope)
             } else null
             val batch = listOfNotNull(output) + trailing + listOfNotNull(progressReset)
-            if (batch.isNotEmpty() || patchSettings != null) commitOutputReconciled(batch, patchSettings, isHandover = isHandover)
+            val sealMode = when {
+                sealDeferredHandover && hasDeferredReasoningSeal && output == null -> AcpOutputSealMode.SealDeferredHandover
+                deferReasoningSeal && output is StableReasoning -> AcpOutputSealMode.DeferReasoning
+                (duringNormalPhase || finalMessage || isHandover) && output != null -> AcpOutputSealMode.SealCommitted
+                else -> AcpOutputSealMode.None
+            }
+            if (sealMode != AcpOutputSealMode.SealDeferredHandover &&
+                sealMode != AcpOutputSealMode.DeferReasoning &&
+                hasDeferredReasoningSeal
+            ) {
+                host.abortAcpOutputSeal()
+                hasDeferredReasoningSeal = false
+            }
+            if (batch.isNotEmpty() || patchSettings != null) {
+                commitOutputReconciled(batch, patchSettings, isHandover = isHandover, sealMode = sealMode)
+            } else if (sealMode == AcpOutputSealMode.SealDeferredHandover) {
+                host.completeAcpOutputSeal(AcpOutputSealMode.SealDeferredHandover)
+                hasDeferredReasoningSeal = false
+            }
+            if (sealMode == AcpOutputSealMode.DeferReasoning && output is StableReasoning) {
+                hasDeferredReasoningSeal = true
+            } else if (sealMode == AcpOutputSealMode.SealDeferredHandover) {
+                hasDeferredReasoningSeal = false
+            }
             if (isHandover) handoverConfirmed = true
             if (isNormalTextProgress) {
                 realProgressObservedInNormalPhase = true
@@ -1649,27 +1697,34 @@ internal class AcpLlmProvider(
             }
             part = null
             text.clear()
-            if (endingPart != null && publishEnd) {
+            partEmittedToSink = false
+            if (endingPart != null && publishEnd && !discardedEmittedAlert) {
                 try {
                     sink.emit(AgentStreamEvent.PartEnded)
                 } catch (emitFailure: Exception) {
-                    if (isHandover && !emitFailure.lostTurnOwnership()) {
+                    if ((isHandover || sealMode != AcpOutputSealMode.None) && !emitFailure.lostTurnOwnership()) {
                         AcpProviderLogger.warn(emitFailure) {
-                            "Failed to emit PartEnded after confirmed ACP native ask handover for agent=${agentId.value}."
+                            "Failed to emit PartEnded after confirmed ACP output commit for agent=${agentId.value}."
                         }
                     } else {
                         throw emitFailure
                     }
                 }
             }
+            if (sealMode == AcpOutputSealMode.SealCommitted) {
+                withContext(NonCancellable) {
+                    host.completeAcpOutputSeal(AcpOutputSealMode.SealCommitted)
+                }
+            }
         }
 
-        private suspend fun isCommittedBatchAlreadyDurable(
+        private suspend fun findUniqueCommittedBatchIndex(
             beforeFrontier: MainTrackFrontier,
             beforeHead: TimelineHead,
             batch: List<AgentCommit>,
-        ): Boolean {
-            if (batch.isEmpty()) return false
+            patchSettings: SettingsPatch?,
+        ): Long? {
+            if (batch.isEmpty()) return null
             val afterFrontier = host.currentFrontier()
             val afterHead = host.storage.currentHead()
             if (afterFrontier.revertClock != beforeFrontier.revertClock ||
@@ -1677,26 +1732,52 @@ internal class AcpLlmProvider(
                 afterHead.revertClock != beforeHead.revertClock ||
                 afterHead.headIndex <= beforeHead.headIndex
             ) {
-                return false
+                return null
             }
-            val types = batch.mapTo(mutableSetOf()) { it.commitType }
+            val types = batch.mapTo(mutableSetOf()) { it.commitType }.apply {
+                if (patchSettings != null) add(CommitType.SnapshotLlmSettings)
+            }
             val rows = host.storage.getCommitsIn(
                 (beforeHead.headIndex + 1)..afterHead.headIndex,
                 types,
                 afterFrontier.revertClock,
             )
-            if (rows.isEmpty()) return false
+            if (rows.isEmpty()) return null
             val groups = LinkedHashMap<Long, MutableList<AgentCommit>>()
             for (row in rows) {
                 groups.getOrPut(row.commitIndex) { mutableListOf() }.add(row.commit)
             }
-            return groups.values.any { committed -> containsCommitsInOrder(committed, batch) }
+            val matches = mutableListOf<Long>()
+            for ((commitIndex, committed) in groups) {
+                if (!containsCommitsInOrder(committed, batch)) continue
+                if (patchSettings != null) {
+                    val previous = if (commitIndex > 1L) {
+                        host.storage.getSettingsAtOrNull(commitIndex - 1L)
+                    } else null
+                    val expectedPatch = previous?.let(patchSettings)?.takeUnless { it == previous }
+                    val actualPatch = committed.filterIsInstance<KodexAgentSettings>().singleOrNull()
+                    if (expectedPatch != null) {
+                        if (actualPatch != expectedPatch) continue
+                    } else if (actualPatch != null) {
+                        continue
+                    }
+                }
+                matches += commitIndex
+            }
+            return matches.singleOrNull()
         }
+
+        private suspend fun isCommittedBatchAlreadyDurable(
+            beforeFrontier: MainTrackFrontier,
+            beforeHead: TimelineHead,
+            batch: List<AgentCommit>,
+        ): Boolean = findUniqueCommittedBatchIndex(beforeFrontier, beforeHead, batch, patchSettings = null) != null
 
         private suspend fun commitOutputReconciled(
             batch: List<AgentCommit>,
             patchSettings: SettingsPatch? = null,
             isHandover: Boolean = false,
+            sealMode: AcpOutputSealMode = AcpOutputSealMode.None,
         ) {
             outputWriteMutex.withLock {
                 if (isHandover && (quarantineStarted || cursorQuarantined)) {
@@ -1708,17 +1789,22 @@ internal class AcpLlmProvider(
                 val beforeFrontier = host.currentFrontier()
                 val beforeHead = host.storage.currentHead()
                 try {
-                    host.append(batch, patchSettings)
+                    host.withAcpCommitSeal(sealMode) {
+                        host.append(batch, patchSettings)
+                    }
                 } catch (writeFailure: Exception) {
                     if (writeFailure.lostTurnOwnership() || (!isHandover && writeFailure.isWriteFenceLoss())) {
                         throw writeFailure
                     }
-                    val alreadyDurable = try {
-                        isCommittedBatchAlreadyDurable(beforeFrontier, beforeHead, batch)
+                    val recoveredCommitIndex = try {
+                        findUniqueCommittedBatchIndex(beforeFrontier, beforeHead, batch, patchSettings)
                     } catch (reReadFailure: Exception) {
                         if (reReadFailure.lostTurnOwnership()) {
                             reReadFailure.addSuppressedIfSafe(writeFailure)
                             throw reReadFailure
+                        }
+                        if (sealMode != AcpOutputSealMode.None) {
+                            host.abortAcpOutputSeal()
                         }
                         if (isHandover) {
                             throw RecoverableTurnInterruptionException(
@@ -1727,13 +1813,19 @@ internal class AcpLlmProvider(
                             ).apply { addSuppressedIfSafe(reReadFailure) }
                         }
                         writeFailure.addSuppressedIfSafe(reReadFailure)
-                        false
+                        null
                     }
-                    if (alreadyDurable) {
+                    if (recoveredCommitIndex != null) {
+                        if (sealMode != AcpOutputSealMode.None) {
+                            host.confirmAcpRecoveredSeal(beforeFrontier, recoveredCommitIndex, sealMode)
+                        }
                         AcpProviderLogger.warn(writeFailure) {
-                            "ACP output batch already durable for agent=${agentId.value} despite write error; skipping duplicate write."
+                            "ACP output batch already durable at $recoveredCommitIndex for agent=${agentId.value} despite write error; skipping duplicate write."
                         }
                         return
+                    }
+                    if (sealMode != AcpOutputSealMode.None) {
+                        host.abortAcpOutputSeal()
                     }
                     throw writeFailure
                 }
@@ -2134,10 +2226,7 @@ internal class AcpLlmProvider(
             val active = host.storage.activeAcpContinuationWithIndex(settings, frontier)?.cursor
                 ?.takeIf { it.lastDispatchedCommitIndex != null }
             val headIndex = host.storage.headIndexAt(frontier)
-            val checkpoint = AcpSwitchCodec.summaryCheckpoint(
-                host.storage.activeMessageWindowAt(headIndex, frontier.revertClock),
-                host.storage.buildCompactionRetainedItems(headIndex, frontier.revertClock),
-            )
+            val checkpoint = host.storage.acpSummaryAt(headIndex, frontier.revertClock)
             val nextSettings = settings.copy(
                 windowNumber = settings.windowNumber + 1,
                 previousWindowId = settings.windowId,
@@ -2148,8 +2237,8 @@ internal class AcpLlmProvider(
                 usage: AcpContextUsage? = null,
                 invalidationReason: String = CompactionSummaryInvalidationReason,
             ): Long =
-                host.storage.commitRetainedView(listOfNotNull(
-                    checkpoint, nextSettings, usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) },
+                host.storage.commitAcpSummary(checkpoint, listOfNotNull(
+                    nextSettings, usage?.let { LlmRequestMeta.Usage(it.used, it.normalizedContextWindowTokens()) },
                     cursor
                         ?: Continuation.Invalid(invalidationReason, active?.lastDispatchedCommitIndex),
                     Resume().takeIf { trigger == CompactionTrigger.Auto },

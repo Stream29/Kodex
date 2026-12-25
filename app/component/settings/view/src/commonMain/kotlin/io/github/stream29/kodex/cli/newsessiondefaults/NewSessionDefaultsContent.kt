@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.settings.contract.NewSessionSettingsViewModel
 import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.cli.modelcatalog.GeminiCandidateRisk
 import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
 import io.github.stream29.kodex.cli.settings.settingsDisplayLabel
@@ -111,9 +110,6 @@ public actual fun NewSessionDefaultsContent(
                             else -> null
                         },
                     )
-                }
-                if (selectingGemini && state.modelOptions.isNotEmpty()) {
-                    UiProse(GeminiCandidateRisk, UiTextRole.Supporting)
                 }
                 if (pendingGemini == null && (responses != null || staged != null || gemini != null)) {
                     val effort = if (staged == null) responses?.reasoningEffort ?: gemini?.reasoningEffort else null

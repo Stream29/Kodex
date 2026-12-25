@@ -8,6 +8,8 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentCommitPage
+import io.github.stream29.kodex.agentsession.CreationConditions
+import io.github.stream29.kodex.agentsession.CreationFacts
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.contract.BackendAskReceipt
@@ -22,6 +24,7 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.*
@@ -31,13 +34,13 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 
-/** Snapshot of an Agent's current durable/live status used by `kodex agent status` and spawn inheritance. */
+/** Snapshot of an Agent's current durable/live status used by `kodex agent status`. */
 public data class CliAgentSnapshot(
     public val latestIndex: Long,
     public val settings: KodexAgentSettings,
@@ -140,7 +143,8 @@ public interface CliCoreBackend {
     // --- Sessions ---
     public suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary>
     public suspend fun isRootAgent(agentId: AgentId): Boolean
-    public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
+    public suspend fun readCreationFacts(agentId: AgentId): CreationFacts
+    public suspend fun spawnSession(request: SessionSpawnRequest, conditions: CreationConditions?): SessionSpawnResult
     public suspend fun renameSession(rootAgentId: AgentId, name: String): String
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
@@ -157,7 +161,7 @@ public interface CliCoreBackend {
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted
-    public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
+    public suspend fun spawnSubagent(request: SubagentSpawnRequest, conditions: CreationConditions?): SubagentSpawnResult
     public suspend fun submitAgentMessage(
         agentId: AgentId,
         commandId: String,
@@ -190,13 +194,19 @@ public interface CliCoreBackend {
     public suspend fun deleteAcpClientConfig(id: String): Boolean
 
     // --- MCP (non-OAuth management + dynamic tools) ---
+    /** Actively refreshes authorization progress before returning states sorted ascending by `serverName`. */
     public suspend fun getMcpServers(): List<McpManagedServerState>
-    public fun observeMcpServers(): Flow<List<McpManagedServerState>>
+    /** Exposes states sorted ascending by `serverName` in both [StateFlow.value] and emissions, without refreshing authorization progress. */
+    public fun observeMcpServers(): StateFlow<List<McpManagedServerState>>
     public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
     public suspend fun reconnectMcpServer(serverName: String): Unit
     public suspend fun logoutMcpServer(serverName: String): Unit
-    public suspend fun listMcpTools(serverName: String): List<McpCatalogTool>
-    public suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult
+    public suspend fun mcpClient(serverName: String): McpClient?
+    public suspend fun callMcpTool(
+        client: McpClient,
+        toolName: String,
+        arguments: suspend () -> JsonObject,
+    ): CallToolResult?
 
     // --- Providers (non-OAuth; masked summaries only) ---
     public suspend fun listProviders(): List<ProviderSummary>

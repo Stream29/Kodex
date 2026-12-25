@@ -1,10 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.cloudbackend.BusinessSlowWriter
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
 import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
+import io.github.stream29.kodex.app.cloudbackend.cancelForClientDisconnect
 import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
 import io.github.stream29.kodex.app.cloudbackend.isClosedBusinessTransport
 import io.github.stream29.kodex.app.cloudbackend.isDisconnectedWrite
@@ -70,6 +73,12 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private val cliRouteLogger = KotlinLogging.logger {}
 
+private const val CliPostgresConnectionUnavailableMessage =
+    "Storage connection failed before a response was sent. " +
+        "Read-only queries returned no result; if this command may have side effects, " +
+        "its outcome is unconfirmed—inspect the original receipt and current state with read-only commands " +
+        "rather than re-sending directly."
+
 private val CliWriteDisconnectObserverKey = AttributeKey<CliWriteDisconnectObserver>("CliWriteDisconnectObserver")
 
 private class CliWriteDisconnectObserver(
@@ -84,7 +93,7 @@ private class CliWriteDisconnectObserver(
         call.observeJettyWriteFailure { failure ->
             if (failure.isClosedBusinessTransport() || call.isDisconnectedWrite(failure)) {
                 writeDisconnect.compareAndSet(null, failure)
-                activeWriter.get()?.cancel(CancellationException("Client disconnected", failure))
+                activeWriter.get()?.cancelForClientDisconnect()
             }
         }
     }
@@ -210,11 +219,25 @@ internal fun Route.installCloudCliRoute(
             throw failure
         } catch (failure: Exception) {
             if (call.response.isCommitted) throw failure
-            // Do not echo request bodies, authentication material or upstream exception strings.
-            cliRouteLogger.error(failure.forDiagnosticLog()) {
-                "Unhandled /api/cli failure (requestId=${call.callId ?: "none"})."
+            if (failure is PostgresFailure && failure.kind == PostgresErrorKind.ConnectionException) {
+                cliRouteLogger.warn(failure.forDiagnosticLog()) {
+                    "Storage connection failure on /api/cli (requestId=${call.callId ?: "none"})."
+                }
+                cliBusinessFailure(
+                    BusinessRejected(
+                        code = BusinessErrorCode.UNAVAILABLE,
+                        message = CliPostgresConnectionUnavailableMessage,
+                        cause = failure,
+                    ),
+                    describe = Throwable::businessDiagnostic,
+                )
+            } else {
+                // Do not echo request bodies, authentication material or upstream exception strings.
+                cliRouteLogger.error(failure.forDiagnosticLog()) {
+                    "Unhandled /api/cli failure (requestId=${call.callId ?: "none"})."
+                }
+                cliBusinessFailure(BusinessErrorCode.INTERNAL)
             }
-            cliBusinessFailure(BusinessErrorCode.INTERNAL)
         }
         call.respondCliText(result)
     }.apply {

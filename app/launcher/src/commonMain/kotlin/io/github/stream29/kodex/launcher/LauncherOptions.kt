@@ -104,14 +104,22 @@ internal class LauncherOptions(
     private val readText: (Path) -> String? = ::launcherReadText,
 ) {
     val subcommand: LauncherSubcommand? = parseLauncherSubcommand(arguments)
-    val isDaemonStatus: Boolean get() = commandKey() == ("daemon" to "status")
-    val interactive: Boolean get() = arguments.firstOrNull() == "tui"
+    private val local: LocalInvocation? = if (subcommand == null) parseLocalInvocation(arguments) else null
+    private val leaf: LocalInvocation.Leaf? get() = local as? LocalInvocation.Leaf
+
+    val isDaemonStatus: Boolean get() = leaf?.kind == LocalInvocation.Leaf.Kind.DaemonStatus
+    val isHelp: Boolean
+        get() = when (val invocation = local) {
+            is LocalInvocation.Group -> invocation.help
+            is LocalInvocation.Leaf -> invocation.help
+            null -> false
+        }
+    val usageError: String? get() = if (isDaemonStatus) null else leaf?.usageError
+    val interactive: Boolean get() = leaf?.interactive == true
     val force: Boolean get() = subcommand is LauncherSubcommand.Update || env("KODEX_LAUNCHER_FORCE_UPDATE") == "1"
     val autoUpdate: Boolean get() = env("KODEX_NO_AUTO_UPDATE") != "1"
     val daemonAutoUpdateHandoff: Boolean
-        get() = commandKey() == ("daemon" to "run") &&
-            !hasHelpFlag(DaemonRunValueOptions) &&
-            localFlag(DaemonAutoUpdateHandoffFlag, DaemonRunValueOptions)
+        get() = leaf?.let { it.kind == LocalInvocation.Leaf.Kind.DaemonRun && it.autoUpdateHandoff } == true
 
     fun cacheRoot(windows: Boolean): Path =
         env("KODEX_CACHE_DIR").nonBlank()?.let(::Path)
@@ -121,33 +129,47 @@ internal class LauncherOptions(
     fun backendUrl(): String? {
         if (isDaemonStatus) return null
         val envLoopback = env(AllowInsecureLoopbackEnvironmentVariable) == "1"
-        val refreshTarget = if (env("KODEX_LAUNCHER_FORCE_UPDATE") == "1" && env("KODEX_LAUNCHER_RETRIED") == "1") {
-            env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()
-        } else null
-        if (refreshTarget != null) {
-            return normalizeLauncherBackend(refreshTarget, envLoopback)
+        retryBackendUrl()?.let { return normalizeLauncherBackend(it, envLoopback) }
+        val targetLeaf = leaf
+        if (targetLeaf == null) {
+            val explicitUrl = (subcommand as? LauncherSubcommand.Update)?.backendUrl
+                ?.let { BootstrapValue.Valid(it) }
+                ?: BootstrapValue.Absent
+            return defaultBackendUrl(envLoopback, explicitUrl = explicitUrl, explicitConfig = BootstrapValue.Absent)
         }
-        return when (commandKey()) {
-            "daemon" to "enroll" -> daemonEnrollBackendUrl(envLoopback)
-            "daemon" to "register" -> daemonRegisterBackendUrl(envLoopback)
-            "daemon" to "run" -> daemonRunBackendUrl(envLoopback)
-            else -> defaultBackendUrl(envLoopback)
+        return when (targetLeaf.kind) {
+            LocalInvocation.Leaf.Kind.DaemonEnroll -> daemonEnrollBackendUrl(targetLeaf, envLoopback)
+            LocalInvocation.Leaf.Kind.DaemonRegister -> daemonRegisterBackendUrl(targetLeaf, envLoopback)
+            LocalInvocation.Leaf.Kind.DaemonRun -> daemonRunBackendUrl(targetLeaf, envLoopback)
+            LocalInvocation.Leaf.Kind.ConfigLogin ->
+                defaultBackendUrl(envLoopback, explicitUrl = targetLeaf.backendUrl, explicitConfig = targetLeaf.config)
+            LocalInvocation.Leaf.Kind.ConfigStatus,
+            LocalInvocation.Leaf.Kind.ConfigLogout ->
+                defaultBackendUrl(envLoopback, explicitUrl = BootstrapValue.Absent, explicitConfig = targetLeaf.config)
+            LocalInvocation.Leaf.Kind.Tui ->
+                defaultBackendUrl(envLoopback, explicitUrl = BootstrapValue.Absent, explicitConfig = BootstrapValue.Absent)
+            LocalInvocation.Leaf.Kind.DaemonStatus -> null
         }
     }
 
-    private fun daemonEnrollBackendUrl(envLoopback: Boolean): String? {
-        if (hasHelpFlag(DaemonEnrollValueOptions)) return null
-        val raw = localOption("--backend-url", DaemonEnrollValueOptions) ?: return null
-        val allowLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonEnrollValueOptions)
+    private fun retryBackendUrl(): String? =
+        if (env("KODEX_LAUNCHER_FORCE_UPDATE") == "1" && env("KODEX_LAUNCHER_RETRIED") == "1") {
+            env("KODEX_LAUNCHER_RETRY_BACKEND_URL").nonBlank()
+        } else null
+
+    private fun daemonEnrollBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
+        if (leaf.help) return null
+        val raw = (leaf.backendUrl as? BootstrapValue.Valid)?.value ?: return null
+        val allowLoopback = envLoopback || leaf.allowInsecureLocal
         return normalizeLauncherBackend(raw, allowLoopback)
     }
 
-    private fun daemonRegisterBackendUrl(envLoopback: Boolean): String? {
-        if (hasHelpFlag(DaemonRegisterValueOptions)) return null
-        val raw = localOption("--backend-url", DaemonRegisterValueOptions)
+    private fun daemonRegisterBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
+        if (leaf.help) return null
+        val raw = (leaf.backendUrl as? BootstrapValue.Valid)?.value
             ?: env("KODEX_AGENT_BACKEND_URL").nonBlank()
             ?: return null
-        val explicitLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonRegisterValueOptions)
+        val explicitLoopback = envLoopback || leaf.allowInsecureLocal
         if (explicitLoopback) return normalizeLauncherBackend(raw, allowInsecureLoopback = true)
 
         val normalizedTarget = try {
@@ -157,10 +179,10 @@ internal class LauncherOptions(
         }
         if (normalizedTarget.isSecure) return normalizedTarget.httpBaseUrl
 
-        val candidateEnvId = localOption("--env-id", DaemonRegisterValueOptions)
+        val candidateEnvId = (leaf.envId as? BootstrapValue.Valid)?.value
             ?: env("KODEX_AGENT_ENV_ID").nonBlank()
         val savedConsent = if (candidateEnvId != null) {
-            val configPath = resolveAuthConfigPath(localOption("--config", DaemonRegisterValueOptions))
+            val configPath = resolveAuthConfigPath((leaf.config as? BootstrapValue.Valid)?.value)
             readText(configPath)?.let { yaml ->
                 val metadata = decodeLauncherAuthMetadata(yaml)
                 if (metadata.hasDaemonSection && metadata.daemonEnvironmentId == candidateEnvId && metadata.backendUrl != null) {
@@ -177,10 +199,10 @@ internal class LauncherOptions(
         return normalizeLauncherBackend(raw, allowInsecureLoopback = savedConsent)
     }
 
-    private fun daemonRunBackendUrl(envLoopback: Boolean): String? {
-        if (hasHelpFlag(DaemonRunValueOptions)) return null
-        val explicitLoopback = envLoopback || localFlag("--allow-insecure-local", DaemonRunValueOptions)
-        val explicitConfig = localOption("--config", DaemonRunValueOptions)
+    private fun daemonRunBackendUrl(leaf: LocalInvocation.Leaf, envLoopback: Boolean): String? {
+        if (leaf.help) return null
+        val explicitLoopback = envLoopback || leaf.allowInsecureLocal
+        val explicitConfig = (leaf.config as? BootstrapValue.Valid)?.value
         val configPath = resolveAuthConfigPath(explicitConfig)
         val yaml = readText(configPath)
         if (yaml == null) {
@@ -198,7 +220,7 @@ internal class LauncherOptions(
             "Missing 'backend_url' for daemon configuration in $configPath."
         }
         val normalizedSavedUrl = normalizeAuthMetadataBackendUrl(savedUrl)
-        val explicitEnvId = localOption("--env-id", DaemonRunValueOptions)
+        val explicitEnvId = (leaf.envId as? BootstrapValue.Valid)?.value
         if (explicitEnvId != null && explicitEnvId != metadata.daemonEnvironmentId) {
             val fallback = env("KODEX_AGENT_BACKEND_URL").nonBlank() ?: return null
             return normalizeLauncherBackend(fallback, explicitLoopback)
@@ -207,13 +229,20 @@ internal class LauncherOptions(
         return normalizeLauncherBackend(savedUrl, allowLoopback)
     }
 
-    private fun defaultBackendUrl(envLoopback: Boolean): String? {
-        val raw = bootstrapBackendUrlOption()
-            ?: env("KODEX_BACKEND_URL").nonBlank()
-            ?: run {
-                val configPath = resolveAuthConfigPath(localConfigOption())
-                readText(configPath)?.let(::decodeBackendUrl)
+    private fun defaultBackendUrl(
+        envLoopback: Boolean,
+        explicitUrl: BootstrapValue<String>,
+        explicitConfig: BootstrapValue<String>,
+    ): String? {
+        val raw = when (explicitUrl) {
+            is BootstrapValue.Valid -> explicitUrl.value
+            BootstrapValue.Invalid -> return null
+            BootstrapValue.Absent -> env("KODEX_BACKEND_URL").nonBlank() ?: when (explicitConfig) {
+                is BootstrapValue.Valid -> readText(Path(explicitConfig.value))?.let(::decodeBackendUrl)
+                BootstrapValue.Invalid -> return null
+                BootstrapValue.Absent -> readText(resolveAuthConfigPath(null))?.let(::decodeBackendUrl)
             }
+        }
         return raw?.let { normalizeLauncherBackend(it, envLoopback) }
     }
 
@@ -221,99 +250,258 @@ internal class LauncherOptions(
         val config = explicitConfig ?: env("KODEX_AUTH_CONFIG").nonBlank()
         return config?.let(::Path) ?: Path(home(), ".kodex", "auth.yml")
     }
+}
 
-    private fun commandKey(): Pair<String, String>? =
-        if (arguments.size >= 2) arguments[0] to arguments[1] else null
+private sealed interface BootstrapValue<out T> {
+    data object Absent : BootstrapValue<Nothing>
+    data class Valid<T>(val value: T) : BootstrapValue<T>
+    data object Invalid : BootstrapValue<Nothing>
+}
 
-    private fun bootstrapBackendUrlOption(): String? {
-        if (subcommand is LauncherSubcommand.Update) return subcommand.backendUrl
-        val key = commandKey() ?: return null
-        if (key !in BootstrapBackendUrlCommands) return null
-        return localOption("--backend-url", LocalValueOptions.getValue(key))
-    }
+private sealed interface LocalInvocation {
+    data class Group(val help: Boolean) : LocalInvocation
 
-    private fun localConfigOption(): String? {
-        val key = commandKey() ?: return null
-        if (key !in LocalConfigCommands) return null
-        return localOption("--config", LocalValueOptions.getValue(key))
-    }
-
-    private fun localOption(flag: String, valueOptions: Set<String>): String? {
-        var result: String? = null
-        var index = 2
-        while (index < arguments.size) {
-            val arg = arguments[index++]
-            when {
-                arg == "--" -> break
-                arg == flag -> {
-                    require(result == null) { "$flag cannot be repeated." }
-                    val next = arguments.getOrNull(index++)
-                    require(next != null && !next.startsWith("--")) { "Missing value for $flag." }
-                    result = next.nonBlank() ?: error("Missing value for $flag.")
-                }
-                arg.startsWith("$flag=") -> {
-                    require(result == null) { "$flag cannot be repeated." }
-                    result = arg.substringAfter('=').nonBlank() ?: error("Missing value for $flag.")
-                }
-                // Do not interpret values of other local CLI options as launcher flags.
-                arg in valueOptions -> index++
-            }
+    data class Leaf(
+        val kind: Kind,
+        val help: Boolean = false,
+        val interactive: Boolean = false,
+        val backendUrl: BootstrapValue<String> = BootstrapValue.Absent,
+        val config: BootstrapValue<String> = BootstrapValue.Absent,
+        val envId: BootstrapValue<String> = BootstrapValue.Absent,
+        val allowInsecureLocal: Boolean = false,
+        val autoUpdateHandoff: Boolean = false,
+        val usageError: String? = null,
+    ) : LocalInvocation {
+        enum class Kind {
+            Tui,
+            ConfigLogin,
+            ConfigStatus,
+            ConfigLogout,
+            DaemonRegister,
+            DaemonRun,
+            DaemonStatus,
+            DaemonEnroll,
         }
-        return result
-    }
-
-    private fun localFlag(flag: String, valueOptions: Set<String>): Boolean {
-        var index = 2
-        while (index < arguments.size) {
-            val arg = arguments[index++]
-            when {
-                arg == "--" -> break
-                arg == flag -> return true
-                arg in valueOptions -> index++
-            }
-        }
-        return false
-    }
-
-    private fun hasHelpFlag(valueOptions: Set<String>): Boolean =
-        localFlag("-h", valueOptions) || localFlag("--help", valueOptions)
-
-    private companion object {
-        val ConfigLoginValueOptions: Set<String> =
-            setOf("--backend-url", "--config", "--token", "--username", "--file")
-        val ConfigReadOnlyValueOptions: Set<String> =
-            setOf("--config")
-        val DaemonRegisterValueOptions: Set<String> = setOf(
-            "--backend-url", "--config", "--token", "--env-id", "--name",
-            "--backend-id", "--hostname", "--reconnect-delay-ms", "--username", "--file",
-        )
-        val DaemonRunValueOptions: Set<String> = setOf(
-            "--config", "--env-id", "--name", "--backend-id", "--hostname", "--reconnect-delay-ms",
-        )
-        val DaemonEnrollValueOptions: Set<String> = setOf(
-            "--backend-url", "--config", "--token", "--name", "--hostname", "--kodex-bin",
-        )
-
-        val LocalValueOptions: Map<Pair<String, String>, Set<String>> = mapOf(
-            ("config" to "login") to ConfigLoginValueOptions,
-            ("config" to "status") to ConfigReadOnlyValueOptions,
-            ("config" to "logout") to ConfigReadOnlyValueOptions,
-            ("daemon" to "register") to DaemonRegisterValueOptions,
-            ("daemon" to "run") to DaemonRunValueOptions,
-            ("daemon" to "enroll") to DaemonEnrollValueOptions,
-        )
-
-        val BootstrapBackendUrlCommands: Set<Pair<String, String>> = setOf(
-            "config" to "login",
-        )
-
-        val LocalConfigCommands: Set<Pair<String, String>> = setOf(
-            "config" to "login",
-            "config" to "status",
-            "config" to "logout",
-        )
     }
 }
+
+private class LeafOptionSpec(
+    val kind: LocalInvocation.Leaf.Kind,
+    val hasBackendUrl: Boolean = false,
+    val hasConfig: Boolean = false,
+    val hasEnvId: Boolean = false,
+    val hasAllowInsecureLocal: Boolean = false,
+    val hasAutoUpdateHandoff: Boolean = false,
+    val otherValueOptions: Set<String> = emptySet(),
+    val otherFlagOptions: Set<String> = emptySet(),
+)
+
+private val TuiSpec = LeafOptionSpec(LocalInvocation.Leaf.Kind.Tui)
+
+private val ConfigSpecs: Map<String, LeafOptionSpec?> = mapOf(
+    "login" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.ConfigLogin,
+        hasBackendUrl = true,
+        hasConfig = true,
+        otherValueOptions = setOf("--token", "--username", "--file"),
+        otherFlagOptions = setOf("--password", "--no-verify"),
+    ),
+    "status" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.ConfigStatus,
+        hasConfig = true,
+    ),
+    "logout" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.ConfigLogout,
+        hasConfig = true,
+    ),
+)
+
+private val DaemonSpecs: Map<String, LeafOptionSpec?> = mapOf(
+    "register" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.DaemonRegister,
+        hasBackendUrl = true,
+        hasConfig = true,
+        hasEnvId = true,
+        hasAllowInsecureLocal = true,
+        otherValueOptions = setOf(
+            "--token", "--name", "--backend-id", "--hostname",
+            "--reconnect-delay-ms", "--username", "--file",
+        ),
+        otherFlagOptions = setOf("--password"),
+    ),
+    "run" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.DaemonRun,
+        hasConfig = true,
+        hasEnvId = true,
+        hasAllowInsecureLocal = true,
+        hasAutoUpdateHandoff = true,
+        otherValueOptions = setOf("--name", "--backend-id", "--hostname", "--reconnect-delay-ms"),
+    ),
+    "status" to null,
+    "enroll" to LeafOptionSpec(
+        kind = LocalInvocation.Leaf.Kind.DaemonEnroll,
+        hasBackendUrl = true,
+        hasConfig = true,
+        hasAllowInsecureLocal = true,
+        otherValueOptions = setOf("--token", "--name", "--hostname", "--kodex-bin"),
+        otherFlagOptions = setOf("--foreground"),
+    ),
+)
+
+private fun parseLocalInvocation(arguments: List<String>): LocalInvocation? = when (arguments.firstOrNull()) {
+    "tui" -> {
+        if (arguments.size == 1 || (arguments.size == 2 && arguments[1] == "--")) {
+            LocalInvocation.Leaf(LocalInvocation.Leaf.Kind.Tui, interactive = true)
+        } else {
+            parseLeaf(TuiSpec, arguments, startIndex = 1)
+        }
+    }
+    "config" -> parseGroup(arguments, ConfigSpecs)
+    "daemon" -> parseGroup(arguments, DaemonSpecs)
+    else -> null
+}
+
+private fun parseGroup(
+    arguments: List<String>,
+    subcommands: Map<String, LeafOptionSpec?>,
+): LocalInvocation {
+    val second = arguments.getOrNull(1) ?: return LocalInvocation.Group(help = true)
+    val subcommandIndex = if (second == "--") 2 else 1
+    val subcommand = arguments.getOrNull(subcommandIndex) ?: return LocalInvocation.Group(help = true)
+    if (subcommand in subcommands) {
+        val spec = subcommands[subcommand]
+            ?: return LocalInvocation.Leaf(LocalInvocation.Leaf.Kind.DaemonStatus)
+        return parseLeaf(spec, arguments, startIndex = subcommandIndex + 1)
+    }
+    if (second == "--") return LocalInvocation.Group(help = false)
+    // Group commands disable interspersed args: stop at the first non-help token.
+    var help = false
+    for (index in 1 until arguments.size) {
+        val arg = arguments[index]
+        if (arg == "--help" || isShortHelpGroup(arg)) help = true else break
+    }
+    return LocalInvocation.Group(help = help)
+}
+
+private fun parseLeaf(
+    spec: LeafOptionSpec,
+    arguments: List<String>,
+    startIndex: Int,
+): LocalInvocation.Leaf {
+    var help = false
+    var backendUrl: BootstrapValue<String> = BootstrapValue.Absent
+    var config: BootstrapValue<String> = BootstrapValue.Absent
+    var envId: BootstrapValue<String> = BootstrapValue.Absent
+    var allowInsecureLocal = false
+    var allowInsecureLocalSeen = false
+    var autoUpdateHandoff = false
+    var autoUpdateHandoffSeen = false
+    var usageError: String? = null
+
+    fun recordError(message: String) {
+        if (usageError == null) usageError = message
+    }
+
+    var index = startIndex
+    fun readValue(
+        current: BootstrapValue<String>,
+        flagName: String,
+        hasAttached: Boolean,
+        attached: String,
+        requireNonBlank: Boolean,
+    ): BootstrapValue<String> {
+        val raw = if (hasAttached) {
+            attached
+        } else if (index < arguments.size) {
+            arguments[index++]
+        } else {
+            recordError(if (current is BootstrapValue.Absent) "Missing value for $flagName." else "$flagName cannot be repeated.")
+            return BootstrapValue.Invalid
+        }
+        if (current !is BootstrapValue.Absent) {
+            recordError("$flagName cannot be repeated.")
+            return BootstrapValue.Invalid
+        }
+        if (!requireNonBlank) return BootstrapValue.Valid(raw)
+        val trimmed = raw.nonBlank()
+        if (trimmed == null) {
+            recordError("Missing value for $flagName.")
+            return BootstrapValue.Invalid
+        }
+        return BootstrapValue.Valid(trimmed)
+    }
+
+    while (index < arguments.size) {
+        val arg = arguments[index++]
+        when {
+            arg == "--" -> break
+            arg == "--help" || isShortHelpGroup(arg) -> help = true
+            arg == "-" || !arg.startsWith('-') -> continue
+            else -> {
+                val eq = arg.indexOf('=')
+                val name = if (eq >= 0) arg.substring(0, eq) else arg
+                val hasAttached = eq >= 0
+                val attached = if (hasAttached) arg.substring(eq + 1) else ""
+                when {
+                    spec.hasBackendUrl && name == "--backend-url" ->
+                        backendUrl = readValue(backendUrl, name, hasAttached, attached, requireNonBlank = true)
+                    spec.hasConfig && name == "--config" ->
+                        config = readValue(config, name, hasAttached, attached, requireNonBlank = true)
+                    spec.hasEnvId && name == "--env-id" ->
+                        envId = readValue(envId, name, hasAttached, attached, requireNonBlank = false)
+                    spec.hasAllowInsecureLocal && name == "--allow-insecure-local" -> {
+                        when {
+                            hasAttached -> {
+                                allowInsecureLocal = false
+                                recordError("$name does not take a value.")
+                            }
+                            allowInsecureLocalSeen -> {
+                                allowInsecureLocal = false
+                                recordError("$name cannot be repeated.")
+                            }
+                            else -> allowInsecureLocal = true
+                        }
+                        allowInsecureLocalSeen = true
+                    }
+                    spec.hasAutoUpdateHandoff && name == DaemonAutoUpdateHandoffFlag -> {
+                        when {
+                            hasAttached -> {
+                                autoUpdateHandoff = false
+                                recordError("$name does not take a value.")
+                            }
+                            autoUpdateHandoffSeen -> {
+                                autoUpdateHandoff = false
+                                recordError("$name cannot be repeated.")
+                            }
+                            else -> autoUpdateHandoff = true
+                        }
+                        autoUpdateHandoffSeen = true
+                    }
+                    name in spec.otherValueOptions -> {
+                        if (!hasAttached && index < arguments.size) index++
+                    }
+                    !hasAttached && name in spec.otherFlagOptions -> Unit
+                    // Unknown option: stop scanning so its uncertain suffix cannot steer bootstrap or errors.
+                    else -> break
+                }
+            }
+        }
+    }
+
+    return LocalInvocation.Leaf(
+        kind = spec.kind,
+        help = help,
+        backendUrl = backendUrl,
+        config = config,
+        envId = envId,
+        allowInsecureLocal = allowInsecureLocal && !help,
+        autoUpdateHandoff = autoUpdateHandoff && !help,
+        usageError = usageError?.takeUnless { help },
+    )
+}
+
+private fun isShortHelpGroup(token: String): Boolean =
+    token.length >= 2 && token[0] == '-' && (1 until token.length).all { token[it] == 'h' }
 
 private fun sanitizeOptionToken(token: String): String =
     if (token.startsWith('-')) token.substringBefore('=') else token

@@ -976,6 +976,68 @@ private fun ImageActionsMenuButton(
     }
 }
 
+/**
+ * @param picture null when no retained bitmap is available and placeholder text should be shown.
+ */
+@Composable
+private fun MarkdownImageContent(
+    picture: ImageBitmap?,
+    label: String,
+    statusText: String,
+    isFailure: Boolean,
+) {
+    if (picture != null) {
+        Image(picture, label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
+    } else {
+        Text(
+            "$label\n$statusText",
+            style = MaterialTheme.typography.bodySmall,
+            color = if (isFailure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * @param retainedFailure null when no failure reason should be shown alongside a retained bitmap.
+ */
+@Composable
+private fun MarkdownImageSecondaryRow(
+    actions: List<MarkdownImageAction>,
+    surfaceFocus: FocusRequester,
+    retainedFailure: String?,
+    useOverflowMenu: Boolean,
+    modifier: Modifier,
+    menuModifier: Modifier = Modifier,
+) {
+    Row(
+        modifier.padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(if (useOverflowMenu) 4.dp else 8.dp),
+    ) {
+        if (retainedFailure != null) {
+            Text(
+                retainedFailure,
+                Modifier.weight(1f, fill = false),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                maxLines = if (useOverflowMenu) 1 else 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (useOverflowMenu) {
+            ImageActionsMenuButton(actions, menuModifier)
+        } else {
+            actions.forEach { action ->
+                CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
+                    Text(action.label, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 internal fun AssistantMarkdownImage(
     image: MarkdownImage,
@@ -1051,6 +1113,7 @@ internal fun AssistantMarkdownImage(
         val aspectRatio = slot?.aspectRatio
         val picture = loadState.retainedReady()?.bitmap
         val failed = loadState as? MarkdownImageLoadState.Failed
+        val retainedFailure = if (picture != null) failed?.reason else null
 
         val primary = markdownImagePrimaryKind(
             source = source,
@@ -1184,17 +1247,7 @@ internal fun AssistantMarkdownImage(
                             Modifier.fillMaxSize().then(interact),
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            if (picture != null) {
-                                Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
-                            } else {
-                                Text(
-                                    "${image.label}\n$statusText",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            MarkdownImageContent(picture, image.label, statusText, failed != null)
                         }
                         if (inlineMenuActions.isNotEmpty()) {
                             ImageActionsMenuButton(inlineMenuActions, Modifier.align(Alignment.CenterEnd))
@@ -1209,17 +1262,7 @@ internal fun AssistantMarkdownImage(
                                 Modifier.weight(1f).fillMaxHeight().then(interact),
                                 contentAlignment = Alignment.CenterStart,
                             ) {
-                                if (picture != null) {
-                                    Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
-                                } else {
-                                    Text(
-                                        "${image.label}\n$statusText",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                MarkdownImageContent(picture, image.label, statusText, failed != null)
                             }
                             if (inlineMenuActions.isNotEmpty()) {
                                 ImageActionsMenuButton(inlineMenuActions)
@@ -1248,49 +1291,19 @@ internal fun AssistantMarkdownImage(
                         surfaceModifier.then(trackVisibility).then(interact),
                         contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (picture != null) {
-                            Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
-                        } else {
-                            Text(
-                                "${image.label}\n$statusText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        MarkdownImageContent(picture, image.label, statusText, failed != null)
                     }
                     if (secondaryActions.isNotEmpty()) {
                         val collapseThreshold = secondaryActionsCollapseThreshold(secondaryActions.size)
                         val useOverflowMenu = boxSize == null || boxSize.maxWidth < collapseThreshold
-                        Row(
-                            containerModifier.padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (useOverflowMenu) 4.dp else 8.dp),
-                        ) {
-                            if (failed != null && picture != null) {
-                                Text(
-                                    failed.reason,
-                                    Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    maxLines = if (useOverflowMenu) 1 else 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (useOverflowMenu) {
-                                ImageActionsMenuButton(
-                                    secondaryActions,
-                                    if (boxSize != null) Modifier.widthIn(max = boxSize.maxWidth) else Modifier,
-                                )
-                            } else {
-                                secondaryActions.forEach { action ->
-                                    CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
-                                        Text(action.label, style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
+                        MarkdownImageSecondaryRow(
+                            actions = secondaryActions,
+                            surfaceFocus = surfaceFocus,
+                            retainedFailure = retainedFailure,
+                            useOverflowMenu = useOverflowMenu,
+                            modifier = containerModifier,
+                            menuModifier = if (boxSize != null) Modifier.widthIn(max = boxSize.maxWidth) else Modifier,
+                        )
                     }
                 }
             } else {
@@ -1320,47 +1333,19 @@ internal fun AssistantMarkdownImage(
                         reserve.then(trackVisibility).then(interact),
                         contentAlignment = Alignment.CenterStart,
                     ) {
-                        if (picture != null) {
-                            Image(picture, image.label, Modifier.fillMaxSize(), contentScale = ContentScale.Inside)
-                        } else {
-                            Text(
-                                "${image.label}\n$statusText",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (failed != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                        MarkdownImageContent(picture, image.label, statusText, failed != null)
                     }
                     if (secondaryActions.isNotEmpty()) {
                         val availableDp = if (measuredWidthPx > 0) with(density) { measuredWidthPx.toDp() } else null
                         val collapseThreshold = secondaryActionsCollapseThreshold(secondaryActions.size)
                         val useOverflowMenu = availableDp != null && availableDp < collapseThreshold
-                        Row(
-                            Modifier.widthIn(max = 640.dp).fillMaxWidth().padding(top = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(if (useOverflowMenu) 4.dp else 8.dp),
-                        ) {
-                            if (failed != null && picture != null) {
-                                Text(
-                                    failed.reason,
-                                    Modifier.weight(1f, fill = false),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    maxLines = if (useOverflowMenu) 1 else 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (useOverflowMenu) {
-                                ImageActionsMenuButton(secondaryActions)
-                            } else {
-                                secondaryActions.forEach { action ->
-                                    CompactTextButton(onClick = { action.onClick(surfaceFocus) }) {
-                                        Text(action.label, style = MaterialTheme.typography.labelSmall)
-                                    }
-                                }
-                            }
-                        }
+                        MarkdownImageSecondaryRow(
+                            actions = secondaryActions,
+                            surfaceFocus = surfaceFocus,
+                            retainedFailure = retainedFailure,
+                            useOverflowMenu = useOverflowMenu,
+                            modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+                        )
                     }
                 }
             }

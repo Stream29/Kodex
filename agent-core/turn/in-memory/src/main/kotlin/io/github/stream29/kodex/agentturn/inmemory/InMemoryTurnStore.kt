@@ -267,6 +267,7 @@ public class InMemoryTurnStore(
         agentId: AgentId,
         leaseId: TurnLeaseId,
         expectedControlsVersion: Long,
+        preserveSealedStream: Boolean,
     ): Boolean = access {
         requireRunningLease(agentId, leaseId)
         val slot = agents.getValue(agentId)
@@ -283,6 +284,7 @@ public class InMemoryTurnStore(
         leaseId: TurnLeaseId,
         stopSettled: Boolean,
         wakeEvenIfIdle: Boolean,
+        preserveSealedStream: Boolean,
     ): TurnReleasePhase {
         val (phase, wake) = access {
             val now = nowMs()
@@ -314,11 +316,9 @@ public class InMemoryTurnStore(
         expected: TurnState.Active,
         next: TurnState.Active,
     ): Boolean = access {
-        if (liveState(agentId, nowMs()) != expected ||
-            expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling ||
-            expected.leaseId != next.leaseId ||
-            (expected.turnClock != null && expected.turnClock != next.turnClock)
-        ) return@access false
+        if (liveState(agentId, nowMs()) != expected || !canTransitionTurnState(expected, next)) {
+            return@access false
+        }
 
         if (expected != next) {
             val slot = agents.getValue(agentId)
@@ -365,6 +365,18 @@ public class InMemoryTurnStore(
         slot.retainedState = cancelling
         slot.states.publish(cancelling)
         StopResult.Requested
+    }
+
+    override suspend fun hasControlAdmission(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): Boolean {
+        val fingerprint = fingerprint(control)
+        return access {
+            expireAdmissions(nowMs())
+            admissions[AdmissionKey(agentId, deduplicationScope, control.commandId)]?.fingerprint == fingerprint
+        }
     }
 
     override suspend fun enqueueControl(
