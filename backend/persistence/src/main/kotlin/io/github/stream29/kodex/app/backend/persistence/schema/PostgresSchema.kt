@@ -4,20 +4,42 @@ import io.github.stream29.kodex.agentstorage.postgres.CorePrivateTables
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresV18HistorySql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresV18TablesSql
+import io.github.stream29.kodex.agentstorage.postgres.PostgresV22OwnershipSql
 import io.github.stream29.kodex.agentstorage.postgres.ReadOnlyFunctions
 
 import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.scheduler.postgres.scheduledJobsDdl
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.buildJsonObject
 import java.sql.Connection
 // The same catalog contract drives fresh-schema detection, validation and private-table grants.
 private val CloudColumns = mapOf(
+    "tenants" to arrayOf("tenant_id:text!", "name:text!", "created_at:timestamptz!", "updated_at:timestamptz!"),
+    "users" to arrayOf(
+        "user_id:text!", "tenant_id:text!", "display_name:text!", "password_hash:text!", "password_updated_at:timestamptz!",
+        "tenant_role:text!", "deleting_at:timestamptz", "created_at:timestamptz!",
+    ),
+    "tenant_invitations" to arrayOf(
+        "invite_id:text!", "tenant_id:text!", "role:text!", "token_hash:text!", "invited_by:text", "expires_at:timestamptz!",
+        "accepted_at:timestamptz", "accepted_user_id:text", "created_at:timestamptz!",
+    ),
+    "tenant_shared_settings" to arrayOf(
+        "tenant_id:text!", "settings_json:jsonb!", "context_dirs_json:jsonb!", "revision:int8!", "updated_at:timestamptz!",
+    ),
+    "user_shared_settings" to arrayOf(
+        "user_id:text!", "settings_json:jsonb!", "rejected_tenant_context_dirs_json:jsonb!", "custom_context_dirs_json:jsonb!",
+        "revision:int8!", "updated_at:timestamptz!",
+    ),
+    "user_notification_hooks" to arrayOf(
+        "hook_id:text!", "user_id:text!", "kind:text!", "name:text!", "environment_id:text!", "command:text!", "enabled:bool!",
+        "created_at:timestamptz!", "updated_at:timestamptz!",
+    ),
+    "cloud_mcp_servers" to arrayOf(
+        "server_id:text!", "owner_kind:text!", "tenant_id:text!", "user_id:text", "name:text!", "config_json:jsonb!",
+        "oauth_state_json:jsonb", "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
+    ),
     "cloud_backend_metadata" to arrayOf("singleton_key:int4!", "backend_instance_id:text!", "created_at:timestamptz!"),
     "cloud_environments" to arrayOf(
+        "owner_kind:text!", "tenant_id:text!", "user_id:text",
         "environment_id:text!", "display_name:text!", "custom_display_name:text", "os_platform:text!", "hostname:text!",
         "auto_detected_shells_json:text!", "host_default_shell:text",
         "revoked_at:timestamptz", "last_heartbeat_at:timestamptz", "created_at:timestamptz!", "next_connection_generation:int8!",
@@ -27,25 +49,27 @@ private val CloudColumns = mapOf(
         "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_device_tokens" to arrayOf(
+        "user_id:text",
         "token_id:text!", "label:text!", "token_hash:text!", "role:text!", "bound_environment_id:text",
         "created_at:timestamptz!", "expires_at:timestamptz", "revoked_at:timestamptz", "last_used_at:timestamptz",
     ),
     "cloud_browser_sessions" to arrayOf(
+        "user_id:text!",
         "session_id_hash:text!", "token_id:text", "auth_method:text!", "created_at:timestamptz!", "expires_at:timestamptz!",
         "revoked_at:timestamptz", "last_seen_at:timestamptz",
     ),
-    "cloud_web_push_subscriptions" to arrayOf(
+    "user_web_push_subscriptions" to arrayOf(
+        "user_id:text!",
         "binding_id:text!", "session_id_hash:text!", "scope_url:text!", "endpoint:text", "p256dh:text", "auth_secret:text",
         "enabled:bool!", "version:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
-    "cloud_admin_user" to arrayOf(
-        "id:int4!", "username:text!", "password_hash:text!", "password_updated_at:timestamptz!", "created_at:timestamptz!",
-    ),
     "cloud_webauthn_credentials" to arrayOf(
+        "user_id:text!", "user_handle:bytea!",
         "credential_id:text!", "label:text!", "public_key_cose:bytea!", "sign_count:int8!", "transports_json:text!",
         "aaguid:text", "created_at:timestamptz!", "last_used_at:timestamptz",
     ),
     "cloud_providers" to arrayOf(
+        "owner_kind:text!", "tenant_id:text", "user_id:text",
         "id:text!", "label:text!", "protocol:text!", "capabilities_json:text!", "compaction_strategy_json:text!",
         "base_url:text", "api_key:text", "image_model:text", "extra_models_json:text!", "model_overrides_json:text!",
         "gemini_store:bool",
@@ -53,18 +77,18 @@ private val CloudColumns = mapOf(
         "id_token:text", "expires_at:timestamptz", "last_refresh_at:timestamptz", "health:text!", "last_error:text",
         "generation:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
     ),
-    "cloud_settings" to arrayOf(
-        "singleton_key:int4!", "backend_json:text!", "updated_at:timestamptz!", "revision:int8!",
-    ),
     "cloud_oauth_attempts" to arrayOf(
+        "owner_kind:text!", "tenant_id:text!", "user_id:text",
         "attempt_id:text!", "state:text", "target_json:text!", "context_json:text!", "status:text!", "result_json:text",
         "next_poll_at:timestamptz", "expires_at:timestamptz!", "updated_at:timestamptz!",
     ),
     "cloud_device_auth" to arrayOf(
+        "approved_user_id:text", "target_owner_kind:text",
         "device_code_hash:text!", "user_code:text!", "source:text!", "target_json:text!", "status:text!",
         "interval_seconds:int4!", "expires_at:timestamptz!", "next_poll_at:timestamptz",
     ),
     "cloud_passkey_challenges" to arrayOf(
+        "user_id:text",
         "challenge:text!", "purpose:text!", "payload_json:text!", "expires_at:timestamptz!",
     ),
 )
@@ -89,7 +113,10 @@ private val PublicReadOnlyRelations: Set<String> = setOf(
     "acp_client_configs",
 )
 
-private val RetiredTables = setOf("agent_control_settlements", "agent_await_deadlines", "cloud_openai_credentials", "dynamic_events", "event_awaits", "event_interests")
+private val RetiredTables = setOf(
+    "agent_control_settlements", "agent_await_deadlines", "cloud_openai_credentials", "dynamic_events", "event_awaits", "event_interests",
+    "cloud_admin_user", "cloud_settings", "cloud_web_push_subscriptions",
+)
 
 private val CoreRelations = ManagedPrivateTables + setOf("schema_version") + PublicReadOnlyRelations
 
@@ -102,11 +129,18 @@ private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
     }
 
 private fun coreDdlForSchema(schema: String): List<String> {
+    fun resource(name: String) = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/$name.sql")).readText()
     val s = quotePostgresIdentifier(schema)
     val privateTableList = (ManagedPrivateTables - SubagentDirectory + "schema_version").joinToString { "$s.${quotePostgresIdentifier(it)}" }
     return buildList {
         add("CREATE TABLE $s.schema_version (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL)")
         add("INSERT INTO $s.schema_version (version) VALUES ($PostgresSchemaVersion)")
+        add("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
+        add(resource("cloud-v22"))
+        // Reuse the historical base definitions only on a proven-empty schema.
+        add(resource("cloud-v11"))
+        add(resource("cloud-v21-web-push"))
+        add("DROP TABLE $s.cloud_admin_user, $s.cloud_settings")
         add(
             """
             CREATE TABLE $s.agents (
@@ -208,12 +242,11 @@ private fun coreDdlForSchema(schema: String): List<String> {
             """.trimIndent(),
         )
         add("CREATE TRIGGER schedules_require_root_agent BEFORE INSERT OR UPDATE OF root_agent_id ON $s.schedules FOR EACH ROW EXECUTE FUNCTION $s.require_schedule_root_agent()")
-        add("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
         add(PostgresV18TablesSql)
         add(PostgresV18HistorySql)
-        val cloudDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v11.sql")).readText()
-        add("SET LOCAL search_path TO $s, pg_temp;\n$cloudDdl")
-        add(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v21-web-push.sql")).readText())
+        add(resource("cloud-v22-columns"))
+        add(resource("cloud-v22-constraints"))
+        add(PostgresV22OwnershipSql)
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
@@ -221,7 +254,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 21
+public const val PostgresSchemaVersion: Int = 22
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -230,124 +263,25 @@ public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
     }
 }
 
-/**
- * Folds legacy `cloud_settings.frontend_json` (`newLineKey` and `hooks` -> `frontendErrorHooks`,
- * discarding `sidebars`) into `backend_json` without overwriting fields already explicitly present
- * in `backend_json`. Returns the updated `backend_json` string, or `null` when no field changed.
- */
-public fun foldLegacyFrontendSettingsJson(backendRaw: String, frontendRaw: String): String? {
-    val backendObj = Json.parseToJsonElement(backendRaw) as? JsonObject
-        ?: throw IllegalArgumentException("Invalid cloud_settings.backend_json: expected JSON object.")
-    val frontendObj = Json.parseToJsonElement(frontendRaw) as? JsonObject
-        ?: throw IllegalArgumentException("Invalid cloud_settings.frontend_json: expected JSON object.")
-    val legacyNewLineKey = frontendObj["newLineKey"]?.takeUnless { it is JsonNull }
-    val legacyHooks = frontendObj["hooks"]?.takeUnless { it is JsonNull }
-    var changed = false
-    val merged = buildJsonObject {
-        for ((key, value) in backendObj) {
-            put(key, value)
-        }
-        if ("newLineKey" !in backendObj && legacyNewLineKey != null) {
-            put("newLineKey", legacyNewLineKey)
-            changed = true
-        }
-        if ("frontendErrorHooks" !in backendObj && legacyHooks != null) {
-            put("frontendErrorHooks", legacyHooks)
-            changed = true
-        }
-    }
-    return if (changed) merged.toString() else null
-}
-
-/**
- * Idempotently migrates legacy `cloud_settings.frontend_json` into `cloud_settings.backend_json`:
- * reads and folds the singleton row inside one transaction, commits, and then drops the legacy
- * `frontend_json` column. Returns `true` when the column was present and migrated, or `false`
- * when already absent.
- */
-public fun migrateCloudSettingsFrontendColumn(database: PostgresDatabase): Boolean {
-    val migrated = database.transaction {
-        foldLegacyFrontendColumnInTransaction(connection.connection as Connection, database.config.schema)
-    }
-    if (!migrated) return false
-    database.transaction {
-        val jdbc = connection.connection as Connection
-        val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
-        if (catalog.hasColumn("cloud_settings", "frontend_json")) {
-            val s = quotePostgresIdentifier(catalog.schema)
-            jdbc.createStatement().use { stmt ->
-                stmt.execute("ALTER TABLE $s.cloud_settings DROP COLUMN IF EXISTS frontend_json")
-            }
-        }
-    }
-    return true
-}
-
-private fun foldLegacyFrontendColumnInTransaction(connection: Connection, targetSchema: String?): Boolean {
-    val initialCatalog = PostgresSchemaCatalog(connection, targetSchema)
-    if (!initialCatalog.hasColumn("cloud_settings", "frontend_json")) return false
-    val s = quotePostgresIdentifier(initialCatalog.schema)
-    connection.createStatement().use { stmt ->
-        stmt.execute("LOCK TABLE $s.cloud_settings IN SHARE ROW EXCLUSIVE MODE")
-    }
-    val lockedCatalog = PostgresSchemaCatalog(connection, initialCatalog.schema)
-    if (!lockedCatalog.hasColumn("cloud_settings", "frontend_json")) return false
-    var mergedBackend: String? = null
-    connection.createStatement().use { stmt ->
-        stmt.executeQuery(
-            "SELECT backend_json, frontend_json FROM $s.cloud_settings WHERE singleton_key = 1 FOR UPDATE",
-        ).use { rs ->
-            if (rs.next()) {
-                mergedBackend = foldLegacyFrontendSettingsJson(rs.getString(1), rs.getString(2))
-            }
-        }
-    }
-    val updated = mergedBackend
-    if (updated != null) {
-        connection.prepareStatement(
-            "UPDATE $s.cloud_settings SET backend_json = ?, updated_at = now() WHERE singleton_key = 1",
-        ).use { stmt ->
-            stmt.setString(1, updated)
-            stmt.executeUpdate()
-        }
-    }
-    return true
-}
-
-/**
- * Explicit migration entry point for legacy `cloud_settings.frontend_json`.
- *
- * Runs the `LOCK TABLE cloud_settings` + fold + `ALTER TABLE DROP COLUMN` migration idempotently
- * for standalone migration jobs; `serve` startup never calls this implicitly.
- */
-public fun ensureCloudSettingsMigration(database: PostgresDatabase): Boolean =
-    migrateCloudSettingsFrontendColumn(database)
-
-/**
- * Validates `cloud_settings` columns without issuing writes, table locks, or DDL.
- * Fails closed when legacy `frontend_json` has not been migrated via [ensureCloudSettingsMigration].
- */
+/** Validates both halves of the shared settings store without issuing writes. */
 public fun requireCloudSettingsSchema(database: PostgresDatabase) {
     database.transaction {
         val jdbc = connection.connection as Connection
         val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
-        check(!catalog.hasColumn("cloud_settings", "frontend_json")) {
-            "Legacy column '${catalog.schema}.cloud_settings.frontend_json' still exists. " +
-                "Run explicit schema migration (ensureCloudSettingsMigration) before starting serve."
+        catalog.rejectRelation("cloud_settings")
+        for (table in listOf("tenant_shared_settings", "user_shared_settings")) {
+            catalog.requireTable(table, *CloudColumns.getValue(table))
         }
-        val expectedColumns = CloudColumns.getValue("cloud_settings")
-        catalog.requireTable("cloud_settings", *expectedColumns)
     }
 }
 
-/** Initializes fresh schemas or validates an offline-upgraded schema. Apply v20-to-v21.sql before this job. */
+/** Initializes fresh schemas or validates an offline-upgraded schema. Apply v21-to-v22.sql before this job. */
 public fun migrateKodexPostgresSchema(database: PostgresDatabase) {
     ensureKodexPostgresSchema(database)
 }
 
-/** Initializes or validates v21, folds legacy `frontend_json`, and installs the optional owner-managed G106 index. */
+/** Initializes or validates v22 and installs the optional owner-managed G106 index. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
-    ensureCloudSettingsMigration(database)
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
     }
@@ -379,17 +313,21 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
         val ddl = coreDdlForSchema(catalog.schema)
         connection.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
         catalog = PostgresSchemaCatalog(connection, catalog.schema)
-    } else if (!initializeOnly && catalog.hasColumn("cloud_settings", "frontend_json")) {
-        if (foldLegacyFrontendColumnInTransaction(connection, catalog.schema)) {
-            val s = quotePostgresIdentifier(catalog.schema)
-            connection.createStatement().use { stmt ->
-                stmt.execute("ALTER TABLE $s.cloud_settings DROP COLUMN IF EXISTS frontend_json")
-            }
-            catalog = PostgresSchemaCatalog(connection, catalog.schema)
-        }
+        revokeDefaultReaderGrants(connection, catalog, CoreRelations - SubagentDirectory)
     }
     requireCoreSchema(connection, catalog)
     if (!catalog.hasRelation(SubagentDirectory)) installSubagentDirectory(connection, catalog)
+}
+
+// A schema owner may have ALTER DEFAULT PRIVILEGES grants in addition to PUBLIC.
+private fun revokeDefaultReaderGrants(connection: Connection, catalog: PostgresSchemaCatalog, tables: Set<String>) {
+    connection.createStatement().use { stmt ->
+        val reader = stmt.executeQuery("SELECT pg_catalog.to_regrole('kodex_sql_ro') IS NOT NULL").use { it.next() && it.getBoolean(1) }
+        if (!reader) return
+        val schema = quotePostgresIdentifier(catalog.schema)
+        val relations = tables.joinToString { "$schema.${quotePostgresIdentifier(it)}" }
+        stmt.execute("REVOKE ALL ON TABLE $relations FROM kodex_sql_ro")
+    }
 }
 
 // Keep the validation gate read-only. A split-role deployment can install the
@@ -418,6 +356,7 @@ private fun installSubagentDirectory(connection: Connection, catalog: PostgresSc
         if (PostgresSchemaCatalog(connection, catalog.schema).hasRelation(SubagentDirectory)) return
         statement.execute("SET LOCAL search_path TO $s, pg_temp")
         statement.execute(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/subagent-directory.sql")).readText())
+        revokeDefaultReaderGrants(connection, catalog, setOf(SubagentDirectory))
     }
 }
 
@@ -435,6 +374,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireTable(
         "agents",
         "agent_id:int4!", "parent_agent_id:int4", "session_type:text!", "name:text",
+        "tenant_id:text!", "owner_user_id:text!",
         "created_at:timestamptz", "updated_at:timestamptz", "archived_at:timestamptz",
         "revert_clock:int8!", "turn_clock:int8!", "turn_open:bool!",
         "cwd_environment:text!", "cwd_path:text!", "provider_config:jsonb!",
@@ -448,6 +388,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireIdentityByDefault("agent_commits", "id")
     requireTable(
         "acp_client_configs", "config_id:text!", "name:text!", "environment_id:text!", "command:text!",
+        "owner_kind:text!", "tenant_id:text!", "user_id:text",
         "args_json:text!", "defaults_json:text!", "cached_config_options_json:text!", "updated_at:timestamptz!",
     )
     requireTable(
@@ -465,6 +406,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     )
     requireTable(
         "pending_events", "event_id:text!", "listeners:_int4!", "payload:jsonb", "deadline:timestamptz",
+        "tenant_id:text!",
         "created_at:timestamptz!", "updated_at:timestamptz!",
     )
     requireTable(
@@ -480,6 +422,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "root_agent_id:int4", "cwd_environment:text", "cwd_path:text", "provider_config:jsonb",
         "name:text", "archived_at:timestamptz", "session_lifecycle:text",
         "frontier_is_error:bool", "created_at:timestamptz", "updated_at:timestamptz", "session_type:text",
+        "owner_user_id:text", "tenant_id:text",
     )
     requireReadOnlyView(
         "agent_timeline_preview_view",
@@ -488,21 +431,31 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     )
     connection.prepareStatement(
         """
-        SELECT c.relrowsecurity
-          AND EXISTS (
-            SELECT 1 FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid
-              AND p.polname = 'agent_commits_private_payload' AND NOT p.polpermissive AND p.polcmd = 'r'
-          )
-          AND v.reloptions @> ARRAY['security_invoker=true', 'security_barrier=true']
-        FROM pg_catalog.pg_class c
-        JOIN pg_catalog.pg_class v ON v.relnamespace = c.relnamespace
-        WHERE c.relnamespace = ? AND c.relname = 'agent_commits' AND v.relname = 'agent_timeline_preview_view'
+        WITH relations AS (SELECT * FROM pg_catalog.pg_class WHERE relnamespace = ?)
+        SELECT (SELECT count(*) FROM relations c WHERE c.relname IN ('agents','agent_commits','schedules','acp_client_configs')
+            AND c.relrowsecurity AND c.relforcerowsecurity
+            AND (SELECT count(*) FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive) = 2
+            AND EXISTS (SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive
+                AND p.polcmd = '*' AND p.polname = c.relname || '_access'
+                AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%has_table_privilege%INSERT%')
+            AND EXISTS (SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive
+                AND p.polcmd = 'r' AND p.polname = c.relname || '_tenant_read'
+                AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%kodex.current_tenant_id%'
+                AND (c.relname <> 'acp_client_configs' OR pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%kodex.current_user_id%'))) = 4
+        AND EXISTS (SELECT FROM relations c JOIN pg_catalog.pg_policy p ON p.polrelid = c.oid
+            WHERE c.relname = 'agent_commits' AND p.polname = 'agent_commits_private_payload' AND NOT p.polpermissive
+              AND p.polcmd = 'r' AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%is_public_agent_commit%')
+        AND (SELECT count(*) FROM relations WHERE relname IN ('session_catalog_view','agent_timeline_preview_view')
+            AND reloptions @> ARRAY['security_invoker=true', 'security_barrier=true']) = 2
+        AND (SELECT count(*) FROM relations c JOIN pg_catalog.pg_trigger t ON t.tgrelid = c.oid
+            WHERE (c.relname, t.tgname) IN (('agents','agents_require_owner'),('cloud_providers','cloud_providers_require_label'),
+                ('users','users_fixed_identity'),('tenants','tenants_fixed_identity')) AND t.tgenabled IN ('O','A')) = 4
         """.trimIndent(),
     ).use { statement ->
         statement.setLong(1, namespaceOid)
         statement.executeQuery().use { rows ->
             check(rows.next() && rows.getBoolean(1)) {
-                "PostgreSQL agent commit privacy is missing. Run the applicable maintenance migration before startup."
+                "PostgreSQL v22 isolation policies, views or ownership triggers are missing."
             }
         }
     }
@@ -548,6 +501,7 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
         "agents",
         "idx_agents_parent", "idx_agents_unarchived_updated", "idx_agents_roots", "idx_agents_roots_cwd",
         "idx_agents_acp_client_config", "idx_agents_responses_provider", "idx_agents_turn_open",
+        "idx_agents_owner_unarchived_updated", "idx_agents_tenant",
     )
     rejectIndex("agents", "idx_agents_roots_completion")
     rejectIndex("agents", "idx_agents_unclosed_turn")
@@ -563,6 +517,44 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     rejectIndex("pg_wakeup_outbox", "idx_pg_wakeup_outbox_deliver_after")
 
     for ((name, columns) in CloudColumns) requireTable(name, *columns)
+    requireConstraint("tenants", "PRIMARY KEY (tenant_id)")
+    requireConstraint("users", "PRIMARY KEY (user_id)")
+    requireConstraint("users", "UNIQUE (user_id, tenant_id)")
+    requireConstraint("users", "FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE RESTRICT")
+    requireCheck("users", "users_tenant_role_check", listOf("'owner'", "'member'"))
+    requireConstraint("tenant_invitations", "PRIMARY KEY (invite_id)")
+    requireConstraint("tenant_invitations", "UNIQUE (token_hash)")
+    requireCheck("tenant_invitations", "tenant_invitations_role_check", listOf("'owner'", "'member'"))
+    for (column in listOf("invited_by", "accepted_user_id")) {
+        requireConstraint("tenant_invitations", "FOREIGN KEY ($column) REFERENCES users(user_id) ON DELETE SET NULL")
+    }
+    requireConstraint("tenant_shared_settings", "PRIMARY KEY (tenant_id)")
+    requireConstraint("user_shared_settings", "PRIMARY KEY (user_id)")
+    for (table in listOf("tenant_shared_settings", "user_shared_settings")) requireConstraint(table, "CHECK ((revision >= 1))")
+    requireConstraint("user_notification_hooks", "PRIMARY KEY (hook_id)")
+    requireConstraint("user_notification_hooks", "UNIQUE (user_id, kind, name)")
+    requireCheck("user_notification_hooks", "user_notification_hooks_kind_check", listOf("'notification'", "'tui_local_error'"))
+    requireConstraint("cloud_mcp_servers", "PRIMARY KEY (server_id)")
+    requireCheck("cloud_mcp_servers", "cloud_mcp_servers_owner_kind_check", listOf("'user'", "'tenant'"))
+    val resources = listOf("cloud_environments", "cloud_providers", "cloud_oauth_attempts", "cloud_mcp_servers", "acp_client_configs")
+    for (table in resources + listOf("tenant_invitations", "tenant_shared_settings", "agents", "pending_events")) {
+        requireConstraint(table, "FOREIGN KEY (tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE")
+    }
+    for (table in resources) {
+        requireConstraint(table, "FOREIGN KEY (user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE")
+        requireCheck(table, "${table}_owner_check", listOf("owner_kind", "'user'", "user_id IS NOT NULL"))
+    }
+    for (table in listOf("cloud_mcp_servers", "acp_client_configs")) requireConstraint(table, "UNIQUE (tenant_id, name)")
+    requireConstraint("agents", "FOREIGN KEY (owner_user_id, tenant_id) REFERENCES users(user_id, tenant_id) ON DELETE CASCADE")
+    for (table in listOf(
+        "cloud_webauthn_credentials", "cloud_browser_sessions", "cloud_device_tokens", "cloud_passkey_challenges",
+        "user_web_push_subscriptions", "user_shared_settings", "user_notification_hooks",
+    )) requireConstraint(table, "FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE")
+    requireConstraint("cloud_device_auth", "FOREIGN KEY (approved_user_id) REFERENCES users(user_id) ON DELETE CASCADE")
+    requireCheck("cloud_device_auth", "cloud_device_auth_target_check", listOf("'user'", "'tenant'"))
+    requireConstraint("cloud_device_tokens", "FOREIGN KEY (bound_environment_id) REFERENCES cloud_environments(environment_id) ON DELETE CASCADE")
+    requireCheck("cloud_device_tokens", "cloud_device_tokens_owner_check", listOf("'FrontendClient'", "'EnvironmentAgent'", "user_id", "bound_environment_id"))
+    requireUniqueIndex("cloud_environments", "uq_cloud_environments_active_name", listOf("tenant_id", "btrim(custom_display_name)", "display_name", "revoked_at IS NULL"))
     requireConstraint("cloud_backend_metadata", "PRIMARY KEY (singleton_key)")
     requireConstraint("cloud_backend_metadata", "CHECK ((singleton_key = 1))")
     requireConstraint("cloud_environments", "PRIMARY KEY (environment_id)")
@@ -577,25 +569,22 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireConstraint("cloud_browser_sessions", "PRIMARY KEY (session_id_hash)")
     requireConstraint("cloud_browser_sessions", "FOREIGN KEY (token_id) REFERENCES cloud_device_tokens(token_id) ON DELETE CASCADE")
     requireIndexes("cloud_browser_sessions", "idx_cloud_browser_sessions_token_id", "idx_cloud_browser_sessions_expires_at")
-    val push = "cloud_web_push_subscriptions"
+    val push = "user_web_push_subscriptions"
     requireConstraint(push, "PRIMARY KEY (binding_id)")
     requireConstraint(push, "UNIQUE (session_id_hash, scope_url)")
     requireConstraint(push, "FOREIGN KEY (session_id_hash) REFERENCES cloud_browser_sessions(session_id_hash) ON DELETE CASCADE")
     requireConstraint(push, "CHECK ((version >= 0))")
     requireCheck(push, "chk_push_material", listOf("enabled", "endpoint", "p256dh", "auth_secret"))
     requireUniqueIndex(push, "idx_push_endpoint", listOf("(endpoint)", "WHERE enabled"))
-    requireConstraint("cloud_admin_user", "PRIMARY KEY (id)")
-    requireConstraint("cloud_admin_user", "CHECK ((id = 1))")
     requireConstraint("cloud_webauthn_credentials", "PRIMARY KEY (credential_id)")
     requireConstraint("cloud_providers", "PRIMARY KEY (id)")
-    requireConstraint("cloud_providers", "UNIQUE (label)")
+    rejectConstraint("cloud_providers", "uq_cloud_providers_label")
+    requireUniqueIndex("cloud_providers", "uq_cloud_providers_tenant_label", listOf("(tenant_id, label)", "tenant_id IS NOT NULL"))
+    requireUniqueIndex("cloud_providers", "uq_cloud_providers_platform_label", listOf("(label)", "owner_kind = 'platform'"))
     requireCheck("cloud_providers", "chk_cloud_providers_protocol", listOf("'chatgpt_oauth'", "'codex_api'", "'deepseek_responses'", "'gemini_interactions'"))
     requireCheck("cloud_providers", "chk_cloud_providers_gemini_store", listOf("gemini_store", "'gemini_interactions'"))
     requireCheck("cloud_providers", "chk_cloud_providers_health", listOf("'active'", "'refresh_failed'"))
     requireCheck("cloud_providers", "chk_cloud_providers_credentials", listOf("api_key", "access_token", "refresh_token"))
-    requireConstraint("cloud_settings", "PRIMARY KEY (singleton_key)")
-    requireConstraint("cloud_settings", "CHECK ((singleton_key = 1))")
-    requireConstraint("cloud_settings", "CHECK ((revision >= 1))")
     requireConstraint("cloud_oauth_attempts", "PRIMARY KEY (attempt_id)")
     requireConstraint("cloud_oauth_attempts", "UNIQUE (state)")
     requireConstraint("cloud_device_auth", "PRIMARY KEY (device_code_hash)")
@@ -744,11 +733,11 @@ public fun verifyReadOnlySqlRole(
                 stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
             }
 
-        val roleExists = jdbc.prepareStatement("SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ?)").use { stmt ->
+        val safeReader = jdbc.prepareStatement("SELECT NOT (rolsuper OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = ?").use { stmt ->
             stmt.setString(1, roleName)
             stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
-        check(roleExists) { "Read-only SQL role '$roleName' does not exist." }
+        check(safeReader) { "Read-only SQL role '$roleName' must exist and must not bypass RLS." }
 
         if (!hasSchemaPriv(roleName, "USAGE")) {
             violations += "role '$roleName' lacks USAGE on schema '${catalog.schema}'"
