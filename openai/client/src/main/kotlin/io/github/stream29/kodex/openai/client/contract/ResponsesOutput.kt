@@ -79,7 +79,9 @@ public fun mergeCompletedOutputs(
     if (protocol != OpenAiResponsesProtocol.DeepSeekResponses) return MergedResponseOutput(ordered, aligned)
 
     check(!hadOutputConflict) { "Conflicting output_item.done frames." }
-    val merged = if (aligned) ordered else {
+    val merged = if (aligned) ordered else if (matchesReissuedIds(done, completedOutput)) {
+        List(completedOutput.size) { done.getValue(it.toLong()) }
+    } else {
         // A compacted completed list may omit a slot. Only an exact id match can
         // move a completed item away from its listed index.
         val indices = mutableMapOf<String, Long>()
@@ -114,6 +116,27 @@ public fun mergeCompletedOutputs(
         }) { "Unsupported or incomplete DeepSeek response item at index $index." }
     }
     return MergedResponseOutput(merged, aligned)
+}
+
+// Both snapshots must bind each ID to a single slot, even across snapshots.
+private fun matchesReissuedIds(done: Map<Long, ResponseItem>, completed: List<ResponseItem>): Boolean {
+    if (done.size != completed.size) return false
+    val slots = mutableMapOf<String, Int>()
+    for ((index, item) in completed.withIndex()) {
+        val original = done[index.toLong()] ?: return false
+        for (id in listOf(original.itemId(), item.itemId())) {
+            if (id.isNullOrBlank() || slots.getOrPut(id) { index } != index) return false
+        }
+        val restored = when {
+            item is ResponseItem.Reasoning && original is ResponseItem.Reasoning -> item.copy(id = original.id)
+            item is ResponseItem.Message && original is ResponseItem.Message -> item.copy(id = original.id)
+            item is ResponseItem.FunctionCall && original is ResponseItem.FunctionCall -> item.copy(id = original.id)
+            item is ResponseItem.CustomToolCall && original is ResponseItem.CustomToolCall -> item.copy(id = original.id)
+            else -> return false
+        }
+        if (restored != original) return false
+    }
+    return true
 }
 
 private fun ResponseItem.itemId(): String? = when (this) {

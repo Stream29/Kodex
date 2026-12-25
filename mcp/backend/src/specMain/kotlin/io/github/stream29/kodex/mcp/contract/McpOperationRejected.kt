@@ -7,6 +7,7 @@ public class McpOperationRejected internal constructor(
     public enum class Reason { MissingServer, DisabledServer, ClientUnavailable, OAuthBusy }
 
     public companion object {
+        public fun clientUnavailable(): McpOperationRejected = McpOperationRejected(Reason.ClientUnavailable)
         public fun oauthBusy(): McpOperationRejected = McpOperationRejected(Reason.OAuthBusy)
     }
 }

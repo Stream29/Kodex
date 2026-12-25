@@ -1,18 +1,18 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.request.httpMethod
 import io.ktor.server.request.uri
 import io.ktor.server.response.respond
 import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
 import io.ktor.server.routing.head
-import io.ktor.utils.io.ByteWriteChannel
-import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -29,6 +29,9 @@ import java.util.zip.GZIPInputStream
 
 internal const val KodexWebReleaseHeader: String = "X-Kodex-Web-Release"
 internal const val WebAssetManifestPath: String = "asset-manifest.json"
+
+private val webAssetsLogger = KotlinLogging.logger {}
+private val ApplicationCall.staticRouteLabel: String get() = "${request.httpMethod.value} /{path...}"
 
 private const val IndexHtmlPath: String = "index.html"
 private const val ServiceWorkerPath: String = "sw.js"
@@ -241,6 +244,7 @@ private suspend fun handleCloudStaticWebRequest(
     webAssets: CloudWebAssetIndex,
     headOnly: Boolean,
 ) {
+    call.trackBusinessDisconnect()
     val rawUri = call.request.uri
     val fragmentIndex = rawUri.indexOf('#')
     val uriWithoutFragment = if (fragmentIndex >= 0) rawUri.substring(0, fragmentIndex) else rawUri
@@ -295,7 +299,7 @@ private suspend fun handleCloudStaticWebRequest(
                 append(ReferrerPolicyHeader, EntryReferrerPolicy)
             }
         }
-        call.respond(
+        call.respondStaticContent(
             object : OutgoingContent.NoContent() {
                 override val status: HttpStatusCode = HttpStatusCode.NotModified
                 override val headers: Headers = notModifiedHeaders
@@ -317,7 +321,7 @@ private suspend fun handleCloudStaticWebRequest(
     }
 
     if (headOnly) {
-        call.respond(
+        call.respondStaticContent(
             object : OutgoingContent.NoContent() {
                 override val status: HttpStatusCode = HttpStatusCode.OK
                 override val contentType: ContentType = representation.contentType
@@ -330,7 +334,7 @@ private suspend fun handleCloudStaticWebRequest(
 
     when (val body = representation.body) {
         is StaticByteBody.InMemory -> {
-            call.respond(
+            call.respondStaticContent(
                 object : OutgoingContent.ByteArrayContent() {
                     override val status: HttpStatusCode = HttpStatusCode.OK
                     override val contentType: ContentType = representation.contentType
@@ -340,30 +344,28 @@ private suspend fun handleCloudStaticWebRequest(
             )
         }
         is StaticByteBody.Stream -> {
-            call.respond(
-                object : OutgoingContent.WriteChannelContent() {
-                    override val status: HttpStatusCode = HttpStatusCode.OK
-                    override val contentType: ContentType = representation.contentType
-                    override val contentLength: Long = representation.contentLength
-                    override val headers: Headers = responseHeaders
-
-                    override suspend fun writeTo(channel: ByteWriteChannel) {
-                        withContext(Dispatchers.IO) {
-                            body.open().use { input ->
-                                val buffer = ByteArray(16 * 1024)
-                                while (true) {
-                                    val read = input.read(buffer)
-                                    if (read < 0) break
-                                    if (read > 0) {
-                                        channel.writeFully(buffer, 0, read)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                },
-            )
+            call.respondAssetStream(
+                routeLabel = call.staticRouteLabel,
+                logger = webAssetsLogger,
+                contentType = representation.contentType,
+                open = body.open,
+                lengthOf = { representation.contentLength },
+            ) {
+                responseHeaders.forEach { name, values ->
+                    values.forEach { value -> call.response.headers.append(name, value) }
+                }
+            }
         }
+    }
+}
+
+private suspend fun ApplicationCall.respondStaticContent(content: OutgoingContent) {
+    val routeLabel = staticRouteLabel
+    val status = checkNotNull(content.status)
+    try {
+        respondPureWrite(routeLabel, status, webAssetsLogger) { respond(content) }
+    } catch (failure: Exception) {
+        finishAssetFailure(routeLabel, webAssetsLogger, failure)
     }
 }
 
@@ -377,7 +379,7 @@ private suspend fun ApplicationCall.respondStaticStatus(
             append(HttpHeaders.Vary, VaryAcceptEncoding)
         }
     }
-    respond(
+    respondStaticContent(
         object : OutgoingContent.NoContent() {
             override val status: HttpStatusCode = statusCode
             override val headers: Headers = responseHeaders
@@ -902,7 +904,11 @@ private fun openIdentityStream(source: StaticAssetSource, path: String): InputSt
     return try {
         GZIPInputStream(compressed.buffered())
     } catch (failure: Throwable) {
-        runCatching { compressed.close() }
+        try {
+            compressed.close()
+        } catch (closeFailure: Exception) {
+            failure.addSuppressed(closeFailure)
+        }
         throw failure
     }
 }

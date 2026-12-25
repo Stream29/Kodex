@@ -102,6 +102,41 @@ val deepSeekResponsesTest by testSuite {
         )) assertFailsWith<IllegalArgumentException> { bad.encodeResponsesBody(deepSeek) }
     }
 
+    test("only complete snapshots with unambiguous ID replacements retain streamed items without alignment") {
+        val message = ResponseItem.Message(id = ResponseItemId("m"), role = MessageRole.Assistant,
+            content = listOf(ContentItem.OutputText("answer")))
+        val r = thought.copy(id = ResponseItemId("new-r"))
+        val f = function.copy(id = ResponseItemId("new-f"))
+        for ((original, finalItem) in listOf(message to message, function to f)) {
+            val done = mapOf(1L to original, 0L to thought)
+            val expected = listOf(thought, original)
+            assertTrue(mergeCompletedOutputs(done, expected, protocol = deepSeek).outputAligned)
+            val merged = mergeCompletedOutputs(done, listOf(r, finalItem), protocol = deepSeek)
+            assertEquals(expected, merged.output)
+            assertFalse(merged.outputAligned)
+        }
+        val indexed = mapOf(0L to thought, 1L to function)
+        for (invalid in listOf(
+            listOf(r.copy(content = emptyList()), f),
+            listOf(r, f.copy(callId = "other")),
+            listOf(r, f.copy(name = "other")),
+            listOf(r, f.copy(arguments = "{ }")),
+            listOf(r.copy(id = null), f),
+            listOf(r, f.copy(id = ResponseItemId(" "))),
+            listOf(r, f.copy(id = r.id)),
+            listOf(r.copy(id = function.id), f),
+        )) {
+            assertFailsWith<IllegalStateException> { mergeCompletedOutputs(indexed, invalid, protocol = deepSeek) }
+            assertFailsWith<IllegalStateException> {
+                mergeCompletedOutputs(mapOf(0L to invalid[0], 1L to invalid[1]), listOf(thought, function), protocol = deepSeek)
+            }
+        }
+        assertFailsWith<IllegalStateException> {
+            val changed = message.copy(content = listOf(ContentItem.OutputText("changed")))
+            mergeCompletedOutputs(mapOf(0L to thought, 1L to message), listOf(r, changed), protocol = deepSeek)
+        }
+    }
+
     test("tool frames round trip and only final matching output can complete with a shifted reasoning slot") {
         val events = listOf(
             ResponsesStreamEvent.OutputItemDone(0, thought),

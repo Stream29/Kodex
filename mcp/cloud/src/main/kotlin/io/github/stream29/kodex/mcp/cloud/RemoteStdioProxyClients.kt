@@ -9,6 +9,7 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.openai.CallToolResult
 import kotlinx.coroutines.CancellationException
@@ -188,10 +189,14 @@ internal class RemoteStdioMcpClient(
                 "Remote MCP reconnect returned an unexpected result type."
             }
             is RemoteCallState.CancelledByBackend -> throw CancellationException(outcome.reason ?: "Remote MCP reconnect cancelled.")
-            else -> error(
-                if (environmentId != null) outcome.mcpFailureMessage(environmentId, bridge)
-                else "The remote MCP environment is unavailable. Reconnect was not executed; safe to retry.",
-            )
+            is RemoteCallState.FailedNotDispatched -> {
+                val message = if (environmentId != null) bridge.formatFailure(environmentId, outcome)
+                else "Remote MCP reconnect was not dispatched because the environment is unavailable."
+                throw IllegalArgumentException(message, McpOperationRejected.clientUnavailable())
+            }
+            is RemoteCallState.FailedDisconnectedUnknownOutcome,
+            is RemoteCallState.FailedToolError,
+            -> error(outcome.mcpFailureMessage(checkNotNull(environmentId), bridge))
         }
     }
 }
