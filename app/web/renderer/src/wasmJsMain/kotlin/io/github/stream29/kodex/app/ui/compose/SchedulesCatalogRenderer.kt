@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.ui.compose
 
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -21,7 +22,6 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -33,8 +33,8 @@ import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.foldedHints
 import io.github.stream29.kodex.frontend.component.widgets.ui.*
 
 @Composable
@@ -49,7 +49,6 @@ internal fun ComposeSchedulesCatalog(
 ) = key(viewModel) {
     val inventory = remember(environments) { environments.associateBy { it.environmentId.value } }
     val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
-    val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
     val fallback = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val restoration = remember(scope) { RowMenuFocusRestoration(scope) }
@@ -86,63 +85,72 @@ internal fun ComposeSchedulesCatalog(
                 if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {
                     val envId = environment.environmentId
-                    val environmentName = inventory[envId]?.displayName?.takeUnless(String::isBlank) ?: "Unknown"
                     val envExpanded = envId !in collapsedEnvironments
                     item(key = "env:$envId") {
-                        ScheduleGroupHeading(environmentName, envExpanded) {
-                            if (envExpanded) collapsedEnvironments[envId] = Unit else collapsedEnvironments.remove(envId)
-                        }
+                        val descriptor = inventory[envId]
+                        val environmentName = descriptor?.displayName?.takeUnless(String::isBlank) ?: UnknownEnvironmentLabel
+                        val hints = foldedHints(envExpanded, environment.sessions.asSequence().map { it.rootAgentId })
+                        CatalogEnvironmentHeaderRow(
+                            title = environmentName,
+                            environmentStatus = descriptor?.status,
+                            expanded = envExpanded,
+                            hints = hints,
+                            count = environment.sessions.size,
+                            onToggle = {
+                                if (envExpanded) collapsedEnvironments[envId] = Unit else collapsedEnvironments.remove(envId)
+                            },
+                            semantics = {
+                                heading()
+                                contentDescription = environmentName
+                            },
+                        )
                     }
                     if (!envExpanded) continue
-                    for (directory in environment.directories) {
-                        val cwd = directory.cwd
-                        val dirKey = SessionGroupKey(envId, cwd)
-                        val dirExpanded = dirKey !in collapsedDirectories
-                        item(key = "dir:${envId.length}:$envId:${cwd?.let { "path:$it" } ?: "unset"}") {
+                    for (session in environment.sessions) {
+                        val rowKey = "session:${session.rootAgentId}"
+                        item(key = rowKey) {
                             Box(Modifier.sidebarTreeGuides(1, colors.outline).padding(start = SidebarLevel2Indent)) {
-                                ScheduleGroupHeading(sidebarDirectoryName(cwd), dirExpanded, directory = true, path = cwd) {
-                                    if (dirExpanded) collapsedDirectories[dirKey] = Unit else collapsedDirectories.remove(dirKey)
-                                }
+                                ScheduleSessionRow(
+                                    session = session,
+                                    selected = session.rootAgentId == selected,
+                                    actions = actions,
+                                    fallback = fallback,
+                                    restoration = restoration,
+                                    groupEnvironmentId = envId,
+                                    inventory = inventory,
+                                    clock = clock,
+                                    rowKey = rowKey,
+                                )
                             }
                         }
-                        if (!dirExpanded) continue
-                        for (session in directory.sessions) {
-                            val rowKey = "session:${session.rootAgentId}"
-                            item(key = rowKey) {
+                        if (!session.expanded) continue
+                        for (schedule in session.items) {
+                            item(key = "schedule:${schedule.scheduleId}") {
                                 Box(Modifier.sidebarTreeGuides(2, colors.outline).padding(start = SidebarLevel3Indent)) {
-                                    ScheduleSessionRow(session, session.rootAgentId == selected, actions, fallback, restoration,
-                                        environmentName, inventory[envId]?.status, clock, rowKey)
-                                }
-                            }
-                            if (!session.expanded) continue
-                            for (schedule in session.items) {
-                                item(key = "schedule:${schedule.scheduleId}") {
-                                    Box(Modifier.sidebarTreeGuides(3, colors.outline).padding(start = SidebarLevel4Indent)) {
-                                        ScheduleChildRow(
-                                            schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
-                                            edit = {
-                                                dialog = createScheduleDialogHandle(
-                                                    viewModel,
-                                                    session.rootAgentId,
-                                                    schedule,
-                                                    ScheduleDialogIntent.Edit,
-                                                )
-                                            },
-                                            toggle = {
-                                                viewModel.submitScheduleMutation(
-                                                    session.rootAgentId, schedule.scheduleId, schedule.toggleMutation(),
-                                                )
-                                            },
-                                            delete = {
-                                                dialog = createScheduleDialogHandle(
-                                                    viewModel,
-                                                    session.rootAgentId,
-                                                    schedule,
-                                                    ScheduleDialogIntent.Delete,
-                                                )
-                                            },
-                                        )
-                                    }
+                                    ScheduleChildRow(
+                                        schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
+                                        edit = {
+                                            dialog = createScheduleDialogHandle(
+                                                viewModel,
+                                                session.rootAgentId,
+                                                schedule,
+                                                ScheduleDialogIntent.Edit,
+                                            )
+                                        },
+                                        toggle = {
+                                            viewModel.submitScheduleMutation(
+                                                session.rootAgentId, schedule.scheduleId, schedule.toggleMutation(),
+                                            )
+                                        },
+                                        delete = {
+                                            dialog = createScheduleDialogHandle(
+                                                viewModel,
+                                                session.rootAgentId,
+                                                schedule,
+                                                ScheduleDialogIntent.Delete,
+                                            )
+                                        },
+                                    )
                                 }
                             }
                         }
@@ -164,40 +172,26 @@ internal fun ComposeSchedulesCatalog(
 }
 
 @Composable
-private fun ScheduleGroupHeading(
-    label: String, expanded: Boolean, directory: Boolean = false, path: String? = null, onToggle: () -> Unit,
-) {
-    val colors = MaterialTheme.colorScheme
-    CompactTextButton(
-        onToggle, Modifier.fillMaxWidth().semantics {
-            heading()
-            if (path != null) contentDescription = path
-            stateDescription = if (expanded) "Expanded" else "Collapsed"
-        }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
-    ) {
-        Icon(disclosureIcon(expanded).vector, contentDescription = null, tint = colors.onSurfaceVariant)
-        if (directory) FolderVectorIcon(colors.onSurfaceVariant)
-        Spacer(Modifier.width(4.dp))
-        Column(Modifier.weight(1f)) {
-            Text(label, style = MaterialTheme.typography.labelLarge, color = colors.onSurface,
-                fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (path != null && path != label) Text(
-                path, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
-                maxLines = 1, overflow = TextOverflow.Ellipsis,
-            )
-        }
-    }
-}
-
-@Composable
 private fun ScheduleSessionRow(
-    session: ScheduleSessionGroup, selected: Boolean, actions: SchedulesCatalogActions,
-    fallback: FocusRequester, restoration: RowMenuFocusRestoration, environmentName: String, status: EnvironmentStatus?,
-    clock: CatalogClock, rowKey: String,
+    session: ScheduleSessionGroup,
+    selected: Boolean,
+    actions: SchedulesCatalogActions,
+    fallback: FocusRequester,
+    restoration: RowMenuFocusRestoration,
+    groupEnvironmentId: String,
+    inventory: Map<String, EnvironmentDescriptor>,
+    clock: CatalogClock,
+    rowKey: String,
 ) {
     val reader = LocalAgentSummaryReader.current
     val summary = reader.readSummary(session.rootAgentId) ?: return
-    val offline = status?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
+    val cwd = summary.cwd?.value
+    val effectiveEnvironmentId = cwd?.environmentId ?: groupEnvironmentId
+    val crossEnvironment = cwd != null && cwd.environmentId != groupEnvironmentId
+    val descriptor = inventory[effectiveEnvironmentId]
+    val environmentName = descriptor?.displayName?.takeUnless(String::isBlank) ?: UnknownEnvironmentLabel
+    val offline = descriptor?.status?.let { it != EnvironmentStatus.Online }
+        ?: (effectiveEnvironmentId == groupEnvironmentId && summary.online == false)
     var menu by remember(session.rootAgentId) { mutableStateOf<ComposeCatalogOrigin?>(null) }
     val toggle = { actions.toggleSession(session.rootAgentId) }
     val toggleLabel = if (session.expanded) "Collapse schedules" else "Expand schedules"
@@ -224,9 +218,8 @@ private fun ScheduleSessionRow(
             archived = false,
             error = summary.hasError == true,
             offline = offline,
-            modifier = Modifier.fillMaxWidth(),
-            alignment = Alignment.End,
         )
+        TaskDirectoryContext(cwd?.path, environmentName.takeIf { crossEnvironment })
     }
     menu?.let { opening ->
         val projection = actions.sessionMenu(session, summary, environmentName, offline)

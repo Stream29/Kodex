@@ -179,9 +179,7 @@ private fun evaluateEdit(draft: ScheduleEditDraft, baseline: ScheduleItem): Edit
 
 private fun SchedulesCatalogState.containsSchedule(rootAgentId: AgentId, scheduleId: Long): Boolean =
     groups.any { environment ->
-        environment.directories.any { directory ->
-            directory.sessions.any { session ->
-                session.rootAgentId == rootAgentId && session.items.any { it.scheduleId == scheduleId }
-            }
+        environment.sessions.any { session ->
+            session.rootAgentId == rootAgentId && session.items.any { it.scheduleId == scheduleId }
         }
     }

@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.contract.ext.IndexedContinuation
 import io.github.stream29.kodex.agentstorage.contract.ext.selectsRetention
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.eventing.router.DirectWakeup
+import io.github.stream29.kodex.eventing.router.lateTerminalWakeup
 import io.github.stream29.kodex.scheduler.contract.*
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -222,7 +224,7 @@ private fun JdbcTransaction.syncAwaitsLevel4(
                 val occurred = ledger.listen(id, agent) ?: continue
                 occurredById[id] = occurred
                 if (id in newTerminalTargetIds) {
-                    terminalImmediateWakeups += occurred.directWakeups(setOf(agent), createdAt = null)
+                    terminalImmediateWakeups += occurred.lateTerminalWakeup(agent)
                 }
             }
         }

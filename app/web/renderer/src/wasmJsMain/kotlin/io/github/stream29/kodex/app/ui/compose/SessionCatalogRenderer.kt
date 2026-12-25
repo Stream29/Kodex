@@ -359,11 +359,10 @@ internal fun SidebarSessionStatus(
     awaitingReply: Boolean, archived: Boolean, scheduled: Boolean = false,
     error: Boolean = false,
     offline: Boolean = false,
-    modifier: Modifier = Modifier, alignment: Alignment.Horizontal = Alignment.Start,
 ) {
     if (!awaitingReply && !archived && !scheduled && !error && !offline) return
     val colors = MaterialTheme.colorScheme
-    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp, alignment)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         val style = MaterialTheme.typography.bodySmall
         if (awaitingReply) Text("Awaiting reply", style = style, color = colors.primary)
         if (error) Text("Error", style = style, color = colors.error)

@@ -21,6 +21,7 @@ import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.ComposeViewport
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.web.renderer.ui.*
@@ -45,6 +46,11 @@ import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.cli.settings.BrowserDataClearAction
 import io.github.stream29.kodex.cli.settings.BrowserDataClearUi
 import io.github.stream29.kodex.cli.settings.LocalBrowserDataClear
+import io.github.stream29.kodex.cli.settings.LocalBrowserPushSettings
+import io.github.stream29.kodex.cli.rpc.BrowserPushCheck
+import io.github.stream29.kodex.cli.rpc.browserPush
+import io.github.stream29.kodex.rpc.browser.browserWebPushClient
+import io.github.stream29.kodex.rpc.contract.http.WebPushRegistration
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
@@ -87,6 +93,7 @@ import kotlin.js.JsString
 import kotlin.js.Promise
 import kotlin.js.toJsString
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.put
 
 private enum class CloudAuthPhase {
@@ -104,6 +111,53 @@ private sealed interface WorkspaceExitReason {
 
 @JsFun("() => !document.hidden && document.visibilityState === 'visible'")
 private external fun clearPageVisible(): Boolean
+
+@JsFun("() => globalThis.kodexBrowserAuth?.pushAdmitted?.() ?? false")
+private external fun pushAdmitted(): Boolean
+
+@JsFun("(key, fingerprint) => globalThis.kodexBrowserAuth.inspectBrowserPush(key, fingerprint)")
+private external fun inspectBrowserPush(key: String, fingerprint: String?): Promise<JsString>
+
+@JsFun("key => globalThis.kodexBrowserAuth.subscribeBrowserPush(key)")
+private external fun subscribeBrowserPush(key: String): Promise<JsString>
+
+@JsFun("(open, refresh) => globalThis.kodexBrowserAuth?.watchBrowserPush?.(open, refresh) ?? null")
+private external fun watchBrowserPush(
+    open: (Int, String, String, Int) -> Unit, refresh: () -> Unit,
+): (() -> Unit)?
+
+@Composable
+private fun rememberBrowserPush(session: ActiveWorkspaceSession, protocol: String) = remember(session, protocol) {
+    browserPush(
+        session.scope, browserWebPushClient(protocol),
+        acceptsCommands = { session.acceptsCommands() && pushAdmitted() },
+        inspect = { key, fingerprint -> BrowserPushCheck.valueOf(inspectBrowserPush(key, fingerprint).await().toString()) },
+        subscribe = { key ->
+            Json.decodeFromString(WebPushRegistration.serializer(), subscribeBrowserPush(key).await().toString())
+        },
+    )
+}.also { push ->
+    DisposableEffect(session, push) {
+        push.refresh()
+        val unregister = watchBrowserPush({ root, binding, version, generation ->
+            session.scope.launch {
+                try {
+                    val viewModel = session.workspace.viewModel ?: return@launch
+                    if (session.barrier.controller?.awaitTabsRestored() == false) return@launch
+                    if (!isBrowserSessionGenerationCurrent(generation) || !push.canOpen(root, binding, version)) return@launch
+                    if (isBrowserSessionGenerationCurrent(generation) && session.acceptsCommands() && pushAdmitted()) {
+                        viewModel.openSession(AgentId(root))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    // A notification is only a hint. Never resurrect a missing or unreadable session.
+                }
+            }
+        }, push::refresh)
+        onDispose { unregister?.invoke() }
+    }
+}
 
 private class ActiveWorkspaceSession(
     val workspace: CloudWorkspace,
@@ -992,6 +1046,7 @@ internal fun CloudBrowserApplication(
                     CompositionLocalProvider(
                         LocalClientLocalStore provides localStore,
                         LocalBrowserDataClear provides authenticatedSession.action,
+                        LocalBrowserPushSettings provides rememberBrowserPush(authenticatedSession, protocolVersion),
                     ) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(

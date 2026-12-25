@@ -14,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
@@ -22,21 +23,22 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
-import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.tui.components.*
 import io.github.stream29.kodex.app.tui.renderer.components.*
-import io.github.stream29.kodex.frontend.component.widgets.components.*
+import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.CatalogEnvironmentHeader
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.HostOverlaySlot
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.MosaicCatalogOrigin
 import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.foldedHints
+import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
 @Composable
@@ -88,7 +90,6 @@ private class SchedulesRenderer(
         ) { state, actions ->
             val list = rememberLazyListState()
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
-            val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
             fun openMenu(target: ScheduleRowTarget, anchor: TuiPopupAnchor, click: IntOffset?) {
                 val origin = MosaicCatalogOrigin(anchor, click) {
                     list.layoutInfo.visibleItemsInfo.any { it.key == target }
@@ -122,58 +123,64 @@ private class SchedulesRenderer(
                         val environmentId = environment.environmentId
                         val environmentExpanded = environmentId !in collapsedEnvironments
                         item(key = EnvironmentRowKey(environmentId)) {
-                            ScheduleGroupHeading(
-                                environmentName(environmentId) ?: "Unknown", environmentExpanded,
-                                Modifier.background(colors.surfaceContainerHigh),
-                                interactionStyle = TuiInteractionStyle.PreserveColors,
-                            ) {
-                                if (environmentExpanded) collapsedEnvironments[environmentId] = Unit
-                                else collapsedEnvironments.remove(environmentId)
-                            }
+                            val descriptor = inventory.value[environmentId]
+                            val hints = foldedHints(environmentExpanded, environment.sessions.asSequence().map { it.rootAgentId })
+                            val runningFrame = rememberRunningIndicatorFrame(hints.running)
+                            CatalogEnvironmentHeader(
+                                title = descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel,
+                                environmentStatus = descriptor?.status,
+                                expanded = environmentExpanded,
+                                hints = hints,
+                                count = environment.sessions.size,
+                                width = columns,
+                                runningFrame = runningFrame,
+                                onToggle = {
+                                    if (environmentExpanded) collapsedEnvironments[environmentId] = Unit
+                                    else collapsedEnvironments.remove(environmentId)
+                                },
+                            )
                         }
                         if (!environmentExpanded) continue
-                        for (directory in environment.directories) {
-                            val directoryKey = SessionGroupKey(environmentId, directory.cwd)
-                            val directoryExpanded = directoryKey !in collapsedDirectories
-                            item(key = directoryKey) {
-                                ScheduleGroupHeading(directory.cwd ?: "No directory", directoryExpanded, Modifier.padding(left = 1)) {
-                                    if (directoryExpanded) collapsedDirectories[directoryKey] = Unit
-                                    else collapsedDirectories.remove(directoryKey)
-                                }
-                            }
-                            if (!directoryExpanded) continue
-                            for (session in directory.sessions) {
-                                val sessionTarget = ScheduleRowTarget.Session(session.rootAgentId)
-                                item(key = sessionTarget) {
-                                    val summary = readSummary(session.rootAgentId) ?: return@item
-                                    val disclosure = if (session.expanded) "▾" else "▸ (${session.scheduleCount})"
-                                    val frame by rememberRunningIndicatorFrame(summary.displayRunning == true)
-                                    ScheduleSidebarRow(
-                                        columns, depth = 2,
-                                        title = runningIndicatorLabel(summary.displayTitle().visiblePathText(), summary.displayRunning == true, frame),
-                                        disclosure = disclosure,
-                                        onToggle = { actions.toggleSession(session.rootAgentId) },
-                                        onOpen = { actions.openSession(session.rootAgentId) },
-                                        onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
-                                    ) {
+                        for (session in environment.sessions) {
+                            val sessionTarget = ScheduleRowTarget.Session(session.rootAgentId)
+                            item(key = sessionTarget) {
+                                val summary = readSummary(session.rootAgentId) ?: return@item
+                                val resolved = resolveSessionEnvironment(environmentId, summary)
+                                val disclosure = if (session.expanded) "▾" else "▸ (${session.scheduleCount})"
+                                val frame by rememberRunningIndicatorFrame(summary.displayRunning == true)
+                                ScheduleSidebarRow(
+                                    columns, depth = 1,
+                                    title = runningIndicatorLabel(summary.displayTitle().visiblePathText(), summary.displayRunning == true, frame),
+                                    disclosure = disclosure,
+                                    onToggle = { actions.toggleSession(session.rootAgentId) },
+                                    onOpen = { actions.openSession(session.rootAgentId) },
+                                    onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
+                                ) { metadataWidth ->
+                                    if (metadataWidth > 0) {
                                         if (summary.pendingReply == PendingReply.User) ScheduleMetadata("Awaiting reply")
                                         if (summary.hasError == true) {
                                             EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }
-                                        if (offline(environmentId, summary)) {
+                                        if (resolved.offline) {
                                             EllipsizedText("Offline", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }
+                                        val directoryLabel = formatScheduleDirectory(
+                                            path = summary.cwd?.value?.path,
+                                            crossEnvironmentName = resolved.crossEnvironmentName,
+                                            width = metadataWidth,
+                                        )
+                                        if (directoryLabel.isNotEmpty()) ScheduleMetadata(directoryLabel)
                                     }
                                 }
-                                if (session.expanded) for (item in session.items) {
-                                    val target = ScheduleRowTarget.Item(session.rootAgentId, item.scheduleId)
-                                    item(key = target) {
-                                        ScheduleSidebarRow(
-                                            columns, depth = 3, title = item.title().visiblePathText(),
-                                            onOpen = { actions.openSession(session.rootAgentId) },
-                                            onMenu = { anchor, click -> openMenu(target, anchor, click) },
-                                        ) { ScheduleItemMetadata(item, (columns - 3).coerceAtLeast(0)) }
-                                    }
+                            }
+                            if (session.expanded) for (item in session.items) {
+                                val target = ScheduleRowTarget.Item(session.rootAgentId, item.scheduleId)
+                                item(key = target) {
+                                    ScheduleSidebarRow(
+                                        columns, depth = 2, title = item.title().visiblePathText(),
+                                        onOpen = { actions.openSession(session.rootAgentId) },
+                                        onMenu = { anchor, click -> openMenu(target, anchor, click) },
+                                    ) { metadataWidth -> ScheduleItemMetadata(item, metadataWidth) }
                                 }
                             }
                         }
@@ -191,10 +198,23 @@ private class SchedulesRenderer(
     @Composable
     override fun Overlays() = overlays.Render()
 
-    private fun offline(id: String, summary: AgentSummary) =
-        inventory.value[id]?.status?.let { it != EnvironmentStatus.Online } ?: (summary.online == false)
-
-    private fun environmentName(id: String): String? = inventory.value[id]?.displayName?.takeIf(String::isNotBlank)
+    private fun resolveSessionEnvironment(
+        groupEnvironmentId: String,
+        summary: AgentSummary,
+    ): ResolvedSessionEnvironment {
+        val cwd = summary.cwd?.value
+        val effectiveEnvironmentId = cwd?.environmentId ?: groupEnvironmentId
+        val crossEnvironment = cwd != null && cwd.environmentId != groupEnvironmentId
+        val descriptor = inventory.value[effectiveEnvironmentId]
+        val environmentName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel
+        val offline = descriptor?.status?.let { it != EnvironmentStatus.Online }
+            ?: (effectiveEnvironmentId == groupEnvironmentId && summary.online == false)
+        return ResolvedSessionEnvironment(
+            environmentName = environmentName,
+            crossEnvironmentName = environmentName.takeIf { crossEnvironment },
+            offline = offline,
+        )
+    }
 
     @Composable
     private fun BoxScope.MenusAndDialogs(state: SchedulesCatalogState, actions: SchedulesCatalogActions) {
@@ -209,6 +229,7 @@ private class SchedulesRenderer(
             fun dismiss() { if (menu === opening) menu = null }
             LaunchedEffect(opening, valid) { if (!valid) dismiss() }
             if (valid) key(opening) {
+                val infoWidth = (LocalTerminalState.current.size.columns - buttonWidth("")).coerceAtLeast(1)
                 fun consume(command: (ScheduleSessionGroup) -> Unit) {
                     if (menu !== opening || !opening.origin.isPlaced) return
                     val live = model.state.value.session(target.rootAgentId) ?: return
@@ -225,11 +246,18 @@ private class SchedulesRenderer(
                     }
                     when (target) {
                         is ScheduleRowTarget.Session -> {
-                            val (environmentId, row) = checkNotNull(located)
+                            val (groupEnvironmentId, row) = checkNotNull(located)
                             val summary = reader.readSummary(target.rootAgentId) ?: return@TuiContextMenu
-                            val projection = actions.sessionMenu(row, summary, environmentName(environmentId), offline(environmentId, summary))
-                            TuiPopupMenuItem(key = "session-information", onClick = {}, enabled = false) {
-                                Column { projection.lines.forEach { Text(it.visiblePathText()) } }
+                            val resolved = resolveSessionEnvironment(groupEnvironmentId, summary)
+                            val projection = actions.sessionMenu(row, summary, resolved.environmentName, resolved.offline)
+                            projection.lines.forEachIndexed { lineIndex, line ->
+                                line.visiblePathText().wrapToTerminalWidth(infoWidth).forEachIndexed { segmentIndex, segment ->
+                                    TuiPopupMenuItem(
+                                        key = SessionMenuInfoKey(lineIndex, segmentIndex),
+                                        onClick = {},
+                                        enabled = false,
+                                    ) { Text(segment) }
+                                }
                             }
                             for (entry in projection.actions) {
                                 TuiPopupMenuItem(
@@ -293,28 +321,6 @@ private class SchedulesRenderer(
 }
 
 @Composable
-private fun ScheduleGroupHeading(
-    title: String,
-    expanded: Boolean,
-    modifier: Modifier,
-    interactionStyle: TuiInteractionStyle = TuiInteractionStyle.TerminalInvert,
-    onToggle: () -> Unit,
-) {
-    TuiPressable(modifier = modifier.fillMaxWidth(), onClick = onToggle) { isFocused, hovered, pressed ->
-        EllipsizedText(
-            "${if (expanded) "▾" else "▸"} ${title.visiblePathText()}",
-            color = TuiTheme.colorScheme.onSurface,
-            textStyle = tuiInteractionTextStyle(
-                hovered = hovered, pressed = pressed, focused = isFocused, interactionStyle = interactionStyle,
-            ),
-            underlineStyle = if (isFocused && interactionStyle == TuiInteractionStyle.PreserveColors) {
-                UnderlineStyle.Straight
-            } else UnderlineStyle.Unspecified,
-        )
-    }
-}
-
-@Composable
 private fun ScheduleSidebarRow(
     columns: Int,
     depth: Int,
@@ -323,7 +329,7 @@ private fun ScheduleSidebarRow(
     onToggle: () -> Unit = {},
     onOpen: () -> Unit,
     onMenu: (TuiPopupAnchor, IntOffset?) -> Unit,
-    metadata: @Composable () -> Unit,
+    metadata: @Composable (Int) -> Unit,
 ) {
     val width = (columns - depth).coerceAtLeast(0)
     val arrow = disclosure?.takeIf { width >= it.terminalCellWidth() + 5 }
@@ -341,8 +347,42 @@ private fun ScheduleSidebarRow(
                 )
             }
         }
-        metadata()
+        metadata(width)
     }
+}
+
+private fun formatScheduleDirectory(
+    path: String?,
+    crossEnvironmentName: String?,
+    width: Int,
+): String {
+    if (width <= 0) return ""
+    if (path == null) return "No directory".ellipsizeToTerminalWidth(width)
+    val visiblePath = path.visiblePathText()
+    if (crossEnvironmentName == null) {
+        if (visiblePath.terminalCellWidth() <= width) return visiblePath
+        val tailBudget = width - 1
+        return if (tailBudget > 0) "…" + visiblePath.takeLastFittingTerminalWidth(tailBudget) else "…"
+    }
+    val visibleEnv = crossEnvironmentName.visiblePathText()
+    val full = "$visibleEnv:$visiblePath"
+    if (full.terminalCellWidth() <= width) return full
+    val pathWidth = visiblePath.terminalCellWidth()
+    val maxEnvWidth = minOf(width - 2, maxOf(width / 2, width - 1 - pathWidth))
+    if (maxEnvWidth <= 0) return full.ellipsizeToTerminalWidth(width)
+    val shortEnv = visibleEnv.ellipsizeToTerminalWidth(maxEnvWidth)
+    if (shortEnv.isEmpty()) return full.ellipsizeToTerminalWidth(width)
+    val prefix = "$shortEnv:"
+    val pathBudget = width - prefix.terminalCellWidth()
+    if (pathBudget <= 0) return full.ellipsizeToTerminalWidth(width)
+    val formattedPath = if (pathWidth <= pathBudget) {
+        visiblePath
+    } else if (pathBudget == 1) {
+        "…"
+    } else {
+        "…" + visiblePath.takeLastFittingTerminalWidth(pathBudget - 1)
+    }
+    return prefix + formattedPath
 }
 
 @Composable
@@ -374,6 +414,12 @@ private fun ScheduleItemMetadata(item: ScheduleItem, width: Int) {
 }
 
 private data class EnvironmentRowKey(val id: String)
+private data class SessionMenuInfoKey(val lineIndex: Int, val segmentIndex: Int)
+private class ResolvedSessionEnvironment(
+    val environmentName: String,
+    val crossEnvironmentName: String?,
+    val offline: Boolean,
+)
 private sealed interface ScheduleRowTarget {
     val rootAgentId: AgentId
     data class Session(override val rootAgentId: AgentId) : ScheduleRowTarget
@@ -383,8 +429,8 @@ private sealed interface ScheduleRowTarget {
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
 
 private fun SchedulesCatalogState.locateSession(rootAgentId: AgentId): Pair<String, ScheduleSessionGroup>? {
-    for (environment in groups) for (directory in environment.directories) {
-        val session = directory.sessions.firstOrNull { it.rootAgentId == rootAgentId }
+    for (environment in groups) {
+        val session = environment.sessions.firstOrNull { it.rootAgentId == rootAgentId }
         if (session != null) return environment.environmentId to session
     }
     return null

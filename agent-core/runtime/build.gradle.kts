@@ -8,7 +8,7 @@ extensions.configure<dev.detekt.gradle.extensions.DetektExtension> {
 }
 
 dependencies {
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(project(":agent-core-runtime-contract"))
     api(project(":agent-core-context-settings"))
     api(project(":agent-core-state"))

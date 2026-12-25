@@ -12,7 +12,7 @@ kotlin {
             api(project(":agent-core-storage"))
         }
         commonMain.dependencies {
-            implementation(project(":eventbus-contract"))
+            implementation(project(":eventing-contract"))
             implementation(libs.kotlinx.coroutines.core)
         }
     }

@@ -7,7 +7,7 @@ dependencies {
     implementation(project(":auth"))
     implementation(project(":environment-host"))
     implementation(project(":environment-protocol"))
-    implementation(project(":eventbus-contract"))
+    implementation(project(":eventing-contract"))
     implementation(project(":provider-catalog"))
     implementation(project(":shell"))
     implementation(project(":terminal"))

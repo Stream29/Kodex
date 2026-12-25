@@ -17,7 +17,7 @@ kotlin {
         api(project(":environment-protocol"))
         api(project(":agent-schedule-contract"))
         api(project(":tool-spawn-terminal-contract"))
-        api(project(":eventbus-contract"))
+        api(project(":eventing-contract"))
         api(project(":agent-core-state"))
         api(project(":tool-request-user-input"))
         api(project(":utils-kotlinx-io-serialization"))

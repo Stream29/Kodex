@@ -2,19 +2,16 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.agentstorage.contract.getCommitExact
-import io.github.stream29.kodex.app.backend.persistence.CloudNotificationHookEvent
+import io.github.stream29.kodex.agentsession.notification.Notification
+import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.eventing.router.TurnFact
+import io.github.stream29.kodex.rpc.models.Notification as HookNotification
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -30,12 +27,20 @@ import kotlinx.serialization.json.Json
 private val hookDispatcherLogger = KotlinLogging.logger {}
 internal const val NotificationHookQueueCapacity: Int = 64
 
-private val CloudNotificationHookEvent.hookType: NotificationHookType
+private val TurnFact.hookType: NotificationHookType
     get() = when (this) {
-        is CloudNotificationHookEvent.TurnCompleted -> NotificationHookType.StopAssistantMessage
-        is CloudNotificationHookEvent.AskUserCreated -> NotificationHookType.AskUserCreated
-        is CloudNotificationHookEvent.TurnFailed -> NotificationHookType.StopUnhandledError
+        is TurnFact.TurnCompleted -> NotificationHookType.StopAssistantMessage
+        is TurnFact.AskCreated -> NotificationHookType.AskUserCreated
+        is TurnFact.TurnFailed -> NotificationHookType.StopUnhandledError
     }
+
+private val TurnFact.isTerminal: Boolean get() = this !is TurnFact.AskCreated
+
+private fun Notification.toHookNotification(): HookNotification = when (this) {
+    is Notification.QuestionAsked -> HookNotification.AskUserCreated(rootAgentId, pendingQuestion, agentId)
+    is Notification.FinalAnswer -> HookNotification.Stop.AssistantMessage(rootAgentId, message, agentId)
+    is Notification.TurnFailed -> HookNotification.Stop.UnhandledError(rootAgentId, error.message, agentId)
+}
 
 /**
  * Single-layer bounded asynchronous notification hook dispatcher registered before server readiness.
@@ -60,7 +65,7 @@ internal class CloudNotificationHookDispatcher(
 
     private val dispatcherScope: CoroutineScope = parentScope.supervisorChildScope()
     private val queueLock = Any()
-    private val pending = ArrayDeque<CloudNotificationHookEvent>(queueCapacity)
+    private val pending = ArrayDeque<TurnFact>(queueCapacity)
     private val signal = Channel<Unit>(capacity = Channel.CONFLATED)
     private val droppedCounter = AtomicLong(0L)
     @Volatile
@@ -73,10 +78,10 @@ internal class CloudNotificationHookDispatcher(
      * matches [event]. On overflow, preserves terminal events ahead of non-terminal events and logs
      * a structured warning with cumulative drop count.
      */
-    fun submit(event: CloudNotificationHookEvent): Boolean {
+    fun submit(event: TurnFact): Boolean {
         if (closed) return false
         if (hooksProvider().none { event.hookType in it.types }) return false
-        var dropped: CloudNotificationHookEvent? = null
+        var dropped: TurnFact? = null
         var droppedTotal = 0L
         var accepted = false
         synchronized(queueLock) {
@@ -127,7 +132,15 @@ internal class CloudNotificationHookDispatcher(
                     if (wakeup.isClosed) break
                     continue
                 }
-                dispatchEvent(event)
+                try {
+                    dispatchEvent(event)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
+                        "Could not dispatch notification hook event for agent=${event.agentId}."
+                    }
+                }
             }
         }
     }
@@ -138,22 +151,11 @@ internal class CloudNotificationHookDispatcher(
         dispatcherScope.cancelAndJoin()
     }
 
-    private suspend fun dispatchEvent(event: CloudNotificationHookEvent) {
+    private suspend fun dispatchEvent(event: TurnFact) {
         val selected = hooksProvider().filter { event.hookType in it.types }
         if (selected.isEmpty()) return
-        val notification = try {
-            resolveNotification(event)
-        } catch (_: RevertClockMismatchException) {
-            null // The queued event belongs to discarded history.
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
-                "Could not resolve notification hook event for agent=${event.agentId}."
-            }
-            null
-        } ?: return
-        val payloadJson = Json.encodeToString(Notification.serializer(), notification)
+        val notification = resolveNotification(agents, event) ?: return
+        val payloadJson = Json.encodeToString(HookNotification.serializer(), notification.toHookNotification())
         for (hook in selected) {
             try {
                 executeHook(hook, payloadJson)
@@ -163,41 +165,6 @@ internal class CloudNotificationHookDispatcher(
                 hookDispatcherLogger.warn(failure.forDiagnosticLog()) {
                     "Notification hook '${hook.name}' failed for env='${hook.environmentId}' agent=${event.agentId}."
                 }
-            }
-        }
-    }
-
-    private suspend fun resolveNotification(event: CloudNotificationHookEvent): Notification? {
-        val agentId = event.agentId
-        val record = agents.getAgentRecord(agentId) ?: return null
-        if (event is CloudNotificationHookEvent.AskUserCreated && record.parentAgentId != null) return null
-        val rootId = record.rootAgentId
-        val storage = agents.getAgentStorage(agentId) ?: return null
-        return when (event) {
-            is CloudNotificationHookEvent.TurnCompleted -> {
-                val cachedMessage = event.message
-                val message = if (cachedMessage != null) {
-                    if (storage.currentHead().revertClock != event.revertClock) return null
-                    cachedMessage
-                } else {
-                    storage.getCommitExact(event.commitIndex, expectedRevertClock = event.revertClock)
-                        .firstOrNull { it.partIndex == event.partIndex }?.commit as? AssistantMessage.Final ?: return null
-                }
-                Notification.Stop.AssistantMessage(rootId, message, agentId)
-            }
-            is CloudNotificationHookEvent.AskUserCreated -> {
-                val snapshot = storage.getLastCommitsIn(
-                    1L..Long.MAX_VALUE,
-                    setOf(CommitType.SnapshotAskUser),
-                    limit = 1,
-                    expectedRevertClock = event.revertClock,
-                ).lastOrNull()?.commit as? AskUserSnapshot ?: return null
-                val entry = snapshot.entries.firstOrNull { it.askId == event.askId && it.isPending } ?: return null
-                Notification.AskUserCreated(rootId, entry, agentId)
-            }
-            is CloudNotificationHookEvent.TurnFailed -> {
-                if (storage.currentHead().revertClock != event.revertClock) return null
-                Notification.Stop.UnhandledError(rootId, event.error.message, agentId)
             }
         }
     }

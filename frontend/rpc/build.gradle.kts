@@ -14,6 +14,7 @@ kotlin {
             api(project(":agent-core-history"))
             api(project(":agent-core-storage"))
             api(project(":agent-core-turn"))
+            api(project(":eventing-contract"))
             api(project(":frontend-component-agent-contract"))
             api(project(":frontend-component-application-viewmodel"))
             api(project(":frontend-component-path-picker-viewmodel"))

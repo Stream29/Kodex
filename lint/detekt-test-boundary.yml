@@ -39,7 +39,7 @@ spec-api:
       - 'agent-core/turn/redis/'
       - 'agent-session/postgres/'
       - 'agent-schedule/postgres/'
-      - 'eventbus/postgres/'
+      - 'eventing/postgres/'
       - 'scheduler/postgres/'
       - 'backend/persistence/'
       - 'utils/redis/'

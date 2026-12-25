@@ -34,6 +34,10 @@ private val CloudColumns = mapOf(
         "session_id_hash:text!", "token_id:text", "auth_method:text!", "created_at:timestamptz!", "expires_at:timestamptz!",
         "revoked_at:timestamptz", "last_seen_at:timestamptz",
     ),
+    "cloud_web_push_subscriptions" to arrayOf(
+        "binding_id:text!", "session_id_hash:text!", "scope_url:text!", "endpoint:text", "p256dh:text", "auth_secret:text",
+        "enabled:bool!", "version:int8!", "created_at:timestamptz!", "updated_at:timestamptz!",
+    ),
     "cloud_admin_user" to arrayOf(
         "id:int4!", "username:text!", "password_hash:text!", "password_updated_at:timestamptz!", "created_at:timestamptz!",
     ),
@@ -209,6 +213,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add(PostgresV18HistorySql)
         val cloudDdl = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v11.sql")).readText()
         add("SET LOCAL search_path TO $s, pg_temp;\n$cloudDdl")
+        add(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v21-web-push.sql")).readText())
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
@@ -216,7 +221,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
 }
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 20
+public const val PostgresSchemaVersion: Int = 21
 
 /** Creates the core schema on a fresh schema; refuses to overwrite existing Kodex relations. */
 public fun initializeKodexPostgresSchema(database: PostgresDatabase) {
@@ -335,12 +340,12 @@ public fun requireCloudSettingsSchema(database: PostgresDatabase) {
     }
 }
 
-/** Explicit migration job entry point: initializes fresh schema or applies pending migrations (including optional owner-managed G106 index), then verifies v20. */
+/** Initializes fresh schemas or validates an offline-upgraded schema. Apply v20-to-v21.sql before this job. */
 public fun migrateKodexPostgresSchema(database: PostgresDatabase) {
     ensureKodexPostgresSchema(database)
 }
 
-/** Initializes or validates v20, folds legacy `frontend_json`, and installs the optional owner-managed G106 index. */
+/** Initializes or validates v21, folds legacy `frontend_json`, and installs the optional owner-managed G106 index. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     ensureCloudSettingsMigration(database)
     database.transaction {
@@ -387,7 +392,7 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
     if (!catalog.hasRelation(SubagentDirectory)) installSubagentDirectory(connection, catalog)
 }
 
-// Keep the v20 validation gate read-only. A split-role deployment can install the
+// Keep the validation gate read-only. A split-role deployment can install the
 // index as owner separately and grant SELECT only to the backend writer.
 private fun installSubagentDirectory(connection: Connection, catalog: PostgresSchemaCatalog) {
     if (connection.autoCommit || connection.isReadOnly ||
@@ -572,6 +577,13 @@ private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCat
     requireConstraint("cloud_browser_sessions", "PRIMARY KEY (session_id_hash)")
     requireConstraint("cloud_browser_sessions", "FOREIGN KEY (token_id) REFERENCES cloud_device_tokens(token_id) ON DELETE CASCADE")
     requireIndexes("cloud_browser_sessions", "idx_cloud_browser_sessions_token_id", "idx_cloud_browser_sessions_expires_at")
+    val push = "cloud_web_push_subscriptions"
+    requireConstraint(push, "PRIMARY KEY (binding_id)")
+    requireConstraint(push, "UNIQUE (session_id_hash, scope_url)")
+    requireConstraint(push, "FOREIGN KEY (session_id_hash) REFERENCES cloud_browser_sessions(session_id_hash) ON DELETE CASCADE")
+    requireConstraint(push, "CHECK ((version >= 0))")
+    requireCheck(push, "chk_push_material", listOf("enabled", "endpoint", "p256dh", "auth_secret"))
+    requireUniqueIndex(push, "idx_push_endpoint", listOf("(endpoint)", "WHERE enabled"))
     requireConstraint("cloud_admin_user", "PRIMARY KEY (id)")
     requireConstraint("cloud_admin_user", "CHECK ((id = 1))")
     requireConstraint("cloud_webauthn_credentials", "PRIMARY KEY (credential_id)")

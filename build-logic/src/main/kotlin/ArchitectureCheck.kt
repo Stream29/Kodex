@@ -83,7 +83,7 @@ internal fun forbidden(from: String, to: String): List<Int> = buildList {
     val client = to in setOf("rpc-client", "rpc-browser-client") || to.family("frontend")
     if (from.family("utils") && ArchitectureRegistry.byId.getValue(":$to").role != ArchitectureRole.Utility) add(1)
     if (from in setOf("auth", "shell", "terminal", "environment-host", "environment-protocol") &&
-        (history || to.family("eventbus", "rpc", "backend", "app"))) add(2)
+        (history || to.family("eventing", "rpc", "backend", "app"))) add(2)
     if (from in setOf("provider", "provider-llm", "agent-session", "agent-schedule", "tool-spawn-terminal-backend") &&
         to.family("rpc", "backend", "app", "frontend")) add(3)
     if (from == "provider-llm" && to in setOf("environment-host", "tool-read-media-backend")) add(4)
@@ -91,7 +91,7 @@ internal fun forbidden(from: String, to: String): List<Int> = buildList {
     if (from == "mcp-contract" && to in setOf("openai-models", "openai-client")) add(5)
     if (from == "agent-core-history" && (to.family("rpc") || to in setOf("provider-catalog", "environment-protocol"))) add(6)
     if (from == "rpc-routes" && (client || to == "rpc-rejections") || from == "app-cloud-backend" && client) add(7)
-    if (from == "cli-server" && to in setOf("eventbus-postgres", "agent-core-storage-postgres", "provider", "agent-schedule")) add(8)
+    if (from == "cli-server" && to in setOf("eventing-postgres", "agent-core-storage-postgres", "provider", "agent-schedule")) add(8)
     if (from == "agent-core-storage-postgres" && to in setOf("backend-persistence", "agent-session-postgres", "agent-schedule-postgres")) add(9)
     if (!from.family("app", "frontend") && to.family("app", "frontend")) add(10)
 }

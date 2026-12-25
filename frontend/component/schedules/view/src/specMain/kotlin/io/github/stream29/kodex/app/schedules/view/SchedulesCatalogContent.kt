@@ -39,7 +39,7 @@ public data class ScheduleSessionMenuAction(
     public val destructive: Boolean = false,
 )
 
-/** Borrows the four-layer catalog. A Schedule row opens its parent with [SchedulesCatalogActions.openSession]. */
+/** Borrows the three-layer catalog (Environment -> Session -> Schedule). A Schedule row opens its parent with [SchedulesCatalogActions.openSession]. */
 @Composable
 public expect fun SchedulesCatalogContent(
     viewModel: SchedulesCatalogViewModel,

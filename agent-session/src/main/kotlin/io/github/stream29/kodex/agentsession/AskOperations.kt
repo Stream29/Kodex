@@ -24,6 +24,7 @@ import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
@@ -73,9 +74,11 @@ public class AskOperations(
         headBus.notifyLocalWrite(agentId, storage)
         val entry = creation.entry
         val revertClock = creation.revertClock
-        if (record.parentAgentId == null && entry.isPending) {
+        if (creation.created && record.parentAgentId == null && entry.isPending) {
             try {
                 onRootAskCreated(BackendAskReceipt(agentId, entry, revertClock))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
             }

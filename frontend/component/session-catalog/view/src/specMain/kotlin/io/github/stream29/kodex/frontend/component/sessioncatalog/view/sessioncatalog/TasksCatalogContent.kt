@@ -15,23 +15,26 @@ public expect fun TasksCatalogContent(
     onCollapse: (() -> Unit)? = null,
 )
 
-/** Read-only hints for a folded task-environment header, computed from live member summaries. */
-public class FoldedTaskHints internal constructor(
+/** Read-only hints for a folded environment header, computed from live member summaries. */
+public class FoldedEnvironmentHints internal constructor(
     public val running: Boolean,
     public val error: Boolean,
 )
 
 /**
- * Computes the folded task-environment hints in one pass over live member summaries.
+ * Computes folded environment hints in one pass over live member summaries.
  *
- * An expanded header returns both hints false without obtaining the summary reader. Otherwise
- * the reader is obtained once and [SessionGroupRow.TaskEnvironmentHeader.memberIds] are visited
- * in original order, reading each visited member once. The same summary independently
- * contributes `displayRunning == true` to [FoldedTaskHints.running] and `hasError == true` to
- * [FoldedTaskHints.error]; missing or unknown values contribute no true value to either hint.
- * Both hints may be true, and scanning stops as soon as they are. An empty group returns both
- * false. The result contains only this evaluation's two independent hints; it does not cache,
- * subscribe, copy `memberIds`, expose the reader, or store values on the row.
+ * When [expanded] is `true`, returns both hints false without obtaining the summary reader.
+ * Otherwise the reader is obtained once and [memberIds] are visited in original order, reading
+ * each visited member at most once. The same summary independently contributes
+ * `displayRunning == true` to [FoldedEnvironmentHints.running] and `hasError == true` to
+ * [FoldedEnvironmentHints.error]; missing or unknown values contribute no true value to either
+ * hint. Both hints may be true, and scanning stops as soon as they are. An empty sequence
+ * returns both false. The result contains only this evaluation's two independent hints; it does
+ * not cache, subscribe, copy [memberIds], expose the reader, or store values on any row.
  */
 @Composable
-public expect fun SessionGroupRow.TaskEnvironmentHeader.foldedHints(): FoldedTaskHints
+public expect fun foldedHints(
+    expanded: Boolean,
+    memberIds: Sequence<AgentId>,
+): FoldedEnvironmentHints

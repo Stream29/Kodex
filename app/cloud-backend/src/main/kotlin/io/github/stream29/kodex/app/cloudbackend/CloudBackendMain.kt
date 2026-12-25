@@ -414,6 +414,21 @@ internal open class ServeCommand(
         envvar = EnvOpenAiWsV2,
         help = "Enable ChatGPT OAuth Responses WebSocket v2 transport (true or false; default true)",
     )
+    private val vapidPublicKey: String? by option(
+        "--vapid-public-key",
+        envvar = "KODEX_VAPID_PUBLIC_KEY",
+        help = "Optional unpadded Base64URL 65-byte P-256 VAPID public key for browser Web Push",
+    )
+    private val vapidPrivateKey: String? by option(
+        "--vapid-private-key",
+        envvar = "KODEX_VAPID_PRIVATE_KEY",
+        help = "Optional unpadded Base64URL 32-byte P-256 VAPID private key for browser Web Push",
+    )
+    private val vapidSubject: String? by option(
+        "--vapid-subject",
+        envvar = "KODEX_VAPID_SUBJECT",
+        help = "Optional mailto: or https:// VAPID subject for browser Web Push",
+    )
 
     internal var openAiWsV2Enabled: Boolean = true
         private set
@@ -557,6 +572,11 @@ internal open class ServeCommand(
                                         transportObserver = CloudTelemetry.active()?.transportObserver,
                                     )
                                 }
+                                val webPushConfig = CloudWebPushConfig.load(
+                                    publicKey = vapidPublicKey,
+                                    privateKey = vapidPrivateKey,
+                                    subject = vapidSubject,
+                                )
                                 try {
                                     val assembly = CloudBackendAssembly(
                                         scope = this,
@@ -572,6 +592,7 @@ internal open class ServeCommand(
                                         turnWakeupSource = turnWakeups?.asTurnWakeupSource(),
                                         turnStreaming = streaming,
                                         streamingReader = if (role.runsApi) StreamingContentReader(streamingStore::follow) else null,
+                                        webPushConfig = webPushConfig,
                                     )
                                     assembly.use { backend ->
                                         shutdownSignal.invokeOnCompletion { backend.beginDrain() }
@@ -584,7 +605,6 @@ internal open class ServeCommand(
                                         }
                                     }
                                 } finally {
-                                    streaming?.close()
                                     streamingStore.close()
                                 }
                             }

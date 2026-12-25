@@ -1,5 +1,20 @@
 // Resolve all public paths against this packaged asset, not against query parameters or <base>.
 const base = new URL("./", import.meta.url);
+const questionFragment = "#kodex-question=";
+let pendingQuestion = null;
+let pushListener = null;
+if (location.hash.startsWith(questionFragment)) {
+    const token = location.hash.slice(questionFragment.length);
+    history.replaceState(history.state, "", location.pathname + location.search);
+    if (location.href === base.href) pendingQuestion = parseQuestionTarget(token);
+}
+
+function parseQuestionTarget(token) {
+    if (typeof token !== "string" || token.length > 68) return null;
+    const match = /^(0|[1-9][0-9]{0,9}):([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):([1-9][0-9]{0,18})$/.exec(token);
+    if (!match || Number(match[1]) > 2147483647) return null;
+    return { root: Number(match[1]), binding: match[2], version: match[3] };
+}
 const shell = document.querySelector("#kodex-gate");
 const template = document.querySelector("#kodex-gate-template");
 const app = document.querySelector("#kodex-app");
@@ -453,6 +468,15 @@ navigator?.serviceWorker?.addEventListener?.("controllerchange", () => {
 });
 
 navigator?.serviceWorker?.addEventListener?.("message", (event) => {
+    if (event.data?.type === "kodex-question" && event.data.scope === base.href &&
+        event.source?.scriptURL === swScriptUrl && !signingOut && !expiryCover) {
+        const target = parseQuestionTarget(event.data.token);
+        if (target) {
+            pendingQuestion = target;
+            deliverQuestionTarget();
+        }
+        return;
+    }
     if (event?.data?.type === "query-active-release" && isProductionManifest) {
         try {
             event.ports?.[0]?.postMessage?.({ release: docRelease });
@@ -1186,6 +1210,7 @@ function revokePasskeyAndSlot() {
 }
 
 function revokeSessionUi() {
+    pendingQuestion = null;
     if (bannerSaveNotice) hideUpdateBanner();
     revokeWorkspaceFrame();
     revokePasskeyAndSlot();
@@ -1322,6 +1347,82 @@ function encodeBase64Url(buffer) {
     let binary = "";
     for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
     return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function pushAdmitted() {
+    return workspaceActive && authAdmitted && !pageHidden && !signingOut && !expiryCover && !activeBfCacheRecheck &&
+        (!veil || veil.hidden) && !rendererFailure && !workspaceUpgradeRequired;
+}
+
+function deliverQuestionTarget() {
+    if (!pendingQuestion || !pushListener || !pushAdmitted()) return;
+    const { root, binding, version } = pendingQuestion;
+    pendingQuestion = null;
+    pushListener.open(root, binding, version, authGeneration);
+}
+
+function watchBrowserPush(open, refresh) {
+    const listener = { open, refresh };
+    pushListener = listener;
+    deliverQuestionTarget();
+    return () => { if (pushListener === listener) pushListener = null; };
+}
+
+async function activePushRegistration() {
+    const registration = await ensureSwRegistration();
+    if (!isOwnShellServiceWorker(registration) || !registration.pushManager ||
+        registration.active.state !== "activated") return null;
+    const worker = registration.active;
+    const reply = await postSwMessageWithReply(worker, { type: "kodex-push-ready" });
+    return reply?.type === "kodex-push-ready" && reply.scope === base.href && registration.active === worker
+        ? registration : null;
+}
+
+function pushMaterial(subscription, publicKey) {
+    const p256dh = subscription.getKey("p256dh");
+    const auth = subscription.getKey("auth");
+    if (!p256dh || !auth || !subscription.endpoint) throw new Error("Incomplete subscription");
+    return { endpoint: new URL(subscription.endpoint).href, p256dh: encodeBase64Url(p256dh), auth: encodeBase64Url(auth), publicKey };
+}
+
+async function inspectBrowserPush(publicKey, fingerprint) {
+    if (!canUseShellSw() || !globalThis.PushManager || !globalThis.Notification?.requestPermission) return "Unsupported";
+    const registration = await activePushRegistration();
+    if (!registration) return "Updating";
+    if (Notification.permission === "denied") return "Denied";
+    const sub = await registration.pushManager.getSubscription();
+    if (!sub || !fingerprint || Notification.permission !== "granted" ||
+        encodeBase64Url(sub.options.applicationServerKey) !== publicKey ||
+        (sub.expirationTime != null && sub.expirationTime <= Date.now())) return "Ready";
+    const material = pushMaterial(sub, publicKey);
+    const input = [material.endpoint, material.p256dh, material.auth].join("\n");
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+    return encodeBase64Url(digest) === fingerprint ? "Matched" : "Ready";
+}
+
+async function subscribeBrowserPush(publicKey) {
+    const gen = authGeneration;
+    const owner = workspaceOwnerGeneration;
+    const current = () => gen === authGeneration && owner === workspaceOwnerGeneration && pushAdmitted();
+    if (!current()) throw new Error("Workspace changed");
+    // No await before requestPermission: this is reached only from the settings gesture.
+    const permission = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
+    if (permission !== "granted" || !current()) throw new Error("Notifications unavailable");
+    const registration = await activePushRegistration();
+    if (!registration || !current()) throw new Error("Worker unavailable");
+    const manager = registration.pushManager;
+    let sub = await manager.getSubscription();
+    if (!current()) throw new Error("Workspace changed");
+    // Only replace obsolete local material during explicit enable. A late disable must never unsubscribe.
+    if (sub && (encodeBase64Url(sub.options.applicationServerKey) !== publicKey ||
+        (sub.expirationTime != null && sub.expirationTime <= Date.now()))) {
+        await sub.unsubscribe();
+        sub = null;
+    }
+    if (!current()) throw new Error("Workspace changed");
+    sub ??= await manager.subscribe({ userVisibleOnly: true, applicationServerKey: decodeBase64Url(publicKey) });
+    if (!current() || encodeBase64Url(sub.options.applicationServerKey) !== publicKey) throw new Error("Subscription changed");
+    return JSON.stringify(pushMaterial(sub, publicKey));
 }
 
 function credentialOptions(options, registration) {
@@ -3304,7 +3405,13 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 onRetry: manualRetry,
             });
         } finally {
-            if (activeBfCacheRecheck === run) activeBfCacheRecheck = null;
+            if (activeBfCacheRecheck === run) {
+                activeBfCacheRecheck = null;
+                if (pushAdmitted()) {
+                    pushListener?.refresh();
+                    deliverQuestionTarget();
+                }
+            }
         }
     })();
     activeBfCacheRecheck = run;
@@ -3367,6 +3474,7 @@ globalThis.addEventListener?.("pageshow", handlePageShow);
 globalThis.addEventListener?.("online", () => reconcileUpdate({ wake: true }));
 document.addEventListener?.("visibilitychange", () => {
     if (document.visibilityState === "visible") {
+        if (pushAdmitted()) pushListener?.refresh();
         requestFrame();
         reconcileUpdate({ wake: true });
     } else {
@@ -3381,6 +3489,10 @@ document.addEventListener?.("visibilitychange", () => {
 // Sign-in resumes the loaded app after an intentional session check. Only a separately
 // proven server update can automatically replace this document.
 globalThis.kodexBrowserAuth = {
+    watchBrowserPush,
+    inspectBrowserPush,
+    subscribeBrowserPush,
+    pushAdmitted,
     registerWorkspaceFrame,
     registerProtocol: (protocol) => {
         if (isProductionManifest || typeof protocol !== "string" || !protocol.trim()) return;
@@ -3423,6 +3535,7 @@ globalThis.kodexBrowserAuth = {
     registerAppMount,
     reportModuleFailure,
     onSignOutStarted: () => {
+        pendingQuestion = null;
         signingOut = true;
         revokeWorkspaceFrame(true);
         cancelUpdateCheck(true);
@@ -3445,6 +3558,7 @@ globalThis.kodexBrowserAuth = {
         const nextActive = Boolean(active);
         if (nextActive) commitNonWorkspaceUi();
         const wasActive = workspaceActive;
+        if (wasActive && !nextActive) pendingQuestion = null;
         if (nextActive !== wasActive || hooks !== workspaceHooks) {
             if (bannerSaveNotice) hideUpdateBanner();
             const mountedTransition = !wasActive && nextActive;

@@ -1536,6 +1536,42 @@ self.addEventListener("fetch", (event) => {
     }
 });
 
+function questionTarget(data) {
+    if (!Number.isInteger(data?.root) || data.root < 0 || data.root > 2147483647 ||
+        typeof data.binding !== "string" || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(data.binding) ||
+        typeof data.version !== "string" || !/^[1-9][0-9]{0,18}$/.test(data.version)) return null;
+    return { root: data.root, binding: data.binding, version: data.version };
+}
+
+self.addEventListener("push", (event) => {
+    let payload;
+    try { payload = event.data?.json(); } catch { return; }
+    const target = questionTarget(payload);
+    if (!target || payload.scope !== scopeHref) return;
+    event.waitUntil(self.registration.showNotification("Kodex", {
+        body: "A session needs your answer.", data: target,
+    }));
+});
+
+self.addEventListener("notificationclick", (event) => {
+    event.notification.close();
+    const target = questionTarget(event.notification.data);
+    if (!target) return;
+    event.waitUntil((async () => {
+        const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+        const client = windows.find((candidate) => isGcEntryWindow(candidate) && !new URL(candidate.url).search);
+        const token = `${target.root}:${target.binding}:${target.version}`;
+        if (client) {
+            client.postMessage({ type: "kodex-question", scope: scopeHref, token });
+            await client.focus();
+        } else {
+            const entry = new URL("./", scopeHref);
+            entry.hash = `kodex-question=${token}`;
+            await self.clients.openWindow(entry.href);
+        }
+    })());
+});
+
 self.addEventListener("message", (event) => {
     const data = event?.data;
     if (!data || typeof data !== "object") return;
@@ -1551,6 +1587,9 @@ self.addEventListener("message", (event) => {
     };
 
     switch (data.type) {
+        case "kodex-push-ready":
+            reply({ type: "kodex-push-ready", scope: scopeHref });
+            return;
         case "ping-shell-schema":
             reply({ type: "shell-schema", schema: SHELL_SCHEMA_VERSION, prepareUpdate: true });
             return;

@@ -171,7 +171,7 @@ public class PostgresScheduleTargetGuard(
     }
 }
 
-/** PostgreSQL wakeup outbox writer forwarding fired schedules through `eventbus-postgres`. */
+/** PostgreSQL wakeup outbox writer forwarding fired schedules through `eventing-postgres`. */
 public class PostgresScheduleWakeupPort(
     private val schema: String,
 ) : ScheduleWakeupPort {

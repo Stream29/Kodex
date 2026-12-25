@@ -45,12 +45,10 @@ private class SchedulesCatalogViewModelImpl(
             read.commit(sessions.values.map { it.first().summary() }, this)
             val collapsed = collapsedSessions
             val groups = sessions.values.groupBy { it.first().environmentId }.map { (environment, roots) ->
-                ScheduleEnvironmentGroup(environment, roots.groupBy { it.first().cwd }.map { (cwd, directory) ->
-                    ScheduleDirectoryGroup(cwd, directory.map { entries ->
-                        val id = entries.first().rootAgentId
-                        ScheduleSessionGroup(id, id !in collapsed, entries.map { (record) ->
-                            ScheduleItem(record.scheduleId, record.description, record.message, record.cron, record.triggerAt, record.enabled)
-                        })
+                ScheduleEnvironmentGroup(environment, roots.map { entries ->
+                    val id = entries.first().rootAgentId
+                    ScheduleSessionGroup(id, id !in collapsed, entries.map { (record) ->
+                        ScheduleItem(record.scheduleId, record.description, record.message, record.cron, record.triggerAt, record.enabled)
                     })
                 })
             }
@@ -60,7 +58,7 @@ private class SchedulesCatalogViewModelImpl(
 
     init { owner.invokeOnCompletion { actions.store.releaseCatalog(this) } }
 
-    private fun sessions() = state.value.groups.asSequence().flatMap { it.directories }.flatMap { it.sessions }
+    private fun sessions() = state.value.groups.asSequence().flatMap { it.sessions }
     private fun member(id: AgentId): ScheduleSessionGroup? {
         owner.ensureActive()
         return sessions().find { it.rootAgentId == id }
@@ -75,10 +73,8 @@ private class SchedulesCatalogViewModelImpl(
             collapsedSessions = collapsed
             mutableState.update { state ->
                 state.copy(groups = state.groups.map { env ->
-                    env.copy(directories = env.directories.map { dir ->
-                        dir.copy(sessions = dir.sessions.map {
-                            if (it.rootAgentId == rootAgentId) it.copy(expanded = it.rootAgentId !in collapsed) else it
-                        })
+                    env.copy(sessions = env.sessions.map {
+                        if (it.rootAgentId == rootAgentId) it.copy(expanded = it.rootAgentId !in collapsed) else it
                     })
                 })
             }
@@ -94,11 +90,9 @@ private class SchedulesCatalogViewModelImpl(
         mutableState.update { current ->
             if (current.groups.isEmpty()) current
             else current.copy(groups = current.groups.map { env ->
-                env.copy(directories = env.directories.map { dir ->
-                    dir.copy(sessions = dir.sessions.map { session ->
-                        val expanded = session.rootAgentId !in collapsed
-                        if (session.expanded == expanded) session else session.copy(expanded = expanded)
-                    })
+                env.copy(sessions = env.sessions.map { session ->
+                    val expanded = session.rootAgentId !in collapsed
+                    if (session.expanded == expanded) session else session.copy(expanded = expanded)
                 })
             })
         }

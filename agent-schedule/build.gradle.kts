@@ -9,7 +9,7 @@ dependencies {
     api(project(":scheduler-contract"))
     api(project(":agent-core-history"))
     api(project(":agent-session-contract"))
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlin.logging)

@@ -14,7 +14,7 @@ dependencies {
     api(project(":environment-protocol"))
     api(project(":tool-spawn-terminal-contract"))
     api(project(":settings-contract"))
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(project(":agent-core-runtime-contract"))
     api(project(":agent-core-storage"))
     api(project(":agent-session"))

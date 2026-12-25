@@ -42,7 +42,7 @@ object ArchitectureRegistry {
         register(Domain, shared,
             "acp/contract", "agent-core/context/settings", "agent-core/history", "agent-core/state", "agent-core/storage",
             "agent-core/turn", "agent-schedule/contract", "agent-session/models", "auth/contract", "cli/usage",
-            "environment/protocol", "eventbus/contract", "mcp/contract", "openai/account-usage", "openai/json-codec",
+            "environment/protocol", "eventing/contract", "mcp/contract", "openai/account-usage", "openai/json-codec",
             "openai/models", "provider/catalog", "scheduler/contract", "settings/contract", "tool/await-event",
             "tool/core", "tool/read-media/contract", "tool/request-user-input", "tool/spawn-terminal/contract",
         )
@@ -79,7 +79,7 @@ object ArchitectureRegistry {
         add(ArchitectureModule("agent-core/turn/watchdog", Adapter, jvm, transitiveInfra = setOf(REDIS)))
         add(ArchitectureModule("agent-session/postgres", Adapter, jvm, setOf(JDBC, REDIS)))
         listOf("agent-core/storage/postgres", "agent-schedule/postgres",
-            "eventbus/postgres", "scheduler/postgres").forEach {
+            "eventing/postgres", "scheduler/postgres").forEach {
             add(ArchitectureModule(it, Adapter, jvm, setOf(JDBC)))
         }
         add(ArchitectureModule("agent-core/turn/redis", Adapter, jvm, setOf(REDIS)))

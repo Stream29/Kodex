@@ -7,6 +7,6 @@ dependencies {
     api(project(":terminal"))
     api(project(":environment-host"))
     implementation(project(":shell"))
-    implementation(project(":eventbus-contract"))
+    implementation(project(":eventing-contract"))
     implementation(libs.kotlin.logging)
 }

@@ -3,7 +3,7 @@ plugins {
 }
 
 dependencies {
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(project(":agent-core-turn"))
     api(project(":utils-redis"))
 }

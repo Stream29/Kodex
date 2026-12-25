@@ -124,7 +124,7 @@ public interface ScheduleTargetGuard {
     public fun refreshSessionType(tx: ScheduleTxContext, rootAgentId: AgentId)
 }
 
-/** Enqueues a fired schedule's [TurnControl.Steer] command into the eventbus wakeup outbox inside [tx]. */
+/** Enqueues a fired schedule's [TurnControl.Steer] command into the eventing wakeup outbox inside [tx]. */
 public fun interface ScheduleWakeupPort {
     public fun enqueueScheduleWakeup(
         tx: ScheduleTxContext,

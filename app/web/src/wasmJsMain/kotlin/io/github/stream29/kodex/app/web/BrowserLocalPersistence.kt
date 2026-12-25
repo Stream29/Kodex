@@ -1233,6 +1233,14 @@ internal class BrowserLocalPersistenceController(
     private val trackedComposers = mutableMapOf<String, TrackedComposerRecord>()
     private var pendingTabsFlush: PendingTabsWrite? = null
     private var tabsRestoreCompleted = false
+    private var tabsRestoreJob: Job? = null
+
+    /** No backend scope means no restore job. Empty, corrupt and untouched snapshots all finish here. */
+    suspend fun awaitTabsRestored(): Boolean {
+        tabsRestoreJob?.join()
+        return !closed && tabsRestoreCompleted
+    }
+
     private var navigationJob: Job? = null
     private var tabIndex: Pair<List<AgentTabViewModel>, Map<AgentId, AgentTabViewModel>>? = null
     private val canPersistTabs: Boolean
@@ -1346,7 +1354,7 @@ internal class BrowserLocalPersistenceController(
             migrationReady.await()
             if (!closed) observeNavigation(activeBackendScope)
         }
-        controllerScope.launch {
+        tabsRestoreJob = controllerScope.launch {
             migrationReady.await()
             if (closed) return@launch
             restoreOpenTabs(activeBackendScope, initialNavigation, initialTabs)

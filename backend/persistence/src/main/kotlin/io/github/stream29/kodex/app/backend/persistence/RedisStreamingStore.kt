@@ -14,7 +14,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.eventbus.contract.TurnOutputStream
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingContentRetention
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -111,7 +110,7 @@ public class RedisStreamingStore(
     private val retention: Duration = StreamingContentRetention,
     private val readFallbackInterval: Duration = 1.seconds,
     private val bus: RedisPubSubBus = redis.bus,
-) : StreamingLogBackend, TurnOutputStream<StreamingCursor, StreamingDelta, StreamingContentFrame, RedisTurnStreamAppendResult>, AutoCloseable {
+) : StreamingLogBackend, AutoCloseable {
     private val keyPrefix = keyPrefix.trimEnd(':')
     private val retentionMs: Long = retention.inWholeMilliseconds
     private val closed = CompletableDeferred<Unit>()
@@ -197,20 +196,6 @@ public class RedisStreamingStore(
         return appendEncoded(agentId, leaseId, stream.streamingCursor(startOffset), payloads)
     }
 
-    /**
-     * Retain [cursor] and [delta] until confirmed. A delta may occupy several offsets; use the
-     * confirmed next offset. A capacity rejection writes nothing. Exact retries are idempotent.
-     */
-    override suspend fun append(
-        agentId: AgentId,
-        leaseId: TurnLeaseId,
-        cursor: StreamingCursor,
-        delta: StreamingDelta,
-    ): RedisTurnStreamAppendResult = when (val batch = prepareStreamingBatch(cursor, listOf(delta))) {
-        is StreamingBatch.Ready -> appendEncoded(agentId, leaseId, cursor, batch.payloads)
-        is StreamingBatch.Rejected -> RedisTurnStreamAppendResult.GapOrConflict(batch.reason)
-    }
-
     private suspend fun appendEncoded(
         agentId: AgentId,
         leaseId: TurnLeaseId,
@@ -283,7 +268,8 @@ public class RedisStreamingStore(
         )
     }
 
-    override fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
+    /** Resume at [cursor] and drain the retained deltas before emitting the sealed stream's final frame. */
+    public fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame> = flow {
         val key = key(agentId, cursor)
         bus.withSubscription(wakeup(key), Channel.CONFLATED, BufferOverflow.SUSPEND, until = closed) { notifications ->
             // Subscribe before the atomic eligibility and high-water read; notifications carry no content or cursor.

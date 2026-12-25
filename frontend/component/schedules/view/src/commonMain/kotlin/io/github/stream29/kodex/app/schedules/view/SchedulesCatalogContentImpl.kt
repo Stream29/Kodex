@@ -59,6 +59,7 @@ private fun sessionMenuLines(
     }
     add("Status: ${status.joinToString(", ")}")
     add("Environment: ${environmentName?.takeIf(String::isNotBlank) ?: "Unknown"}")
+    summary.cwd?.value?.path?.takeIf(String::isNotBlank)?.let { add("Directory: $it") }
     val zone = TimeZone.currentSystemDefault()
     summary.createdAt?.value?.let { add("Created at: ${formatPopupTimestamp(it, zone)}") }
     summary.updatedAt?.value?.let { add("Updated at: ${formatPopupTimestamp(it, zone)}") }

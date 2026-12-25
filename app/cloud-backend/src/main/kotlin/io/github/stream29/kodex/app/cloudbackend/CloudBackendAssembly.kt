@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntimeFactory
+import io.github.stream29.kodex.agentruntime.contract.TurnStreamSink
 import io.github.stream29.kodex.agentsession.*
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.PreparedSessionTitleTarget
@@ -20,6 +21,9 @@ import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerationResu
 import io.github.stream29.kodex.agentsession.contract.SessionTitleGenerator
 import io.github.stream29.kodex.agentsession.contract.sanitizeGeneratedSessionTitle
 import io.github.stream29.kodex.agentsession.contract.truncateSessionTitleInput
+import io.github.stream29.kodex.agentsession.notification.Notification
+import io.github.stream29.kodex.agentsession.notification.TurnNotificationSource
+import io.github.stream29.kodex.agentsession.notification.resolveNotification
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
@@ -32,9 +36,7 @@ import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.app.backend.persistence.CloudAgentCliHostLiveness
 import io.github.stream29.kodex.app.backend.persistence.CloudCommandAdmission
 import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
-import io.github.stream29.kodex.app.backend.persistence.CloudNotificationHookEvent
 import io.github.stream29.kodex.app.backend.persistence.CloudStorage
-import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
 import io.github.stream29.kodex.app.backend.persistence.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresAdminUserStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
@@ -46,6 +48,7 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStor
 import io.github.stream29.kodex.app.backend.persistence.PostgresPasskeyStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresProviderStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresWebPushSubscriptionStore
 import io.github.stream29.kodex.app.backend.persistence.RedisAgentCliCredentialStore
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
 import io.github.stream29.kodex.app.backend.persistence.authRevocationPublisher
@@ -85,6 +88,7 @@ import io.github.stream29.kodex.environment.host.OnEnvironmentRevoked
 import io.github.stream29.kodex.environment.host.runAgentWebSocketSession
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.eventing.router.TurnFact
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.cloud.remoteMcpService
 import io.github.stream29.kodex.mcp.backend.McpLogin
@@ -134,6 +138,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
@@ -163,8 +168,10 @@ internal class CloudBackendAssembly(
     private val turnStore: TurnStore,
     private val turnWakeupSource: TurnWakeupSource?,
     private val sharedRedis: SharedRedisClient,
-    private val turnStreaming: CloudTurnStreaming?,
+    private val turnStreaming: TurnStreamSink?,
     private val streamingReader: StreamingContentReader?,
+    private val onQuestionAskedFact: ((TurnFact.AskCreated) -> Unit)? = null,
+    private val webPushConfig: CloudWebPushConfig? = null,
 ) : CoroutineCloseable {
     /** Compatibility for withCloudBackendServer; its flags cannot select a different production role. */
     constructor(
@@ -172,7 +179,7 @@ internal class CloudBackendAssembly(
         createClient: () -> ModelClient, checkAdmission: () -> Unit, checkRedisReady: suspend () -> Boolean,
         environmentBridge: CloudEnvironmentRuntimeBridge, turnStore: TurnStore, turnWakeupSource: TurnWakeupSource,
         enableTurnWakeupWorker: Boolean, enableTurnWatchdog: Boolean, sharedRedis: SharedRedisClient,
-        turnStreaming: CloudTurnStreaming, streamingReader: StreamingContentReader,
+        turnStreaming: TurnStreamSink, streamingReader: StreamingContentReader,
     ) : this(
         scope, protocolVersion, config.also {
             require(enableTurnWakeupWorker == it.role.runsWorker && enableTurnWatchdog == it.role.runsWorker)
@@ -197,7 +204,9 @@ internal class CloudBackendAssembly(
     private var drainApi: suspend () -> Unit = {}
     private var probe: CloudWorkerProbeServer? = null
     private var bridges: AcpBridgeRegistry? = null
+    private val notificationSource = TurnNotificationSource()
     private var notifications: CloudNotificationHookDispatcher? = null
+    private var webPush: CloudWebPushService? = null
     private var frontendHooks: CloudFrontendErrorHookDispatcher? = null
     private var terminalStore: RedisEnvironmentTerminalStore? = null
     private var loginClient: LoginClient? = null
@@ -245,10 +254,11 @@ internal class CloudBackendAssembly(
                 }
             },
             { executions?.cancel() }, { executions?.join() }, { backgroundScope.cancelAndJoin() },
-            { bridges?.close() }, { turnStreaming?.setHookSink(null) }, { notifications?.closeAndJoin() },
+            { bridges?.close() }, { notificationSource.onFact = null }, { notifications?.closeAndJoin() },
+            { withContext(Dispatchers.IO) { webPush?.close() } },
             { frontendHooks?.closeAndJoin() }, { manager?.close() }, { remoteService?.close() }, closeHub, closeApi,
             { probe?.close() }, { terminalStore?.close() }, { cliAssetService?.close() },
-            { storage?.closeAndDrain() }, { persistenceScope.cancelAndJoin() },
+            { storage?.closeAndDrain() }, { persistenceScope.cancelAndJoin() }, { notificationSource.close() },
             { providerManager?.close() }, { owner.cancelAndJoin() }, { client?.close() }, { loginClient?.close() },
         )
     }
@@ -386,7 +396,7 @@ internal class CloudBackendAssembly(
                     ),
                     recoverInterruptedTurns = true,
                     turnStreamSink = writer,
-                    turnNotificationCallbacks = writer,
+                    turnNotificationCallbacks = notificationSource,
                     executionReconfigureHooks = executionHooks,
                     isSubagent = isSubagent,
                 )
@@ -410,6 +420,27 @@ internal class CloudBackendAssembly(
             agents = repository,
             executeHook = activeHub::executeBackendHook,
         ).also { notifications = it; it.start() }
+        val pushStore = PostgresWebPushSubscriptionStore(database)
+        val pushService = CloudWebPushService(
+            config = webPushConfig,
+            store = pushStore,
+            resolvePendingQuestion = { agentId, revertClock, askId ->
+                resolveNotification(repository, TurnFact.AskCreated(agentId, revertClock, askId)) is Notification.QuestionAsked
+            },
+        ).also { webPush = it; it.start() }
+        notificationSource.onFact = { fact ->
+            submitNotification("hook", fact) { hooks.submit(fact) }
+            if (fact is TurnFact.AskCreated) {
+                if (webPushConfig != null) {
+                    submitNotification("web push", fact) {
+                        pushService.enqueueAskCreated(fact.agentId, fact.revertClock, fact.askId)
+                    }
+                }
+                if (onQuestionAskedFact != null) {
+                    submitNotification("web push callback", fact) { onQuestionAskedFact(fact) }
+                }
+            }
+        }
         val isDraining = { draining || !activeHub.channel.isAcceptingConnections }
         val unavailable = { isDraining() || fatal.get() != null || runCatching { persistence.ensureAdmission() }.isFailure }
         val workerReady: (suspend () -> Boolean)? = if (role.runsWorker) {
@@ -417,7 +448,6 @@ internal class CloudBackendAssembly(
         } else null
         fun startWorkers(): TurnWatchdog {
             ensureAdmission()
-            checkNotNull(turnStreaming).setHookSink { hooks.submit(it) }
             return startCloudTurnWorkers(persistence, tokenStore, activeHub, environmentTerminalStore, terminalEvents)
         }
         CloudTelemetry.active()?.startActiveAgentsSampling(backgroundScope) { turnStore.listActiveAgents(null).size }
@@ -530,7 +560,7 @@ internal class CloudBackendAssembly(
             environments = environments, headBus = heads, sessionTitles = sessions,
         )
         val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission) { receipt ->
-            hooks.submit(CloudNotificationHookEvent.AskUserCreated(receipt.agentId, receipt.revertClock, receipt.entry.askId))
+            notificationSource.onAskUserCreated(receipt.agentId, receipt.revertClock, receipt.entry.askId)
         }
         return owner.serveCloudBackend(
             start = {
@@ -649,6 +679,13 @@ internal class CloudBackendAssembly(
                             checkTurnWakeupWorkerReady = workerReady,
                             webAssets = webAssets,
                             isDraining = unavailable,
+                        )
+                        installCloudWebPushRoutes(
+                            authentication = businessAuthentication,
+                            config = config,
+                            trustedProxies = trustedProxies,
+                            store = pushStore,
+                            push = webPushConfig,
                         )
 
                         installCloudEnvironmentConnectRoutes(
@@ -795,6 +832,16 @@ internal class CloudBackendAssembly(
             if (!draining) error("Turn watchdog exited unexpectedly.")
         }
         return watchdog
+    }
+}
+
+private inline fun submitNotification(channel: String, fact: TurnFact, submit: () -> Unit) {
+    try {
+        submit()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        serverLogger.warn(failure.forDiagnosticLog()) { "Could not enqueue $channel notification for agent=${fact.agentId}." }
     }
 }
 

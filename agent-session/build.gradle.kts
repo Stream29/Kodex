@@ -4,7 +4,7 @@ plugins {
 
 dependencies {
     api(project(":agent-session-contract"))
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(project(":agent-core-history"))
     api(project(":agent-core-storage"))
     api(project(":agent-core-state"))

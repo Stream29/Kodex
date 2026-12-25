@@ -47,10 +47,9 @@ public data class ScheduleSessionGroup(
     public val scheduleCount: Int get() = items.size
 }
 
-public data class ScheduleDirectoryGroup(public val cwd: String?, public val sessions: List<ScheduleSessionGroup>)
 public data class ScheduleEnvironmentGroup(
     public val environmentId: String,
-    public val directories: List<ScheduleDirectoryGroup>,
+    public val sessions: List<ScheduleSessionGroup>,
 )
 
 public data class SchedulesCatalogState(

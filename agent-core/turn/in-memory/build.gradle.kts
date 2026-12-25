@@ -4,7 +4,7 @@ plugins {
 }
 
 dependencies {
-    api(project(":eventbus-contract"))
+    api(project(":eventing-contract"))
     api(project(":agent-core-turn"))
     testImplementation(project(":agent-core-turn-test"))
 }

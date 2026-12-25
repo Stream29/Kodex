@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
-import io.github.stream29.kodex.eventbus.postgres.DirectWakeup
+import io.github.stream29.kodex.eventing.router.DirectWakeup
 import io.github.stream29.kodex.eventbus.postgres.LockedAgentMetadata
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId

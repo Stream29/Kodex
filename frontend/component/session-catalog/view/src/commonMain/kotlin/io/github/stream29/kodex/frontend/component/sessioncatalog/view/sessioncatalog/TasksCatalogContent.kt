@@ -48,8 +48,11 @@ public actual fun TasksCatalogContent(
 }
 
 @Composable
-public actual fun SessionGroupRow.TaskEnvironmentHeader.foldedHints(): FoldedTaskHints {
-    if (expanded) return FoldedTaskHints(running = false, error = false)
+public actual fun foldedHints(
+    expanded: Boolean,
+    memberIds: Sequence<AgentId>,
+): FoldedEnvironmentHints {
+    if (expanded) return FoldedEnvironmentHints(running = false, error = false)
     val reader = LocalAgentSummaryReader.current
     var running = false
     var error = false
@@ -59,5 +62,5 @@ public actual fun SessionGroupRow.TaskEnvironmentHeader.foldedHints(): FoldedTas
         if (summary?.hasError == true) error = true
         if (running && error) break
     }
-    return FoldedTaskHints(running = running, error = error)
+    return FoldedEnvironmentHints(running = running, error = error)
 }

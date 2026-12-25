@@ -11,6 +11,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.SemanticsPropertyReceiver
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
@@ -22,6 +23,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.FoldedEnvironmentHints
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogWarningLabel
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.foldedHints
@@ -63,25 +68,28 @@ internal fun TaskGroupHeading(title: String, count: Int = 0, endControlInset: Dp
 }
 
 @Composable
-internal fun TaskEnvironmentHeaderRow(
-    header: SessionGroupRow.TaskEnvironmentHeader,
-    onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
-    endControlInset: Dp,
+internal fun CatalogEnvironmentHeaderRow(
+    title: String,
+    environmentStatus: EnvironmentStatus?,
+    expanded: Boolean,
+    hints: FoldedEnvironmentHints,
+    count: Int,
+    onToggle: () -> Unit,
+    endControlInset: Dp = 0.dp,
+    semantics: SemanticsPropertyReceiver.() -> Unit = {},
 ) {
-    val hints = header.foldedHints()
     val colors = MaterialTheme.colorScheme
-    val warningLabel = header.environmentStatus.catalogWarningLabel
+    val warningLabel = environmentStatus.catalogWarningLabel
     Row(
         Modifier.fillMaxWidth().padding(top = 1.dp, end = endControlInset),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CompactTextButton(
-            { onToggleTaskEnvironment(header.key) },
+            onToggle,
             Modifier.fillMaxWidth().semantics {
-                testTag = "task-env-header-${header.status.name}"
-                contentDescription = "${header.title} (${header.status.displayTitle})"
+                semantics()
                 stateDescription = buildList {
-                    add(if (header.expanded) "Expanded" else "Collapsed")
+                    add(if (expanded) "Expanded" else "Collapsed")
                     if (hints.running) add("Running")
                     if (hints.error) add("Error")
                     warningLabel?.let { add(it) }
@@ -91,15 +99,15 @@ internal fun TaskEnvironmentHeaderRow(
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 3.dp),
         ) {
             Icon(
-                (if (header.expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
+                (if (expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight).vector,
                 contentDescription = null,
                 tint = colors.onSurfaceVariant,
             )
             Spacer(Modifier.width(4.dp))
-            EnvironmentStatusDot(environmentStatusDotColor(header.environmentStatus, colors))
+            EnvironmentStatusDot(environmentStatusDotColor(environmentStatus, colors))
             Spacer(Modifier.width(6.dp))
             Text(
-                header.title,
+                title,
                 Modifier.weight(1f),
                 color = if (warningLabel != null) colors.error else colors.onSurface,
                 style = MaterialTheme.typography.labelMedium,
@@ -131,7 +139,7 @@ internal fun TaskEnvironmentHeaderRow(
             }
             Spacer(Modifier.width(6.dp))
             Text(
-                header.taskCount.toString(),
+                count.toString(),
                 color = colors.outline,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1,
@@ -141,15 +149,42 @@ internal fun TaskEnvironmentHeaderRow(
 }
 
 @Composable
-internal fun TaskDirectoryContext(cwd: String?) {
+internal fun TaskEnvironmentHeaderRow(
+    header: SessionGroupRow.TaskEnvironmentHeader,
+    onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
+    endControlInset: Dp,
+) {
+    CatalogEnvironmentHeaderRow(
+        title = header.title,
+        environmentStatus = header.environmentStatus,
+        expanded = header.expanded,
+        hints = foldedHints(header.expanded, header.memberIds.asSequence()),
+        count = header.taskCount,
+        onToggle = { onToggleTaskEnvironment(header.key) },
+        endControlInset = endControlInset,
+        semantics = {
+            testTag = "task-env-header-${header.status.name}"
+            contentDescription = "${header.title} (${header.status.displayTitle})"
+        },
+    )
+}
+
+@Composable
+internal fun TaskDirectoryContext(cwd: String?, environmentName: String? = null) {
     val colors = MaterialTheme.colorScheme
+    val shortName = sidebarDirectoryName(cwd)
+    val label = if (cwd.isNullOrBlank() || environmentName == null) {
+        shortName
+    } else {
+        formatEnvironmentDirectory(environmentName.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel, shortName)
+    }
     Row(
         Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         FolderVectorIcon(colors.onSurfaceVariant)
         Text(
-            sidebarDirectoryName(cwd),
+            label,
             Modifier.weight(1f, fill = false),
             style = MaterialTheme.typography.bodySmall,
             color = colors.onSurfaceVariant,

@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.app.tui.renderer.sessioncatalog
 
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.CatalogPresentation
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.FoldedEnvironmentHints
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogWarningLabel
@@ -295,37 +297,17 @@ private class MosaicSessionGroupsRendererImpl(
         runningFrame: State<String>,
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
     ) {
-        val colors = TuiTheme.colorScheme
-        val warningLabel = row.environmentStatus.catalogWarningLabel
-        val statusSuffix = warningLabel?.let { " (${it.lowercase()})" }.orEmpty()
-        val countSuffix = " (${row.taskCount})"
-        val hints = row.foldedHints()
-        val showSpinner = hints.running
-        val showError = hints.error
-        Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
-            TuiPressable(
-                modifier = Modifier.weight(1f),
-                enabled = width > 0,
-                onClick = { onToggleTaskEnvironment(row.key) },
-            ) { isFocused, hovered, pressed ->
-                val errorSuffix = if (showError) " [Error]" else ""
-                val label = catalogHeaderLabel(
-                    columns = width,
-                    prefix = (if (row.expanded) "▾ " else "▸ ") + if (showSpinner) runningFrame.value else "",
-                    name = row.title.visiblePathText(),
-                    suffix = statusSuffix + errorSuffix + countSuffix,
-                )
-                EllipsizedText(
-                    value = label,
-                    color = if (warningLabel != null || showError) colors.error else colors.onSurfaceVariant,
-                    textStyle = tuiInteractionTextStyle(
-                        hovered = hovered, pressed = pressed, focused = isFocused,
-                        interactionStyle = TuiInteractionStyle.PreserveColors,
-                    ),
-                    underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
-                )
-            }
-        }
+        val hints = foldedHints(row.expanded, row.memberIds.asSequence())
+        CatalogEnvironmentHeader(
+            title = row.title,
+            environmentStatus = row.environmentStatus,
+            expanded = row.expanded,
+            hints = hints,
+            count = row.taskCount,
+            width = width,
+            runningFrame = runningFrame,
+            onToggle = { onToggleTaskEnvironment(row.key) },
+        )
     }
 
     @Composable
@@ -637,6 +619,49 @@ private fun PanelAction(label: String, indent: Int, onClick: () -> Unit) {
             color = TuiTheme.colorScheme.onSurfaceVariant,
             textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, focused = focused),
         )
+    }
+}
+
+@Composable
+internal fun CatalogEnvironmentHeader(
+    title: String,
+    environmentStatus: EnvironmentStatus?,
+    expanded: Boolean,
+    hints: FoldedEnvironmentHints,
+    count: Int,
+    width: Int,
+    runningFrame: State<String>,
+    onToggle: () -> Unit,
+) {
+    val colors = TuiTheme.colorScheme
+    val warningLabel = environmentStatus.catalogWarningLabel
+    val statusSuffix = warningLabel?.let { " (${it.lowercase()})" }.orEmpty()
+    val countSuffix = " ($count)"
+    val showSpinner = hints.running
+    val showError = hints.error
+    Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
+        TuiPressable(
+            modifier = Modifier.weight(1f),
+            enabled = width > 0,
+            onClick = onToggle,
+        ) { isFocused, hovered, pressed ->
+            val errorSuffix = if (showError) " [Error]" else ""
+            val label = catalogHeaderLabel(
+                columns = width,
+                prefix = (if (expanded) "▾ " else "▸ ") + if (showSpinner) runningFrame.value else "",
+                name = title.visiblePathText(),
+                suffix = statusSuffix + errorSuffix + countSuffix,
+            )
+            EllipsizedText(
+                value = label,
+                color = if (warningLabel != null || showError) colors.error else colors.onSurfaceVariant,
+                textStyle = tuiInteractionTextStyle(
+                    hovered = hovered, pressed = pressed, focused = isFocused,
+                    interactionStyle = TuiInteractionStyle.PreserveColors,
+                ),
+                underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
+            )
+        }
     }
 }
 

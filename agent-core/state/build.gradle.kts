@@ -17,7 +17,7 @@ kotlin {
                 api(project(":agent-core-context-settings"))
                 api(project(":agent-core-storage"))
                 api(project(":agent-core-history"))
-                api(project(":eventbus-contract"))
+                api(project(":eventing-contract"))
                 api(project(":agent-core-turn"))
                 api(project(":openai-models"))
             }

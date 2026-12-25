@@ -60,12 +60,11 @@ import kotlinx.coroutines.delay
 
 internal val SidebarLevel2Indent: Dp = 10.dp
 internal val SidebarLevel3Indent: Dp = 22.dp
-internal val SidebarLevel4Indent: Dp = 54.dp
 
 internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = drawBehind {
     val stroke = 1.dp.toPx()
-    for (level in 1..depth) {
-        val x = when (level) { 1 -> 6.dp; 2 -> 16.dp; else -> 34.dp }.toPx()
+    for (level in 1..depth.coerceAtMost(2)) {
+        val x = (if (level == 1) 6.dp else 16.dp).toPx()
         drawLine(color.copy(alpha = if (level == 1) 0.30f else 0.22f),
             Offset(x, 0f), Offset(x, size.height), strokeWidth = stroke)
     }

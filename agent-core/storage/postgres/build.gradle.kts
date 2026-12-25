@@ -4,8 +4,8 @@ plugins {
 }
 
 dependencies {
-    api(project(":eventbus-contract"))
-    api(project(":eventbus-postgres"))
+    api(project(":eventing-contract"))
+    api(project(":eventing-postgres"))
     api(project(":agent-core-state"))
     api(project(":agent-core-storage"))
     api(project(":scheduler-contract"))
