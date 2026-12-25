@@ -402,6 +402,7 @@ spec:
         app.kubernetes.io/name: grafana
         app.kubernetes.io/part-of: kodex
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 472

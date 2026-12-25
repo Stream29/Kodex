@@ -446,6 +446,10 @@ public class RedisAcpBridges(
         val owner = Json.decodeFromString<BridgeOwner>(raw)
         val target = owners.current(owner.envId) ?: return
         if (target.replicaId != replicaId || target.generation.value < owner.gen) return
+        if (target.generation.value > owner.gen) {
+            command(ownerKey(agent), owner.envId, "terminated", raw, Json.encodeToString(target), "", agent)
+            return
+        }
         if (command(ownerKey(agent), owner.envId, "pending", raw, Json.encodeToString(target), "", agent) == "retiring") {
             channel().requestAcpTermination(owner.envId, target.generation, owner.bridgeId)
         }
@@ -510,7 +514,11 @@ private val bridgeCommand = RedisLuaScript(
         if current then
             if current == owner then return redis.call('HGET', k, 'state') end
             if current ~= expected or agent == '' then return '' end
-            return retire('ACP bridge displaced by the active Turn')
+            if redis.call('HGET', k, 'lease') ~= lease then
+                redis.call('DEL', k)
+            else
+                return retire('ACP bridge displaced by the active Turn')
+            end
         end
         redis.call('HSET', k, 'owner', owner, 'state', 'opening', 'env', env, 'lease', lease, 'openingTurn', value)
         renew()

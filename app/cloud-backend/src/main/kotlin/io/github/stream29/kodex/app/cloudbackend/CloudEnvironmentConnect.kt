@@ -542,11 +542,16 @@ internal class CloudCliAssetService(
     }
 }
 
-private val cliGzipTranscodes = Semaphore(2)
+private val cliGzipTranscodes = Semaphore(6)
+private const val CliGzipTranscodeWaitMs = 15_000L
 
 private suspend fun ApplicationCall.respondCliCore(routeLabel: String, core: CloudCliAssetService.CoreAsset) {
     val transcode = core.sourceEncoding == CloudCliAssetService.CoreSourceEncoding.Zstd && core.responseGzip
-    if (transcode && !cliGzipTranscodes.tryAcquire()) {
+    val acquired = !transcode || (kotlinx.coroutines.withTimeoutOrNull(CliGzipTranscodeWaitMs) {
+        cliGzipTranscodes.acquire()
+        true
+    } == true)
+    if (!acquired) {
         return respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("CLI download busy. Try again later."))
     }
     try {
