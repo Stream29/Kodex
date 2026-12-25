@@ -21,9 +21,7 @@ public class HubAcpEnvironmentUsagePort(
     public override fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> =
         environments.map { descriptors -> descriptors.mapNotNull { it.acpDescriptor() } }
 
-    public override fun isOnline(environmentId: String): Boolean = currentMount()?.environments?.any {
-        it.environmentId.value == environmentId && it.connectionGeneration != null
-    } == true
+    public override fun isOnline(environmentId: String): Boolean = currentMount()?.canDispatch(environmentId) == true
 
     public override suspend fun runExecutable(
         environmentId: String,
@@ -34,7 +32,7 @@ public class HubAcpEnvironmentUsagePort(
         val id = EnvironmentId(environmentId)
         val probe = currentProbe()
             ?: return AcpShellExecutionResult.EnvironmentOffline("Environment '$environmentId' is offline.")
-        if (!probe.isActive(id)) {
+        if (!isOnline(environmentId) || !probe.isActive(id)) {
             return AcpShellExecutionResult.EnvironmentOffline("Environment '$environmentId' is offline.")
         }
         val words = listOf(executable) + arguments

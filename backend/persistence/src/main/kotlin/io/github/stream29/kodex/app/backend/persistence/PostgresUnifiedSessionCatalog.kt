@@ -41,11 +41,13 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import java.sql.Connection
+import java.sql.PreparedStatement
 import java.sql.ResultSet
 import java.time.OffsetDateTime
 import kotlin.time.Duration
@@ -143,15 +145,44 @@ public class PostgresUnifiedSessionCatalog(
         return withReadOnlyConnection { read(running) }
     }
 
+    /** A shared invalidation is only a hint. Compare the caller's own projection before notifying SSE. */
+    public suspend fun ownerSnapshot(): String {
+        val online = onlineEnvironments()
+        return withCatalog { running ->
+            prepareStatement(
+                """SELECT md5(coalesce(string_agg(json_build_array(
+                          a.agent_id, a.xmin, a.agent_id = ANY(?::integer[]), a.cwd_environment = ANY(?::text[]),
+                          s.schedule_id, s.xmin, j.scheduled_at, j.status, j.last_error, c.xmin
+                       )::text, ',' ORDER BY a.agent_id, s.schedule_id), ''))
+                   FROM agents a LEFT JOIN schedules s ON s.root_agent_id = a.agent_id
+                   LEFT JOIN scheduled_jobs j ON j.kind = 'schedule.fire' AND j.job_key = s.schedule_id::text
+                   LEFT JOIN acp_client_configs c ON c.config_id = a.provider_config->>'clientConfigId'
+                     AND c.tenant_id = a.tenant_id AND (c.owner_kind = 'tenant' OR c.user_id = a.owner_user_id)
+                   WHERE $OwnedAgent""",
+            ).use { stmt ->
+                stmt.bindOwner(3)
+                withIds(running) { ids ->
+                    withArray("text", online.toTypedArray()) { envs ->
+                        stmt.setArray(1, ids)
+                        stmt.setArray(2, envs)
+                        stmt.executeQuery().use { rows -> check(rows.next()); rows.getString(1) }
+                    }
+                }
+            }
+        }
+    }
+
     public suspend fun scheduleSummaries(): List<ScheduleSummary> = withReadOnlyConnection {
         prepareStatement(
             """
             SELECT a.cwd_environment, a.cwd_path, a.name, $ScheduleColumns
             $ScheduleJoin
             JOIN agents a ON a.agent_id = s.root_agent_id
+            WHERE $OwnedAgent
             $ScheduleOrder
             """.trimIndent(),
         ).use { statement ->
+            statement.bindOwner(1)
             statement.executeQuery().use { rows ->
                 buildList {
                     while (rows.next()) {
@@ -196,7 +227,7 @@ public class PostgresUnifiedSessionCatalog(
                            a.updated_at,
                            agent_history_frontier(a.agent_id) AS frontier
                     FROM agents a
-                    WHERE a.parent_agent_id IS NULL
+                    WHERE a.parent_agent_id IS NULL AND $OwnedAgent
                 )
                 SELECT cwd_environment, cwd_path, session_lifecycle,
                        bool_or(root_agent_id = ANY(?)),
@@ -207,7 +238,8 @@ public class PostgresUnifiedSessionCatalog(
                 GROUP BY cwd_environment, cwd_path, session_lifecycle
                 """.trimIndent(),
             ).use { statement ->
-                statement.setArray(1, ids)
+                statement.bindOwner(1)
+                statement.setArray(3, ids)
                 statement.executeQuery().use { rows ->
                     val groups = linkedMapOf<Pair<String, String>, MutableMap<SessionLifecycleKind, UnifiedSessionGroupPartition>>()
                     while (rows.next()) {
@@ -264,6 +296,7 @@ public class PostgresUnifiedSessionCatalog(
                       AND a.cwd_path IS NOT DISTINCT FROM r.path
                       AND (? OR a.archived_at IS NULL)
                       AND (? OR a.session_type <> 'Root.Scheduled')
+                      AND $OwnedAgent
                 ), limited AS (
                     SELECT root_agent_id FROM visible
                     ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT r.page_size
@@ -277,6 +310,7 @@ public class PostgresUnifiedSessionCatalog(
         ).use { statement ->
             statement.setBoolean(4, includeArchived)
             statement.setBoolean(5, includeScheduled)
+            statement.bindOwner(6)
             withArray("text", keys.map { it.environmentId }.toTypedArray()) { envs ->
                 statement.setArray(1, envs)
                 withArray("text", keys.map { it.cwd }.toTypedArray()) { paths ->
@@ -307,6 +341,7 @@ public class PostgresUnifiedSessionCatalog(
                     WHERE a.parent_agent_id IS NULL
                       AND (? OR a.archived_at IS NULL)
                       AND (? OR a.session_type <> 'Root.Scheduled')
+                      AND $OwnedAgent
                 ), limited AS (
                     SELECT root_agent_id FROM visible WHERE capped
                     ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT ?
@@ -326,7 +361,8 @@ public class PostgresUnifiedSessionCatalog(
             ).use { statement ->
                 statement.setBoolean(2, query.includeArchived)
                 statement.setBoolean(3, query.includeScheduled)
-                statement.setInt(4, limit)
+                statement.bindOwner(4)
+                statement.setInt(6, limit)
                 withIds(running) { ids ->
                     statement.setArray(1, ids)
                     statement.executeQuery().use { it.readPages(running, online, 1).single() }
@@ -352,12 +388,13 @@ public class PostgresUnifiedSessionCatalog(
                            (a.agent_id IS NOT NULL AND ${pendingAskSql("a.agent_id")}),
                            agent_state.*
                     FROM unnest(?::integer[]) WITH ORDINALITY AS r(id, seq)
-                    LEFT JOIN agents a ON a.agent_id = r.id
+                    LEFT JOIN agents a ON a.agent_id = r.id AND $OwnedAgent
                     ${agentStateJoinSql("a.agent_id")}
                     ORDER BY r.seq
                     """.trimIndent(),
                 ).use { statement ->
                     statement.setArray(1, ids)
+                    statement.bindOwner(2)
                     statement.executeQuery().use { rows ->
                         buildList { while (rows.next()) add(rows.tab(running)) }
                     }
@@ -393,7 +430,8 @@ public class PostgresUnifiedSessionCatalog(
                     SELECT r.root_agent_id,
                            agent_history_frontier(r.root_agent_id) AS frontier,
                            ${pendingAskSql("r.root_agent_id")} AS has_pending_ask
-                    FROM (SELECT DISTINCT root_agent_id FROM schedules) r
+                    FROM (SELECT DISTINCT s.root_agent_id FROM schedules s
+                          JOIN agents a ON a.agent_id = s.root_agent_id WHERE $OwnedAgent) r
                 )
                 SELECT a.cwd_environment, a.cwd_path, a.name, rs.frontier, rs.has_pending_ask,
                        a.created_at AS session_created_at, a.updated_at, $ScheduleColumns
@@ -403,6 +441,7 @@ public class PostgresUnifiedSessionCatalog(
                 $ScheduleOrder
                 """.trimIndent(),
             ).use { statement ->
+                statement.bindOwner(1)
                 statement.executeQuery().use { rows ->
                     buildList {
                         while (rows.next()) {
@@ -433,6 +472,14 @@ public class PostgresUnifiedSessionCatalog(
     private fun onlineEnvironments(): Set<String> = environments()
         .filter { it.status == EnvironmentStatus.Online }
         .mapTo(hashSetOf()) { it.environmentId.value }
+}
+
+private const val OwnedAgent = "a.tenant_id = ? AND a.owner_user_id = ?"
+
+private fun PreparedStatement.bindOwner(index: Int) {
+    val caller = currentUser()
+    setString(index, caller.tenantId.value)
+    setString(index + 1, caller.userId.value)
 }
 
 private const val DefaultIdleLimit = 20

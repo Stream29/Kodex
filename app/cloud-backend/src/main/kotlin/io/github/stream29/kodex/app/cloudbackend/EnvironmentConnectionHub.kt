@@ -106,7 +106,7 @@ public class EnvironmentConnectionHub internal constructor(
     )
 
     internal val usageProbe: AcpUsageProbePort = object : AcpUsageProbePort {
-        override suspend fun isActive(id: EnvironmentId): Boolean = activeGeneration(id) != null
+        override suspend fun isActive(id: EnvironmentId): Boolean = channel.activeGeneration(id) != null
 
         override suspend fun execute(
             id: EnvironmentId, command: EnvironmentOperation.RunOneShotCommand,
@@ -143,7 +143,8 @@ public class EnvironmentConnectionHub internal constructor(
         store?.onTerminalTerminated = { ref -> agentCliRegistry.revokeByTerminal(ref) }
     }
 
-    public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? = channel.activeGeneration(environmentId)
+    /** Credential verification runs before a request principal has been established. */
+    internal suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? = owners.current(environmentId)?.generation
 
     public suspend fun closeAll() {
         withContext(NonCancellable) {

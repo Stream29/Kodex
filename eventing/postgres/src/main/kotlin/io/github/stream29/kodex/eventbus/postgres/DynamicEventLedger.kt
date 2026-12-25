@@ -3,6 +3,8 @@ package io.github.stream29.kodex.eventbus.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.eventbus.contract.DynamicEventId
+import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -10,7 +12,12 @@ import java.sql.SQLException
 
 /** Allocates an address in the creator's namespace, independently of the recipient of exit notifications. */
 public fun JdbcTransaction.allocateTerminalRef(agents: AgentTxLockPort, schema: String, creator: AgentId? = null): EnvironmentTerminalRef {
-    if (creator == null) return EnvironmentTerminalRef.forCli(nextNonCyclicSequence(schema, "terminal_ref_seq"))
+    if (creator == null) {
+        val ref = EnvironmentTerminalRef.forCli(nextNonCyclicSequence(schema, "terminal_ref_seq"))
+        // A CLI address has no agent from which a future listener could prove its tenant.
+        PostgresEventLedger(this, schema).lockRowForEmission(DynamicEventId.Exited(ref).encode())
+        return ref
+    }
     return EnvironmentTerminalRef.forAgent(creator.value, agents.allocateTerminalSequence(this, creator))
 }
 

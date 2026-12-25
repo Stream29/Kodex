@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -37,8 +38,9 @@ public actual fun createLlmProvider(
     geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
     admission: ExecutionAdmission,
     clock: Clock,
+    activeOwner: suspend (AgentId) -> UserContext?,
 ): Pair<LlmProvider, AcpBridgeRegistry> {
-    val registry = DefaultAcpBridgeRegistry(scope, configService, environments, storageForAgent, injectKodexSystemPrompt)
+    val registry = DefaultAcpBridgeRegistry(scope, configService, environments, storageForAgent, activeOwner, injectKodexSystemPrompt)
     return BackendLlmProvider(client, providerResolver, geminiProviderResolver, registry, admission, clock) to registry
 }
 

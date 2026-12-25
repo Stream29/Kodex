@@ -25,6 +25,8 @@ private class AgentProviderConfigColumnType : ColumnType<AgentProviderConfig>() 
 /** Canonical Exposed table mapping for `agents`. */
 public object AgentsTable : Table("agents") {
     public val agentId: Column<Int> = integer("agent_id").autoIncrement()
+    public val tenantId: Column<String> = text("tenant_id")
+    public val ownerUserId: Column<String> = text("owner_user_id")
     public val sessionType: Column<String> = text("session_type")
     public val name: Column<String?> = text("name").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
@@ -63,6 +65,8 @@ public object AgentCommitsTable : Table("agent_commits") {
 /** Read-only catalog projection for all top-level sessions (Responses and ACP). */
 public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
+    public val tenantId: Column<String> = text("tenant_id")
+    public val ownerUserId: Column<String> = text("owner_user_id")
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())

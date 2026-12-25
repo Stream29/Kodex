@@ -13,6 +13,8 @@ import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.eventing.router.DirectWakeup
 import io.github.stream29.kodex.eventing.router.lateTerminalWakeup
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.scheduler.contract.*
 import io.github.stream29.kodex.scheduler.postgres.withJobs
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
@@ -348,7 +350,7 @@ private fun JdbcTransaction.timelineHeadOrNull(sqlAgentId: Int): TimelineHead? {
     val latestExpr = correlatedLatestCommitIndexExpression()
     val row = AgentsTable
         .select(latestExpr, AgentsTable.revertClock)
-        .where { AgentsTable.agentId eq sqlAgentId }
+        .where { tenantAgent(AgentId(sqlAgentId)) }
         .singleOrNull() ?: return null
     return TimelineHead(
         revertClock = RevertClock(row[AgentsTable.revertClock]),
@@ -587,9 +589,10 @@ private fun <T> JdbcTransaction.appendBatch(
     fun cleanupUnusedPreLockedCompletion() {
         if (preLockedCompletion != null && preLockedCompletion.payload == null && preLockedCompletion.listeners.isEmpty()) {
             (connection.connection as Connection).prepareStatement(
-                "DELETE FROM pending_events WHERE event_id = ? AND payload IS NULL AND listeners = '{}'::integer[]",
+                "DELETE FROM pending_events WHERE event_id = ? AND tenant_id = ? AND payload IS NULL AND listeners = '{}'::integer[]",
             ).use { stmt ->
                 stmt.setString(1, preLockedCompletion.eventId)
+                stmt.setString(2, currentUser().tenantId.value)
                 stmt.executeUpdate()
             }
         }
@@ -706,14 +709,16 @@ private fun JdbcTransaction.settleCurrentTurnInTx(
         return AgentTurnSettlement(stopped = false)
     }
     val jdbc = connection.connection as Connection
-    val closed = jdbc.prepareStatement(
-        "UPDATE agents SET turn_open = FALSE WHERE agent_id = ? AND turn_clock = ? AND turn_open",
+    val tenant = jdbc.prepareStatement(
+        "UPDATE agents SET turn_open = FALSE WHERE agent_id = ? AND turn_clock = ? AND turn_open RETURNING tenant_id",
     ).use { stmt ->
         stmt.setInt(1, locked.agentId.value)
         stmt.setLong(2, turnClock.value)
-        stmt.executeUpdate()
+        stmt.executeQuery().use { rows ->
+            check(rows.next()) { "Expected open turn ${turnClock.value} for agent ${locked.agentId.value}." }
+            TenantId(rows.getString(1))
+        }
     }
-    check(closed == 1) { "Expected open turn ${turnClock.value} for agent ${locked.agentId.value}." }
     var updatedHead: TimelineHead? = null
     var withdrawn = false
     val sqlAgentId = locked.agentId.value
@@ -744,7 +749,7 @@ private fun JdbcTransaction.settleCurrentTurnInTx(
         }
     }
     // Level 3 Snapshot.AskUser above must commit/run before Level 4 AgentStopped emission.
-    val stopped = emitAgentStoppedInTx(schema, locked, turnClock, pgClockTimestamp())
+    val stopped = emitAgentStoppedInTx(schema, tenant, locked, turnClock, pgClockTimestamp())
     return AgentTurnSettlement(
         stopped = stopped,
         updatedHead = updatedHead,
@@ -789,13 +794,14 @@ public suspend fun PostgresDatabase.scanUnclosedTurnAgents(
 
 private fun JdbcTransaction.emitAgentStoppedInTx(
     schema: String,
+    tenant: TenantId,
     locked: LockedAgentMetadata,
     turnClock: TurnClock,
     now: Instant,
 ): Boolean {
     if (turnClock.value <= 0L) return false
     val eventId = DynamicEventId.Stopped(locked.agentId, turnClock).encode()
-    return PostgresEventLedger(this, schema).emit(
+    return PostgresEventLedger(this, schema, tenant).emit(
         eventId = eventId,
         payload = DynamicEventRecordPayload(
             body = DynamicEventBody.AgentStopped(locked.agentId, turnClock),
@@ -825,8 +831,11 @@ private class StandaloneReads(
     private val dispatcher: CoroutineDispatcher,
     private val requireAccess: () -> Unit,
 ) : AgentReads(agentId) {
+    private val tenant = currentUser().tenantId
+
     override suspend fun <T> read(expectedRevertClock: RevertClock?, block: JdbcTransaction.() -> T): T =
         database.suspendTransaction(dispatcher) {
+            if (currentUser().tenantId != tenant) throw NoSuchElementException("Missing agent $agentId.")
             if (expectedRevertClock != null) exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
             requireAccess()
             expectedRevertClock?.let { checkRevertClock(it, readRevertClock()) }
@@ -938,8 +947,11 @@ public class PostgresAgentStorage private constructor(
 
     private fun JdbcTransaction.lockSelfInTree(lockParentAscending: Boolean): LockedAgentMetadata {
         val jdbc = connection.connection as Connection
-        val pre = jdbc.prepareStatement("SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id FROM agents a WHERE agent_id = ?").use { stmt ->
+        val pre = jdbc.prepareStatement(
+            "SELECT ${rootAgentIdSql("a.agent_id")}, parent_agent_id FROM agents a WHERE agent_id = ? AND tenant_id = ?",
+        ).use { stmt ->
             stmt.setInt(1, sqlAgentId)
+            stmt.setString(2, currentUser().tenantId.value)
             stmt.executeQuery().use { rs ->
                 if (!rs.next()) throw NoSuchElementException("Missing agent $agentId.")
                 val root = AgentId(rs.getInt(1))
@@ -974,7 +986,10 @@ public class PostgresAgentStorage private constructor(
     public override suspend fun beginTurn(
         expectedTurnClock: TurnClock?,
         verifyLease: (() -> Unit)?,
-    ): Pair<TimelineHead, MainTrackFrontier> = writeTimeline { locked ->
+    ): Pair<TimelineHead, MainTrackFrontier> = writeTimeline(lockForWrite = {
+        activeAgentOwner(agentId, lock = true) ?: throw NoSuchElementException("Missing agent $agentId.")
+        lockSelfInTree(lockParentAscending = false)
+    }) { locked ->
         val jdbc = connection.connection as Connection
         if (expectedTurnClock != null && expectedTurnClock != locked.turnClock) {
             throw MainTrackFrontierMismatchException(

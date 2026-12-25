@@ -2,9 +2,12 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -27,6 +30,8 @@ import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
@@ -71,6 +76,7 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.buildJsonObject
@@ -88,6 +94,8 @@ internal class CloudBusinessCall(
     val identity: CloudBusinessIdentity,
     val requestCall: RoutingCall,
 ) {
+    val user: UserContext get() = identity.user
+
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)
 }
@@ -97,10 +105,14 @@ internal class CloudBusinessRoutes(
     private val authentication: BusinessAuthenticator,
     private val subscriptions: CloudBusinessSubscriptions,
     private val commandAdmission: BusinessCommandAdmission,
+    private val database: PostgresDatabase,
     private val timing: BusinessIoTiming = BusinessIoTiming(),
     private val observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
 ) {
     private val registered = mutableSetOf<String>()
+
+    internal suspend fun CloudBusinessCall.canSeeAgent(id: AgentId): Boolean =
+        database.activeAgentOwner(id)?.tenantId == user.tenantId
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
@@ -117,7 +129,7 @@ internal class CloudBusinessRoutes(
         id: String,
         path: String,
         method: HttpMethod,
-        serve: suspend RoutingCall.(BusinessObservation) -> Unit,
+        serve: suspend RoutingCall.(BusinessObservation, UserContext) -> Unit,
     ) {
         require(method == HttpMethod.Get || method == HttpMethod.Put)
         val upload = method == HttpMethod.Put
@@ -127,10 +139,13 @@ internal class CloudBusinessRoutes(
         ) { observation ->
             observation.beginUnary(businessHttpProtocol())
             val identity = prepareIdentity(observation)
-            if (upload) admitCommand(observation)
-            identity.recheckProcessCredential()
-            // The HTTP/1 disconnect probe reads a byte. Only the uploader may read the PUT body.
-            if (upload) serve(observation) else withClientDisconnectCancellation { serve(observation) }
+            withContext(userContextElement(identity.user)) {
+                if (upload) admitCommand(observation)
+                identity.recheckProcessCredential()
+                // The HTTP/1 disconnect probe reads a byte. Only the uploader may read the PUT body.
+                if (upload) serve(observation, identity.user)
+                else withClientDisconnectCancellation { serve(observation, identity.user) }
+            }
         }
     }
 
@@ -150,11 +165,15 @@ internal class CloudBusinessRoutes(
         observation.beginUnary(call.businessHttpProtocol())
         val finished = withTimeoutOrNull(spec.wait) {
             val (context, parameters, body) = prepare(spec, observation)
-            if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
-            // A process credential can expire or lose its host while decoding or admitting a command.
-            context.identity.recheckProcessCredential()
-            val value = observation.measure(BusinessStage.Handler) {
-                withClientDisconnectCancellation { context.handle(parameters, body) }
+            val value = withContext(userContextElement(context.user)) {
+                if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
+                context.identity.recheckProcessCredential()
+                observation.measure(BusinessStage.Handler) {
+                    withClientDisconnectCancellation {
+                        database.requireBusinessTarget(parameters)
+                        context.handle(parameters, body)
+                    }
+                }
             }
             val status = HttpStatusCode.fromValue(spec.successStatus)
             if (status == HttpStatusCode.NoContent) {
@@ -185,9 +204,14 @@ internal class CloudBusinessRoutes(
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             val (context, parameters, body) = prepared
-            subscriptions.registered(checkNotNull(context.identity.credential), observation.remaining(spec.wait)) { lease ->
-                writeBusinessStream(spec, observation, subscriptions, lease, timing) {
-                    observation.measure(BusinessStage.Handler) { context.open(parameters, body) }
+            withContext(userContextElement(context.user)) {
+                subscriptions.registered(context.user, checkNotNull(context.identity.credential), observation.remaining(spec.wait)) { lease ->
+                    writeBusinessStream(spec, observation, subscriptions, lease, timing) {
+                        observation.measure(BusinessStage.Handler) {
+                            database.requireBusinessTarget(parameters)
+                            context.open(parameters, body)
+                        }
+                    }
                 }
             }
         }
@@ -326,7 +350,7 @@ private inline fun <T> RoutingCall.readRequestTransport(block: () -> T): T = try
     throw failure
 }
 
-private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
+internal suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
     val length = request.headers.getAll(HttpHeaders.ContentLength)?.let {
         it.singleOrNull()?.toLongOrNull()?.takeIf { value -> value >= 0 }
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected one non-negative Content-Length header.")

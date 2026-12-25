@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.app.backend.persistence.schema.canGrantReadOnlySqlRole
-import io.github.stream29.kodex.app.backend.persistence.schema.ensureKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.grantReadOnlySqlRole
 import io.github.stream29.kodex.app.backend.persistence.schema.migrateKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
@@ -32,19 +31,26 @@ import io.github.stream29.kodex.app.backend.persistence.schema.verifyReadOnlySql
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
-import io.github.stream29.kodex.app.backend.persistence.PostgresAdminUserStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresUserTenantStore
+import io.github.stream29.kodex.app.backend.persistence.provisionTenantOwner
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
 import io.github.stream29.kodex.app.backend.persistence.RedisStreamingStore
 import io.github.stream29.kodex.auth.AdminPasswordHash
 import io.github.stream29.kodex.auth.CloudTlsConfig
-import io.github.stream29.kodex.auth.validAdminUsername
+import io.github.stream29.kodex.auth.UserPasswordRecord
+import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
@@ -54,7 +60,6 @@ import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
@@ -219,11 +224,28 @@ private class AotTrainCommand : CoreCliktCommand(name = "aot-train") {
 
 internal class UserCommand : CoreCliktCommand(name = "user") {
     override val printHelpOnEmptyArgs: Boolean = true
-    override fun help(context: Context): String = "Initialize or recover the single cloud administrator."
+    override fun help(context: Context): String = "Provision a tenant or recover a user's password."
     override fun run() = Unit
 }
 
-internal abstract class AdminPasswordCommand(name: String) : PostgresCliCommand(name) {
+internal abstract class UserScopedCommand(name: String) : PostgresCliCommand(name) {
+    private val login: String by option("--user-id", help = "Account ID for this operation").required()
+    protected val userId: UserId get() = if (validUserId(login)) UserId(login) else throw UsageError("Invalid --user-id.")
+
+    protected fun withAccount(action: (PostgresDatabase, UserStore, UserPasswordRecord) -> Unit) {
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            requireKodexPostgresSchema(database)
+            val users: UserStore = PostgresUserTenantStore(
+                database,
+                effects = { _, _, _, _ -> error("Member deletion is not a local account operation.") },
+                onRevoked = {},
+            )
+            action(database, users, users.read(userId) ?: throw UsageError("No active account for --user-id."))
+        }
+    }
+}
+
+internal abstract class UserPasswordCommand(name: String) : UserScopedCommand(name) {
     private val passwordStdin: Boolean by option(
         "--password-stdin", help = "Read one password line from standard input (never pass the password as an argument).",
     ).flag()
@@ -234,7 +256,7 @@ internal abstract class AdminPasswordCommand(name: String) : PostgresCliCommand(
         } else {
             val console = System.console()
                 ?: throw UsageError("No interactive console. Use --password-stdin.")
-            val value = console.readPassword("New administrator password: ")
+            val value = console.readPassword("New password: ")
                 ?: throw UsageError("No password was read.")
             val confirmed = console.readPassword("Confirm password: ")
             try {
@@ -258,37 +280,34 @@ internal abstract class AdminPasswordCommand(name: String) : PostgresCliCommand(
     }
 }
 
-internal class UserInitCommand : AdminPasswordCommand(name = "init") {
-    override fun help(context: Context): String = "Initialize the administrator account once."
-    private val username: String by option("--username", help = "Administrator username").required()
+internal class UserInitCommand : UserPasswordCommand(name = "init") {
+    override fun help(context: Context): String = "Create a new tenant and its first owner atomically."
+    private val tenant: String by option("--tenant-id", help = "New immutable tenant ID").required()
+    private val tenantName: String by option("--tenant-name", help = "Tenant display name").required()
 
     override fun run() {
-        if (!validAdminUsername(username)) {
-            throw UsageError("Username must be 1–128 characters with no spaces or control characters.")
+        if (tenant.isBlank() || tenantName.isBlank() || '\u0000' in tenant || '\u0000' in tenantName) {
+            throw UsageError("Expected a valid --tenant-id and --tenant-name.")
         }
-        val hash = readNewPasswordHash()
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            ensureKodexPostgresSchema(database)
-            if (!PostgresAdminUserStore(database).initialize(username, hash)) {
-                throw UsageError("An administrator already exists; use user reset-password.")
-            }
-        }
-        echo("Administrator initialized.")
-    }
-}
-
-internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-password") {
-    override fun help(context: Context): String = "Reset the administrator password and revoke all browser sessions."
-
-    override fun run() {
+        val owner = userId
         val hash = readNewPasswordHash()
         openPostgresDatabase(includeReadOnly = false).use { database ->
             requireKodexPostgresSchema(database)
-            if (!PostgresAdminUserStore(database).resetPassword(hash)) {
-                throw UsageError("No administrator exists; use user init.")
-            }
+            database.provisionTenantOwner(TenantId(tenant), tenantName, owner, hash)
         }
-        echo("Administrator password reset. Browser sessions revoked.")
+        echo("Tenant and owner created.")
+    }
+}
+
+internal class UserResetPasswordCommand : UserPasswordCommand(name = "reset-password") {
+    override fun help(context: Context): String = "Reset a user's password and revoke that user's browser sessions."
+
+    override fun run() {
+        val hash = readNewPasswordHash()
+        withAccount { _, users, account ->
+            if (!users.resetPassword(account, hash)) throw UsageError("Account changed; retry password reset.")
+        }
+        echo("Password reset. Browser sessions revoked.")
     }
 }
 
@@ -633,7 +652,7 @@ internal class TokenCommand : CoreCliktCommand(name = "token") {
     override fun run() = Unit
 }
 
-internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
+internal class TokenCreateCommand : UserScopedCommand(name = "create") {
     override fun help(context: Context): String = "Create a new device token and print its plaintext secret once."
 
     private val label: String by option("--label", help = "Human-readable token label").required()
@@ -643,27 +662,29 @@ internal class TokenCreateCommand : PostgresCliCommand(name = "create") {
     ).default("frontend")
     private val boundEnvironmentIdOption: String? by option(
         "--environment-id",
-        help = "Environment ID bound to an agent token (auto-generated UUIDv4 when omitted for --role agent)",
+        help = "Existing registered environment ID (required for --role agent)",
     )
+    private val scopeOption: String by option("--scope", help = "Environment owner: user or tenant").default("user")
     private val expiresDays: Long? by option("--expires-days", help = "Optional lifetime in days").long()
 
     override fun run() {
         val role = parseCliTokenRole(roleOption)
-        val boundEnvironmentId = when (role) {
-            TokenRole.EnvironmentAgent -> EnvironmentId(
-                boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() } ?: UUID.randomUUID().toString(),
-            )
-            TokenRole.FrontendClient -> boundEnvironmentIdOption?.trim()?.takeIf { it.isNotEmpty() }?.let(::EnvironmentId)
-            TokenRole.AgentCli -> error("AgentCli tokens are issued dynamically and cannot be created via CLI.")
+        val target = DeviceTokenTarget.parse(
+            if (role == TokenRole.EnvironmentAgent) "agent" else "frontend", label, boundEnvironmentIdOption,
+        ) ?: throw UsageError("Invalid label or --environment-id for this token role.")
+        val scope = when (scopeOption) {
+            "user" -> ResourceScope.User
+            "tenant" -> ResourceScope.Tenant
+            else -> throw UsageError("Expected --scope user|tenant.")
         }
         val expiresAt = expiresDays?.let { days ->
             require(days > 0L) { "--expires-days must be positive." }
             Clock.System.now() + days.days
         }
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            ensureKodexPostgresSchema(database)
+        withAccount { database, users, account ->
             val store = PostgresAuthTokenStore(database)
-            val issued = store.issueToken(null, DeviceTokenTarget(role, label, boundEnvironmentId), expiresAt)
+            val issued = users.issueIfUnchanged(account) { store.issueToken(this, target, scope, expiresAt) }
+                ?: throw UsageError("Account changed or token target is unavailable for this scope.")
             echo(CliJson.encodeToString(IssuedDeviceToken.serializer(), issued))
         }
     }
@@ -677,19 +698,18 @@ internal class EnvCommand : CoreCliktCommand(name = "env") {
     override fun run() = Unit
 }
 
-internal class EnvListCommand : PostgresCliCommand(name = "list") {
+internal class EnvListCommand : UserScopedCommand(name = "list") {
     override fun help(context: Context): String = "List registered execution environments from PostgreSQL."
 
     override fun run() {
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            requireKodexPostgresSchema(database)
-            val environments = PostgresEnvironmentStore(database).listEnvironments()
+        withAccount { database, _, account ->
+            val environments = PostgresEnvironmentStore(database).listEnvironments().filter { it.owner.isVisibleTo(account.user) }
             echo(CliJson.encodeToString(ListSerializer(PersistedEnvironmentRecord.serializer()), environments))
         }
     }
 }
 
-internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
+internal class EnvRevokeCommand : UserScopedCommand(name = "revoke") {
     override fun help(context: Context): String =
         "Revoke an execution environment and all EnvironmentAgent tokens bound to it."
 
@@ -697,9 +717,9 @@ internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
 
     override fun run() {
         val envId = EnvironmentId(environmentId.trim())
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            requireKodexPostgresSchema(database)
-            val revoked = PostgresEnvironmentStore(database).revokeEnvironmentAndTokens(envId, PostgresAuthTokenStore(database)).first
+        withAccount { database, _, account ->
+            val revoked = PostgresEnvironmentStore(database)
+                .revokeEnvironmentAndTokens(account.user, envId, PostgresAuthTokenStore(database)).first
             echo(
                 CliJson.encodeToString(
                     kotlinx.serialization.json.JsonObject.serializer(),
@@ -713,29 +733,27 @@ internal class EnvRevokeCommand : PostgresCliCommand(name = "revoke") {
     }
 }
 
-internal class TokenListCommand : PostgresCliCommand(name = "list") {
+internal class TokenListCommand : UserScopedCommand(name = "list") {
     override fun help(context: Context): String = "List cloud device token metadata (never displays token secrets or hashes)."
 
     override fun run() {
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            requireKodexPostgresSchema(database)
+        withAccount { database, _, account ->
             val store = PostgresAuthTokenStore(database)
-            val tokens = store.listTokens()
+            val tokens = store.listTokens(account.user)
             echo(CliJson.encodeToString(ListSerializer(DeviceTokenRecord.serializer()), tokens))
         }
     }
 }
 
-internal class TokenRevokeCommand : PostgresCliCommand(name = "revoke") {
+internal class TokenRevokeCommand : UserScopedCommand(name = "revoke") {
     override fun help(context: Context): String = "Revoke a device token by ID and invalidate all derived browser sessions."
 
     private val tokenId: String by option("--id", help = "Device token ID to revoke").required()
 
     override fun run() {
-        openPostgresDatabase(includeReadOnly = false).use { database ->
-            requireKodexPostgresSchema(database)
+        withAccount { database, _, account ->
             val store = PostgresAuthTokenStore(database)
-            val revoked = store.revokeToken(tokenId)
+            val revoked = store.revokeToken(account.user, tokenId)
             echo(
                 CliJson.encodeToString(
                     kotlinx.serialization.json.JsonObject.serializer(),

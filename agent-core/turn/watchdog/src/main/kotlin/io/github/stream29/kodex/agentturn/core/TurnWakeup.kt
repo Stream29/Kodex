@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agentturn.core
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -63,7 +65,7 @@ public interface TurnWakeupWorker {
  * not a separate consumer operation.
  *
  * Acknowledges (`XACK`) only on:
- * - malformed agent IDs
+ * - malformed agent IDs or absent/deleting owners
  * - durable handoff / normal completion
  * - business `Stop` (`CancellationException` while the worker coroutine is still active)
  * - `TurnAlreadyActiveException`
@@ -73,16 +75,19 @@ public interface TurnWakeupWorker {
 public fun TurnWakeupWorker(
     source: TurnWakeupSource,
     prefetch: Int = 8,
+    activeOwner: suspend (AgentId) -> UserContext?,
     onWakeup: suspend (AgentId) -> Unit,
 ): TurnWakeupWorker = TurnWakeupWorkerImpl(
     source = source,
     prefetch = prefetch,
+    activeOwner = activeOwner,
     onWakeup = onWakeup,
 )
 
 private class TurnWakeupWorkerImpl(
     private val source: TurnWakeupSource,
     private val prefetch: Int,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
     private val onWakeup: suspend (AgentId) -> Unit,
 ) : TurnWakeupWorker {
     init {
@@ -106,8 +111,16 @@ private class TurnWakeupWorkerImpl(
         }
         val agentId = AgentId(parsedId)
         return supervisorScope {
+            // A cancelled database lookup is not a business Stop and must not acknowledge the entry.
+            val owner = try {
+                activeOwner(agentId) ?: return@supervisorScope true
+            } catch (failure: Exception) {
+                ensureActive()
+                wakeupLogger.warn(failure) { "Could not resolve owner for agent=${agentId.value}; leaving wakeup pending" }
+                return@supervisorScope false
+            }
             try {
-                async { onWakeup(agentId) }.await()
+                async(userContextElement(owner)) { onWakeup(agentId) }.await()
                 true
             } catch (_: TurnAlreadyActiveException) {
                 wakeupLogger.debug { "Ignoring wakeup for agent=${agentId.value}: turn already active" }

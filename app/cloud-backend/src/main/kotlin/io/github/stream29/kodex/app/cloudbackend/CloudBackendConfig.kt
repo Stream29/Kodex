@@ -9,8 +9,6 @@ import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import java.net.URI
-import kotlinx.serialization.SerialName
-import kotlinx.serialization.Serializable
 
 public enum class CloudBackendRole(public val wireValue: String) {
     Api("api"), Worker("worker"), All("all");
@@ -112,19 +110,6 @@ public data class CloudBackendServerConfig(
         public const val DefaultSseMaxPerInstance: Int = 512
     }
 }
-
-
-/** Response payload for `GET /api/v1/auth/session` and `POST /api/v1/auth/login`. */
-@Serializable
-public data class CloudSessionAuthInfo(
-    public val authenticated: Boolean,
-    @SerialName("business_protocol") public val businessProtocol: String,
-    @SerialName("token_label") public val tokenLabel: String? = null,
-    @SerialName("backend_instance_id") public val backendInstanceId: String? = null,
-    @SerialName("setup_required") public val setupRequired: Boolean = false,
-    @SerialName("passkey_available") public val passkeyAvailable: Boolean = false,
-    public val username: String? = null,
-)
 
 /** Runtime handle for a started cloud backend HTTP/HTTPS server. */
 public data class CloudBackendHandle(

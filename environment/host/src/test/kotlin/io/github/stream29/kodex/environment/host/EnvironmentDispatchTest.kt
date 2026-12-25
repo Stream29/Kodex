@@ -17,6 +17,11 @@ import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
 import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -56,9 +61,10 @@ private object NoopFrameSession : EnvironmentFrameSession {
 }
 
 private fun registry() = EnvironmentChannel.SessionRegistry(Any(), { _, _, _ -> }, {})
+private val tenantOwner = ResourceOwner.Tenant(TenantId("tenant"))
 
 private fun session(phase: SessionPhase = SessionPhase.Live) = LiveAgentSession(
-    EnvironmentId("env-model"), "tok", ConnectionGeneration(2), "/home", NoopFrameSession, phase = phase,
+    EnvironmentId("env-model"), "tok", ConnectionGeneration(2), "/home", NoopFrameSession, tenantOwner, phase = phase,
 )
 
 // JVM coroutine stack recovery may rethrow a copy with the original as its cause.
@@ -649,15 +655,30 @@ val environmentDispatchTest by testSuite {
         }
     }
 
+    test("a daemon lease allows only the bound user or members of its shared tenant") {
+        val user = UserContext(UserId("alice"), tenantOwner.tenantId, TenantRole.Member)
+        val peer = user.copy(userId = UserId("bob"), role = TenantRole.Owner)
+        val outside = user.copy(tenantId = TenantId("other"))
+        val shared = session().owner("replica")
+        val privateLease = shared.copy(envOwner = ResourceOwner.User(user.userId, user.tenantId))
+        assertTrue(privateLease.permits(user))
+        assertFalse(privateLease.permits(peer))
+        assertFalse(privateLease.permits(outside))
+        assertTrue(shared.permits(user))
+        assertTrue(shared.permits(peer))
+        assertFalse(shared.permits(outside))
+        assertFailsWith<IllegalArgumentException> { shared.copy(envOwner = ResourceOwner.Platform) }
+    }
+
     test("owner encoding leads with the exact decimal generation required by the lease script") {
         val special = "\"generation\":999"
-        fun encode(n: Long, replica: String) = Json.encodeToString(EnvironmentOwner(ConnectionGeneration(n), replica, special))
+        fun encode(n: Long, replica: String) = Json.encodeToString(EnvironmentOwner(ConnectionGeneration(n), replica, special, tenantOwner))
         for (n in listOf(1L, 9L, 1L shl 53, Long.MAX_VALUE - 1)) {
             val low = encode(n, "a")
             val high = encode(n + 1, special)
             assertTrue(low.startsWith("""{"generation":$n,"""))
             assertTrue(high.startsWith("""{"generation":${n + 1},"""))
-            assertEquals(EnvironmentOwner(ConnectionGeneration(n + 1), special, special), Json.decodeFromString<EnvironmentOwner>(high))
+            assertEquals(EnvironmentOwner(ConnectionGeneration(n + 1), special, special, tenantOwner), Json.decodeFromString<EnvironmentOwner>(high))
         }
     }
 
@@ -867,7 +888,7 @@ val environmentDispatchTest by testSuite {
     test("EnvironmentAcpTransport enforces monotonic notifyAcked, HandoffFull fuse, and post-close cleanup") {
         val gen = ConnectionGeneration(11L)
         val outgoing = AgentSessionOutgoing(gen)
-        val live = LiveAgentSession(EnvironmentId("env-acp"), "tok-1", gen, "/tmp/kodex", NoopFrameSession, outgoing)
+        val live = LiveAgentSession(EnvironmentId("env-acp"), "tok-1", gen, "/tmp/kodex", NoopFrameSession, tenantOwner, outgoing)
         var released = false
         val transport = EnvironmentAcpTransport(maxChunks = 2, bridgeId = "b-fuse", live = live, release = { released = true })
 
@@ -894,8 +915,8 @@ val environmentDispatchTest by testSuite {
         val envId = EnvironmentId("env-fence")
         val gen1 = ConnectionGeneration(1L)
         val gen2 = ConnectionGeneration(2L)
-        val live1 = LiveAgentSession(envId, "tok-1", gen1, "/tmp/k", NoopFrameSession)
-        val live2 = LiveAgentSession(envId, "tok-2", gen2, "/tmp/k", NoopFrameSession)
+        val live1 = LiveAgentSession(envId, "tok-1", gen1, "/tmp/k", NoopFrameSession, tenantOwner)
+        val live2 = LiveAgentSession(envId, "tok-2", gen2, "/tmp/k", NoopFrameSession, tenantOwner)
         hub.liveSessions[envId] = live1
 
         val okId = ExecutionCallId("c-ok")

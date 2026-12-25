@@ -13,12 +13,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.mcp.contract.McpLogin
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.shell.ShellCatalogService
 import kotlin.time.Duration.Companion.seconds
@@ -26,7 +25,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
-internal suspend fun EnvironmentInventory.renameChecked(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+internal suspend fun EnvironmentInventory.renameChecked(
+    caller: UserContext, environmentId: EnvironmentId, displayName: String,
+): EnvironmentDescriptor {
     val normalized = try {
         requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
     } catch (invalid: IllegalArgumentException) {
@@ -36,7 +37,7 @@ internal suspend fun EnvironmentInventory.renameChecked(environmentId: Environme
             cause = invalid,
         )
     }
-    return rename(environmentId, normalized)
+    return rename(caller, environmentId, normalized)
         ?: throw globalRejection(
             BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY,
             "Environment '${environmentId.value}' does not exist or has been revoked.",
@@ -53,15 +54,17 @@ internal suspend fun ShellCatalogService.upsert(request: UpsertEnvironmentShellR
         description = request.description,
     )
 
-internal suspend fun AcpAccountUsageStore.readUsage(clientId: String): AcpAccountUsageState =
-    withAcpUsage { getUsage(clientId) }
+internal suspend fun AcpAccountUsageStore.readUsage(caller: UserContext, clientId: String): AcpAccountUsageState =
+    withAcpUsage { getUsage(caller, clientId) }
 
-internal suspend fun AcpAccountUsageStore.refreshChecked(clientId: String, maxAgeSeconds: Long?): AcpAccountUsageState =
+internal suspend fun AcpAccountUsageStore.refreshChecked(
+    caller: UserContext, clientId: String, maxAgeSeconds: Long?,
+): AcpAccountUsageState =
     withAcpUsage {
         if (maxAgeSeconds != null && maxAgeSeconds < 0) {
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "maxAgeSeconds must be non-negative.")
         }
-        refreshUsage(clientId, maxAgeSeconds?.seconds)
+        refreshUsage(caller, clientId, maxAgeSeconds?.seconds)
     }
 
 private suspend inline fun <T> withAcpUsage(
@@ -73,6 +76,8 @@ private suspend inline fun <T> withAcpUsage(
 }
 
 internal suspend fun AcpClientConfigService.upsertChecked(
+    caller: UserContext,
+    owner: ResourceOwner,
     id: String? = null,
     name: String,
     environmentId: String,
@@ -80,7 +85,7 @@ internal suspend fun AcpClientConfigService.upsertChecked(
     args: List<String> = emptyList(),
     defaults: Map<String, String> = emptyMap(),
 ): AcpClientConfig = try {
-        upsertClientConfig(id, name, environmentId, command, args, defaults)
+        upsertClientConfig(caller, owner, id, name, environmentId, command, args, defaults)
     } catch (failure: AcpClientConfigConflict) {
         throw globalRejection(
             BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
@@ -97,17 +102,13 @@ internal suspend fun AcpClientConfigService.upsertChecked(
         )
     }
 
-internal suspend fun AcpClientConfigService.probeChecked(id: String, cwd: String? = null): AcpClientConfig = try {
-        probeClientConfigOptions(id, cwd)
+internal suspend fun AcpClientConfigService.probeChecked(caller: UserContext, id: String, cwd: String? = null): AcpClientConfig = try {
+        probeClientConfigOptions(caller, id, cwd)
     } catch (failure: IllegalArgumentException) {
         throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid ACP probe request.")
     } catch (failure: IllegalStateException) {
         throw globalRejection(BusinessErrorCode.UNAVAILABLE, failure.message ?: "ACP client probe failed.")
     }
-
-internal suspend fun McpLogin.logout(name: String, oauth: ProviderOAuth) {
-    logoutMcpServer(name, oauth.attempts?.isBusy(OAuthTarget.Mcp(name)) == true)
-}
 
 /** Enforces the encoded per-image payload budget before exposing MCP tool results. */
 internal fun CallToolResult.validateImagePayloadBudget() {

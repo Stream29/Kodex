@@ -13,9 +13,12 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import com.github.ajalt.clikt.parsers.flatten
+import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId.*
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.validUserId
 
 internal class LocalCliArguments(
     private val options: Map<String, List<String>>,
@@ -23,6 +26,10 @@ internal class LocalCliArguments(
     fun option(name: String): String? = values(name).singleOrNull()
     fun flag(name: String): Boolean = name in options
     fun values(name: String): List<String> = options[name].orEmpty()
+
+    fun requestedScope(): ResourceScope? = option("--scope")?.let {
+        CliScope.parse(it)?.owner ?: throw UsageError("Choose user or tenant for --scope.")
+    }
 }
 
 internal data class LocalCliCommand(
@@ -190,8 +197,8 @@ private val daemonAutoUpdateHandoffOption = LocalCliOption(
 )
 private val loginOptions = listOf(
     LocalCliOption("--password", description = "Sign in by entering a password with terminal echo disabled."),
-    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --username)."),
-    LocalCliOption("--username", "USERNAME", "Administrator username for password sign-in."),
+    LocalCliOption("--file", "PATH", "Read the password from a local regular file (requires --user-id)."),
+    LocalCliOption("--user-id", "ID", "User ID for password sign-in."),
 )
 private val daemonOptions = listOf(
     LocalCliOption("--env-id", "ID", "Registered environment identifier."),
@@ -218,7 +225,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     },
     LocalCliLeaf(
         ConfigStatus,
-        "Show effective Cloud Backend client configuration source and file state without revealing tokens.",
+        "Show the configured backend, credential source and authenticated user, tenant and role.",
         options = listOf(configOption),
     ) { nonBlank("--config") },
     LocalCliLeaf(
@@ -229,11 +236,16 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
     LocalCliLeaf(
         DaemonRegister,
         "Register this environment with an existing token or by signing in, and save to ~/.kodex/auth.yml (0600).",
-        options = listOf(daemonBackendUrlOption, tokenOption) + daemonOptions + loginOptions,
+        options = listOf(
+            daemonBackendUrlOption, tokenOption,
+            LocalCliOption("--scope", "user|tenant", "Owner of an existing environment for password login, or a hint for browser approval."),
+        ) + daemonOptions + loginOptions,
     ) {
         validateBootstrapBackend()
         validateLogin()
         validateDaemonOptions()
+        requestedScope()
+        exclusive("--token", "--scope")
     },
     LocalCliLeaf(
         DaemonRun,
@@ -251,6 +263,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
         options = listOf(
             enrollBackendUrlOption,
             enrollTokenOption,
+            LocalCliOption("--scope", "user|tenant", "Assert the owner already bound to the connect token."),
             environmentNameOption,
             hostnameOption,
             configOption,
@@ -260,6 +273,7 @@ private val localLeaves: List<LocalCliLeaf> = listOf(
         ),
     ) {
         validateBootstrapBackend()
+        requestedScope()
         requireSyntax(option("--backend-url") != null && option("--token") != null) {
             "--backend-url and --token are required."
         }
@@ -349,10 +363,10 @@ private fun LocalCliArguments.validateBootstrapBackend() {
 
 private fun LocalCliArguments.validateLogin() {
     exclusive("--password", "--file")
-    nonBlank("--username")
+    option("--user-id")?.let { requireSyntax(validUserId(it)) { "Invalid --user-id." } }
     nonBlank("--file")
-    requireSyntax(!flag("--file") || option("--username") != null) { "--file requires --username." }
-    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--username"))) {
+    requireSyntax(!flag("--file") || option("--user-id") != null) { "--file requires --user-id." }
+    requireSyntax(!flag("--token") || !(flag("--password") || flag("--file") || flag("--user-id"))) {
         "Password options cannot be combined with --token."
     }
 }

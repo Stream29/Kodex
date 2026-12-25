@@ -12,6 +12,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
@@ -48,11 +53,11 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -60,6 +65,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 
@@ -179,7 +185,7 @@ public class RedisEnvironmentTerminalStore(
     private val redis: SharedRedisClient,
     private val bus: RedisPubSubBus,
     namespace: String,
-    private val environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
+    private val inventory: EnvironmentInventory,
     private val activeLease: Duration = EnvironmentTerminalActiveLease,
     private val postTerminalRetention: Duration = EnvironmentTerminalRetention,
     private val maxRetainedBytes: Int = EnvironmentTerminalMaxRetainedBytes,
@@ -202,11 +208,8 @@ public class RedisEnvironmentTerminalStore(
 
     private fun metaKey(ref: EnvironmentTerminalRef) = "$keyPrefix:meta:${ref.value}".encodeToByteArray()
     private fun bufKey(ref: EnvironmentTerminalRef) = "$keyPrefix:buf:${ref.value}".encodeToByteArray()
-    private fun allZsetKey() = "$keyPrefix:all:terminals".encodeToByteArray()
     private fun envZsetKey(envId: EnvironmentId) = "$keyPrefix:env:${envId.value}:terminals".encodeToByteArray()
-    private fun sessionZsetKey(agentId: AgentId) = "$keyPrefix:session:${agentId.value}:terminals".encodeToByteArray()
     private fun envZsetPrefix() = "$keyPrefix:env:"
-    private fun sessionZsetPrefix() = "$keyPrefix:session:"
     private fun leasesKey() = "$keyPrefix:leases".encodeToByteArray()
     private fun hardDeadlinesKey() = "$keyPrefix:hard-deadlines".encodeToByteArray()
     private fun provenanceKey() = "$keyPrefix:provenance".encodeToByteArray()
@@ -214,11 +217,7 @@ public class RedisEnvironmentTerminalStore(
     private fun pendingEventsKey() = "$keyPrefix:terminal-event-outbox".encodeToByteArray()
     private fun channel(ref: EnvironmentTerminalRef) = "$keyPrefix:ch:${ref.value}"
     private fun changesPrefix() = "$keyPrefix:changes:"
-    private fun changesChannel(environmentId: EnvironmentId?, agentId: AgentId?) = changesPrefix() + when {
-        agentId != null -> "agent:${agentId.value}"
-        environmentId != null -> "env:${environmentId.value}"
-        else -> "all"
-    }
+    private fun changesChannel(environmentId: EnvironmentId) = changesPrefix() + "env:${environmentId.value}"
 
     @Volatile
     private var triggerTerminalEventDrain: () -> Unit = {}
@@ -238,10 +237,17 @@ public class RedisEnvironmentTerminalStore(
 
     private fun EnvironmentDescriptor.terminalName() = displayName.ifBlank { hostname }.ifBlank { environmentId.value }
 
-    override fun environmentName(id: String): String = environments.value.firstOrNull { it.environmentId.value == id }
+    override fun environmentName(id: String): String = inventory.snapshot(currentUser()).firstOrNull { it.environmentId.value == id }
         ?.terminalName() ?: id
 
-    private fun List<EnvironmentDescriptor>.namesById() = associate { it.environmentId.value to it.terminalName() }
+    private fun List<EnvironmentDescriptor>.terminalNames(id: EnvironmentId?) =
+        filter { it.status != EnvironmentStatus.Revoked && (id == null || id == it.environmentId) }
+            .associate { it.environmentId to it.terminalName() }
+
+    private suspend fun visibleEnvironment(ref: EnvironmentTerminalRef): EnvironmentId? {
+        val raw = conn().async().hget(metaKey(ref), "environmentId".encodeToByteArray()).awaitRedisCancellable() ?: return null
+        return inventory.bindEnvironment(currentUser(), EnvironmentId(raw.decodeToString()))?.environmentId
+    }
 
     private fun clockOverrideArg(): ByteArray =
         clock?.now()?.toEpochMilliseconds()?.toString().orEmpty().encodeToByteArray()
@@ -278,20 +284,18 @@ public class RedisEnvironmentTerminalStore(
         prepareDeadlineEpochMs: Long?,
     ): EnvironmentTerminalSummary? {
         require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
+        val caller = currentUser()
+        val environment = inventory.bindEnvironment(caller, environmentId) ?: return null
         val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
         val ttlMs = ttlSeconds?.let { Math.multiplyExact(it, 1000L) }
         val resolvedName = name.takeIf(String::isValidIntentName)
             ?: command.takeIf(String::isValidIntentName) ?: "Terminal command"
-        val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
-
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
             LUA_CLAIM_DISPATCH_TICKET,
             ScriptOutputType.MULTI,
             arrayOf(
                 metaKey(ref),
-                allZsetKey(),
                 envZsetKey(environmentId),
-                sessionKey,
                 provenanceKey(),
                 frozenTicketKey(ref),
                 leasesKey(),
@@ -314,6 +318,7 @@ public class RedisEnvironmentTerminalStore(
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
                 prepareDeadlineEpochMs?.toString().orEmpty().encodeToByteArray(),
                 clockOverrideArg(),
+                Json.encodeToString(caller).encodeToByteArray(),
             ),
         )
         val rc = (raw?.getOrNull(0) as? Number)?.toLong()
@@ -325,7 +330,7 @@ public class RedisEnvironmentTerminalStore(
                 EnvironmentTerminalSummary(
                     ref = ref,
                     environmentId = environmentId.value,
-                    environmentName = environmentName(environmentId.value),
+                    environmentName = environment.terminalName(),
                     agentId = agentId,
                     name = resolvedName,
                     command = command,
@@ -357,7 +362,6 @@ public class RedisEnvironmentTerminalStore(
                 frozenTicketKey(ref),
                 metaKey(ref),
                 bufKey(ref),
-                allZsetKey(),
                 leasesKey(),
                 hardDeadlinesKey(),
             ),
@@ -368,7 +372,6 @@ public class RedisEnvironmentTerminalStore(
                 channel(ref).encodeToByteArray(),
                 changesPrefix().encodeToByteArray(),
                 envZsetPrefix().encodeToByteArray(),
-                sessionZsetPrefix().encodeToByteArray(),
             ),
         )
         return when (rc) {
@@ -427,16 +430,13 @@ public class RedisEnvironmentTerminalStore(
         agentId: AgentId?,
         dispatchTicket: String?,
     ) {
-        val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
-        conn().evalLuaScript<ByteArray, ByteArray, Long>(
+        val removed = conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_ROLLBACK,
             ScriptOutputType.INTEGER,
             arrayOf(
                 metaKey(ref),
                 bufKey(ref),
-                allZsetKey(),
                 envZsetKey(environmentId),
-                sessionKey,
                 leasesKey(),
                 hardDeadlinesKey(),
                 provenanceKey(),
@@ -453,7 +453,7 @@ public class RedisEnvironmentTerminalStore(
                 FrozenTicketRetentionMillis.toString().encodeToByteArray(),
             ),
         )
-        runBestEffortRevoke(ref)
+        if (removed == 1L) runBestEffortRevoke(ref)
     }
 
     /**
@@ -479,7 +479,6 @@ public class RedisEnvironmentTerminalStore(
             arrayOf(
                 metaKey(ref),
                 bufKey(ref),
-                allZsetKey(),
                 envZsetKey(callerEnvironmentId),
                 leasesKey(),
                 hardDeadlinesKey(),
@@ -499,7 +498,6 @@ public class RedisEnvironmentTerminalStore(
                 segmentBudget.toString().encodeToByteArray(),
                 channel(ref).encodeToByteArray(),
                 changesPrefix().encodeToByteArray(),
-                sessionZsetPrefix().encodeToByteArray(),
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
             ),
         ) ?: return TerminalHttpReportResult.Gone
@@ -532,7 +530,8 @@ public class RedisEnvironmentTerminalStore(
      * while unconditionally recording the `Killed` fact in `terminal-event-outbox`.
      */
     override suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean {
-        if (killBatch(ref).isEmpty()) return false
+        val environment = visibleEnvironment(ref) ?: return false
+        if (killBatch(ref, environment).isEmpty()) return false
         runBestEffortRevoke(ref)
         return true
     }
@@ -551,10 +550,12 @@ public class RedisEnvironmentTerminalStore(
     private suspend fun runBestEffortKill(
         environmentId: EnvironmentId,
         ref: EnvironmentTerminalRef,
+        caller: String,
         kill: suspend (EnvironmentId, EnvironmentTerminalRef) -> Unit,
     ) {
+        if (caller.isEmpty()) return
         try {
-            kill(environmentId, ref)
+            withContext(userContextElement(Json.decodeFromString<UserContext>(caller))) { kill(environmentId, ref) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -598,11 +599,11 @@ public class RedisEnvironmentTerminalStore(
                             if (due.isNotEmpty()) {
                                 val semaphore = Semaphore(ReapDispatchConcurrency)
                                 coroutineScope {
-                                    for ((ref, env) in due) {
+                                    for ((ref, env, caller) in due) {
                                         launch {
                                             semaphore.withPermit {
                                                 runBestEffortRevoke(ref)
-                                                runBestEffortKill(env, ref, kill)
+                                                runBestEffortKill(env, ref, caller, kill)
                                             }
                                         }
                                     }
@@ -634,16 +635,18 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    private suspend fun reapHardDeadlines(): List<Pair<EnvironmentTerminalRef, EnvironmentId>> =
-        killBatch(null)
+    private data class KilledTerminal(val ref: EnvironmentTerminalRef, val environmentId: EnvironmentId, val caller: String)
+
+    private suspend fun reapHardDeadlines(): List<KilledTerminal> = killBatch(null, null)
 
     private suspend fun killBatch(
         ref: EnvironmentTerminalRef?,
-    ): List<Pair<EnvironmentTerminalRef, EnvironmentId>> {
+        environment: EnvironmentId?,
+    ): List<KilledTerminal> {
         val killed = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_KILL,
             ScriptOutputType.MULTI,
-            arrayOf(allZsetKey(), leasesKey(), hardDeadlinesKey(), pendingEventsKey(), provenanceKey()),
+            arrayOf(leasesKey(), hardDeadlinesKey(), pendingEventsKey(), provenanceKey()),
             arrayOf(
                 ref?.value.orEmpty().encodeToByteArray(),
                 clockOverrideArg(),
@@ -651,21 +654,23 @@ public class RedisEnvironmentTerminalStore(
                 keyPrefix.encodeToByteArray(),
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
                 ReapBatchSize.toString().encodeToByteArray(),
+                environment?.value.orEmpty().encodeToByteArray(),
             ),
         ).orEmpty()
         if (killed.isNotEmpty()) triggerTerminalEventDrain()
-        return killed.chunked(2).map { (id, env) ->
-            EnvironmentTerminalRef(id.decodeToString()) to EnvironmentId(env.decodeToString())
+        return killed.chunked(3).map { (id, env, caller) ->
+            KilledTerminal(EnvironmentTerminalRef(id.decodeToString()), EnvironmentId(env.decodeToString()), caller.decodeToString())
         }
     }
 
     /** Suppress Owner notification without suppressing the exit fact or explicit listeners. */
     override suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
+        val environment = visibleEnvironment(ref) ?: return
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_DISABLE_NOTIFY,
             ScriptOutputType.INTEGER,
             arrayOf(metaKey(ref), provenanceKey()),
-            arrayOf(ref.value.encodeToByteArray()),
+            arrayOf(ref.value.encodeToByteArray(), environment.value.encodeToByteArray()),
         )
     }
 
@@ -674,13 +679,15 @@ public class RedisEnvironmentTerminalStore(
      * keeping `terminal details.updatedAt` visible after EOF writes without extending key TTL
      * or storing a `stdinClosed` flag (the Daemon authoritatively enforces `SHELL_STDIN_CLOSED`).
      */
-    override suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean =
-        conn().evalLuaScript<ByteArray, ByteArray, Long>(
+    override suspend fun markStdinClosed(ref: EnvironmentTerminalRef): Boolean {
+        val environment = visibleEnvironment(ref) ?: return false
+        return conn().evalLuaScript<ByteArray, ByteArray, Long>(
             LUA_TOUCH_RUNNING,
             ScriptOutputType.INTEGER,
             arrayOf(metaKey(ref)),
-            arrayOf(clockOverrideArg()),
+            arrayOf(clockOverrideArg(), environment.value.encodeToByteArray()),
         ) == 1L
+    }
 
     /**
      * Fast Redis liveness check for terminal-bound `AgentCli` credentials.
@@ -767,6 +774,7 @@ public class RedisEnvironmentTerminalStore(
     private data class LeaseReapResult(
         val progressed: Boolean,
         val disconnectedEnvironmentId: EnvironmentId?,
+        val caller: String = "",
     )
 
     private suspend fun scanExpiredLeases(): List<ByteArray> =
@@ -784,7 +792,6 @@ public class RedisEnvironmentTerminalStore(
             arrayOf(
                 metaKey(ref),
                 bufKey(ref),
-                allZsetKey(),
                 leasesKey(),
                 hardDeadlinesKey(),
                 provenanceKey(),
@@ -797,7 +804,6 @@ public class RedisEnvironmentTerminalStore(
                 channel(ref).encodeToByteArray(),
                 changesPrefix().encodeToByteArray(),
                 envZsetPrefix().encodeToByteArray(),
-                sessionZsetPrefix().encodeToByteArray(),
                 FrozenTicketRetentionMillis.toString().encodeToByteArray(),
             ),
         ) ?: return LeaseReapResult(progressed = false, disconnectedEnvironmentId = null)
@@ -808,6 +814,7 @@ public class RedisEnvironmentTerminalStore(
                 LeaseReapResult(
                     progressed = true,
                     disconnectedEnvironmentId = envStr.takeIf(String::isNotEmpty)?.let(::EnvironmentId),
+                    caller = (raw.getOrNull(2) as? ByteArray)?.decodeToString().orEmpty(),
                 )
             }
             1L -> LeaseReapResult(progressed = true, disconnectedEnvironmentId = null)
@@ -859,7 +866,7 @@ public class RedisEnvironmentTerminalStore(
                             val envId = reaped.disconnectedEnvironmentId
                             if (envId != null) {
                                 triggerTerminalEventDrain()
-                                runBestEffortKill(envId, ref, dispatchKill)
+                                runBestEffortKill(envId, ref, reaped.caller, dispatchKill)
                                 runBestEffortRevoke(ref)
                             }
                         }
@@ -907,8 +914,12 @@ public class RedisEnvironmentTerminalStore(
     override suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
         getRecord(ref)?.summary
 
-    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? =
-        parseMeta(readMeta(ref, TerminalMetaProjection.Record))
+    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? {
+        val metadata = readMeta(ref, TerminalMetaProjection.Record)
+        val id = metadata["environmentId"]?.let(::EnvironmentId) ?: return null
+        val descriptor = inventory.bindEnvironment(currentUser(), id) ?: return null
+        return parseTerminalMeta(metadata) { descriptor.terminalName() }
+    }
 
     override suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
         getRecord(ref)?.toDetails()
@@ -918,24 +929,18 @@ public class RedisEnvironmentTerminalStore(
         val earliestRemainingMs: Long?,
     )
 
-    /**
-     * O(n) listing over the narrowest ZSET index (`session`, `env`, or `all`), lazily pruning
-     * expired entries under the server clock before reading metadata.
-     */
-    override suspend fun list(environmentId: EnvironmentId?, agentId: AgentId?): List<EnvironmentTerminalSummary> =
-        listWithEarliestExpiry(environmentId, agentId).summaries
+    private val newestFirst = compareByDescending<EnvironmentTerminalSummary> { it.createdAt }.thenBy { it.ref.value }
 
-    private suspend fun listWithEarliestExpiry(environmentId: EnvironmentId?, agentId: AgentId?): TerminalListSnapshot {
+    override suspend fun list(environmentId: EnvironmentId?, agentId: AgentId?): List<EnvironmentTerminalSummary> =
+        listWithEarliestExpiry(inventory.snapshot(currentUser()).terminalNames(environmentId), agentId).summaries
+
+    private suspend fun listWithEarliestExpiry(names: Map<EnvironmentId, String>, agentId: AgentId?): TerminalListSnapshot {
+        if (names.isEmpty()) return TerminalListSnapshot(emptyList(), null)
         val async = conn().async()
-        val indexKey = when {
-            agentId != null -> sessionZsetKey(agentId)
-            environmentId != null -> envZsetKey(environmentId)
-            else -> allZsetKey()
-        }
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_PRUNE_AND_LIST_INDEX,
             ScriptOutputType.MULTI,
-            arrayOf(indexKey),
+            names.keys.map(::envZsetKey).toTypedArray(),
             arrayOf(clockOverrideArg(), ExpiryWakeupSlackMs.toString().encodeToByteArray()),
         ).orEmpty()
         if (raw.isEmpty()) return TerminalListSnapshot(emptyList(), null)
@@ -948,25 +953,30 @@ public class RedisEnvironmentTerminalStore(
             scoreMs to async.hgetall(metaKey(ref))
         }
         var earliestRemainingMs: Long? = null
-        val names = environments.value.namesById()
         val out = ArrayList<EnvironmentTerminalSummary>(pending.size)
         for ((scoreMs, metadata) in pending) {
-            val summary = parseMeta(metadata.awaitRedisCancellable().orEmpty().decodeFields(), names)?.summary ?: continue
-            if (environmentId != null && summary.environmentId != environmentId.value) continue
+            val fields = metadata.awaitRedisCancellable().orEmpty().decodeFields()
+            val name = fields["environmentId"]?.let { names[EnvironmentId(it)] } ?: continue
+            val summary = parseTerminalMeta(fields) { name }?.summary ?: continue
             if (agentId != null && summary.agentId != agentId) continue
-            if (earliestRemainingMs == null) earliestRemainingMs = scoreMs - serverNowMs
+            earliestRemainingMs = minOf(earliestRemainingMs ?: Long.MAX_VALUE, scoreMs - serverNowMs)
             out += summary
         }
-        return TerminalListSnapshot(
-            out.sortedWith(compareByDescending<EnvironmentTerminalSummary> { it.createdAt }.thenBy { it.ref.value }),
-            earliestRemainingMs,
-        )
+        return TerminalListSnapshot(out.sortedWith(newestFirst), earliestRemainingMs)
     }
 
-    override fun observeList(environmentId: EnvironmentId?, agentId: AgentId?): Flow<List<EnvironmentTerminalSummary>> = flow {
-        bus.withSubscription(changesChannel(environmentId, agentId)) { events ->
+    override fun observeList(environmentId: EnvironmentId?, agentId: AgentId?): Flow<List<EnvironmentTerminalSummary>> =
+        inventory.observe(currentUser()).map { it.terminalNames(environmentId) }.distinctUntilChanged().flatMapLatest { names ->
+            if (names.isEmpty()) flowOf(emptyList())
+            else combine(names.map { (id, name) -> observeEnvironment(id, name, agentId) }) { lists ->
+                lists.flatMap { it }.sortedWith(newestFirst)
+            }
+        }.distinctUntilChanged()
+
+    private fun observeEnvironment(id: EnvironmentId, name: String, agentId: AgentId?) = flow {
+        bus.withSubscription(changesChannel(id)) { events ->
             while (true) {
-                val (summaries, earliestRemainingMs) = listWithEarliestExpiry(environmentId, agentId)
+                val (summaries, earliestRemainingMs) = listWithEarliestExpiry(mapOf(id to name), agentId)
                 emit(summaries)
                 // An empty index has no expiry to wake us if the first creation signal is lost.
                 val waitMs = earliestRemainingMs?.let(::waitForRemainingExpiry) ?: emptyListRecheck.inWholeMilliseconds
@@ -977,11 +987,6 @@ public class RedisEnvironmentTerminalStore(
                 }
                 while (events.tryReceive().isSuccess) { /* coalesce bursts */ }
             }
-        }
-    }.combine(environments.map { it.namesById() }.distinctUntilChanged()) { summaries, names ->
-        summaries.map { summary ->
-            val name = names[summary.environmentId] ?: summary.environmentId
-            if (name == summary.environmentName) summary else summary.copy(environmentName = name)
         }
     }.distinctUntilChanged()
 
@@ -999,11 +1004,12 @@ public class RedisEnvironmentTerminalStore(
         offset: ULong,
         limit: UInt,
     ): Pair<TerminalReadResult, Long> {
+        val environment = visibleEnvironment(ref) ?: return TerminalReadResult.NotFound to 0L
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
             LUA_READ,
             ScriptOutputType.MULTI,
             arrayOf(metaKey(ref), bufKey(ref)),
-            arrayOf(offset.toString().encodeToByteArray(), limit.toString().encodeToByteArray(), clockOverrideArg()),
+            arrayOf(offset.toString().encodeToByteArray(), limit.toString().encodeToByteArray(), clockOverrideArg(), environment.value.encodeToByteArray()),
         ) ?: return TerminalReadResult.NotFound to 0L
         val code = (raw.getOrNull(0) as? Number)?.toLong() ?: -1L
         fun count(index: Int) = (raw[index] as Number).toLong().toULong()
@@ -1014,7 +1020,7 @@ public class RedisEnvironmentTerminalStore(
                 val fields = (raw[7] as List<*>).chunked(2).associate { (key, value) ->
                     (key as ByteArray).decodeToString() to (value as ByteArray).decodeToString()
                 }
-                val record = parseMeta(fields) ?: return TerminalReadResult.NotFound to 0L
+                val record = parseTerminalMeta(fields, ::environmentName) ?: return TerminalReadResult.NotFound to 0L
                 val remainingMs = (raw.getOrNull(8) as? Number)?.toLong() ?: 0L
                 TerminalReadResult.Chunk(
                     record = record,
@@ -1080,11 +1086,6 @@ public class RedisEnvironmentTerminalStore(
     private fun Map<ByteArray, ByteArray>.decodeFields(): Map<String, String> =
         entries.associate { it.key.decodeToString() to it.value.decodeToString() }
 
-    private fun parseMeta(m: Map<String, String>, names: Map<String, String>? = null): TerminalRecord? =
-        parseTerminalMeta(m) { envId ->
-            if (names == null) environmentName(envId) else names[envId] ?: envId
-        }
-
     private companion object {
         private val LUA_CLOCK_HELPERS = """
             local function resolveNowMs(overrideArg)
@@ -1100,10 +1101,8 @@ public class RedisEnvironmentTerminalStore(
         """.trimIndent()
 
         private val LUA_PUBLISH_CHANGES = """
-            local function publishChanges(prefix, envId, agentId)
-                redis.call('PUBLISH', prefix .. 'all', '1')
+            local function publishChanges(prefix, envId)
                 if envId ~= '' then redis.call('PUBLISH', prefix .. 'env:' .. envId, '1') end
-                if agentId ~= '' then redis.call('PUBLISH', prefix .. 'agent:' .. agentId, '1') end
             end
         """.trimIndent()
 
@@ -1179,12 +1178,6 @@ public class RedisEnvironmentTerminalStore(
             local function isPresent(v)
                 return v ~= nil and v ~= cjson.null and v ~= ''
             end
-            local function intStringOrEmpty(v)
-                if not isPresent(v) then return '' end
-                local n = tonumber(v)
-                if n then return string.format('%.0f', math.floor(n)) end
-                return tostring(v)
-            end
             local function buildOutboxPayload(ref, metaKey, provKey, finalStatus, finalExitCode)
                 local rawProv = redis.call('HGET', provKey, ref)
                 local p = rawProv and cjson.decode(rawProv) or nil
@@ -1232,8 +1225,8 @@ public class RedisEnvironmentTerminalStore(
             if ARGV[15] ~= '' and nowMs >= tonumber(ARGV[15]) then return {-4, '', ''} end
             local ttlMs = ARGV[10] ~= '' and math.floor(tonumber(ARGV[10])) or nil
             if ttlMs ~= nil and ttlMs <= 0 then return {-4, '', ''} end
-            if redis.call('EXISTS', KEYS[6]) == 1 then return {-1, '', ''} end
-            if redis.call('HGET', KEYS[5], ARGV[1]) then return {-2, '', ''} end
+            if redis.call('EXISTS', KEYS[4]) == 1 then return {-1, '', ''} end
+            if redis.call('HGET', KEYS[3], ARGV[1]) then return {-2, '', ''} end
             local activeLeaseMs = math.floor(tonumber(ARGV[11]))
             local leaseExpireAt = nowMs + activeLeaseMs
             local nowStr = formatInt(nowMs)
@@ -1246,6 +1239,7 @@ public class RedisEnvironmentTerminalStore(
             local rootNum = ARGV[5] ~= '' and tonumber(ARGV[5]) or cjson.null
             local prov = cjson.encode({
                 ticketState = 'dispatching',
+                caller = ARGV[17],
                 prepareDeadlineEpochMs = ARGV[15],
                 dispatchTicket = ARGV[2],
                 version = 2,
@@ -1259,10 +1253,10 @@ public class RedisEnvironmentTerminalStore(
                 shell = ARGV[9],
                 hardDeadlineMs = hardDeadline or cjson.null,
             })
-            redis.call('HSET', KEYS[5], ARGV[1], prov)
-            redis.call('ZADD', KEYS[7], leaseExpireAt, ARGV[1])
+            redis.call('HSET', KEYS[3], ARGV[1], prov)
+            redis.call('ZADD', KEYS[5], leaseExpireAt, ARGV[1])
             if hardDeadline ~= nil then
-                redis.call('ZADD', KEYS[8], hardDeadline, ARGV[1])
+                redis.call('ZADD', KEYS[6], hardDeadline, ARGV[1])
             end
             redis.call('HSET', KEYS[1],
                 'ref', ARGV[1], 'dispatchTicket', ARGV[2],
@@ -1276,16 +1270,10 @@ public class RedisEnvironmentTerminalStore(
                 'expiresAtMs', leaseExpireStr, 'hardDeadlineMs', hardDeadlineStr,
                 'notifyOnExit', ARGV[12])
             redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
-            local function touchZset(zkey)
-                if zkey ~= '' then
-                    redis.call('ZADD', zkey, leaseExpireAt, ARGV[1])
-                    if redis.call('PTTL', zkey) < keyTtl then redis.call('PEXPIRE', zkey, keyTtl) end
-                end
-            end
-            touchZset(KEYS[2])
-            touchZset(KEYS[3])
-            touchZset(KEYS[4])
-            publishChanges(ARGV[13], ARGV[3], ARGV[4])
+            redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', nowMs - paddingMs)
+            redis.call('ZADD', KEYS[2], leaseExpireAt, ARGV[1])
+            if redis.call('PTTL', KEYS[2]) < keyTtl then redis.call('PEXPIRE', KEYS[2], keyTtl) end
+            publishChanges(ARGV[13], ARGV[3])
             return {1, nowStr, hardDeadlineStr}
             """.trimIndent(),
         )
@@ -1317,17 +1305,13 @@ public class RedisEnvironmentTerminalStore(
             redis.call('SET', KEYS[2], ARGV[2], 'PX', frozenTtl)
             redis.call('HDEL', KEYS[1], ARGV[1])
             local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[3], 'environmentId') or '')
-            local agentId = intStringOrEmpty(p.ownerAgentId)
-            if agentId == '' then agentId = redis.call('HGET', KEYS[3], 'agentId') or '' end
             local removed = redis.call('DEL', KEYS[3], KEYS[4])
-            removed = removed + redis.call('ZREM', KEYS[5], ARGV[1])
             if envId ~= '' then removed = removed + redis.call('ZREM', ARGV[6] .. envId .. ':terminals', ARGV[1]) end
-            if agentId ~= '' then removed = removed + redis.call('ZREM', ARGV[7] .. agentId .. ':terminals', ARGV[1]) end
+            redis.call('ZREM', KEYS[5], ARGV[1])
             redis.call('ZREM', KEYS[6], ARGV[1])
-            redis.call('ZREM', KEYS[7], ARGV[1])
             if removed > 0 then
                 redis.call('PUBLISH', ARGV[4], 'removed')
-                publishChanges(ARGV[5], envId, agentId)
+                publishChanges(ARGV[5], envId)
             end
             return 1
             """.trimIndent(),
@@ -1335,26 +1319,26 @@ public class RedisEnvironmentTerminalStore(
 
         private val LUA_ROLLBACK = RedisLuaScript(
             LUA_PUBLISH_CHANGES + "\n" + """
-            if redis.call('HEXISTS', KEYS[10], ARGV[1]) == 1 then return 0 end
+            if redis.call('HEXISTS', KEYS[8], ARGV[1]) == 1 then return 0 end
+            if redis.call('HGET', KEYS[1], 'environmentId') ~= ARGV[3] then return 0 end
+            if redis.call('HGET', KEYS[1], 'agentId') ~= ARGV[4] then return 0 end
             if ARGV[6] ~= '' then
-                local raw = redis.call('HGET', KEYS[8], ARGV[1])
+                local raw = redis.call('HGET', KEYS[6], ARGV[1])
                 if not raw then return 0 end
                 local p = cjson.decode(raw)
                 if p.dispatchTicket ~= ARGV[6] or (p.ticketState ~= 'dispatching' and p.ticketState ~= 'reserved') then
                     return 0
                 end
-                redis.call('SET', KEYS[9], ARGV[6], 'PX', math.floor(tonumber(ARGV[7])))
+                redis.call('SET', KEYS[7], ARGV[6], 'PX', math.floor(tonumber(ARGV[7])))
             end
-            redis.call('HDEL', KEYS[8], ARGV[1])
+            redis.call('HDEL', KEYS[6], ARGV[1])
             local removed = redis.call('DEL', KEYS[1], KEYS[2])
             removed = removed + redis.call('ZREM', KEYS[3], ARGV[1])
-            removed = removed + redis.call('ZREM', KEYS[4], ARGV[1])
-            if KEYS[5] ~= '' then removed = removed + redis.call('ZREM', KEYS[5], ARGV[1]) end
-            redis.call('ZREM', KEYS[6], ARGV[1])
-            redis.call('ZREM', KEYS[7], ARGV[1])
+            redis.call('ZREM', KEYS[4], ARGV[1])
+            redis.call('ZREM', KEYS[5], ARGV[1])
             if removed > 0 then
                 redis.call('PUBLISH', ARGV[5], 'removed')
-                publishChanges(ARGV[2], ARGV[3], ARGV[4])
+                publishChanges(ARGV[2], ARGV[3])
             end
             return 1
             """.trimIndent(),
@@ -1371,29 +1355,21 @@ public class RedisEnvironmentTerminalStore(
             if status == 'exited' then
                 if ARGV[5] ~= '' then return {200, total, 0} else return {410, total, 0} end
             end
-            local raw = redis.call('HGET', KEYS[8], ARGV[1])
+            local raw = redis.call('HGET', KEYS[7], ARGV[1])
             if not raw or cjson.decode(raw).ticketState ~= 'dispatching' then return {410, total, 0} end
             local nowMs = resolveNowMs(ARGV[6])
             local nowStr = formatInt(nowMs)
             local activeLeaseMs = math.floor(tonumber(ARGV[7]))
             local retentionMs = math.floor(tonumber(ARGV[8]))
-            local paddingMs = math.floor(tonumber(ARGV[14]))
-            local agentId = redis.call('HGET', KEYS[1], 'agentId') or ''
-            local sessionKey = (agentId ~= '') and (ARGV[13] .. agentId .. ':terminals') or ''
-            local function touchZsets(expireAtMs, ttlMs)
+            local paddingMs = math.floor(tonumber(ARGV[13]))
+            local function touchIndex(expireAtMs, ttlMs)
                 local keyTtl = ttlMs + paddingMs
                 redis.call('ZADD', KEYS[3], expireAtMs, ARGV[1])
                 if redis.call('PTTL', KEYS[3]) < keyTtl then redis.call('PEXPIRE', KEYS[3], keyTtl) end
-                redis.call('ZADD', KEYS[4], expireAtMs, ARGV[1])
-                if redis.call('PTTL', KEYS[4]) < keyTtl then redis.call('PEXPIRE', KEYS[4], keyTtl) end
-                if sessionKey ~= '' then
-                    redis.call('ZADD', sessionKey, expireAtMs, ARGV[1])
-                    if redis.call('PTTL', sessionKey) < keyTtl then redis.call('PEXPIRE', sessionKey, keyTtl) end
-                end
             end
             local function enqueueOutbox(finalStatus, finalExitCode)
-                local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[8], finalStatus, finalExitCode)
-                redis.call('HSETNX', KEYS[7], ARGV[1], payload)
+                local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[7], finalStatus, finalExitCode)
+                redis.call('HSETNX', KEYS[6], ARGV[1], payload)
                 return 1
             end
             local hardDeadline = tonumber(redis.call('HGET', KEYS[1], 'hardDeadlineMs'))
@@ -1404,11 +1380,11 @@ public class RedisEnvironmentTerminalStore(
                     'updatedAtMs', nowStr, 'expiresAtMs', formatInt(expireAt))
                 redis.call('PEXPIRE', KEYS[1], retentionMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
-                touchZsets(expireAt, retentionMs)
+                touchIndex(expireAt, retentionMs)
+                redis.call('ZREM', KEYS[4], ARGV[1])
                 redis.call('ZREM', KEYS[5], ARGV[1])
-                redis.call('ZREM', KEYS[6], ARGV[1])
                 redis.call('PUBLISH', ARGV[11], 'killed')
-                publishChanges(ARGV[12], envId, agentId)
+                publishChanges(ARGV[12], envId)
                 return {410, total, 2}
             end
             local offset = tonumber(ARGV[3])
@@ -1427,19 +1403,19 @@ public class RedisEnvironmentTerminalStore(
                     'updatedAtMs', nowStr, 'expiresAtMs', formatInt(expireAt))
                 redis.call('PEXPIRE', KEYS[1], retentionMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
-                touchZsets(expireAt, retentionMs)
+                touchIndex(expireAt, retentionMs)
+                redis.call('ZREM', KEYS[4], ARGV[1])
                 redis.call('ZREM', KEYS[5], ARGV[1])
-                redis.call('ZREM', KEYS[6], ARGV[1])
                 redis.call('PUBLISH', ARGV[11], 'exited')
-                publishChanges(ARGV[12], envId, agentId)
+                publishChanges(ARGV[12], envId)
                 return {200, total, 2}
             else
                 local leaseExpireAt = nowMs + activeLeaseMs
                 redis.call('HSET', KEYS[1], 'updatedAtMs', nowStr, 'expiresAtMs', formatInt(leaseExpireAt))
                 redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
                 if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], activeLeaseMs) end
-                touchZsets(leaseExpireAt, activeLeaseMs)
-                redis.call('ZADD', KEYS[5], leaseExpireAt, ARGV[1])
+                touchIndex(leaseExpireAt, activeLeaseMs)
+                redis.call('ZADD', KEYS[4], leaseExpireAt, ARGV[1])
                 if appended then redis.call('PUBLISH', ARGV[11], 'o') end
                 return {200, total, 0}
             end
@@ -1458,7 +1434,7 @@ public class RedisEnvironmentTerminalStore(
             local expireAtStr = formatInt(expireAt)
             local keyTtl = retentionMs + math.floor(tonumber(ARGV[5]))
             local refs = ARGV[1] ~= '' and {ARGV[1]} or
-                redis.call('ZRANGEBYSCORE', KEYS[3], '-inf', nowMs, 'LIMIT', 0, math.floor(tonumber(ARGV[6])))
+                redis.call('ZRANGEBYSCORE', KEYS[2], '-inf', nowMs, 'LIMIT', 0, math.floor(tonumber(ARGV[6])))
             local function retain(key, ref)
                 redis.call('ZADD', key, expireAt, ref)
                 if redis.call('PTTL', key) < keyTtl then redis.call('PEXPIRE', key, keyTtl) end
@@ -1466,31 +1442,32 @@ public class RedisEnvironmentTerminalStore(
             local killed = {}
             for _, ref in ipairs(refs) do
                 local meta = prefix .. ':meta:' .. ref
-                local row = redis.call('HMGET', meta, 'status', 'environmentId', 'agentId', 'hardDeadlineMs')
-                local envId, agentId, deadline = row[2], row[3] or '', tonumber(row[4])
-                local raw = redis.call('HGET', KEYS[5], ref)
-                if row[1] ~= 'running' or not envId or not raw or cjson.decode(raw).ticketState ~= 'dispatching'
+                local row = redis.call('HMGET', meta, 'status', 'environmentId', 'hardDeadlineMs')
+                local envId, deadline = row[2], tonumber(row[3])
+                if ARGV[1] ~= '' and envId ~= ARGV[7] then return {} end
+                local raw = redis.call('HGET', KEYS[4], ref)
+                local provenance = raw and cjson.decode(raw)
+                if row[1] ~= 'running' or not envId or not provenance or provenance.ticketState ~= 'dispatching'
                     or (ARGV[1] == '' and not deadline) then
-                    redis.call('ZREM', KEYS[3], ref)
+                    redis.call('ZREM', KEYS[2], ref)
                 elseif ARGV[1] == '' and deadline > nowMs then
-                    redis.call('ZADD', KEYS[3], deadline, ref)
+                    redis.call('ZADD', KEYS[2], deadline, ref)
                 else
-                    local payload = buildOutboxPayload(ref, meta, KEYS[5], 'killed', nil)
-                    redis.call('HSETNX', KEYS[4], ref, payload)
+                    local payload = buildOutboxPayload(ref, meta, KEYS[4], 'killed', nil)
+                    redis.call('HSETNX', KEYS[3], ref, payload)
                     redis.call('HSET', meta, 'status', 'killed', 'exitCode', '',
                         'updatedAtMs', nowStr, 'expiresAtMs', expireAtStr)
                     redis.call('PEXPIRE', meta, retentionMs)
                     local buf = prefix .. ':buf:' .. ref
                     if redis.call('EXISTS', buf) == 1 then redis.call('PEXPIRE', buf, retentionMs) end
-                    retain(KEYS[1], ref)
                     retain(prefix .. ':env:' .. envId .. ':terminals', ref)
-                    if agentId ~= '' then retain(prefix .. ':session:' .. agentId .. ':terminals', ref) end
+                    redis.call('ZREM', KEYS[1], ref)
                     redis.call('ZREM', KEYS[2], ref)
-                    redis.call('ZREM', KEYS[3], ref)
                     redis.call('PUBLISH', prefix .. ':ch:' .. ref, 'killed')
-                    publishChanges(prefix .. ':changes:', envId, agentId)
+                    publishChanges(prefix .. ':changes:', envId)
                     table.insert(killed, ref)
                     table.insert(killed, envId)
+                    table.insert(killed, provenance.caller or '')
                 end
             end
             return killed
@@ -1499,6 +1476,7 @@ public class RedisEnvironmentTerminalStore(
 
         private val LUA_DISABLE_NOTIFY = RedisLuaScript(
             LUA_JSON_HELPERS + "\n" + """
+            if redis.call('HGET', KEYS[1], 'environmentId') ~= ARGV[2] then return 0 end
             local changed = 0
             if redis.call('HGET', KEYS[1], 'status') == 'running' then
                 redis.call('HSET', KEYS[1], 'notifyOnExit', '0')
@@ -1527,18 +1505,18 @@ public class RedisEnvironmentTerminalStore(
         private val LUA_REAP_LEASE = RedisLuaScript(
             LUA_CLOCK_HELPERS + "\n" + LUA_JSON_HELPERS + "\n" + LUA_PUBLISH_CHANGES + "\n" + """
             local nowMs = resolveNowMs(ARGV[2])
-            local score = redis.call('ZSCORE', KEYS[4], ARGV[1])
+            local score = redis.call('ZSCORE', KEYS[3], ARGV[1])
             if not score or tonumber(score) > nowMs then return {0, ''} end
             local status = redis.call('HGET', KEYS[1], 'status')
             if status == 'exited' or status == 'killed' then
+                redis.call('ZREM', KEYS[3], ARGV[1])
                 redis.call('ZREM', KEYS[4], ARGV[1])
-                redis.call('ZREM', KEYS[5], ARGV[1])
                 return {1, ''}
             end
-            local rawProv = redis.call('HGET', KEYS[6], ARGV[1])
+            local rawProv = redis.call('HGET', KEYS[5], ARGV[1])
             if not rawProv then
+                redis.call('ZREM', KEYS[3], ARGV[1])
                 redis.call('ZREM', KEYS[4], ARGV[1])
-                redis.call('ZREM', KEYS[5], ARGV[1])
                 return {1, ''}
             end
             local p = cjson.decode(rawProv)
@@ -1546,34 +1524,27 @@ public class RedisEnvironmentTerminalStore(
                 -- Legacy compatibility for pre-convergence writers that could still leave `reserved` tickets;
                 -- retire this branch only after all legacy writers have exited and existing `reserved` entries drained.
                 if p.ticketState == 'reserved' then
-                    redis.call('SET', KEYS[8], p.dispatchTicket, 'PX', math.floor(tonumber(ARGV[7])))
-                    redis.call('HDEL', KEYS[6], ARGV[1])
+                    redis.call('SET', KEYS[7], p.dispatchTicket, 'PX', math.floor(tonumber(ARGV[6])))
+                    redis.call('HDEL', KEYS[5], ARGV[1])
                     redis.call('DEL', KEYS[1], KEYS[2])
-                    redis.call('ZREM', KEYS[3], ARGV[1])
                     redis.call('ZREM', ARGV[5] .. p.environmentId .. ':terminals', ARGV[1])
-                    local agentId = intStringOrEmpty(p.ownerAgentId)
-                    if agentId ~= '' then redis.call('ZREM', ARGV[6] .. agentId .. ':terminals', ARGV[1]) end
                     redis.call('PUBLISH', ARGV[3], 'removed')
-                    publishChanges(ARGV[4], p.environmentId, agentId)
+                    publishChanges(ARGV[4], p.environmentId)
                 end
+                redis.call('ZREM', KEYS[3], ARGV[1])
                 redis.call('ZREM', KEYS[4], ARGV[1])
-                redis.call('ZREM', KEYS[5], ARGV[1])
                 return {1, ''}
             end
-            local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[6], 'disconnected', nil)
-            redis.call('HSETNX', KEYS[7], ARGV[1], payload)
+            local payload = buildOutboxPayload(ARGV[1], KEYS[1], KEYS[5], 'disconnected', nil)
+            redis.call('HSETNX', KEYS[6], ARGV[1], payload)
+            redis.call('ZREM', KEYS[3], ARGV[1])
             redis.call('ZREM', KEYS[4], ARGV[1])
-            redis.call('ZREM', KEYS[5], ARGV[1])
             local envId = isPresent(p.environmentId) and tostring(p.environmentId) or (redis.call('HGET', KEYS[1], 'environmentId') or '')
-            local agentId = intStringOrEmpty(p.ownerAgentId)
-            if agentId == '' then agentId = redis.call('HGET', KEYS[1], 'agentId') or '' end
             local removed = redis.call('DEL', KEYS[1], KEYS[2])
-            removed = removed + redis.call('ZREM', KEYS[3], ARGV[1])
             if envId ~= '' then removed = removed + redis.call('ZREM', ARGV[5] .. envId .. ':terminals', ARGV[1]) end
-            if agentId ~= '' then removed = removed + redis.call('ZREM', ARGV[6] .. agentId .. ':terminals', ARGV[1]) end
             redis.call('PUBLISH', ARGV[3], 'disconnected')
-            if removed > 0 then publishChanges(ARGV[4], envId, agentId) end
-            return {2, envId}
+            if removed > 0 then publishChanges(ARGV[4], envId) end
+            return {2, envId, p.caller or ''}
             """.trimIndent(),
         )
 
@@ -1623,6 +1594,7 @@ public class RedisEnvironmentTerminalStore(
 
         private val LUA_TOUCH_RUNNING = RedisLuaScript(
             LUA_CLOCK_HELPERS + "\n" + """
+            if redis.call('HGET', KEYS[1], 'environmentId') ~= ARGV[2] then return 0 end
             if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
             local nowMs = resolveNowMs(ARGV[1])
             redis.call('HSET', KEYS[1], 'updatedAtMs', formatInt(nowMs))
@@ -1634,11 +1606,11 @@ public class RedisEnvironmentTerminalStore(
             LUA_CLOCK_HELPERS + "\n" + """
             local nowMs = resolveNowMs(ARGV[1])
             local slackMs = math.floor(tonumber(ARGV[2]))
-            redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', nowMs - slackMs)
-            local entries = redis.call('ZRANGE', KEYS[1], 0, -1, 'WITHSCORES')
             local out = {formatInt(nowMs)}
-            for i = 1, #entries do
-                out[i + 1] = entries[i]
+            for _, key in ipairs(KEYS) do
+                redis.call('ZREMRANGEBYSCORE', key, '-inf', nowMs - slackMs)
+                local entries = redis.call('ZRANGE', key, 0, -1, 'WITHSCORES')
+                for _, entry in ipairs(entries) do out[#out + 1] = entry end
             end
             return out
             """.trimIndent(),
@@ -1647,7 +1619,7 @@ public class RedisEnvironmentTerminalStore(
         private val LUA_READ = RedisLuaScript(
             LUA_CLOCK_HELPERS + "\n" + LUA_BUFFER_LAYOUT + "\n" + """
             local status = redis.call('HGET', KEYS[1], 'status')
-            if not status then return {-1, 0} end
+            if not status or redis.call('HGET', KEYS[1], 'environmentId') ~= ARGV[4] then return {-1, 0} end
             local offset, limit = tonumber(ARGV[1]), tonumber(ARGV[2])
             local total, headEnd, tailStart = layout(KEYS[1])
             if offset > total then return {-2, total} end

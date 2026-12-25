@@ -6,12 +6,11 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentPrincipal
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
 import io.github.stream29.kodex.auth.VerifiedBrowserSession
-import io.github.stream29.kodex.auth.readToken
+import io.github.stream29.kodex.auth.VerifiedDeviceToken
 import io.github.stream29.kodex.auth.resolvePrincipal
 import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.auth.verifyDeviceToken
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
-import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
@@ -124,11 +123,8 @@ internal data class ReadyzResponse(
     val ready: Boolean get() = status == "ready"
 }
 
-@Serializable
-internal data class LoginRequest(val token: String? = null)
-
 internal val AgentPrincipal.tokenContext: AuthenticatedTokenContext
-    get() = AuthenticatedTokenContext(record.tokenId, record.boundEnvironmentId)
+    get() = AuthenticatedTokenContext(record.tokenId, checkNotNull(record.boundEnvironmentId))
 
 internal val AuthenticatedPrincipal.role: TokenRole
     get() = if (agentCliCredential != null) TokenRole.AgentCli else device?.role ?: TokenRole.FrontendClient
@@ -336,14 +332,14 @@ internal fun Application.installCloudSecurityAndAuthPlugins(
                         "Token role ${TokenRole.AgentCli} is forbidden on $AgentConnectWebSocketPath.",
                     )
                 }
-                val tokenContext = withContext(database.ioDispatcher) { tokenStore.readToken(rawToken) }
-                if (tokenContext == null || tokenContext.revokedAt != null) {
+                val tokenContext = withContext(database.ioDispatcher) { tokenStore.verifyDeviceToken(rawToken) }
+                if (tokenContext == null) {
                     return@authenticate rejectAuth(HttpStatusCode.Unauthorized, "Invalid or revoked EnvironmentAgent token.")
                 }
-                if (tokenContext.role != TokenRole.EnvironmentAgent) {
+                if (tokenContext !is VerifiedDeviceToken.Environment) {
                     return@authenticate rejectAuth(
                         HttpStatusCode.Forbidden,
-                        "Token role ${tokenContext.role} is forbidden on $AgentConnectWebSocketPath.",
+                        "Token role ${tokenContext.record.role} is forbidden on $AgentConnectWebSocketPath.",
                     )
                 }
                 AgentPrincipal(tokenContext)
@@ -365,7 +361,7 @@ internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
 
 internal suspend fun ApplicationCall.resolveOptionalSessionPrincipal(
     agentCliRegistry: AgentCliCredentialRegistry,
-    verifyDevice: suspend (String) -> DeviceTokenRecord?,
+    verifyDevice: suspend (String) -> VerifiedDeviceToken?,
     verifyBrowser: suspend (String) -> VerifiedBrowserSession?,
 ): AuthenticatedPrincipal? {
     val bearer = (singleAuthHeaderOrNull() as? HttpAuthHeader.Single)

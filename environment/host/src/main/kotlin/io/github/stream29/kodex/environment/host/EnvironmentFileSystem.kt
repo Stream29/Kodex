@@ -15,6 +15,7 @@ import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -111,7 +112,7 @@ public class EnvironmentFileSystem(
         requireAbsoluteOrHome: Boolean = false,
         expectedGeneration: ConnectionGeneration? = null,
     ): DirectoryValidationResult {
-        val descriptor = hub.inventory.runtimeEnvironment(environmentId)
+        val descriptor = hub.inventory.bindEnvironment(currentUser(), environmentId)
         descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
         val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
             ?: return DirectoryValidationResult.Failure(
@@ -119,7 +120,7 @@ public class EnvironmentFileSystem(
                 details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
                 else "The directory path could not be resolved against the daemon's launch base.",
             )
-        if (expectedGeneration != null && hub.activeGeneration(environmentId) != expectedGeneration) {
+        if (expectedGeneration != null && descriptor.connectionGeneration != expectedGeneration) {
             return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
         }
         val result = dispatchTyped<EnvironmentOperationResult.FileStat>(

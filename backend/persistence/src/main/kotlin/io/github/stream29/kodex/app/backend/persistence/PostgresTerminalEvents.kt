@@ -9,6 +9,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.agentstorage.postgres.tenantAgent
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -27,11 +31,15 @@ public class PostgresTerminalEvents(
     override suspend fun allocateRef(host: AgentCliHostKey?): AllocatedTerminalRef = try {
         database.suspendTransactionRetryingDrift {
             val creator = host?.let { caller ->
+                val user = currentUser()
+                if (activeAgentOwner(caller.agentId, lock = true)?.userId != user.userId) {
+                    throw AuthRejected(AuthReason.UNAUTHENTICATED)
+                }
                 val locked = lockSingleAgentInTree(caller.agentId, RowLockMode.NoKeyUpdate)
                     ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
                 val row = AgentsTable
                     .select(AgentsTable.cwdEnvironment, AgentsTable.terminalAuthFloor)
-                    .where { AgentsTable.agentId eq caller.agentId.value }
+                    .where { tenantAgent(caller.agentId) }
                     .singleOrNull()
                     ?: throw AuthRejected(AuthReason.UNAUTHENTICATED)
                 val callerTerminal = caller.terminalId
@@ -62,6 +70,7 @@ public class PostgresTerminalEvents(
         if (result is EventOutcome.TimedOut) return TerminalLifecycle.Running
         if (result !is EventOutcome.Occurred) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         val exit = result.decodeBody()
+        if (exit == DynamicEventBody.TargetDeleted) throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
         check(exit is DynamicEventBody.TerminalExited && exit.terminalId == ref)
         return when (exit.status) {
             StableTerminalExitedEvent.Status.Exited -> TerminalLifecycle.Exited(checkNotNull(exit.exitCode))
@@ -78,7 +87,15 @@ public class PostgresTerminalEvents(
             body = DynamicEventBody.TerminalExited(event.ref, event.name, event.command, event.status, event.exitCode),
         )
         database.suspendTransaction {
-            PostgresEventLedger(this, database.schema).emit(DynamicEventId.Exited(event.ref).encode(), payload, pgClockTimestamp())
+            // Redis has already verified the dispatch ticket. A retired environment or agent
+            // must not recreate an event after the member deletion transaction.
+            val tenant = with(OwnedEnvironments) {
+                select(tenantId).where { environmentId eq event.environmentId }.singleOrNull()?.get(tenantId)
+            }?.let(::TenantId) ?: return@suspendTransaction
+            if (creator != null && activeAgentOwner(creator, lock = true)?.tenantId != tenant) return@suspendTransaction
+            PostgresEventLedger(this, database.schema, tenant).emit(
+                DynamicEventId.Exited(event.ref).encode(), payload, pgClockTimestamp(),
+            )
         }
         // Both a committed insert and a redelivery of the same frozen exit can be ACKed.
         return true
@@ -88,7 +105,7 @@ public class PostgresTerminalEvents(
 public suspend fun PostgresDatabase.terminalAuthFloor(agentId: AgentId): Long? =
     suspendTransaction {
         AgentsTable.select(AgentsTable.terminalAuthFloor)
-            .where { AgentsTable.agentId eq agentId.value }
+            .where { tenantAgent(agentId) }
             .singleOrNull()
             ?.get(AgentsTable.terminalAuthFloor)
     }

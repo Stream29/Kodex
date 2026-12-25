@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
@@ -71,6 +73,7 @@ internal class DefaultAcpBridgeRegistry(
     private val configService: AcpClientConfigService,
     private val envProvider: AcpEnvironmentBridgeProvider,
     private val storageForAgent: suspend (AgentId) -> KodexAgentStorage,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
     private val injectKodexSystemPrompt: Boolean = true,
     private val idleTtl: Duration = 5.minutes,
     internal val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
@@ -88,6 +91,7 @@ internal class DefaultAcpBridgeRegistry(
 
     private data class CatalogLookupKey(
         val nonce: Long,
+        val owner: UserContext,
         val clientConfigId: String,
     )
 
@@ -98,7 +102,9 @@ internal class DefaultAcpBridgeRegistry(
         val attachmentIdentity: Any?,
     )
 
-    private val queries = (envProvider as? AcpBridgeDirectory)?.let { AcpBridgeQueries(it, configService, storageForAgent) }
+    private val queries = (envProvider as? AcpBridgeDirectory)?.let {
+        AcpBridgeQueries(it, configService, activeOwner, storageForAgent)
+    }
 
     init { require(idleTtl >= Duration.ZERO) { "ACP bridge idle TTL must not be negative." } }
 
@@ -138,12 +144,9 @@ internal class DefaultAcpBridgeRegistry(
 
     private suspend fun resolveClient(key: AcpBridgeKey, lookupNonce: Long?): AcpClientConfig {
         val id = key.clientConfigId
-        val snapshots = snapshotActiveEntries(clientConfigId = id)
-        val client = if (lookupNonce != null) {
-            loadClientConfigForNonce(lookupNonce, id)
-        } else {
-            configService.getClientConfig(id)
-        }
+        // A missing binding for one agent must not retire another owner's live bridge.
+        val snapshots = snapshotActiveEntries(key.agentId, id)
+        val client = bindClient(key.agentId, id, lookupNonce)
         if (client == null) {
             retireSnapshotIfUnchanged(snapshots) { true }
             throw AcpClientUnavailableException(id)
@@ -160,21 +163,23 @@ internal class DefaultAcpBridgeRegistry(
         return client
     }
 
-    private suspend fun loadClientConfigForNonce(nonce: Long, clientConfigId: String): AcpClientConfig? {
-        val lookupKey = CatalogLookupKey(nonce, clientConfigId)
+    private suspend fun bindClient(agentId: AgentId, clientConfigId: String, nonce: Long? = null): AcpClientConfig? {
+        val owner = activeOwner(agentId) ?: return null
+        if (nonce == null) return configService.bindClientConfig(owner, clientConfigId)
+        val lookupKey = CatalogLookupKey(nonce, owner, clientConfigId)
         val pending = synchronized(lock) {
             if (closed || !scope.isActive) return@synchronized null
             inFlightCatalogLookups[lookupKey]?.let { it to false }
-                ?: scope.async(start = CoroutineStart.LAZY) {
+                ?: scope.async(userContextElement(owner), start = CoroutineStart.LAZY) {
                     try {
-                        Result.success(configService.getClientConfig(clientConfigId))
+                        Result.success(configService.bindClientConfig(owner, clientConfigId))
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
                         Result.failure(failure)
                     }
                 }.also { inFlightCatalogLookups[lookupKey] = it } to true
-        } ?: return configService.getClientConfig(clientConfigId)
+        } ?: return configService.bindClientConfig(owner, clientConfigId)
         val (deferred, created) = pending
         if (created) {
             deferred.invokeOnCompletion {
@@ -195,9 +200,10 @@ internal class DefaultAcpBridgeRegistry(
         return result.getOrThrow()
     }
 
-    private fun snapshotActiveEntries(clientConfigId: String? = null): List<EntrySnapshot> = synchronized(lock) {
+    private fun snapshotActiveEntries(agentId: AgentId? = null, clientConfigId: String? = null): List<EntrySnapshot> = synchronized(lock) {
         entries.value.mapNotNull { (key, entry) ->
             if (entry.retireOnRelease) return@mapNotNull null
+            if (agentId != null && key.agentId != agentId) return@mapNotNull null
             if (clientConfigId != null && key.clientConfigId != clientConfigId) return@mapNotNull null
             EntrySnapshot(
                 key = key,
@@ -243,9 +249,10 @@ internal class DefaultAcpBridgeRegistry(
     private suspend fun reconcileCatalogAtNonce(nonce: Long) {
         val snapshots = snapshotActiveEntries()
         if (snapshots.isEmpty()) return
-        for ((clientId, group) in snapshots.groupBy { it.key.clientConfigId }) {
+        for ((binding, group) in snapshots.groupBy { it.key.agentId to it.key.clientConfigId }) {
+            val (agentId, clientId) = binding
             val client = try {
-                loadClientConfigForNonce(nonce, clientId)
+                bindClient(agentId, clientId, nonce)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -258,10 +265,10 @@ internal class DefaultAcpBridgeRegistry(
                 client == null || client.environmentId != key.cwd.environmentId
             }
             if (needsRecheck) {
-                val recheckSnapshots = snapshotActiveEntries(clientConfigId = clientId)
+                val recheckSnapshots = snapshotActiveEntries(agentId, clientId)
                 if (recheckSnapshots.isEmpty()) continue
                 val refreshed = try {
-                    configService.getClientConfig(clientId)
+                    bindClient(agentId, clientId)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -477,7 +484,7 @@ internal class DefaultAcpBridgeRegistry(
             var lastKnown: AcpLaunchKey? = null
             configService.streamCatalogNonce().collect { nonce ->
                 val resolved = try {
-                    loadClientConfigForNonce(nonce, key.clientConfigId)
+                    bindClient(key.agentId, key.clientConfigId, nonce)
                         ?.takeIf { it.environmentId == key.cwd.environmentId }
                         ?.launchKey()
                 } catch (cancelled: CancellationException) {
@@ -497,8 +504,12 @@ internal class DefaultAcpBridgeRegistry(
             }
         }
         combine(entryUpdates, launchKeys) { entry, launchKey -> entry to launchKey }.collect { (entry, launchKey) ->
+            if (launchKey == null) {
+                emit(emptyList())
+                return@collect
+            }
             val binding = storage.readBindingForObservation(key)
-            val snapshot = launchKey?.let { entry?.handle?.currentSessionConfig(key.clientConfigId, key.cwd, it) }
+            val snapshot = entry?.handle?.currentSessionConfig(key.clientConfigId, key.cwd, launchKey)
             val live = snapshot?.takeIf { entries.value[key] === entry && it.matchesContinuation(binding?.cursor) }
             emit(listModels(launchKey, live?.options, binding?.runner?.lastKnownConfigOptions).orEmpty())
         }
@@ -552,7 +563,7 @@ internal class DefaultAcpBridgeRegistry(
     }
 
     override suspend fun captureRetirement(agentId: AgentId): AcpRetirement {
-        val local = snapshotActiveEntries().filter { it.key.agentId == agentId }
+        val local = snapshotActiveEntries(agentId)
         val process = (envProvider as? AcpBridgeDirectory)?.captureProcess(agentId)
         return AcpRetirement {
             try {
@@ -632,7 +643,8 @@ internal class DefaultAcpBridgeRegistry(
         }
     }
 
-    private fun acquire(key: AcpBridgeKey): Entry {
+    private suspend fun acquire(key: AcpBridgeKey): Entry {
+        val owner = activeOwner(key.agentId) ?: throw AcpClientUnavailableException(key.clientConfigId)
         val envId = key.cwd.environmentId
         while (true) {
             val existing = entries.value[key]
@@ -646,7 +658,8 @@ internal class DefaultAcpBridgeRegistry(
                 val entry = sameGeneration ?: Entry(
                     generation,
                     AcpBridgeHandle(
-                        scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
+                        CoroutineScope(scope.coroutineContext + userContextElement(owner)),
+                        key.agentId, configService, envProvider, activeOwner, injectKodexSystemPrompt,
                         expectedGeneration = generation,
                         timeSource = timeSource,
                         nextAttachmentGeneration = nextAttachmentGeneration,

@@ -11,6 +11,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.isVisibleTo
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -65,7 +67,7 @@ internal suspend fun EnvironmentChannel.executeDispatchCall(
 
     // Bind once. A relay consumer always supplies its exact socket and must never route again.
     val owner = if (exactSession == null) {
-        owners.current(environmentId) ?: return if (expectedGeneration == null) {
+        boundOwner(environmentId) ?: return if (expectedGeneration == null) {
             offline("Environment '${environmentId.value}' has no active connection.")
         } else {
             expectedGenerationNotDispatched(environmentId, expectedGeneration, currentGeneration = null)
@@ -132,7 +134,9 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
     )
 
     fun resolveActiveSessionLocked(): Pair<LiveAgentSession?, RemoteCallState.FailedNotDispatched?> {
-        val live = liveSessions[environmentId]?.takeIf { it.canDispatch(exactSession, expectedGeneration) }
+        val live = liveSessions[environmentId]?.takeIf {
+            it.canDispatch(exactSession, expectedGeneration) && it.envOwner.isVisibleTo(currentUser())
+        }
         return when {
             live == null -> null to RemoteCallState.FailedNotDispatched(
                 NotDispatchedReason.EnvironmentOffline,
@@ -186,7 +190,7 @@ internal suspend fun EnvironmentChannel.enqueueDispatchCall(
                 return notDispatched(diagnostic)
             }
             // Capacity waits and credential issuance can outlive the generation or queue deadline.
-            val admitted = admitRelay?.invoke() ?: (owners.current(environmentId)?.generation == initialSession.generation)
+            val admitted = boundOwner(environmentId) == initialSession.owner(replicaId) && (admitRelay?.invoke() != false)
             if (!admitted) return notDispatched("Environment '${environmentId.value}' dispatch expired or connection changed.")
             currentCoroutineContext().ensureActive()
             val rejected = synchronized(stateLock) {

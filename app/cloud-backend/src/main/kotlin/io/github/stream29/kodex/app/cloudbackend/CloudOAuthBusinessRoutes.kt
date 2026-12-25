@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
+import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.toBusinessRejected
@@ -11,12 +12,19 @@ import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.credentialFailure
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.requireWriteOwner
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.McpOAuthRedirectUri
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 
 internal fun CloudBusinessRoutes.registerOAuthDomains(
     oauthAttempts: ProviderOAuth,
+    mcpStore: PostgresMcpServerStore,
     resolveMcpRedirectUri: () -> McpOAuthRedirectUriResolution,
 ) {
     unary(G.getMcpOAuthRedirectUri) { _, _ ->
@@ -29,16 +37,37 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(
         }
     }
     unary(G.startOAuthAttempt) { _, body ->
-        oauthOutcome { oauthAttempts.startAttempt(body.target) }
+        val caller = identity.user
+        val owner = caller.requireWriteOwner(body.scope)
+        val target = body.target
+        if (target is OAuthTarget.Mcp) mcpStore.requireServer(caller, owner, target.serverName)
+        oauthOutcome { oauthAttempts.startAttempt(caller, owner, target) }
     }
     stream(G.observeOAuthAttempt) { p, _ ->
-        oauthAttempts.observeAttempt(p.ref)
+        val user = identity.user
+        oauthAttempts.observeAttempt(user, oauthAttempts.attemptOwner(user, p.ref), p.ref)
     }
     unary(G.releasePendingOAuthAttempt) { p, _ ->
-        oauthAttempts.releasePending(p.ref)
+        val user = identity.user
+        oauthAttempts.releasePending(user, oauthAttempts.attemptOwner(user, p.ref), p.ref)
     }
     unary(G.cancelOAuthAttempt) { p, _ ->
-        oauthAttempts.cancelAttempt(p.ref)
+        val user = identity.user
+        oauthAttempts.cancelAttempt(user, oauthAttempts.attemptOwner(user, p.ref), p.ref)
+    }
+}
+
+// Follow-up URLs carry only the opaque reference. The store also checks the initiating user,
+// so even a second Owner cannot observe or cancel another Owner's tenant attempt.
+internal suspend fun ProviderOAuth.attemptOwner(caller: UserContext, ref: AttemptRef): ResourceOwner {
+    val personal = ResourceOwner.User(caller.userId, caller.tenantId)
+    if (caller.role != TenantRole.Owner) return personal
+    return try {
+        readAttempt(caller, personal, ref)
+        personal
+    } catch (unavailable: BusinessRejected) {
+        if (unavailable.code != BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) throw unavailable
+        ResourceOwner.Tenant(caller.tenantId)
     }
 }
 

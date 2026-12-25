@@ -8,6 +8,7 @@ import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
+import io.github.stream29.kodex.rpc.models.AuthSession
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -118,8 +119,8 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     )
 }
 
-private suspend fun withPreflightHttpClient(block: suspend (HttpClient) -> Unit) {
-    createPlatformHttpClient {
+private suspend fun <T> withPreflightHttpClient(block: suspend (HttpClient) -> T): T {
+    return createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 15_000
@@ -138,10 +139,10 @@ private suspend fun withPreflightHttpClient(block: suspend (HttpClient) -> Unit)
 internal suspend fun preflightCloudBackendSession(
     backendUrl: String,
     token: String,
-) {
+): AuthSession {
     val endpoint = validateBackendEndpoint(backendUrl, allowCliLoopback())
     val validatedToken = validateBackendTokenValue(token)
-    withPreflightHttpClient { http ->
+    return withPreflightHttpClient { http ->
         checkCloudBackendSession(
             http,
             endpoint.httpBaseUrl,
@@ -239,10 +240,10 @@ internal suspend fun checkCloudBackendHealthResponse(
     }
 }
 
-internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String, protocolVersion: String) {
+internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String, protocolVersion: String): AuthSession {
     var receivedHeaders = false
     try {
-        http.prepareGet(backendUrl + CloudSessionPath) {
+        return http.prepareGet(backendUrl + CloudSessionPath) {
             expectSuccess = false
             header(HttpHeaders.Authorization, "Bearer $token")
             header(BusinessProtocolHeader, protocolVersion)
@@ -291,7 +292,7 @@ internal suspend fun checkCloudBackendSessionResponse(
     credential: String? = null,
     requestId: String? = null,
     readBody: suspend () -> String,
-) {
+): AuthSession {
     val correlation = requestId?.let { "; requestId=$it".redactCliDiagnostic(listOfNotNull(credential)) }.orEmpty()
     val summary = "Cloud backend session preflight GET $CloudSessionPath (HTTP $statusCode$correlation)"
     fun rejection(detail: String, cause: Exception? = null): IllegalStateException = when (statusCode) {
@@ -339,6 +340,11 @@ internal suspend fun checkCloudBackendSessionResponse(
         throw BackendPreflightProtocolMismatch(
             "$summary observed business protocol '$received'; expected '$protocolVersion'.",
         )
+    }
+    return try {
+        SessionDiagnosticJson.decodeFromJsonElement(AuthSession.serializer(), root)
+    } catch (_: IllegalArgumentException) {
+        error("$summary invalid authenticated session.")
     }
 }
 

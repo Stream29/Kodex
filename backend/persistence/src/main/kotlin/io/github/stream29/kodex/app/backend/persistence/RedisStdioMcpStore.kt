@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.environment.host.EnvironmentOwner
+import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.mcp.cloud.StdioMcpSnapshot
 import io.github.stream29.kodex.mcp.cloud.StdioMcpStore
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
@@ -21,7 +23,14 @@ public class RedisStdioMcpStore(
 ) : StdioMcpStore {
     private val prefix = "${namespace.trimEnd(':')}:env:stdio"
     private val changes = "$prefix:changes"
-    private fun key(id: EnvironmentId, generation: ConnectionGeneration) = "$prefix:${id.value}:${generation.value}"
+    private fun key(id: EnvironmentId, owner: EnvironmentOwner, generation: ConnectionGeneration) =
+        "$prefix:${owner.envOwner.environmentPartition()}:${id.value}:${generation.value}"
+
+    // The directory reconciler has no request principal. It mirrors leased catalogs, never dispatches.
+    private suspend fun leases(ids: List<EnvironmentId>): Map<EnvironmentId, EnvironmentOwner> {
+        val caller = currentUserOrNull()
+        return directory.snapshot(ids).filterValues { caller == null || it.permits(caller) }
+    }
 
     override fun forLog(failure: Throwable): Throwable = diagnostic(failure)
 
@@ -32,9 +41,9 @@ public class RedisStdioMcpStore(
     }
 
     override suspend fun read(ids: List<EnvironmentId>): Map<EnvironmentId, StdioMcpSnapshot> {
-        val owners = directory.snapshot(ids).filterValues { it.replicaId != replicaId }.entries.toList()
+        val owners = leases(ids).filterValues { it.replicaId != replicaId }.entries.toList()
         if (owners.isEmpty()) return emptyMap()
-        val keys = owners.map { (id, owner) -> key(id, owner.generation) }
+        val keys = owners.map { (id, owner) -> key(id, owner, owner.generation) }
         val entries = redis.connectStrings().async().mget(*keys.toTypedArray()).awaitRedisCancellable()
         return buildMap {
             entries.forEachIndexed { index, value ->
@@ -53,17 +62,24 @@ public class RedisStdioMcpStore(
         previous: Map<EnvironmentId, StdioMcpSnapshot>, current: Map<EnvironmentId, StdioMcpSnapshot>, ttlSeconds: Long,
     ) {
         val async = redis.connectStrings().async()
+        val owners = leases((previous.keys + current.keys).toList())
         val removed = previous.mapNotNull { (id, old) ->
-            if (current[id]?.generation != old.generation) key(id, old.generation) else null
+            val owner = owners[id] ?: return@mapNotNull null // No lease: let the old catalog expire.
+            if (current[id]?.generation != old.generation) key(id, owner, old.generation) else null
         }
         if (removed.isNotEmpty()) async.del(*removed.toTypedArray()).awaitRedisCancellable()
         // Renew unchanged snapshots without resending the catalog; restore an evicted key.
-        val renewals = current.filter { (id, snapshot) -> previous[id] == snapshot }.mapValues { (id, snapshot) ->
-            async.expire(key(id, snapshot.generation), ttlSeconds)
+        val keys = current.mapNotNull { (id, snapshot) ->
+            val owner = owners[id] ?: return@mapNotNull null
+            if (owner.replicaId != replicaId || owner.generation != snapshot.generation) return@mapNotNull null
+            id to key(id, owner, snapshot.generation)
+        }.toMap()
+        val renewals = keys.filterKeys { previous[it] == current[it] }.mapValues { (_, key) ->
+            async.expire(key, ttlSeconds)
         }
-        val writes = current.mapNotNull { (id, snapshot) ->
+        val writes = keys.mapNotNull { (id, key) ->
             if (renewals[id]?.awaitRedisCancellable() == true) return@mapNotNull null
-            async.setex(key(id, snapshot.generation), ttlSeconds, EnvironmentControlJson.encodeToString(snapshot))
+            async.setex(key, ttlSeconds, EnvironmentControlJson.encodeToString(current.getValue(id)))
         }
         writes.forEach { it.awaitRedisCancellable() }
         if (writes.isNotEmpty() || removed.isNotEmpty()) directory.signal(changes)

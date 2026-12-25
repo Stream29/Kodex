@@ -17,6 +17,7 @@ import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
 import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
@@ -28,10 +29,10 @@ private val BestEffortKillTimeout = 3.seconds
 
 internal class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub) : TerminalEnvironmentPort {
     override suspend fun resolve(name: String?, host: AgentCliHostKey?): EnvironmentId =
-        hub.channel.inventory.list().resolveEnvironmentDescriptor(name, host, requireOnline = true).environmentId
+        hub.channel.inventory.list(currentUser()).resolveEnvironmentDescriptor(name, host, requireOnline = true).environmentId
 
     override fun lookup(name: String): EnvironmentId =
-        hub.channel.inventory.environmentsFlow.value.resolveEnvironmentDescriptor(name, null, requireOnline = false).environmentId
+        hub.channel.inventory.snapshot(currentUser()).resolveEnvironmentDescriptor(name, null, requireOnline = false).environmentId
 
     override suspend fun spawn(
         environmentId: EnvironmentId,

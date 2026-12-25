@@ -11,4 +11,7 @@ kotlin {
     sourceSets.named("specMain").dependencies {
         api(libs.kotlinx.serialization.json)
     }
+    sourceSets.jvmMain.dependencies {
+        implementation(libs.kotlinx.coroutines.core)
+    }
 }

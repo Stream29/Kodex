@@ -1,6 +1,13 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.toBusinessRejected
@@ -30,6 +37,21 @@ import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+
+internal suspend fun PostgresDatabase.requireAgentOwner(
+    agentId: AgentId, missing: BusinessErrorCode = AGENT_NOT_FOUND,
+): UserContext {
+    val caller = currentUser()
+    return activeAgentOwner(agentId)?.takeIf { it.tenantId == caller.tenantId } ?: rejectBusiness(missing)
+}
+
+internal suspend fun PostgresDatabase.requireBusinessTarget(parameters: Any?) {
+    when (parameters) {
+        is BusinessParameters.Agent -> requireAgentOwner(parameters.agentId)
+        is BusinessParameters.Ask -> requireAgentOwner(parameters.agentId)
+        is BusinessParameters.Root -> requireAgentOwner(parameters.rootAgentId, SESSION_NOT_FOUND)
+    }
+}
 
 /** Wire the durable Agent services, history and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(

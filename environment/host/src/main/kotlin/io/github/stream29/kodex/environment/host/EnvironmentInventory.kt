@@ -91,6 +91,9 @@ public class EnvironmentInventory internal constructor(
     public fun observe(caller: UserContext): Flow<List<EnvironmentDescriptor>> = runtimeEnvironments
         .map { inventory -> inventory.mapNotNull { it.forCaller(caller) } }.distinctUntilChanged()
 
+    public fun snapshot(caller: UserContext): List<EnvironmentDescriptor> =
+        runtimeEnvironments.value.mapNotNull { it.forCaller(caller) }
+
     private fun PersistedEnvironmentRecord.descriptor() = EnvironmentDescriptor(
         environmentId = environmentId,
         owner = owner,
@@ -104,20 +107,15 @@ public class EnvironmentInventory internal constructor(
 
     /** Hot path: inventory changes are observed separately. Only leases are volatile per read. */
     public suspend fun list(caller: UserContext): List<EnvironmentDescriptor> =
-        projectOwners(_environments.value.mapNotNull { it.forCaller(caller) })
+        projectOwners(snapshot(caller))
 
     public suspend fun get(caller: UserContext, environmentId: EnvironmentId): EnvironmentDescriptor? =
-        runtimeEnvironment(environmentId)?.forCaller(caller)
+        _environments.value.firstOrNull { it.environmentId == environmentId }?.forCaller(caller)
+            ?.withOwner(owners.current(environmentId))
 
     public suspend fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): EnvironmentDescriptor? {
         val record = withContext(store.ioDispatcher) { store.bindEnvironment(caller, environmentId) } ?: return null
         return record.descriptor().forCaller(caller)?.withOwner(owners.current(environmentId))
-    }
-
-    internal suspend fun runtimeEnvironment(environmentId: EnvironmentId): EnvironmentDescriptor? {
-        val descriptor = _environments.value.firstOrNull { it.environmentId == environmentId } ?: return null
-        if (descriptor.status == EnvironmentStatus.Revoked) return descriptor
-        return descriptor.withOwner(owners.current(environmentId))
     }
 
     private suspend fun projectOwners(inventory: List<EnvironmentDescriptor>): List<EnvironmentDescriptor> {
@@ -130,7 +128,7 @@ public class EnvironmentInventory internal constructor(
 
     private fun EnvironmentDescriptor.withOwner(owner: EnvironmentOwner?): EnvironmentDescriptor {
         if (status == EnvironmentStatus.Revoked) return this
-        val generation = owner?.generation
+        val generation = owner?.takeIf { it.envOwner == this.owner }?.generation
         return copy(
             status = if (generation == null) EnvironmentStatus.Offline else EnvironmentStatus.Online,
             connectionGeneration = generation,

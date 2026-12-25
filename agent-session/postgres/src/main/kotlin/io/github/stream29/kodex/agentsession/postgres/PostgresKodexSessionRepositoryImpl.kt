@@ -43,6 +43,8 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renam
 import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.eventbus.postgres.cancelScheduleJobsInOrder
@@ -96,6 +98,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
@@ -189,7 +193,7 @@ public class PostgresKodexSessionRepository internal constructor(
         dbTransaction {
             AgentsTable
                 .select(AgentsTable.revertClock)
-                .where { AgentsTable.agentId eq agentId.value }
+                .where { tenantAgent(agentId) }
                 .singleOrNull()
                 ?.get(AgentsTable.revertClock)
                 ?.let { RevertClock(it) }
@@ -205,14 +209,16 @@ public class PostgresKodexSessionRepository internal constructor(
         agentId: AgentId,
         block: suspend AgentSnapshotReadScope.() -> T,
     ): T? {
+        val principal = userContextElement(currentUser())
         val caller = currentCoroutineContext()[Job]
         return database.suspendTransaction(dispatcher) {
             exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
             requireOpen()
+            activeAgentOwner(agentId) ?: return@suspendTransaction null
             val tx = this
             // Exposed binds this transaction to the JDBC thread. Keep the suspending storage API
             // on that thread and propagate cancellation without inheriting the caller's dispatcher.
-            runBlocking(caller ?: kotlin.coroutines.EmptyCoroutineContext) {
+            runBlocking((caller ?: kotlin.coroutines.EmptyCoroutineContext) + principal) {
                 val owner = coroutineContext.job
                 suspend fun requireReader() {
                     check(currentCoroutineContext()[Job] === owner) { "Agent snapshot requires a single reader." }
@@ -302,12 +308,15 @@ public class PostgresKodexSessionRepository internal constructor(
             """
             SELECT a.parent_agent_id IS NULL, a.revert_clock, o.payload_json, o.not_after_ms
             FROM agents a
+            JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id AND u.deleting_at IS NULL
             LEFT JOIN pg_wakeup_outbox o ON a.parent_agent_id IS NOT NULL
                 AND o.agent_id = a.agent_id AND o.command_id = ?
-            WHERE a.agent_id = ?
+            WHERE a.agent_id = ? AND a.tenant_id = ?
             """.trimIndent()
         } else {
-            "SELECT parent_agent_id IS NULL, revert_clock, NULL, NULL FROM agents WHERE agent_id = ?"
+            """SELECT a.parent_agent_id IS NULL, a.revert_clock, NULL, NULL FROM agents a
+               JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id AND u.deleting_at IS NULL
+               WHERE a.agent_id = ? AND a.tenant_id = ?"""
         }
         database.withCancelableConnection(
             dispatcher = dispatcher,
@@ -315,6 +324,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 jdbc.prepareStatement(sql).use { stmt ->
                     if (steer) stmt.setString(1, initialCommandId(agentId))
                     stmt.setInt(if (steer) 2 else 1, agentId.value)
+                    stmt.setString(if (steer) 3 else 2, currentUser().tenantId.value)
                     stmt.executeQuery().use { rows ->
                         if (!rows.next()) null else AdmissionTarget(
                             rows.getBoolean(1), rows.getLong(2), rows.getString(3),
@@ -377,27 +387,20 @@ public class PostgresKodexSessionRepository internal constructor(
         require(admitTimeout.isFinite() && admitTimeout.isPositive()) {
             "admitTimeout must be finite and positive: $admitTimeout"
         }
+        val interactive = control is TurnControl.Steer || control is TurnControl.Resume
         val target = readAdmissionTarget(agentId, control is TurnControl.Steer) ?: return null
-        if (!target.isRoot) {
-            // Release the pre-read connection before queue I/O. The worker owns child history.
-            val remaining = if (target.initialPayload == null) {
-                admitTimeout
-            } else {
-                awaitInitialInput(agentId, target, admitTimeout) ?: return null
-            }
-            val admission = withTimeout(remaining) {
-                currentCoroutineContext().ensureActive()
-                admit()
-            }
-            return InteractiveControlAdmissionResult(admission = admission, unarchivedSession = false)
-        }
+        // Never hold a membership lock while waiting for a child's initial command.
+        val remaining = if (target.initialPayload == null) admitTimeout
+            else awaitInitialInput(agentId, target, admitTimeout) ?: return null
 
         val result = withContext(dispatcher) {
             requireOpen()
             database.withCancelableConnection(
                 dispatcher = dispatcher,
-                prepare = { jdbc ->
+                prepare = prepare@{ jdbc ->
                     jdbc.autoCommit = false
+                    jdbc.activeAgentOwner(agentId, lock = true) ?: return@prepare null
+                    if (!target.isRoot || !interactive) return@prepare target.revertClock
                     jdbc.acquireSessionTreeSharedLock(agentId)
                     jdbc.prepareStatement(
                         "SELECT revert_clock FROM agents WHERE agent_id = ? AND parent_agent_id IS NULL FOR NO KEY UPDATE",
@@ -412,11 +415,11 @@ public class PostgresKodexSessionRepository internal constructor(
                         null
                     } else {
                         val currentEpoch = control.targetEpoch?.let { it.value == revertClock } ?: true
-                        val admission = withTimeout(admitTimeout) {
+                        val admission = withTimeout(remaining) {
                             currentCoroutineContext().ensureActive()
                             admit()
                         }
-                        val unarchived = admission == ControlAdmission.Accepted && currentEpoch &&
+                        val unarchived = interactive && target.isRoot && admission == ControlAdmission.Accepted && currentEpoch &&
                             jdbc.unarchiveAgentIfArchived(agentId)
                         jdbc.commit()
                         InteractiveControlAdmissionResult(admission = admission, unarchivedSession = unarchived)
@@ -453,6 +456,8 @@ public class PostgresKodexSessionRepository internal constructor(
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
     ): Pair<StoredAgent, TimelineHead>? {
+        val caller = currentUser()
+        val owner = activeAgentOwner(parentAgentId, lock = true)?.takeIf { it.tenantId == caller.tenantId } ?: return null
         val (parent, parentClock) = lockAgentForChildInsert(parentAgentId) ?: return null
         val (agent, childRevertClock) = insertChildWithRevertClock(
             parent.agentId,
@@ -460,6 +465,7 @@ public class PostgresKodexSessionRepository internal constructor(
             settings.cwd,
             settings.runner.providerConfig,
             agentName = settings.name,
+            owner = owner,
         )
         val timestamp = clock.now().normalizeToPostgresMicros()
         val maxIndex = AgentCommitsTable.commitIndex.max()
@@ -504,7 +510,7 @@ public class PostgresKodexSessionRepository internal constructor(
     public suspend fun readRootLifecycle(rootAgentId: AgentId): SessionLifecycle = dbTransaction {
         val row = AgentsTable
             .select(AgentsTable.sessionType, AgentsTable.archivedAt)
-            .where { AgentsTable.agentId eq rootAgentId.value }
+            .where { tenantAgent(rootAgentId) }
             .singleOrNull()
         requireNotNull(row) { "Session $rootAgentId does not exist." }
         val type = PostgresSessionType.fromWireName(row[AgentsTable.sessionType])
@@ -514,8 +520,16 @@ public class PostgresKodexSessionRepository internal constructor(
         type.rootLifecycle(row[AgentsTable.archivedAt])
     }
 
-    public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
-        projections.runningAgents(agentIds)
+    public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> {
+        val tenant = currentUser().tenantId
+        val active = projections.runningAgents(agentIds)
+        if (active.isEmpty()) return emptySet()
+        return dbTransaction {
+            AgentsTable.select(AgentsTable.agentId).where {
+                (AgentsTable.tenantId eq tenant.value) and (AgentsTable.agentId eq anyFrom(active.map { it.value }))
+            }.mapTo(hashSetOf()) { AgentId(it[AgentsTable.agentId]) }
+        }
+    }
 
     public override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = dbTransaction { queryAgentCwd(agentId) }
 
@@ -568,7 +582,11 @@ public class PostgresKodexSessionRepository internal constructor(
         name: String?,
     ): AgentId = projections.withLockOnDispatcher {
         requireOpen()
-        val id = database.transaction { createRoot(cwd, providerConfig, name) }
+        val id = database.transaction {
+            val owner = currentUser()
+            lockActiveUser(owner)
+            createRoot(cwd, providerConfig, name, owner)
+        }
         publishCatalogChange()
         id
     }
@@ -627,11 +645,12 @@ public class PostgresKodexSessionRepository internal constructor(
                             AND c.commit_index <= ? AND (k.leaf IS NULL OR c.payload->>'type' = k.leaf)
                         ORDER BY c.commit_index DESC, c.part_index DESC LIMIT 1
                     ) AS latest ON true
-                    WHERE a.agent_id = ? GROUP BY a.agent_id, a.revert_clock
+                    WHERE a.agent_id = ? AND a.tenant_id = ? GROUP BY a.agent_id, a.revert_clock
                     """.trimIndent(),
                 ).use { query ->
                     query.setLong(1, frontier.mainTrackIndex)
                     query.setInt(2, agentId.value)
+                    query.setString(3, currentUser().tenantId.value)
                     query.executeQuery().use { result ->
                         check(result.next()) { "Agent $agentId disappeared before ACP dispatch." }
                         val epoch = RevertClock(result.getLong(1))
@@ -649,6 +668,7 @@ public class PostgresKodexSessionRepository internal constructor(
             val (agentIds, notify) = dbTransaction {
                 // Take a fresh statement snapshot after waiting for the tree lock.
                 exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
+                activeAgentOwner(rootAgentId, lock = true) ?: return@dbTransaction null
                 acquireSessionTreeExclusiveLock(rootAgentId)
                 val agentIds = collectTreeAgentIds(rootAgentId)
                 if (agentIds.isEmpty()) return@dbTransaction null
@@ -667,7 +687,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 removeEventListeners(agentIds)
                 cancelScheduleJobsInOrder(scheduleIds)
                 val notify = onDeleteInTransaction(this, rootAgentId)
-                check(AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value } == 1)
+                check(AgentsTable.deleteWhere { tenantAgent(rootAgentId) } == 1)
                 agentIds to notify
             } ?: return@withContext false
             if (publishCatalogOnDelete) publishCatalogChange()
@@ -720,7 +740,7 @@ private fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId): Set<Agent
     jdbc.prepareStatement(
         """
         WITH RECURSIVE target AS (
-            SELECT agent_id, parent_agent_id IS NULL AS is_root FROM agents WHERE agent_id = ?
+            SELECT agent_id, parent_agent_id IS NULL AS is_root FROM agents WHERE agent_id = ? AND tenant_id = ?
         ), descendants(agent_id) AS (
             SELECT a.agent_id FROM agents a JOIN target t ON a.parent_agent_id = t.agent_id
             WHERE t.is_root
@@ -734,6 +754,7 @@ private fun JdbcTransaction.collectTreeAgentIds(rootAgentId: AgentId): Set<Agent
         """.trimIndent(),
     ).use { stmt ->
         stmt.setInt(1, rootAgentId.value)
+        stmt.setString(2, currentUser().tenantId.value)
         stmt.executeQuery().use { rs ->
             while (rs.next()) {
                 val id = AgentId(rs.getInt(1))
@@ -776,7 +797,7 @@ private fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
             """WITH targets AS (
                    SELECT event_id
                    FROM pending_events
-                   WHERE payload IS NULL AND listeners && ?
+                   WHERE payload IS NULL AND listeners && ? AND tenant_id = ?
                    ORDER BY event_id COLLATE "C" ASC
                    FOR UPDATE
                )
@@ -787,8 +808,9 @@ private fun JdbcTransaction.removeEventListeners(agents: Set<AgentId>) {
                WHERE p.event_id = t.event_id AND p.payload IS NULL AND p.listeners && ?""",
         ).use {
             it.setArray(1, ids)
-            it.setArray(2, ids)
+            it.setString(2, currentUser().tenantId.value)
             it.setArray(3, ids)
+            it.setArray(4, ids)
             it.executeUpdate()
         }
     } finally {
@@ -801,7 +823,7 @@ private fun JdbcTransaction.readPendingChildAsks(parentAgentId: AgentId): List<B
     return jdbc.prepareStatement(
         """
         WITH parent AS (
-            SELECT agent_id FROM agents WHERE agent_id = ?
+            SELECT agent_id FROM agents WHERE agent_id = ? AND tenant_id = ?
         ), pending_entries AS (
             SELECT child.agent_id,
                    child.revert_clock,
@@ -834,6 +856,7 @@ private fun JdbcTransaction.readPendingChildAsks(parentAgentId: AgentId): List<B
         """.trimIndent(),
     ).use { stmt ->
         stmt.setInt(1, parentAgentId.value)
+        stmt.setString(2, currentUser().tenantId.value)
         stmt.executeQuery().use result@{ rows ->
             if (!rows.next()) return@result null
             val receipts = mutableListOf<BackendAskReceipt>()

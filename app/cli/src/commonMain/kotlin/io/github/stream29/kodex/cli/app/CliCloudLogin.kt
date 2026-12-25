@@ -12,6 +12,7 @@ import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
 import io.github.stream29.kodex.clientagent.requestCloudDeviceLogin
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
@@ -30,10 +31,10 @@ private val CliLoginInput = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Ko
 
 internal class CliDeviceLoginOptions(
     val password: Boolean,
-    val username: String?,
+    val userId: String?,
     val filePassword: String?,
 ) {
-    val requestsPassword: Boolean get() = password || filePassword != null || username != null
+    val requestsPassword: Boolean get() = password || filePassword != null || userId != null
 }
 
 internal class CliLoginTerminal(
@@ -122,12 +123,12 @@ internal class CliCloudLogin(
         if (fromFile == null) {
             check(terminal.isInteractive()) { "Hidden password input requires a terminal. Use --file or browser sign-in." }
         }
-        val username = options?.username ?: terminal.prompt("Username:")?.trim() ?: throw CliLoginCancelled()
-        require(!username.isNullOrBlank()) { "Sign-in requires a username." }
+        val userId = options?.userId ?: terminal.prompt("User ID:") ?: throw CliLoginCancelled()
+        require(validUserId(userId)) { "Enter a valid user ID." }
         val secret = fromFile ?: terminal.readHiddenPassword() ?: throw CliLoginCancelled()
         require(!secret.isNullOrEmpty()) { "Sign-in requires a password." }
         return withCliCredentialDiagnostics("Password sign-in failed.", secret) {
-            passwordLogin(backendUrl, username, secret, target, allowInsecureLoopback)
+            passwordLogin(backendUrl, userId, secret, target, allowInsecureLoopback)
         }
     }
 
@@ -230,7 +231,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
     env: (String) -> String? = ::environmentVariable,
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
     preflightProtocol: suspend (String) -> Unit = { preflightCloudBackendProtocol(it, allowCliLoopback(env)) },
-    preflight: suspend (String, String) -> Unit = ::preflightCloudBackendSession,
+    preflight: suspend (String, String) -> Unit = { url, token -> preflightCloudBackendSession(url, token) },
     login: CliCloudLogin = CliCloudLogin(),
 ): CloudBackendConfig {
     val configured = try {

@@ -15,6 +15,9 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.agentState
+import io.github.stream29.kodex.agentstorage.postgres.tenantAgent
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
@@ -35,7 +38,6 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
 private val turnPersistenceLogger = KotlinLogging.logger {}
@@ -61,7 +63,7 @@ public suspend fun readCloudAgentFrontier(
     return database.suspendTransaction(dispatcher) {
         val row = AgentsTable
             .select(AgentsTable.revertClock, latestExpr)
-            .where { AgentsTable.agentId eq agentId.value }
+            .where { tenantAgent(agentId) }
             .singleOrNull() ?: return@suspendTransaction null
         TimelineHead(
             revertClock = RevertClock(row[AgentsTable.revertClock]),
@@ -100,6 +102,7 @@ private suspend fun inspectSnapshot(
                          AND NOT (c.commit_type = ANY(?))
                    ) AS main_track_index, a.turn_open, agent_state.*
             FROM agents a
+            JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id AND u.deleting_at IS NULL
             ${agentStateJoinSql("a.agent_id")}
             WHERE a.agent_id = ?
             """.trimIndent(),
@@ -178,7 +181,8 @@ public suspend fun handleCloudTurnWakeup(
         val runtime = sessionRepository.newRuntime(agentId) ?: return
         val handoff = CompletableDeferred<Unit>()
         val reportedFailures = TurnReportedFailures()
-        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}") + reportedFailures) {
+        // turnScope outlives the wakeup handler; carry the worker's principal across the handoff.
+        val turn = turnScope.async(CoroutineName("cloud-turn-agent-${agentId.value}") + reportedFailures + userContextElement(currentUser())) {
             runtime.drainControls(onLeaseAcquired = { handoff.complete(Unit) })
         }
         turn.invokeOnCompletion { failure ->

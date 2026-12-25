@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.usage.contract
 
+import io.github.stream29.kodex.identity.ResourceScope
 
 private const val messageInput = "--message TEXT | --file PATH"
 private const val jsonInput = "--json JSON | --file PATH"
@@ -7,6 +8,21 @@ private const val sessionStart = "[--name NAME] [$messageInput]"
 private const val triggerChoice = "--delay-seconds SECONDS | --at INSTANT | --cron EXPR"
 
 public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
+
+/** A null result is invalid input. Only an effective settings read has no resource owner. */
+public enum class CliScope(public val owner: ResourceScope?) {
+    User(ResourceScope.User), Tenant(ResourceScope.Tenant), Effective(null);
+
+    public companion object {
+        public fun parse(value: String?, settingsRead: Boolean = false): CliScope? = when (value) {
+            null -> if (settingsRead) Effective else User
+            "user" -> User
+            "tenant" -> Tenant
+            "effective" -> Effective.takeIf { settingsRead }
+            else -> null
+        }
+    }
+}
 
 /** Remote static CLI commands known to the server. Local commands live in [LocalCliCommandId]. */
 public enum class CliCommandId(
@@ -46,12 +62,12 @@ public enum class CliCommandId(
     EnvironmentRemove("environment remove", "NAME"),
     EventAwait("event await", "(--event ID... [--timeout SEC] | --timeout SEC) [--message TEXT]"),
     HookList("hook list", "[--scope all|backend|frontend]"),
-    HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--type TYPE]... [--scope backend|frontend]"),
+    HookAdd("hook add", "--name NAME --env ENV_NAME --command COMMAND [--scope backend|frontend]"),
     HookRemove("hook remove", "--name NAME [--scope backend|frontend]"),
     Image("image", "--prompt PROMPT [--image PATH]... [--env ENV_NAME] [--agent ID] [--gif]"),
     McpList("mcp list"),
     McpStatus("mcp status", "SERVER"),
-    McpAdd("mcp add", "SERVER (--url URL [--oauth] | --env ENV_NAME --command COMMAND) [--disabled]"),
+    McpAdd("mcp add", "SERVER (--url URL [--oauth [--oauth-scope SCOPE]...] | --env ENV_NAME --command COMMAND) [--disabled]"),
     McpRemove("mcp remove", "SERVER"),
     McpReconnect("mcp reconnect", "SERVER"),
     McpEnable("mcp enable", "SERVER"),
@@ -65,7 +81,7 @@ public enum class CliCommandId(
     ProviderUpdate("provider update", "ID [--label LABEL] [--base-url URL] [--api-key KEY | --file PATH] [--capability CAP]..."),
     ProviderDelete("provider delete", "ID"),
     ProviderTest("provider test", "ID"),
-    ProviderRouting("provider routing", "[--web-search ID|none] [--image ID|none]"),
+    ProviderRouting("provider routing", "[--web-search ID|none|default] [--image ID|none|default]"),
     ProviderModelsList("provider models list", "ID"),
     ProviderModelsRefresh("provider models refresh", "ID"),
     ProviderLogin("provider login", "[--label LABEL | --relogin ID]"),
@@ -80,7 +96,7 @@ public enum class CliCommandId(
     SessionArchive("session archive", "--agent ID"),
     SessionUnarchive("session unarchive", "--agent ID"),
     SessionDelete("session delete", "--agent ID"),
-    SettingsGet("settings get"),
+    SettingsGet("settings get", "[--scope user|tenant|effective]"),
     SettingsSet("settings set", "($jsonInput)"),
     ShellList("shell list", "[--env ENV_NAME]"),
     ShellRefresh("shell refresh", "[--env ENV_NAME]"),
@@ -97,7 +113,18 @@ public enum class CliCommandId(
     ;
 
     public val path: List<String> = command.split(' ')
-    public val commandLine: String = "kodex $command $synopsis".trimEnd()
+    public val acceptsWriteScope: Boolean get() = when (this) {
+        AcpClientAdd, AcpClientProbe, AcpClientUsage, AcpClientDelete,
+        EnvironmentConnect, EnvironmentRename, EnvironmentRemove,
+        McpAdd, McpRemove, McpReconnect, McpEnable, McpDisable, McpLogout, McpLogin,
+        ProviderAddCodexApi, ProviderAddDeepSeekResponses, ProviderAddGeminiInteractions,
+        ProviderUpdate, ProviderDelete, ProviderTest, ProviderRouting, ProviderModelsRefresh, ProviderLogin,
+        SettingsSet, ShellRefresh, ShellAdd, ShellUpdate, ShellRemove -> true
+        else -> false
+    }
+    private val baseCommandLine = "kodex $command $synopsis".trimEnd()
+    public val commandLine: String get() = baseCommandLine +
+        if (acceptsWriteScope) " [--scope user|tenant]" else ""
 }
 
 /** Built-in top-level CLI domain ownership derived from [LocalCliCommandId] and [CliCommandId]. */

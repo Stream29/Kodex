@@ -20,6 +20,7 @@ import io.github.stream29.kodex.acp.contract.isStaticallyUnsupported
 import io.github.stream29.kodex.acp.contract.snapshotOrNull
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -63,12 +64,15 @@ public class AcpAccountUsageStore(
 
     init {
         scope.launch {
-            environments.observeEnvironments().collect {
+            // This store-wide observer has no caller. Only clear stale disconnect diagnostics;
+            // request and probe decisions still use the caller's live environment view.
+            environments.observeEnvironments().collect { descriptors ->
+                val online = descriptors.mapNotNullTo(mutableSetOf()) { if (it.online) it.environmentId else null }
                 catalog.withLock {
                     if (!lifetime.isActive) return@withLock
                     slots.values.forEach { slot ->
                         synchronized(slot) {
-                            if (!slot.retired && slot.inFlight == null && environments.isOnline(slot.client.environmentId)) {
+                            if (!slot.retired && slot.inFlight == null && slot.client.environmentId in online) {
                                 slot.offlineMessage = null
                             }
                         }
@@ -193,7 +197,7 @@ public class AcpAccountUsageStore(
         val previous = settled.snapshotOrNull()
         val result = CompletableDeferred<AcpAccountUsageState>()
         val slot = this
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+        val job = scope.launch(userContextElement(caller), start = CoroutineStart.LAZY) {
             val refresh = try {
                 probe(slot.client, previous)
             } catch (cancelled: CancellationException) {

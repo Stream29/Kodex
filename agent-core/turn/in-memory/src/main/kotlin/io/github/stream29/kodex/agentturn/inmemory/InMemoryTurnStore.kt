@@ -29,6 +29,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.currentUserOrNull
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -167,7 +170,7 @@ public class InMemoryTurnStore(
     private val lock = Any()
     private var closed = false
     private val agents = mutableMapOf<AgentId, AgentSlot>()
-    private val errors = Topic<AgentTurnError>(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST)
+    private val errors = mutableMapOf<ResourceOwner.User, Topic<AgentTurnError>>()
     private val activeAgentChanges = Topic<Unit>(Channel.CONFLATED, BufferOverflow.SUSPEND)
     private val watchdog = mutableMapOf<AgentId, Long>()
     private val admissions = mutableMapOf<AdmissionKey, Admission>()
@@ -534,10 +537,28 @@ public class InMemoryTurnStore(
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        access { errors.publish(AgentTurnError(agentId, error)) }
+        access {
+            val user = currentUserOrNull() ?: return@access
+            errors[ResourceOwner.User(user.userId, user.tenantId)]?.publish(AgentTurnError(agentId, error))
+        }
     }
 
-    override fun subscribeTurnErrors(): Flow<AgentTurnError> = subscribe { errors to null }
+    override fun subscribeTurnErrors(): Flow<AgentTurnError> = flow {
+        val user = currentUser()
+        val owner = ResourceOwner.User(user.userId, user.tenantId)
+        val (topic, channel) = access {
+            val topic = errors.getOrPut(owner) { Topic(TURN_ERROR_CHANNEL_CAPACITY, BufferOverflow.DROP_OLDEST) }
+            topic to topic.subscribe(null)
+        }
+        try {
+            for (value in channel) emit(value)
+        } finally {
+            synchronized(lock) {
+                topic.unsubscribe(channel)
+                if (!topic.isObserved) errors.remove(owner)
+            }
+        }
+    }
 
     override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
         access {
@@ -686,7 +707,8 @@ public class InMemoryTurnStore(
         synchronized(lock) {
             if (closed) return
             closed = true
-            errors.close()
+            errors.values.toList().forEach { it.close() }
+            errors.clear()
             activeAgentChanges.close()
             agents.values.forEach(AgentSlot::close)
             agents.clear()

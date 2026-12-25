@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -27,6 +28,7 @@ public expect fun createLlmProvider(
     geminiProviderResolver: suspend (String) -> GeminiExecutionTarget?,
     admission: ExecutionAdmission,
     clock: Clock,
+    activeOwner: suspend (AgentId) -> UserContext?,
 ): Pair<LlmProvider, AcpBridgeRegistry>
 
 /** Preserve the store's exact snapshot, including an authoritative empty catalog. */

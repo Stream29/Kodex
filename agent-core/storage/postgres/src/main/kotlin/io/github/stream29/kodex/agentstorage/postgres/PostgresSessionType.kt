@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstorage.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.identity.UserContext
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -14,7 +15,9 @@ import kotlin.time.toKotlinInstant
 
 public typealias PostgresSessionType = AgentSessionType
 
-public fun UpdateBuilder<*>.initializeSessionType(parentAgentId: AgentId?) {
+public fun UpdateBuilder<*>.initializeSessionType(parentAgentId: AgentId?, owner: UserContext) {
+    this[AgentsTable.tenantId] = owner.tenantId.value
+    this[AgentsTable.ownerUserId] = owner.userId.value
     this[AgentsTable.sessionType] =
         if (parentAgentId == null) PostgresSessionType.Active.wireName else PostgresSessionType.Subagent.wireName
 }

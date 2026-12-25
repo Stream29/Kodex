@@ -282,6 +282,8 @@ public class CloudStorage internal constructor(
             }.distinctUntilChanged(),
         ) { _, _, _, _, _ -> }
             .conflate()
+            .map { catalog.ownerSnapshot() }
+            .distinctUntilChanged()
             .collect {
                 emit(++nonce)
                 delay(25) // Bound refresh frequency but retain the last invalidation of a burst.

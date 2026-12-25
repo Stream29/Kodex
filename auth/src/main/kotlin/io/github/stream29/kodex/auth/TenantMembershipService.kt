@@ -101,6 +101,8 @@ public class TenantMembershipService(private val store: TenantStore, private val
 }
 
 public interface TenantInvitationStore {
+    public suspend fun list(caller: UserContext): List<TenantInvitationInfo>
+    public suspend fun revoke(caller: UserContext, inviteId: String): Boolean
     public suspend fun issue(caller: UserContext, request: CreateTenantInvitationRequest, hash: String): TenantInvitationInfo
     public suspend fun pending(hash: String): TenantInvitationInfo?
     public suspend fun accept(hash: String, userId: UserId, displayName: String, passwordHash: String): UserContext?
@@ -112,6 +114,16 @@ public class TenantInvitationService(
     private val acceptLimiter: IpAttemptLimiter,
 ) {
     private val permits = Semaphore(4)
+
+    public suspend fun list(caller: UserContext): List<TenantInvitationInfo> {
+        if (caller.role != TenantRole.Owner) throw AuthRejected(AuthReason.FORBIDDEN)
+        return store.list(caller)
+    }
+
+    public suspend fun revoke(caller: UserContext, inviteId: String): Boolean {
+        if (caller.role != TenantRole.Owner) throw AuthRejected(AuthReason.FORBIDDEN)
+        return store.revoke(caller, inviteId)
+    }
 
     public suspend fun create(caller: UserContext, request: CreateTenantInvitationRequest): IssuedTenantInvitation {
         if (caller.role != TenantRole.Owner) throw AuthRejected(AuthReason.FORBIDDEN)

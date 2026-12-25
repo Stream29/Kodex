@@ -8,6 +8,9 @@ import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.server.contract.CliArguments as ContractArguments
+import io.github.stream29.kodex.cli.usage.contract.CliScope
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.cli.server.contract.CliCommand
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
@@ -28,6 +31,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 public class CliContext(
     public val identity: CallerIdentity.Cli,
@@ -93,6 +99,15 @@ internal class CliUsageException(message: String) : IllegalArgumentException(mes
 
 internal fun cliUsage(message: String): Nothing = throw CliUsageException(message)
 
+internal fun ResourceOwner?.cliOwner(): String = when (this) {
+    is ResourceOwner.User -> "user"
+    is ResourceOwner.Tenant -> "tenant"
+    ResourceOwner.Platform -> "platform"
+    null -> error("Missing resource owner.")
+}
+
+internal fun JsonElement.withOwner(owner: String): JsonObject = JsonObject(jsonObject + ("owner" to JsonPrimitive(owner)))
+
 internal class CliArguments internal constructor(
     private val parsed: ContractArguments,
     private val read: suspend (path: String, maxBytes: Int) -> String,
@@ -100,6 +115,7 @@ internal class CliArguments internal constructor(
     val positionals: List<String> get() = parsed.positionals
     val explicitAgentId: Int? get() = parsed.explicitAgentId
     val validated: ParsedStaticArgs get() = parsed.parsed
+    val writeScope: ResourceScope get() = checkNotNull(CliScope.parse(option("--scope"))?.owner)
     fun option(name: String): String? = parsed.option(name)
     fun flag(name: String): Boolean = parsed.flag(name)
     fun values(name: String): List<String> = parsed.values(name)

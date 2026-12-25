@@ -139,8 +139,9 @@ public class AuthService(
     }
 
     public suspend fun loginDevice(
-        ip: String, userId: String, password: CharArray, target: DeviceTokenTarget, issued: (IssuedDeviceToken) -> Unit,
-    ): Outcome = authenticate(ip, userId, password, issued) { tokens.issueToken(this, target) }
+        ip: String, userId: String, password: CharArray, target: DeviceTokenTarget,
+        scope: ResourceScope? = null, issued: (IssuedDeviceToken) -> Unit,
+    ): Outcome = authenticate(ip, userId, password, issued) { tokens.issueToken(this, target, scope) }
 
     private suspend fun <T : Any> authenticate(
         ip: String,

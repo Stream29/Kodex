@@ -23,6 +23,8 @@ import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.github.stream29.kodex.identity.currentUser
+import kotlin.io.encoding.Base64
 import io.lettuce.core.RedisBusyException
 import io.lettuce.core.RedisChannelHandler
 import io.lettuce.core.RedisCommandTimeoutException
@@ -402,9 +404,11 @@ public class RedisStreamingStore(
         if (stream?.streamingCursor(cursor.offset) != cursor) rejectBusiness(BusinessErrorCode.STREAM_NOT_CURRENT)
     }
 
-    // flowId is the last segment, so no escaping is needed to separate identities.
-    private fun key(agentId: AgentId, cursor: StreamingCursor): String =
-        "$keyPrefix:${agentId.value}:${cursor.epoch.value}:${cursor.turnClock.value}:${cursor.flowId}"
+    // Explicit same-tenant subscriptions are allowed; the wakeup address derives from this same key.
+    private fun key(agentId: AgentId, cursor: StreamingCursor): String {
+        val tenant = Base64.UrlSafe.encode(currentUser().tenantId.value.encodeToByteArray())
+        return "$keyPrefix:tenant:$tenant:${agentId.value}:${cursor.epoch.value}:${cursor.turnClock.value}:${cursor.flowId}"
+    }
 
     private fun wakeup(key: String): String = "$key:wakeup"
     private fun sequence(id: String): ULong {

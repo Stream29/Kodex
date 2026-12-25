@@ -81,7 +81,7 @@ private class WorkspaceToolPermit(
     suspend fun beforeTerminal(id: String): String? {
         val owner = workspace.select(mount, id, workspace.lookup(mount, id), checkControl = checkControl)
         ready()
-        return if (owner != null && owner.generation == null) notSent(id, owner, "no active connection") else null
+        return if (owner?.generation == null) notSent(id, owner, "no active connection") else null
     }
 
     override suspend fun dispatch(
@@ -109,10 +109,9 @@ private class WorkspaceToolPermit(
         if (unsent == null) {
             val owner = workspace.select(mount, id, workspace.lookup(mount, id), checkControl = checkControl)
             authorized(owner)?.let { return it }
-            val generation = owner?.generation
-            if (owner != null && generation == null) return failure(notSent(id, owner, "no active connection"))
+            val generation = owner?.generation ?: return failure(notSent(id, owner, "no active connection"))
             val first = attempt(generation)
-            if (!first.offlineBeforeDispatch || generation == null) return first.completion
+            if (!first.offlineBeforeDispatch) return first.completion
             // The operation (including any file transfer slot) has returned. Store this before
             // checking controls so that a rejected Revert cannot authorize a second first attempt.
             unsent = Unsent(generation, first.completion)

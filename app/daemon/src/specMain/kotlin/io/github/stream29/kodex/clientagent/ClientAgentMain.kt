@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.identity.ResourceScope
+
 /**
  * CLI option set shared by `kodex daemon register` and `kodex daemon run`.
  */
@@ -81,6 +83,8 @@ public data class ClientAgentEnrollOptions(
     public val kodexBin: String? = null,
     public val foreground: Boolean = false,
     public val allowInsecureLocal: Boolean = false,
+    /** Optional assertion; the single-use token already binds the owner. */
+    public val scope: ResourceScope? = null,
 ) {
     override fun toString(): String =
         "ClientAgentEnrollOptions(" +

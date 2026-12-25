@@ -7,6 +7,7 @@ import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
 import io.github.stream29.kodex.cli.server.contract.formatMcpManagementCommand
 import io.github.stream29.kodex.cli.server.core.*
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.CancellationException
@@ -32,10 +33,9 @@ public sealed interface CliMcpOAuthRedirectUri {
 public interface CliOAuthBackend {
     public fun resolveMcpOAuthRedirectUri(): CliMcpOAuthRedirectUri = CliMcpOAuthRedirectUri.NotReady
 
-    public suspend fun getSettings(): BackendSettings
-    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
+    public suspend fun saveMcpServer(request: SaveMcpServerRequest)
 
-    public suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
+    public suspend fun startOAuthAttempt(target: OAuthTarget, scope: ResourceScope): OAuthAttemptStarted
     public suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget): Unit
     public suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState
     public fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState>
@@ -59,7 +59,9 @@ internal data class CliMcpLoginOutput(
  * onto [CliHandlers].
  */
 public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit {
-    fun stream(target: CliOAuthResumeTarget, label: String? = null, existingRef: AttemptRef? = null): CliResult.Stream {
+    fun stream(
+        target: CliOAuthResumeTarget, scope: ResourceScope?, label: String? = null, existingRef: AttemptRef? = null,
+    ): CliResult.Stream {
         val oauthTarget = when (target) {
             is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
                 target.reloginProviderId?.let { OpenAiOAuthTarget.Relogin(it) } ?: OpenAiOAuthTarget.CreateNew(label),
@@ -71,6 +73,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         return streamOAuthAttempt(
             backend = backend,
             target = oauthTarget,
+            scope = scope,
             existingRef = existingRef,
             subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for ${formatCliArg(mcpName)}",
             unconfirmedHint = if (mcpName == null) "check 'kodex provider list'." else "check:\n${formatMcpManagementCommand("status", mcpName)}",
@@ -99,7 +102,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             cliUsage("Invalid OAuth attempt reference.")
         }
         backend.validateOAuthResume(ref, cursor.target)
-        stream(cursor.target, existingRef = ref)
+        stream(cursor.target, scope = null, existingRef = ref)
     }
     command(CliCommandId.ProviderLogin) { args ->
         val label = args.option("--label")?.trim()?.also {
@@ -108,11 +111,11 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         val reloginId = args.option("--relogin")?.trim()?.also {
             if (it.isEmpty()) cliUsage("Provider ID must not be blank.")
         }
-        stream(CliOAuthResumeTarget.ProviderLogin(reloginId), label)
+        stream(CliOAuthResumeTarget.ProviderLogin(reloginId), args.writeScope, label)
     }
     command(CliCommandId.McpLogin) { args ->
         val name = args.mcpServerNameOperand()
-        stream(CliOAuthResumeTarget.McpLogin(name))
+        stream(CliOAuthResumeTarget.McpLogin(name), args.writeScope)
     }
     addMcpWithOAuth = add@ { args ->
         val rawName = args.positionals.single()
@@ -121,7 +124,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         val description = args.option("--description") ?: ""
         val disabled = args.flag("--disabled")
         val headers = parseOAuthMcpHeaders(args.values("--header"))
-        val scopes = args.values("--scope")
+        val scopes = args.values("--oauth-scope")
             .flatMap { it.split(',') }
             .map(String::trim)
             .filter(String::isNotEmpty)
@@ -192,23 +195,13 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         } catch (invalid: IllegalArgumentException) {
             cliUsage(invalid.message ?: "Invalid MCP server name.")
         }
-        val configuration = try {
+        try {
             draft.toConfiguration(existing = null, preserveOAuth = false)
         } catch (invalid: IllegalArgumentException) {
             cliUsage(invalid.message ?: "Invalid MCP server configuration.")
         }
 
-        val current = backend.getSettings()
-        if (name in current.mcpServers) {
-            return@add CliResult.Text("MCP server '$name' already exists.\n", exitCode = 1)
-        }
-        val updated = current.copy(mcpServers = current.mcpServers + (name to configuration))
-        if (!backend.compareAndSetSettings(current, updated)) {
-            return@add CliResult.Text(
-                "Settings conflict: settings changed concurrently; retry 'kodex mcp add'.\n",
-                exitCode = 1,
-            )
-        }
+        backend.saveMcpServer(SaveMcpServerRequest(draft, scope = args.writeScope))
 
         if (disabled) {
             return@add cliJson(
@@ -223,13 +216,14 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             )
         }
 
-        stream(CliOAuthResumeTarget.McpAdd(name))
+        stream(CliOAuthResumeTarget.McpAdd(name), args.writeScope)
     }
 }
 
 private fun streamOAuthAttempt(
     backend: CliOAuthBackend,
     target: OAuthTarget,
+    scope: ResourceScope?,
     existingRef: AttemptRef?,
     subjectLabel: String,
     unconfirmedHint: String,
@@ -242,13 +236,13 @@ private fun streamOAuthAttempt(
         val savedMcpAddHint = if (existingRef == null && resumeTarget is CliOAuthResumeTarget.McpAdd) {
             " MCP server ${formatCliArg(resumeTarget.serverName)} has already been saved; inspect and sign in instead of repeating 'kodex mcp add':\n" +
                 "${formatMcpManagementCommand("status", resumeTarget.serverName)}\n" +
-                formatMcpManagementCommand("login", resumeTarget.serverName)
+                formatMcpManagementCommand(if (scope == ResourceScope.Tenant) "login --scope tenant" else "login", resumeTarget.serverName)
         } else {
             ""
         }
 
         val started = if (existingRef != null) null else try {
-            withCliRejections { backend.startOAuthAttempt(target) }
+            withCliRejections { backend.startOAuthAttempt(target, checkNotNull(scope)) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {

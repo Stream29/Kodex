@@ -4,6 +4,11 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
 import io.github.stream29.kodex.agentturn.contract.*
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.identity.userContextElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -18,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -39,6 +45,27 @@ private data class WakeupOutboxEntry(
     val attempts: Int,
     val notAfterMs: Long,
 )
+
+/** The lease may have been claimed before member removal started. Recheck before admission. */
+internal fun JdbcTransaction.wakeupOwner(agent: AgentId, lock: Boolean = false): UserContext? {
+    val fence = if (lock) " FOR SHARE OF u" else ""
+    return (connection.connection as Connection).prepareStatement(
+        """SELECT u.user_id, u.tenant_id, u.tenant_role FROM agents a
+           JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
+           WHERE a.agent_id = ? AND u.deleting_at IS NULL$fence""",
+    ).use { stmt ->
+        stmt.setInt(1, agent.value)
+        stmt.executeQuery().use { rows ->
+            if (!rows.next()) return null
+            val role = when (rows.getString(3)) {
+                "owner" -> TenantRole.Owner
+                "member" -> TenantRole.Member
+                else -> error("Invalid tenant role")
+            }
+            UserContext(UserId(rows.getString(1)), TenantId(rows.getString(2)), role)
+        }
+    }
+}
 
 /** Claim and confirm in separate short transactions, never holding a connection during delivery. */
 @OptIn(ExperimentalUuidApi::class)
@@ -118,7 +145,10 @@ public class WakeupOutboxWorker(
                     SELECT o.id
                     FROM pg_wakeup_outbox o
                     JOIN per_agent_head h ON h.id = o.id
+                    JOIN agents a ON a.agent_id = o.agent_id
+                    JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
                     WHERE o.dead_letter_error IS NULL
+                      AND u.deleting_at IS NULL
                       AND (o.claim_until IS NULL OR o.claim_until <= statement_timestamp())
                       AND o.next_attempt_at <= statement_timestamp()
                     ORDER BY o.agent_id ASC, o.id ASC
@@ -192,10 +222,13 @@ public class WakeupOutboxWorker(
         val outcome: ControlAdmission? = try {
             withTimeoutOrNull(deliveryTimeout) {
                 val ask = (decoded as? TurnControl.Steer)?.events?.singleOrNull() as? StableSubagentAskEvent
-                if (ask != null && !database.suspendTransaction { database.agentLocks.isPendingSubagentAsk(this, entry.agentId, ask) }) {
-                    // An answer, cancellation or revert won before admission. Discard the obsolete notice.
-                    ControlAdmission.AlreadyAccepted
-                } else {
+                val owner = database.suspendTransaction {
+                    if (ask != null && !database.agentLocks.isPendingSubagentAsk(this, entry.agentId, ask)) {
+                        return@suspendTransaction null
+                    }
+                    wakeupOwner(entry.agentId)
+                } ?: return@withTimeoutOrNull ControlAdmission.AlreadyAccepted
+                withContext(userContextElement(owner)) {
                     turnStore.enqueueControl(
                         agentId = entry.agentId,
                         control = decoded,

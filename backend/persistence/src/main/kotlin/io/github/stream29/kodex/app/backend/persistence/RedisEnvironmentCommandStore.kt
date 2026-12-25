@@ -7,6 +7,7 @@ import io.github.stream29.kodex.environment.host.CommandPeek
 import io.github.stream29.kodex.environment.host.CommandRoute
 import io.github.stream29.kodex.environment.host.EnvironmentCommandStore
 import io.github.stream29.kodex.environment.host.EnvironmentOwner
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
@@ -103,10 +104,10 @@ public class RedisEnvironmentCommandStore(
 
     private inner class Route(
         private val id: EnvironmentId,
-        owner: EnvironmentOwner,
+        private val owner: EnvironmentOwner,
         private val ttl: Long,
     ) : CommandRoute {
-        override val stream = "$prefix:cmd:${id.value}:${owner.generation.value}"
+        override val stream = "$prefix:cmd:${owner.envOwner.environmentPartition()}:${id.value}:${owner.generation.value}"
         private val replyKeyPrefix = "$stream:reply:"
         private val encodedOwner = Json.encodeToString(owner)
 
@@ -135,6 +136,7 @@ public class RedisEnvironmentCommandStore(
             )
 
         override suspend fun enqueue(key: String, kind: String, payload: String): CommandEnqueueResult {
+            if (!owner.permits(currentUser())) return CommandEnqueueResult.NotDispatched
             check(run(reserveCommand, key) == "ok")
             return when (run(submitCommand, key, kind, payload)) {
                 "enqueued" -> CommandEnqueueResult.Enqueued

@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
@@ -200,6 +201,7 @@ internal class AcpBridgeHandle(
     private val agentId: AgentId,
     private val configService: AcpClientConfigService,
     private val envProvider: AcpEnvironmentBridgeProvider,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
     private val injectKodexSystemPrompt: Boolean = true,
     private val expectedGeneration: Long? = null,
     private val timeSource: TimeSource.WithComparableMarks = TimeSource.Monotonic,
@@ -639,6 +641,9 @@ internal class AcpBridgeHandle(
             // inside the timed cold-attach work block.
             val (generation, transport) = try {
                 stageCall("open_transport") {
+                    val owner = activeOwner(agentId) ?: throw AcpClientUnavailableException(clientConfig.id)
+                    val bound = configService.bindClientConfig(owner, clientConfig.id)
+                    if (bound?.launchKey() != clientConfig.launchKey()) throw AcpClientUnavailableException(clientConfig.id)
                     envProvider.openTransport(
                         clientConfig.environmentId, clientConfig.command, clientConfig.args, agentId, attempt.invocationId,
                     )
@@ -1986,7 +1991,8 @@ internal class AcpBridgeHandle(
         if (options.isEmpty()) return
         if (isAgyCommand(client.command) && listModels(options).isEmptyCatalog) return
         try {
-            configService.cacheClientConfigOptions(client, options)
+            val owner = activeOwner(agentId) ?: return
+            configService.cacheClientConfigOptions(owner, client, options)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {

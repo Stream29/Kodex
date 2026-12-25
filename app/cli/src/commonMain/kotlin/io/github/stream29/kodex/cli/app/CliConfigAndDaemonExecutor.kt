@@ -16,6 +16,7 @@ import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
@@ -168,6 +169,9 @@ internal suspend fun executeCliConfigCommand(
                 sources.single() == ConfigFieldSource.Env -> "env"
                 else -> "file"
             }
+            val session = if (effectiveUrl != null && effectiveToken != null) {
+                withLauncherPreflight(effectiveUrl) { preflightCloudBackendSession(effectiveUrl, effectiveToken) }
+            } else null
             writeStdout(
                 CliConfigReceiptJson.encodeToString(
                     CliConfigStatusOutput.serializer(),
@@ -177,6 +181,10 @@ internal suspend fun executeCliConfigCommand(
                         source = sourceLabel,
                         configPath = configPath.toString(),
                         filePresent = filePresent,
+                        userId = session?.userId?.value,
+                        tenantId = session?.tenantId?.value,
+                        tenantName = session?.tenantName,
+                        role = session?.role?.name?.lowercase(),
                     ),
                 ),
             )
@@ -233,9 +241,10 @@ internal suspend fun executeCliDaemonCommand(
             val effectiveEnv = env ?: ::environmentVariable
             val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
             val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
+                require(!args.flag("--scope")) { "Cannot select an owner for an existing daemon token." }
                 options
             } else {
-                authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login)
+                authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login, args.requestedScope())
             }
             executeClientAgentRegister(registration, output = output, env = env)
         }
@@ -257,6 +266,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
     ClientAgentEnrollOptions(
         backendUrl = checkNotNull(command.arguments.option("--backend-url")).trim(),
         enrollmentToken = checkNotNull(command.arguments.option("--token")),
+        scope = command.arguments.requestedScope(),
         displayName = command.arguments.option("--name")?.trim(),
         hostname = command.arguments.option("--hostname")?.trim(),
         configPath = command.arguments.option("--config")?.trim(),
@@ -272,7 +282,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
 private suspend fun LocalCliCommand.loginOptions(): CliDeviceLoginOptions =
     CliDeviceLoginOptions(
         password = arguments.flag("--password"),
-        username = arguments.option("--username")?.trim(),
+        userId = arguments.option("--user-id"),
         filePassword = arguments.option("--file")?.let { readPasswordFile(it) },
     )
 
@@ -281,6 +291,7 @@ private suspend fun authorizeDaemonRegistration(
     loginOptions: CliDeviceLoginOptions,
     env: (String) -> String?,
     login: CliCloudLogin,
+    scope: ResourceScope?,
 ): ClientAgentDaemonOptions {
     val id = EnvironmentId(
         options.envId ?: env("KODEX_AGENT_ENV_ID")?.trim()?.takeIf(String::isNotEmpty)
@@ -306,7 +317,7 @@ private suspend fun authorizeDaemonRegistration(
     val label = displayName.trim().takeIf { it.length <= 128 && it.none(Char::isISOControl) } ?: id.value
     val token = login.login(
         authUrl,
-        CloudDeviceLoginTarget(CloudDeviceLoginRole.Agent, label, id.value),
+        CloudDeviceLoginTarget(CloudDeviceLoginRole.Agent, label, id.value, options.hostname ?: sameTarget?.hostname, scope),
         loginOptions,
         allowInsecureLoopback = allowInsecure,
     )

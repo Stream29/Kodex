@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.cloudbackend.trackBusinessDisconnect
 import io.github.stream29.kodex.app.cloudbackend.translateAuthRejection
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.auth.CallerIdentity
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
@@ -197,12 +198,11 @@ internal fun Route.installCloudCliRoute(
                     rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
                 }
                 val headers = call.request.headers
+                if (!translateAuthRejection { identity.credential.verify() }) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                 val context = when (identity) {
-                    is CallerIdentity.AgentCli -> {
-                        val verified = translateAuthRejection { identity.credential.verify() }
-                        if (!verified) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-                        CliContext(identity, request, describe = Throwable::businessDiagnostic, forLog = Throwable::forDiagnosticLog)
-                    }
+                    is CallerIdentity.AgentCli -> CliContext(
+                        identity, request, describe = Throwable::businessDiagnostic, forLog = Throwable::forDiagnosticLog,
+                    )
                     is CallerIdentity.OperatorBearer -> CliContext(
                         identity, request,
                         headers.getAll(CliWireProtocol.AgentIdHeader)?.singleOrNull(),
@@ -211,7 +211,9 @@ internal fun Route.installCloudCliRoute(
                     )
                 }
                 return@post drain.serve(call) {
-                    call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
+                    withContext(userContextElement(identity.user)) {
+                        call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
+                    }
                 }
             }
         } catch (failure: BusinessRejected) {
@@ -360,7 +362,7 @@ private suspend fun OutputStream.writeCliStream(
     writeTimeout: Duration,
     keepaliveInterval: Duration,
 ): Boolean = coroutineScope {
-    val frames = produce<CliStreamFrame> {
+    val frames = produce<CliStreamFrame>(userContextElement(context.identity.user)) {
         context.withVerifiedCaller { stream.frames.collect { send(it) } }
     }
     suspend fun sendFrame(text: String) {

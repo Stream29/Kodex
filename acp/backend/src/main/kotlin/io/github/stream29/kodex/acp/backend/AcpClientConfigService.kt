@@ -13,6 +13,7 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.identity.userContextElement
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -197,7 +198,9 @@ public class AcpClientConfigService(
             "ACP client environment is offline."
         }
         val isAgy = isAgyCommand(config.command)
-        val rawOptions = probe(scope, envProvider, config, cwd)
+        // The transport reader belongs to the backend scope, not to the requesting coroutine.
+        val probeScope = CoroutineScope(scope.coroutineContext + userContextElement(caller))
+        val rawOptions = probe(probeScope, envProvider, config, cwd)
         val options = filterVisibleAcpConfigOptions(rawOptions, isAgy)
         val cached = store.cacheClientConfigOptions(caller, config, options)
             ?: error("ACP client launch settings changed during probing.")

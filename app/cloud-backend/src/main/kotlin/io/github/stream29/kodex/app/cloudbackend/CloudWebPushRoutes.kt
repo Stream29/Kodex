@@ -56,10 +56,10 @@ internal fun Routing.installCloudWebPushRoutes(
                     verifiedPushMaterial(it.endpoint, it.p256dh, it.auth)
                 }
                 val binding = PushBinding(update.bindingId, update.expectedVersion.toLong())
-                store.change(key.sessionHash, scope, binding, material) ?: return respond(HttpStatusCode.Conflict)
+                store.change(identity.user, key.sessionHash, scope, binding, material) ?: return respond(HttpStatusCode.Conflict)
             } else {
                 val root = request.queryParameters.getAll("root")?.single()?.toInt()?.also { require(it >= 0) }
-                store.current(key.sessionHash, scope, root) ?: return respond(HttpStatusCode.NotFound)
+                store.current(identity.user, key.sessionHash, scope, root) ?: return respond(HttpStatusCode.NotFound)
             }
             respondText(Json.encodeToString(subscription.status(push)), ContentType.Application.Json)
         } catch (cancelled: CancellationException) {

@@ -35,6 +35,10 @@ public data class CliConfigStatusOutput(
     public val source: String,
     @SerialName("config_path") public val configPath: String,
     @SerialName("file_present") public val filePresent: Boolean,
+    @SerialName("user_id") public val userId: String? = null,
+    @SerialName("tenant_id") public val tenantId: String? = null,
+    @SerialName("tenant_name") public val tenantName: String? = null,
+    public val role: String? = null,
 )
 
 /** JSON receipt printed by `kodex config logout`. */

@@ -13,6 +13,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.isVisibleTo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +46,12 @@ internal fun EnvironmentDescriptor.acpDescriptor(): AcpEnvironmentDescriptor? {
         environmentId.value, displayName, status == EnvironmentStatus.Online && connectionGeneration != null,
         resource, connectionGeneration?.value,
     )
+}
+
+internal fun AcpEnvironmentMount.canDispatch(environmentId: String): Boolean {
+    val caller = currentUserOrNull() ?: return false
+    val target = environments.firstOrNull { it.environmentId.value == environmentId }?.acpDescriptor() ?: return false
+    return target.online && target.owner.isVisibleTo(caller)
 }
 
 public class HubAcpEnvironmentBridgeProvider(
@@ -96,6 +104,7 @@ public class HubAcpEnvironmentBridgeProvider(
     ): Pair<Long, AcpTransport> {
         require(command.isNotBlank()) { "ACP bridge command must not be blank." }
         val mount = currentMount() ?: error("The ACP environment is no longer available.")
+        if (!mount.canDispatch(environmentId)) throw AcpEnvironmentOfflineException(environmentId)
         val url = if (agentId == null) "" else mount.backendUrl().trim().also {
             check(it.isNotEmpty()) { "The ACP backend URL is not available." }
         }

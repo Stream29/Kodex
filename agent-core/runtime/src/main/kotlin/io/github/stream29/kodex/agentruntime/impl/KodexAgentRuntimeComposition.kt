@@ -785,10 +785,9 @@ internal class TurnRunner(
                         val resolved = try {
                             prefixResolver.resolve(settings, agentId) scan@{ sources ->
                                 checkAccess()
-                                val first = owner?.generation
-                                if (owner != null && first == null) return@scan null
+                                val first = owner?.generation ?: return@scan null
                                 val result = mount.scan(agentId, settings.cwd, sources, first)
-                                if (waitForConnection && first != null && result.offlineBeforeDispatch) {
+                                if (waitForConnection && result.offlineBeforeDispatch) {
                                     val next = remote.replacement(mount, id, first)?.generation ?: return@scan null
                                     checkAccess()
                                     return@scan mount.scan(agentId, settings.cwd, sources, next).documents

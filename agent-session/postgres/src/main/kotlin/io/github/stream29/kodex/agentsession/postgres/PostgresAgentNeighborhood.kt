@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.identity.currentUser
+
 import io.github.stream29.kodex.agentstorage.postgres.agentState
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 
@@ -118,7 +120,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        a.cwd_environment,
                        a.cwd_path
                 FROM agents a
-                WHERE a.agent_id = ?
+                WHERE a.agent_id = ? AND a.tenant_id = ?
             ), $candidates
             SELECT a.agent_id,
                    selected.root_agent_id,
@@ -158,7 +160,8 @@ internal fun JdbcTransaction.readAgentNeighborhood(
         ).use { statement ->
             statement.setLong(1, selectedHead)
             statement.setInt(2, agentId.value)
-            if (ids != null) statement.setArray(3, ids)
+            statement.setString(3, currentUser().tenantId.value)
+            if (ids != null) statement.setArray(4, ids)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()

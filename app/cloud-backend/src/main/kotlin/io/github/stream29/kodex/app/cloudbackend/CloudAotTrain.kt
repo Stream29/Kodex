@@ -23,7 +23,6 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AssistantMessage
@@ -59,22 +58,20 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
-import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.validateConfiguration
-import io.github.stream29.kodex.auth.AdminAuthStatus
 import io.github.stream29.kodex.auth.AdminPasswordHash
-import io.github.stream29.kodex.auth.AdminPasswordRecord
-import io.github.stream29.kodex.auth.AdminUserStore
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.AuthTokenStore
 import io.github.stream29.kodex.auth.AuthTransaction
 import io.github.stream29.kodex.auth.BrowserAuthMethod
 import io.github.stream29.kodex.auth.CloudPasskeyRecord
 import io.github.stream29.kodex.auth.DeviceAuthPoll
+import io.github.stream29.kodex.auth.DeviceAuthRequest
 import io.github.stream29.kodex.auth.DeviceAuthStarted
 import io.github.stream29.kodex.auth.DeviceAuthStore
+import io.github.stream29.kodex.auth.DeviceRegistration
 import io.github.stream29.kodex.auth.EffectiveRequestOrigin
 import io.github.stream29.kodex.auth.PasskeyChallenge
 import io.github.stream29.kodex.auth.PasskeyInfo
@@ -84,11 +81,13 @@ import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.auth.PasskeyStore
 import io.github.stream29.kodex.auth.PasskeyVerifyRequest
 import io.github.stream29.kodex.auth.TrustedProxyAllowlist
+import io.github.stream29.kodex.auth.UserPasswordRecord
+import io.github.stream29.kodex.auth.UserStore
 import io.github.stream29.kodex.auth.VerifiedBrowserSession
+import io.github.stream29.kodex.auth.VerifiedDeviceToken
 import io.github.stream29.kodex.auth.constantTimeEquals
 import io.github.stream29.kodex.auth.isLoopbackHost
 import io.github.stream29.kodex.auth.sha256Hex
-import io.github.stream29.kodex.auth.validAdminUsername
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -104,8 +103,6 @@ import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
-import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
 import io.github.stream29.kodex.env.protocol.AcpBinaryFrame
 import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
@@ -142,7 +139,15 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ResponsesWsRequest
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.identity.validUserId
+import io.github.stream29.kodex.rpc.models.SettingChoice
+import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
@@ -644,6 +649,7 @@ private fun warmupSerializationModels(): Int {
     // 4. Environment descriptor & welcome frame.
     val envDescriptor = EnvironmentDescriptor(
         environmentId = EnvironmentId("aot-env-01"),
+        owner = ResourceOwner.User(aotUser.userId, aotUser.tenantId),
         displayName = "xiaoxin-ubuntu",
         osPlatform = OsPlatform.Linux,
         hostname = "xiaoxin-ubuntu.invalid",
@@ -673,16 +679,14 @@ private fun warmupSerializationModels(): Int {
     )
     ops += 2
 
-    // 5. Unified settings model.
-    val settings = BackendSettings(
-        toolRouting = ToolRoutingSettings(webSearchProviderId = "prov-aot-1", imageProviderId = null),
-        contextSources = AgentContextSourceSettings(),
-        newSession = KodexNewSessionSettings(defaultEnvironmentId = "aot-env-01"),
-        sessionTitle = SessionTitleSettings(autoBindFirstResponses = true),
-        mcpServers = emptyMap(),
+    // 5. Shared settings model.
+    val settings = SharedSettingsPatch(
+        webSearchProvider = SettingChoice.Set("prov-aot-1"),
+        defaultEnvironment = SettingChoice.Set("aot-env-01"),
+        sessionTitle = SettingChoice.Unset,
     )
-    val encodedSettings = BusinessJson.encode(BackendSettings.serializer(), settings)
-    check(BusinessJson.decode(BackendSettings.serializer(), encodedSettings) == settings)
+    val encodedSettings = BusinessJson.encode(SharedSettingsPatch.serializer(), settings)
+    check(BusinessJson.decode(SharedSettingsPatch.serializer(), encodedSettings) == settings)
     ops++
 
     return ops
@@ -1007,7 +1011,7 @@ private fun warmupAuthAndWebAuthn(): Int {
     check(
         AdminPasswordHash.dummyHash.startsWith("\$argon2id\$") &&
             AdminPasswordHash.isValidNewPassword(samplePassword) &&
-            validAdminUsername("kodex_admin") &&
+            validUserId(aotUser.userId.value) &&
             constantTimeEquals(sha256Hex("aot"), sha256Hex("aot")),
     )
     val allowlist = TrustedProxyAllowlist(listOf("127.0.0.1/32", "100.64.0.0/10"))
@@ -1057,16 +1061,15 @@ private fun warmupAuthAndWebAuthn(): Int {
         ),
     )
     val authService = AuthService(
-        store = AotInMemoryAdminStore,
+        store = AotInMemoryUserStore,
         tokens = AotNoopTokenStore,
         passkeys = AotInMemoryPasskeyStore,
         devices = AotNoopDeviceAuthStore,
         backendId = "aot-backend-instance",
-        bootstrapCode = null,
         limiter = IpAttemptLimiter { true },
     )
     val loginOpts = checkNotNull(authService.loginOptions(relyingParty))
-    val regOpts = checkNotNull(authService.registerOptions(relyingParty, "aot-owner", "aot-key"))
+    val regOpts = checkNotNull(authService.registerOptions(relyingParty, aotUser, "aot-key"))
     check(
         AotJson.decodeFromString(
             PasskeyLoginOptions.serializer(),
@@ -1092,7 +1095,7 @@ private fun warmupAuthAndWebAuthn(): Int {
         put("response", buildJsonObject {})
     }
     runCatching {
-        authService.register(relyingParty, "aot-owner", PasskeyVerifyRequest(regOpts.challenge, malformedCredential))
+        authService.register(relyingParty, aotUser, PasskeyVerifyRequest(regOpts.challenge, malformedCredential))
     }
     ops++
 
@@ -1226,36 +1229,36 @@ private object AotTraceparentGetter : TextMapGetter<String> {
     override fun get(carrier: String?, key: String): String? = carrier.takeIf { key == "traceparent" }
 }
 
-private object AotNoopAuthTransaction : AuthTransaction
+private val aotUser = UserContext(UserId("aot-owner"), TenantId("aot-tenant"), TenantRole.Owner)
 
-private object AotInMemoryAdminStore : AdminUserStore {
-    private val record = AdminPasswordRecord("aot_admin", AdminPasswordHash.dummyHash)
-    override fun status(): AdminAuthStatus = AdminAuthStatus(username = record.username, passkeyAvailable = false)
-    override fun initialize(username: String, passwordHash: String): Boolean = false
-    override fun read(): AdminPasswordRecord = record
-    override fun <T> issueIfUnchanged(previous: AdminPasswordRecord, issue: AuthTransaction.() -> T): T =
-        AotNoopAuthTransaction.issue()
-    override fun resetPassword(passwordHash: String, expected: AdminPasswordRecord?): Boolean = false
-    override fun revokeBrowserSessions() = Unit
+private object AotInMemoryUserStore : UserStore, AuthTransaction {
+    override val user: UserContext = aotUser
+    private val record = UserPasswordRecord(user, AdminPasswordHash.dummyHash)
+    override fun read(userId: UserId): UserPasswordRecord? = record.takeIf { userId == user.userId }
+    override fun <T> issueIfUnchanged(previous: UserPasswordRecord, issue: AuthTransaction.() -> T): T? =
+        if (previous == record) issue() else null
+    override fun resetPassword(expected: UserPasswordRecord, passwordHash: String): Boolean = false
+    override fun revokeBrowserSessions(caller: UserContext) = Unit
 }
 
 private object AotNoopTokenStore : AuthTokenStore {
-    override fun issueToken(tx: AuthTransaction?, target: DeviceTokenTarget, expiresAt: Instant?): IssuedDeviceToken =
+    override fun issueToken(
+        tx: AuthTransaction, target: DeviceTokenTarget, scope: ResourceScope?, expiresAt: Instant?, registration: DeviceRegistration?,
+    ): IssuedDeviceToken =
         error("Not called during AOT training.")
     override fun issueSession(tx: AuthTransaction, method: BrowserAuthMethod, ttlSeconds: Long): String =
         error("Not called during AOT training.")
-    override fun listTokens(): List<DeviceTokenRecord> = emptyList()
-    override fun revokeToken(tokenId: String): Boolean = false
-    override fun lookupToken(hash: String): DeviceTokenRecord? = null
+    override fun listTokens(caller: UserContext): List<DeviceTokenRecord> = emptyList()
+    override fun revokeToken(caller: UserContext, tokenId: String): Boolean = false
+    override fun lookupToken(hash: String): VerifiedDeviceToken? = null
     override fun lookupBrowserSession(hash: String): VerifiedBrowserSession? = null
     override fun revokeBrowserSession(sessionId: String): Boolean = false
 }
 
 private object AotInMemoryPasskeyStore : PasskeyStore {
     override fun get(id: String): CloudPasskeyRecord? = null
-    override fun credentialIds(): List<String> = emptyList()
-    override fun list(): List<PasskeyInfo> = emptyList()
-    override fun delete(id: String): Boolean = false
+    override fun list(userId: UserId): List<PasskeyInfo> = emptyList()
+    override fun delete(userId: UserId, id: String): Boolean = false
     override fun insert(
         transaction: AuthTransaction,
         id: String,
@@ -1264,28 +1267,29 @@ private object AotInMemoryPasskeyStore : PasskeyStore {
         count: Long,
         transports: List<String>,
         aaguid: String?,
+        userHandle: ByteArray,
     ): PasskeyInfo? = null
     override fun advanceCounter(transaction: AuthTransaction, previous: CloudPasskeyRecord, next: Long): Boolean = false
     override fun issueChallenge(
-        tx: AuthTransaction,
+        tx: AuthTransaction?,
         id: String,
         challenge: PasskeyChallenge,
         ttlSeconds: Long,
         capacity: Int,
     ): String = id
-    override fun consumeChallenge(tx: AuthTransaction, id: String, owner: String?): PasskeyChallenge? = null
+    override fun consumeChallenge(tx: AuthTransaction, id: String, owner: UserId?): PasskeyChallenge? = null
 }
 
 private object AotNoopDeviceAuthStore : DeviceAuthStore {
     override suspend fun start(
-        target: DeviceTokenTarget,
+        request: DeviceAuthRequest,
         source: String,
         generate: () -> DeviceAuthStarted,
     ): DeviceAuthStarted? = null
     override suspend fun pendingTarget(userCode: String): DeviceTokenTarget? = null
-    override suspend fun decide(userCode: String, approved: Boolean): Boolean = false
+    override suspend fun decide(caller: UserContext, userCode: String, approved: Boolean, scope: ResourceScope?): Boolean = false
     override suspend fun poll(
         hash: String,
-        claim: (AuthTransaction, DeviceTokenTarget) -> IssuedDeviceToken,
+        claim: (AuthTransaction, DeviceAuthRequest, ResourceScope) -> IssuedDeviceToken?,
     ): DeviceAuthPoll = DeviceAuthPoll.Pending
 }

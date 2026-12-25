@@ -2,6 +2,9 @@ package io.github.stream29.kodex.environment.host
 
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.isVisibleTo
 import kotlinx.coroutines.channels.ReceiveChannel
 import kotlinx.serialization.Serializable
 
@@ -11,7 +14,12 @@ public data class EnvironmentOwner(
     public val generation: ConnectionGeneration,
     public val replicaId: String,
     public val kodexHome: String,
-)
+    public val envOwner: ResourceOwner,
+) {
+    init { require(envOwner != ResourceOwner.Platform) }
+
+    public fun permits(caller: UserContext): Boolean = envOwner.isVisibleTo(caller)
+}
 
 /**
  * A lease is immediately routable. Claim only an empty lease, an exact replay or a higher

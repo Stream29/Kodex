@@ -7,27 +7,45 @@ import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
 import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.AuthenticatedPrincipal
+import io.github.stream29.kodex.auth.EffectiveRequestOrigin
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
+import io.github.stream29.kodex.auth.TenantInvitationService
+import io.github.stream29.kodex.auth.TenantMembershipService
+import io.github.stream29.kodex.auth.VerifiedDeviceToken
+import io.github.stream29.kodex.auth.originsMatch
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.models.AuthSession
+import io.github.stream29.kodex.rpc.models.TenantInvitationPreview
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
 import io.ktor.server.application.isHandled
-import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondText
+import io.ktor.server.routing.Route
 import io.ktor.server.routing.Routing
+import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
-import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
@@ -40,6 +58,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /** The shared client owns the connection and reconnect lifecycle. Keep the PING failure for /readyz. */
 internal class CloudRedisReadiness(private val client: SharedRedisClient) {
@@ -146,6 +166,103 @@ internal fun Routing.installCloudHealthRoutes(
     }
 }
 
+internal fun <B, R> Route.authEndpoint(
+    spec: BusinessHttpRoute<Unit, B, R>, handleRequest: suspend RoutingCall.(B) -> R,
+) {
+    route(spec.pathTemplate, HttpMethod.parse(spec.method.name)) {
+        install(NoStoreHeadersPlugin)
+        handle {
+            val result = try {
+                translateAuthRejection {
+                    val body = call.readBody(spec.requestSerializer, spec.requestBytes)
+                    call.handleRequest(body)
+                }
+            } catch (failure: BusinessRejected) {
+                val details = failure.retryAfterSeconds?.let { seconds ->
+                    call.response.header(HttpHeaders.RetryAfter, seconds.toString())
+                    buildJsonObject { put("retry_after_seconds", seconds) }
+                }
+                // Never include a decoder diagnostic, a credential, or a database error in a public rejection.
+                val error = BusinessError(failure.code, call.publicFailure().requestId, failure.effect, details)
+                call.respondText(
+                    BusinessJson.encode(BusinessError.serializer(), error), ContentType.Application.Json,
+                    HttpStatusCode.fromValue(error.code.status),
+                )
+                return@handle
+            }
+            val status = HttpStatusCode.fromValue(spec.successStatus)
+            if (status == HttpStatusCode.NoContent) call.respond(status)
+            else call.respondText(spec.encodeValue(result), ContentType.Application.Json, status)
+        }
+    }
+}
+
+internal class CloudAuthFacade(
+    private val root: Route,
+    private val protocolVersion: String,
+    val config: CloudBackendServerConfig,
+    private val proxies: TrustedProxyAllowlist,
+    val database: PostgresDatabase,
+    private val tokens: PostgresAuthTokenStore,
+    private val registry: AgentCliCredentialRegistry,
+    val auth: AuthService,
+    private val membership: TenantMembershipService,
+    private val backendId: String,
+) {
+    inner class Request(val call: RoutingCall, val origin: EffectiveRequestOrigin, val principal: AuthenticatedPrincipal?) {
+        val ip: String get() = clientIpRateLimitKey(call, proxies)
+        val user: UserContext get() = principal?.user ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+
+        suspend fun session(current: UserContext?, label: String?): AuthSession {
+            val passkeyAvailable = PasskeyRelyingParty.from(origin) != null
+            if (current == null) return AuthSession(false, protocolVersion, passkeyAvailable = passkeyAvailable)
+            val snapshot = membership.membership(current)
+            val member = snapshot.members.singleOrNull { it.userId == current.userId && it.role == current.role }
+                ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+            return AuthSession(
+                authenticated = true, businessProtocol = protocolVersion, tokenLabel = label, backendInstanceId = backendId,
+                passkeyAvailable = passkeyAvailable, userId = current.userId, displayName = member.displayName,
+                tenantId = current.tenantId, tenantName = snapshot.tenant.name, role = current.role,
+            )
+        }
+
+        suspend fun finishLogin(id: String): AuthSession {
+            val verified = withContext(database.ioDispatcher) { auth.verifyBrowserSession(id) }
+                ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+            val result = session(verified.user, verified.token?.label)
+            call.appendBrowserSessionCookie(id, config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), origin.isSecure)
+            return result
+        }
+    }
+
+    suspend fun request(call: RoutingCall, requireOrigin: Boolean, resolveSession: Boolean): Request {
+        val origin = resolveEffectiveOrigin(call, config, proxies)
+        val supplied = call.request.headers.getAll(HttpHeaders.Origin)
+        if ((requireOrigin || supplied != null) && supplied?.singleOrNull()?.let { originsMatch(it, origin.origin) } != true) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        }
+        val explicit = call.request.headers[HttpHeaders.Authorization] != null
+        val principal = if (resolveSession || explicit) call.resolveOptionalSessionPrincipal(database, tokens, registry) else null
+        if (explicit && principal == null) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        if (principal != null && principal.role != TokenRole.FrontendClient) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        return Request(call, origin, principal)
+    }
+
+    fun <B, R> endpoint(
+        spec: BusinessHttpRoute<Unit, B, R>, requireOrigin: Boolean = false, action: suspend Request.(B) -> R,
+    ) {
+        val authenticated = spec in AuthRoutes.authenticated
+        root.authEndpoint(spec) { body ->
+            val context = this@CloudAuthFacade.request(this, requireOrigin, authenticated || spec == AuthRoutes.session)
+            if (authenticated && context.principal == null) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+            if (authenticated && context.principal?.viaCookie == true && request.headers[HttpHeaders.Origin] == null) {
+                rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            }
+            context.action(body)
+        }
+    }
+}
+
 internal fun Routing.installCloudHttpRoutes(
     protocolVersion: String,
     config: CloudBackendServerConfig,
@@ -155,6 +272,8 @@ internal fun Routing.installCloudHttpRoutes(
     tokenStore: PostgresAuthTokenStore,
     agentCliRegistry: AgentCliCredentialRegistry,
     auth: AuthService,
+    membership: TenantMembershipService,
+    invitations: TenantInvitationService,
     activeHub: EnvironmentConnectionHub,
     oauthAttempts: PostgresOAuthAttemptStore?,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
@@ -192,106 +311,50 @@ internal fun Routing.installCloudHttpRoutes(
         webRelease = { webAssets.release },
     )
 
-    route("/api/v1") {
-        install(NoStoreHeadersPlugin)
-        install(RequestBodyLimit) {
-            bodyLimit { MaxJsonBodyBytes.toLong() }
-        }
-
-        get("/auth/session") {
-            val principal = call.resolveOptionalSessionPrincipal(database, tokenStore, agentCliRegistry)
-            if (principal != null && principal.role != TokenRole.FrontendClient) {
-                call.respond(
-                    HttpStatusCode.Forbidden,
-                    CloudErrorResponse("Token role ${principal.role} is forbidden on /api/v1/auth/session."),
-                )
-                return@get
-            }
-            val admin = withContext(database.ioDispatcher) { auth.status() }
-            val payload = CloudSessionAuthInfo(
-                authenticated = principal != null,
-                businessProtocol = protocolVersion,
-                tokenLabel = principal?.label,
-                backendInstanceId = activeHub.channel.backendInstanceId.value.takeIf { principal != null },
-                setupRequired = admin.username == null,
-                passkeyAvailable = admin.passkeyAvailable &&
-                    PasskeyRelyingParty.from(resolveEffectiveOrigin(call, config, trustedProxies)) != null,
-                username = if (principal != null) admin.username else null,
-            )
+    val facade = CloudAuthFacade(
+        this, protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry,
+        auth, membership, activeHub.channel.backendInstanceId.value,
+    )
+    with(facade) {
+        endpoint(AuthRoutes.session) {
             webAssets.release?.let { release ->
                 call.response.header(KodexWebReleaseHeader, release)
             }
             config.publicStaticBaseUrl?.let { call.response.header(KodexStaticOriginHeader, it) }
-            call.respond(HttpStatusCode.OK, payload)
+            session(principal?.user, principal?.label)
         }
-
-        installCloudPasswordRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, auth, activeHub.channel.backendInstanceId,
-        )
-        installCloudPasskeyRoutes(
-            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, auth, activeHub.channel.backendInstanceId,
-            sharedRedis,
-        )
-        installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, auth)
-
-        post("/auth/login") {
-            if (!call.allowIpAttempt(loginLimiter, trustedProxies)) return@post
-            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
-            if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
-            val token = call.receive<LoginRequest?>()?.token?.trim()
-            if (token.isNullOrEmpty()) {
-                call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Device token is required."))
-                return@post
+        installCloudPasswordRoutes()
+        installCloudPasskeyRoutes(sharedRedis)
+        installCloudDeviceAuthApi()
+        endpoint(AuthRoutes.loginToken) { input ->
+            if (!loginLimiter.tryAcquire(ip)) rejectBusiness(BusinessErrorCode.RATE_LIMITED)
+            val token = input.token.trim()
+            if (agentCliRegistry.isCliToken(token)) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            val id = withContext(database.ioDispatcher) {
+                val verified = auth.verifyDeviceToken(token) ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                if (verified !is VerifiedDeviceToken.Personal) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+                tokenStore.createBrowserSession(verified, config.sessionTtlSeconds)
             }
-            if (agentCliRegistry.isCliToken(token)) {
-                call.respond(
-                    HttpStatusCode.Forbidden,
-                    CloudErrorResponse("Token role ${TokenRole.AgentCli} is not permitted for browser login."),
-                )
-                return@post
-            }
-            val record = withContext(database.ioDispatcher) { auth.verifyDeviceToken(token) }
-            if (record == null) {
-                call.respond(HttpStatusCode.Unauthorized, CloudErrorResponse("Invalid or revoked device token."))
-                return@post
-            }
-            if (record.role != TokenRole.FrontendClient) {
-                call.respond(HttpStatusCode.Forbidden, CloudErrorResponse("Token role ${record.role} is not permitted for browser login."))
-                return@post
-            }
-            val sessionId = withContext(database.ioDispatcher) {
-                tokenStore.createBrowserSession(record.tokenId, config.sessionTtlSeconds)
-            }
-            call.appendBrowserSessionCookie(
-                value = sessionId,
-                maxAgeSeconds = config.sessionTtlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
-                secure = effectiveOrigin.isSecure,
-            )
-            call.respond(
-                HttpStatusCode.OK,
-                CloudSessionAuthInfo(
-                    authenticated = true,
-                    businessProtocol = protocolVersion,
-                    tokenLabel = record.label,
-                    backendInstanceId = activeHub.channel.backendInstanceId.value,
-                ),
-            )
+            finishLogin(id)
         }
-
-        post("/auth/logout") {
-            val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
-            if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
+        endpoint(AuthRoutes.logout) {
             val sessionId = call.sessions.get<CloudSessionCookie>()?.sessionId?.trim()
             if (!sessionId.isNullOrEmpty()) {
                 withContext(database.ioDispatcher) { auth.revokeBrowserSession(sessionId) }
                 onBrowserSessionRevoked(sessionId)
             }
-            call.appendBrowserSessionCookie(value = "", maxAgeSeconds = 0, secure = effectiveOrigin.isSecure)
-            call.respond(HttpStatusCode.NoContent)
+            call.appendBrowserSessionCookie(value = "", maxAgeSeconds = 0, secure = origin.isSecure)
+        }
+        endpoint(AuthRoutes.lookupTenantInvitation) { input ->
+            val invite = invitations.lookup(ip, input.token)
+            TenantInvitationPreview(invite.tenantId, invite.role, invite.expiresAt)
+        }
+        endpoint(AuthRoutes.acceptTenantInvitation) { input ->
+            invitations.accept(ip, input)
         }
     }
 
-    installCloudDeviceApproval(config, trustedProxies, database, tokenStore, agentCliRegistry, auth)
+    installCloudDeviceApproval(facade)
 
     if (oauthAttempts != null) {
         route(CloudMcpOAuthCallbackPath) {

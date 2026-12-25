@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.backend.persistence.PostgresWebPushSubscriptionStore
 import io.github.stream29.kodex.app.backend.persistence.PushMaterial
 import io.github.stream29.kodex.app.backend.persistence.PushSubscription
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -16,6 +18,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.runInterruptible
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -43,6 +46,7 @@ import javax.net.ssl.SSLSocketFactory
 internal class CloudWebPushService(
     private val config: CloudWebPushConfig?,
     private val store: PostgresWebPushSubscriptionStore,
+    private val ownerOf: suspend (AgentId) -> UserContext?,
     private val resolvePendingQuestion: suspend (AgentId, RevertClock, AskId) -> Boolean,
 ) : AutoCloseable {
     private class Ask(val agent: AgentId, val clock: RevertClock, val id: AskId)
@@ -60,15 +64,19 @@ internal class CloudWebPushService(
         repeat(2) {
             scope.launch {
                 for (ask in queue) bestEffort {
-                    val targets = store.candidates()
-                    if (targets.isNotEmpty() && resolvePendingQuestion(ask.agent, ask.clock, ask.id)) {
-                        for (binding in targets) bestEffort send@{
-                            val target = store.eligible(binding) ?: return@send
-                            val status = withTimeoutOrNull(10_000) {
-                                runInterruptible { sendPush(config, target, ask.agent) }
-                            }
-                            if (status == 404 || status == 410) store.expire(binding)
+                    val targets = store.candidates(ask.agent)
+                    if (targets.isEmpty()) return@bestEffort
+                    val user = ownerOf(ask.agent) ?: return@bestEffort
+                    val pending = withContext(userContextElement(user)) {
+                        resolvePendingQuestion(ask.agent, ask.clock, ask.id)
+                    }
+                    if (!pending) return@bestEffort
+                    for (binding in targets) bestEffort send@{
+                        val target = store.eligible(ask.agent, binding) ?: return@send
+                        val status = withTimeoutOrNull(10_000) {
+                            runInterruptible { sendPush(config, target, ask.agent) }
                         }
+                        if (status == 404 || status == 410) store.expire(ask.agent, binding)
                     }
                 }
             }

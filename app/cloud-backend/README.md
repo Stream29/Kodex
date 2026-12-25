@@ -163,6 +163,7 @@ Used by Native `kodex` CLI/TUI (`Authorization: Bearer`) and Browser login (`POS
 
 ```bash
 java -jar kodex-cloud-backend-all.jar token create \
+  --user-id alice \
   --label "laptop-cli" \
   --role frontend \
   --expires-days 90
@@ -174,27 +175,28 @@ Strictly bound to one `environment_id` and permitted **only** on `/agent/v1/conn
 
 ```bash
 java -jar kodex-cloud-backend-all.jar token create \
+  --user-id alice \
   --label "workstation-linux" \
   --role agent \
   --environment-id env-workstation-linux
 ```
 
-*(Omit `--environment-id` to auto-generate a UUIDv4 environment ID.)*
+Use an existing environment owned by this user. For a tenant environment, specify `--scope tenant` and a tenant Owner's user ID. Register a new environment through device approval or a connect command.
 
 ### Inspect & Revoke
 
 ```bash
 # List token metadata (never prints secrets or hashes)
-java -jar kodex-cloud-backend-all.jar token list
+java -jar kodex-cloud-backend-all.jar token list --user-id alice
 
 # Revoke a device token (immediately invalidates Bearer access and derived browser cookies)
-java -jar kodex-cloud-backend-all.jar token revoke --id <token_id>
+java -jar kodex-cloud-backend-all.jar token revoke --user-id alice --id <token_id>
 
 # List registered execution environments
-java -jar kodex-cloud-backend-all.jar env list
+java -jar kodex-cloud-backend-all.jar env list --user-id alice
 
 # Revoke an execution environment in PostgreSQL (bounded detection by running backend via periodic PG re-verification)
-java -jar kodex-cloud-backend-all.jar env revoke --id <environment_id>
+java -jar kodex-cloud-backend-all.jar env revoke --user-id alice --id <environment_id>
 ```
 
 Authenticated `FrontendClient` operators inspect and manage environments over `/rpc/v1` (`GlobalRpc`):
@@ -212,7 +214,7 @@ On each machine hosting local workspace execution (outbound-only WSS; no inbound
 
 ```bash
 # Approve registration in a browser and save the `daemon` section to ~/.kodex/auth.yml (0600).
-# Use --password for a hidden terminal prompt, --file <path> with --username for a regular password file,
+# Use --password for a hidden terminal prompt, --file <path> with --user-id for a regular password file,
 # or --token for a preissued environment token.
 kodex daemon register \
   --backend-url https://kodex.example.com:8443 \
@@ -236,13 +238,13 @@ kodex daemon run \
 
 ### B. Native CLI & TUI (`kodex`)
 
-Sign in from a terminal or desktop device to obtain a `FrontendClient` token. `config login` accepts browser approval, a hidden password prompt (`--password`), a regular password file (`--file <path>` with `--username`), or a preissued `--token`. Runtime `kodex tui` and CLI commands resolve credentials from environment variables (`KODEX_BACKEND_URL` / `KODEX_BACKEND_TOKEN`) or saved `~/.kodex/auth.yml` (`--config` / `KODEX_AUTH_CONFIG`), with tokens scoped to their backend URL.
+Sign in from a terminal or desktop device to obtain a `FrontendClient` token. `config login` accepts browser approval, a hidden password prompt (`--password`), a regular password file (`--file <path>` with `--user-id`), or a preissued `--token`. Runtime `kodex tui` and CLI commands resolve credentials from environment variables (`KODEX_BACKEND_URL` / `KODEX_BACKEND_TOKEN`) or saved `~/.kodex/auth.yml` (`--config` / `KODEX_AUTH_CONFIG`), with tokens scoped to their backend URL.
 
 ```bash
 # Sign in via browser approval, or use a hidden password prompt on a headless terminal.
 kodex config login --backend-url https://kodex.example.com:8443
 # Alternatively:
-kodex config login --backend-url https://kodex.example.com:8443 --password --username admin
+kodex config login --backend-url https://kodex.example.com:8443 --password --user-id alice
 
 # Client credentials are saved to ~/.kodex/auth.yml (0600).
 kodex config status
@@ -266,11 +268,11 @@ Inside daemon `spawn_terminal` shells, Kodex automatically injects `KODEX_BACKEN
 
 ### C. Browser Same-Origin Wasm UI
 
-1. Open `https://kodex.example.com:8443/` in a modern browser with WebAssembly support.
-2. Before serving public traffic, initialize the single administrator with `kodex-cloud-backend user init --username <name>`. It prompts for a hidden password (or accepts one line via `--password-stdin`). On an uninitialized server, the startup log also contains a one-time browser setup code. Treat that code as a secret.
+1. Before serving public traffic, provision a tenant and its first Owner with `kodex-cloud-backend user init --tenant-id team --tenant-name Team --user-id alice`. The command prompts for a hidden password or reads one line with `--password-stdin`.
+2. Open `https://kodex.example.com:8443/` in a modern browser with WebAssembly support. Sign in with the user ID and invite other members from the tenant settings.
 3. Browser password and fallback `FrontendClient` token login both set an `HttpOnly; SameSite=Strict` cookie (`kodex_session`, also `Secure` on HTTPS). The backend verifies `Origin` before upgrading cookie-authenticated `/rpc/v1` WebSockets.
 4. Browser sessions have full operator Session/TUI access, but browser cookies cannot call the read-only SQL operations `queryAgentSql` (`G46`) and `getAgentSqlSchema` (`G47`). Both operations accept operator `FrontendClient` bearer tokens and active `AgentCli` bearer tokens.
-5. `kodex-cloud-backend user reset-password` replaces the password and revokes all browser sessions. It does not revoke CLI or daemon device tokens.
+5. `kodex-cloud-backend user reset-password --user-id alice` replaces that user's password and revokes only their browser sessions. It does not revoke CLI or daemon device tokens.
 6. Register a passkey under **Settings → Access / Security** while connected directly to the backend in a browser. Passkeys use the public hostname as their RP ID, so configure `--public-base-url` when serving through a reverse proxy and use the same hostname for subsequent sign-in.
 
 Device authorization uses a five-minute approval code. Compare it with the code shown by the client and approve only sign-ins you initiated. The credential is minted on the first successful poll after approval; an approval that expires unclaimed leaves no active token.

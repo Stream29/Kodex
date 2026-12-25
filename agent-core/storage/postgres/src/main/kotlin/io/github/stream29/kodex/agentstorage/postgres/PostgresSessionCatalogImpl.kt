@@ -79,7 +79,7 @@ public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = 
 
 public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
     AgentsTable.select(AgentsTable.cwdEnvironment, AgentsTable.cwdPath)
-        .where { AgentsTable.agentId eq agentId.value }
+        .where { tenantAgent(agentId) }
         .singleOrNull()
         ?.let { AgentCwd(it[AgentsTable.cwdEnvironment], it[AgentsTable.cwdPath]) }
 

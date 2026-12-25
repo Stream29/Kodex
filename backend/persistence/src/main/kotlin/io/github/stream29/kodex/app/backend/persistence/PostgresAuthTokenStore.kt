@@ -67,7 +67,7 @@ public class PostgresAuthTokenStore(
     private val database: PostgresDatabase,
     private val clock: Clock = Clock.System,
     touchMinIntervalMillis: Long = 60_000L,
-    private val onRevoked: () -> Unit = {},
+    private val onRevoked: (UserId) -> Unit = {},
 ) : AuthTokenStore {
     private val touchInterval = touchMinIntervalMillis.coerceAtLeast(0).milliseconds
     private val tokens = AuthTokens
@@ -245,7 +245,7 @@ public class PostgresAuthTokenStore(
             }
             if (changed > 0) revokeSessions(listOf(id), now)
             changed > 0
-        }.also { if (it) onRevoked() }
+        }.also { if (it) onRevoked(caller.userId) }
     }
 
     internal fun revokeBoundTokens(transaction: JdbcTransaction, environmentId: EnvironmentId, now: Instant): List<String> =
@@ -349,11 +349,15 @@ public class PostgresAuthTokenStore(
     override fun revokeBrowserSession(sessionId: String): Boolean {
         if (sessionId.isBlank()) return false
         val hash = sha256Hex(sessionId)
-        return database.transaction {
-            sessions.update({ (sessions.sessionIdHash eq hash) and sessions.revokedAt.isNull() }) {
+        val revoked = database.transaction {
+            sessions.updateReturning(listOf(sessions.userId), where = {
+                (sessions.sessionIdHash eq hash) and sessions.revokedAt.isNull()
+            }) {
                 it[revokedAt] = clock.now()
-            } > 0
-        }.also { if (it) onRevoked() }
+            }.singleOrNull()?.get(sessions.userId)
+        } ?: return false
+        onRevoked(UserId(revoked))
+        return true
     }
 
     private fun JdbcTransaction.deleteExpiredSessions(now: Instant): Int = sessions.deleteWhere {

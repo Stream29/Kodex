@@ -17,6 +17,9 @@ import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.env.protocol.AcpStreamCreditWindowChunks
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.environment.host.AcpOpenRequest
 import io.github.stream29.kodex.environment.host.EnvironmentAcpTransport
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
@@ -128,7 +131,7 @@ public class RedisAcpBridges(
         val key = agent?.let(::ownerKey) ?: "$prefix:probe:$id"
         val owner = Json.encodeToString(BridgeOwner(id, request.workerReplicaId, request.invocationId, env, gen))
         val changes = "$key:changes"
-        fun streamId(direction: String) = "acp:$id:$direction"
+        fun streamId(direction: String) = "acp:${environment.envOwner.environmentPartition()}:$id:$direction"
 
         suspend fun update(op: String, value: String = ""): String = command(
             key, env, op, owner, Json.encodeToString(environment), value, agent,
@@ -172,10 +175,10 @@ public class RedisAcpBridges(
         turnLease: TurnLeaseId?,
     ): Pair<Long, RemoteAcpTransport> {
         require(agent == null || (turnLease != null && !invocationId.isNullOrBlank()))
-        val environment = owners.current(id) ?: throw AcpEnvironmentOfflineException(id.value)
+        val environment = channel().boundOwner(id) ?: throw AcpEnvironmentOfflineException(id.value)
         // Route late receipts without a reverse index or a surviving WS-side handle.
         val bridgeId = (agent?.let { "${it.value}." } ?: "") + UUID.randomUUID().toString()
-        val request = AcpOpenRequest(id, bridgeId, replicaId, agent?.value, invocationId, command, args, url)
+        val request = AcpOpenRequest(currentUser(), id, bridgeId, replicaId, agent?.value, invocationId, command, args, url)
         val route = Route(request, environment)
         val c2d = route.create("c2d")
         val d2c = try {
@@ -189,7 +192,7 @@ public class RedisAcpBridges(
             c2d.send(bytes)
         }, d2c::consume, d2c::complete)
         val ready = CompletableDeferred<Unit>()
-        val worker = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+        val worker = scope.launch(userContextElement(request.caller), start = CoroutineStart.UNDISPATCHED) {
             try {
                 currentCoroutineContext().ensureActive()
                 route.acquire(turnLease)
@@ -253,15 +256,15 @@ public class RedisAcpBridges(
 
     /** Called by the environment command pump. Never hold up sibling commands while waiting for Ready. */
     public fun openLocal(live: LiveAgentSession, request: AcpOpenRequest) {
-        if (live.environmentId != request.environmentId) return
+        if (live.environmentId != request.environmentId || !live.owner(replicaId).permits(request.caller)) return
         if (!listening.get()) bind(turns)
         val route = Route(request, live.owner(replicaId))
-        scope.launch {
+        scope.launch(userContextElement(request.caller)) {
             var attached: EnvironmentAcpTransport? = null
             var credentialId: String? = null
             var claimed = false
             try {
-                if (route.update("check") != "opening") return@launch
+                if (channel().boundOwner(route.env) != route.environment || route.update("check") != "opening") return@launch
                 val c2d = route.claim("c2d")
                 claimed = true
                 val d2c = route.claim("d2c")
@@ -285,7 +288,7 @@ public class RedisAcpBridges(
                 withTimeout(OpenTimeout) {
                     check(channel().sendAcpOpen(live,
                         EnvironmentControlFrame.AcpBridgeOpen(live.generation, route.id, request.command, request.args, environment),
-                    ) { route.update("check") == "opening" })
+                    ) { channel().boundOwner(route.env) == route.environment && route.update("check") == "opening" })
                     bridge.awaitReady()
                 }
                 check(route.update("ready") == "ready" && (bridge.isOpen || bridge.cleanExit))
@@ -374,6 +377,7 @@ public class RedisAcpBridges(
 
     private suspend fun lookup(
         agentId: AgentId, invocationId: String?, envId: String, generation: Long?, write: AcpProjectionWrite? = null,
+        credentialProbe: Boolean = false,
     ): String? {
         val raw = rawOwner(agentId) ?: return null
         val owner = Json.decodeFromString<BridgeOwner>(raw)
@@ -382,6 +386,12 @@ public class RedisAcpBridges(
             (write != null && (owner.bridgeId != write.bridgeId || owner.workerReplicaId != replicaId))
         ) return null
         val environment = owners.current(owner.envId)?.takeIf { it.generation.value == owner.gen } ?: return null
+        // Credential liveness predates request binding. A detached publisher must match the exact
+        // bridge and worker above. Neither path is allowed to read the configuration projection.
+        if (!credentialProbe) {
+            val caller = currentUserOrNull()
+            if (caller == null && write == null || caller != null && !environment.permits(caller)) return null
+        }
         val op = when {
             write != null -> "attach"
             invocationId == null -> "projection"
@@ -395,7 +405,7 @@ public class RedisAcpBridges(
     }
 
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
-        lookup(agentId, invocationId, envId, generation) != null
+        lookup(agentId, invocationId, envId, generation, credentialProbe = true) != null
 
     override suspend fun currentLiveAttachment(
         agentId: AgentId, invocationId: String, envId: String, generation: Long,
@@ -409,6 +419,10 @@ public class RedisAcpBridges(
     }
 
     override fun observeProjection(agentId: AgentId, environmentId: String): Flow<AcpConfigProjection?> = flow {
+        if (channel().inventory.bindEnvironment(currentUser(), EnvironmentId(environmentId)) == null) {
+            emit(null)
+            return@flow
+        }
         bus.withSubscription("${ownerKey(agentId)}:changes", capacity = 1) { signals ->
             while (currentCoroutineContext().isActive) {
                 val raw = lookup(agentId, null, environmentId, null)

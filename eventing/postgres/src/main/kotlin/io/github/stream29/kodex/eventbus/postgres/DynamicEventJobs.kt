@@ -105,7 +105,10 @@ public fun PgHandlers.bindDynamicEventJobs(schema: String) {
         val command = TurnControl.AwaitTimeout(
             "await.timeout:${firing.id.key.value}:${firing.id.version.revision}", RevertClock(anchor.revertClock), anchor,
         )
-        PgEffect { now -> PostgresEventLedger(this, schema).enqueueDirectWakeup(agent, command, now) }
+        PgEffect { now ->
+            val owner = wakeupOwner(agent, lock = true) ?: return@PgEffect
+            PostgresEventLedger(this, schema, owner.tenantId).enqueueDirectWakeup(agent, command, now)
+        }
     }
     bind(CollectEventsJob) {
         PgEffect { now -> PostgresEventLedger(this, schema).gc(now) }

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.agentturn.core
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -10,11 +11,14 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.contract.isParkedStopLease
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import kotlin.uuid.Uuid
 
 private val watchdogLogger = KotlinLogging.logger {}
@@ -27,14 +31,17 @@ private val watchdogLogger = KotlinLogging.logger {}
  */
 public fun TurnWatchdog(
     turnStore: TurnStore,
+    activeOwner: suspend (AgentId) -> UserContext?,
     inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
 ): TurnWatchdog = TurnWatchdogImpl(
     turnStore = turnStore,
+    activeOwner = activeOwner,
     inspectEntry = inspectEntry,
 )
 
 private class TurnWatchdogImpl(
     private val turnStore: TurnStore,
+    private val activeOwner: suspend (AgentId) -> UserContext?,
     private val inspectEntry: suspend (WatchdogEntry) -> TurnAgentSnapshot?,
 ) : TurnWatchdog {
     override suspend fun reconcileExpired(limit: Int): Int {
@@ -61,7 +68,17 @@ private class TurnWatchdogImpl(
     private suspend fun reconcileExpiredEntry(entry: WatchdogEntry): Boolean {
         // Claiming evicts the expired lease and publishes NotActive. Later effects are fenced
         // by the same claim; PG pre-sealing runs before deciding Stop/recovery disposition.
-        val snapshot = inspectEntry(entry)
+        val owner = activeOwner(entry.agentId) ?: return turnStore.discardWatchdogWorkIfClaimed(entry)
+        return withContext(userContextElement(owner)) {
+            val snapshot = inspectEntry(entry)
+            if (snapshot != null && activeOwner(entry.agentId) == null) {
+                return@withContext turnStore.discardWatchdogWorkIfClaimed(entry)
+            }
+            reconcileSnapshot(entry, snapshot)
+        }
+    }
+
+    private suspend fun reconcileSnapshot(entry: WatchdogEntry, snapshot: TurnAgentSnapshot?): Boolean {
         val removed = if (snapshot == null) {
             turnStore.discardWatchdogWorkIfClaimed(entry)
         } else {

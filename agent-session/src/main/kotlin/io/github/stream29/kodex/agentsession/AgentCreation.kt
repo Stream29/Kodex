@@ -16,7 +16,8 @@ import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.app.settings.contract.isLlmCatalogConnected
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -56,12 +57,10 @@ public fun resolveAgentCreation(
     defaults: KodexNewSessionSettings,
     requestedCwd: AgentCwd?,
     requestedProvider: AgentProviderSelection?,
-    soleOnlineEnvironment: String?,
     acpConfig: AcpClientConfig?,
     catalog: ProviderCatalogEntry? = null,
 ): AgentCreation {
-    val base = source?.cwd ?: (defaults.defaultEnvironmentId ?: soleOnlineEnvironment)
-        ?.let { AgentCwd(it, "~") }
+    val base = source?.cwd ?: defaults.defaultEnvironmentId?.let { AgentCwd(it, "~") }
     val cwd = requestedCwd ?: base ?: return AgentCreation.Rejected(Rejection.EnvironmentRequired)
     val sameEnvironment = cwd.environmentId == base?.environmentId
     if (!sameEnvironment && !isAbsoluteOrHome(cwd.path)) return AgentCreation.Rejected(Rejection.InvalidDirectory)
@@ -152,7 +151,7 @@ public fun isAbsoluteOrHome(path: String): Boolean =
 
 /** Shared I/O adapter for roots and children; no allocation happens before the directory is validated. */
 public class AgentCreationResolver(
-    private val defaults: () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
+    private val defaults: suspend () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
     private val resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
     private val resolveCatalogWithIdentity: (suspend (String?, Boolean) -> CreationCatalogHandle?)? = null,
     private val revalidateCatalog: (suspend (String, Any) -> ProviderCatalogEntry?)? = null,
@@ -206,9 +205,12 @@ public class AgentCreationResolver(
                 return AgentCreation.Rejected(if (isRoot) Rejection.InvalidSource else it)
             }
         }
-        val fallbackEnvironment = if (source == null && defaults.defaultEnvironmentId == null) {
-            environments().filter { it.status == EnvironmentStatus.Online }.singleOrNull()?.environmentId?.value
-        } else null
+        val environmentId = cwd?.environmentId ?: source?.cwd?.environmentId ?: defaults.defaultEnvironmentId
+            ?: return AgentCreation.Rejected(Rejection.EnvironmentRequired)
+        val owner = currentUser()
+        if (environments().none { it.environmentId.value == environmentId && it.owner?.isVisibleTo(owner) == true }) {
+            return AgentCreation.Rejected(Rejection.UnknownEnvironment)
+        }
         val config = selectProvider(source, defaults, provider)
         val acp = (config as? AgentProviderConfig.Acp)?.let { acpClientLookup?.getClientConfig(it.clientConfigId) }
         val catalogHandle: CreationCatalogHandle?
@@ -232,7 +234,7 @@ public class AgentCreationResolver(
             }
         }
         val decision = resolveAgentCreation(
-            source, defaults, cwd, provider, fallbackEnvironment, acp, catalog,
+            source, defaults, cwd, provider, acp, catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
         val resolvedRowSource = when (val bound = decision.settings.runner.providerConfig) {

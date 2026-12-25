@@ -3,12 +3,18 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentOwner
 import io.github.stream29.kodex.environment.host.EnvironmentOwnerDirectory
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
+import java.util.Base64
 import kotlinx.serialization.json.Json
+
+/** Identifiers may contain Redis separators; encode the complete tagged owner as one component. */
+internal fun ResourceOwner.environmentPartition(): String =
+    Base64.getUrlEncoder().withoutPadding().encodeToString(Json.encodeToString(this).encodeToByteArray())
 
 /** A lease is routable from the instant it exists. No pre-Welcome state is stored in Redis. */
 public class RedisEnvironmentOwnerDirectory(
@@ -21,7 +27,7 @@ public class RedisEnvironmentOwnerDirectory(
         channel: String, capacity: Int, block: suspend (kotlinx.coroutines.channels.ReceiveChannel<*>) -> T,
     ): T = bus.withSubscription(channel, capacity, block = block)
 
-    private val prefix = "${namespace.trimEnd(':')}:env"
+    private val prefix = "${namespace.trimEnd(':')}:env:v22"
     override val changes: String = "$prefix:changes"
     internal fun key(id: EnvironmentId): String = "$prefix:owner:${id.value}"
     override fun takeover(id: EnvironmentId): String = "$prefix:takeover:${id.value}"

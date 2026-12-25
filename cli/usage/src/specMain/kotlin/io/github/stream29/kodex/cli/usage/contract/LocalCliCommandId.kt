@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.usage.contract
 
-private const val loginSynopsis = "[--backend-url URL] [--token TOKEN | --username USERNAME [--password | --file PATH]]"
+private const val loginSynopsis = "[--backend-url URL] [--token TOKEN | --user-id ID [--password | --file PATH]]"
 
 /** Client commands in help order, including the launcher handled before CLI dispatch. */
 public enum class LocalCliCommandId(command: String, synopsis: String = "") {
@@ -9,10 +9,10 @@ public enum class LocalCliCommandId(command: String, synopsis: String = "") {
     ConfigLogin("config login", "$loginSynopsis [--config PATH]"),
     ConfigStatus("config status", "[--config PATH]"),
     ConfigLogout("config logout", "[--config PATH]"),
-    DaemonRegister("daemon register", "$loginSynopsis [--name NAME]"),
+    DaemonRegister("daemon register", "$loginSynopsis [--env-id ID] [--name NAME] [--scope user|tenant]"),
     DaemonRun("daemon run", "[--env-id ID] [--name NAME] [--config PATH]"),
     DaemonStatus("daemon status", "[--config PATH] [--json]"),
-    DaemonEnroll("daemon enroll", "--backend-url URL --token TOKEN [--name NAME] [--foreground]"),
+    DaemonEnroll("daemon enroll", "--backend-url URL --token TOKEN [--scope user|tenant] [--name NAME] [--foreground]"),
     ;
 
     public val path: List<String> = command.split(' ')

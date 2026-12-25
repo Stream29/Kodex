@@ -9,11 +9,14 @@ import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.AgentTurnError
-import io.github.stream29.kodex.app.backend.persistence.InvalidFrontendErrorHooks
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSessionCatalog
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.auth.AuthService
+import io.github.stream29.kodex.auth.TenantInvitationService
+import io.github.stream29.kodex.auth.TenantMembershipService
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -25,12 +28,14 @@ import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.TokenRole
-import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectRequest
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
 import io.github.stream29.kodex.mcp.backend.McpLogin
 import io.github.stream29.kodex.mcp.backend.McpBackendManager
@@ -63,32 +68,30 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     schedules: ScheduleService,
     providers: ProviderManager,
     unified: PostgresUnifiedSettingsStore,
-    edits: CloudSettingsEdits,
+    hooks: PostgresUserNotificationHookStore,
     acp: AcpClientConfigService,
     usage: AcpAccountUsageStore,
     shells: ShellCatalogService,
     mcp: McpBackendManager,
     login: McpLogin,
     oauthStore: ProviderOAuth,
+    mcpStore: PostgresMcpServerStore,
     connectStore: EnvironmentInventory,
     environmentBridge: CloudEnvironmentRuntimeBridge,
-    turnErrors: Flow<AgentTurnError>,
-    reportFrontendError: suspend (String?) -> Unit,
-    catalogNonce: Flow<Long>,
+    turnErrors: (UserContext) -> Flow<AgentTurnError>,
+    reportFrontendError: suspend (UserContext, String?) -> Unit,
+    catalogNonce: (UserContext) -> Flow<Long>,
     catalog: PostgresUnifiedSessionCatalog,
 ) {
-    // Selection never waits for the independently cancellable enumeration request.
-    unary(G.validateEnvironmentDirectory) { p, query -> daemon { admission.read { EnvironmentFileSystem.validateDirectory(environmentBridge.currentHub()?.channel, p.environmentId.value, query) } } }
-    unary(G.listEnvironmentEntries) { p, query -> daemon { admission.read {
-        val channel = environmentBridge.currentHub()?.channel
-        EnvironmentFileSystem.listEntries(channel, p.environmentId.value, query) { environmentBridge.currentHub()?.channel === channel }
-    } } }
-    unary(G.openEnvironmentFileLocally) { p, query -> daemon { admission.run { EnvironmentFileSystem.bind(environmentBridge.currentHub()?.channel, p.environmentId.value).openFileLocally(query) } } }
+    registerSettingsDomains(admission, unified, hooks)
+    registerMcpDomains(admission, mcpStore, mcp, login, oauthStore)
+    registerResourceDomains(admission, providers, acp, usage)
+    registerEnvironmentDomains(admission, connectStore, environmentBridge, shells)
 
-    stream(G.turnErrors) { _, _ -> turnErrors }
+    stream(G.turnErrors) { _, _ -> turnErrors(identity.user) }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireProjectionOperator()
-        admission.read { catalogNonce }
+        admission.read { catalogNonce(identity.user) }
     }
     suspend fun <T> CloudBusinessCall.catalogRead(block: suspend () -> T): T {
         requireProjectionOperator()
@@ -119,67 +122,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
         }
     }
 
-    stream(G.getSettingsFlow) { _, _ -> admission.read { unified.settings } }
-    unary(G.compareAndSetSettings) { _, b ->
-        globalOutcome {
-            admission.run {
-                edits.updateBackend(
-                    b.expect,
-                    b.update,
-                    providers,
-                    acp,
-                    hookRejection = BusinessErrorCode.INVALID_SETTINGS,
-                )
-            }
-        }
-    }
-    unary(G.reportFrontendError) { _, b -> admission.run { reportFrontendError(b.message) } }
-
-    // G89–G100: Providers Registry, Per-Provider Catalogs & Per-Provider Usage
-    stream(G.getProvidersFlow) { _, _ -> admission.read { providers.providersFlow } }
-    unary(G.upsertApiKeyProvider) { _, b -> globalOutcome { admission.run { providers.upsertApiKey(b) } } }
-    unary(G.updateProvider) { _, b -> globalOutcome { admission.run { providers.update(b) } } }
-    unary(G.deleteProvider) { _, b -> globalOutcome { admission.run { providers.delete(b.providerId) } } }
-    unary(G.testProviderConnection) { _, b -> globalOutcome { admission.run { providers.testConnection(b.providerId) } } }
-    stream(G.getProviderCatalogsFlow) { _, _ -> admission.read { providers.catalog.catalogsFlow } }
-    unary(G.refreshProviderModelCatalog) { _, b ->
-        if (b.providerId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        globalOutcome { admission.run { providers.catalog.refreshModelCatalog(b.providerId) } }
-    }
-    unary(G.getProviderAccountUsage) { p, _ -> globalOutcome { admission.run { providers.catalog.getProviderAccountUsage(p.providerId) } } }
-    unary(G.refreshProviderAccountUsage) { p, _ -> globalOutcome { admission.run { providers.catalog.refreshAccountUsage(p.providerId) } } }
-    unary(G.consumeProviderUsageReset) { p, b ->
-        if (b.creditId.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-        globalOutcome { admission.run { providers.catalog.consumeUsageReset(p.providerId, b.creditId) } }
-    }
-
-    // G102–G105: ACP Client Profiles
-    unary(G.listAcpClientConfigs) { _, _ -> admission.run { acp.listClientConfigs() } }
-    unary(G.upsertAcpClientConfig) { _, b ->
-        globalOutcome {
-            admission.run { acp.upsertChecked(b.id, b.name, b.environmentId, b.command, b.args, b.defaults) }
-        }
-    }
-    unary(G.deleteAcpClientConfig) { _, b -> globalOutcome { admission.run { acp.deleteClientConfig(b.id) } } }
-    unary(G.probeAcpClientConfigOptions) { _, b ->
-        globalOutcome { admission.run { acp.probeChecked(b.id, b.cwd) } }
-    }
-    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { admission.run(cancelWithCaller = true) { usage.readUsage(p.clientId) } } }
-    unary(G.refreshAcpClientAccountUsage) { p, b ->
-        globalOutcome { admission.run { usage.refreshChecked(p.clientId, b.maxAgeSeconds) } }
-    }
-
-    stream(G.getMcpServersFlow) { _, _ -> admission.read { mcp.servers } }
-    unary(G.reconnectMcpServer) { _, b -> globalOutcome { admission.run { mcp.reconnect(b.serverName) } } }
-    unary(G.logoutMcpServer) { _, b -> globalOutcome { admission.run { login.logout(b.serverName, oauthStore) } } }
-
-    stream(G.getEnvironmentsFlow) { _, _ -> admission.read { environmentBridge.getEnvironmentsFlow() } }
-    unary(G.revokeEnvironment) { _, b -> admission.run { connectStore.revoke(b.environmentId) } }
-    unary(G.renameEnvironment) { _, b -> globalOutcome { admission.run { connectStore.renameChecked(b.environmentId, b.displayName) } } }
-    unary(G.listEnvironmentShells) { p, _ -> globalOutcome { admission.read { shells.list(p.environmentId) } } }
-    unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.upsert(b) } } }
-    unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { admission.run { shells.removeDerived(b) } } }
-    unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { admission.run { shells.refresh(p.environmentId) } } } }
+    unary(G.reportFrontendError) { _, b -> admission.run { reportFrontendError(identity.user, b.message) } }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
     unary(G.deleteSchedule) { _, b -> admission.run { schedules.delete(b.scheduleId) } }
@@ -200,23 +143,46 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
     inventory: EnvironmentInventory,
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
+    membership: TenantMembershipService,
+    invitations: TenantInvitationService,
     onTokenRevoked: (String) -> Unit,
 ) {
     val io = tokenStore.ioDispatcher
-    fun CloudBusinessCall.accessOrigin(): Pair<String, String> =
-        resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl to clientIpRateLimitKey(requestCall, proxies)
-
-    fun <P, B, R> account(spec: BusinessHttpRoute<P, B, R>, handle: suspend (B, String) -> R) {
+    fun <B, R> account(
+        spec: BusinessHttpRoute<Unit, B, R>,
+        ownerOnly: Boolean = false,
+        handle: suspend CloudBusinessCall.(B) -> R,
+    ) {
         unary(spec) { _, body ->
             requireProjectionOperator()
-            handle(body, accessOrigin().second)
+            if (ownerOnly && identity.user.role != TenantRole.Owner) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            handle(body)
         }
     }
-    unary(G.createEnvironmentConnectCommand) { _, body ->
-        globalOutcome { inventory.createConnectCommand(accessOrigin().first, body) }
+    account(G.updateProfile) {
+        if ('\u0000' in it.displayName) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        membership.updateProfile(identity.user, it.displayName)
     }
-    account(G.listDeviceTokens) { _, _ -> withContext(io) { auth.listTokens().map { it.accessInfo() } } }
-    account(G.createDeviceToken) { request, _ -> globalOutcome {
+    account(G.getTenant) { membership.membership(identity.user).tenant }
+    account(G.updateTenantName, ownerOnly = true) {
+        if (it.name.isBlank() || '\u0000' in it.name) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        membership.rename(identity.user, it.name)
+    }
+    account(G.listTenantMembers) { membership.membership(identity.user).members }
+    account(G.updateMemberRole, ownerOnly = true) { membership.changeRole(identity.user, it.userId, it.role) }
+    account(G.removeMember, ownerOnly = true) { membership.remove(identity.user, it.userId) }
+    account(G.listTenantInvitations, ownerOnly = true) { invitations.list(identity.user) }
+    account(G.createTenantInvitation, ownerOnly = true) {
+        if (it.expiresInHours <= 0) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        invitations.create(identity.user, it)
+    }
+    account(G.revokeTenantInvitation, ownerOnly = true) { invitations.revoke(identity.user, it.inviteId) }
+    unary(G.createEnvironmentConnectCommand) { _, body ->
+        val baseUrl = resolveEffectiveOrigin(requestCall, config, proxies).effectivePublicBaseUrl
+        globalOutcome { inventory.createConnectCommand(identity.user, identity.user.requireWriteOwner(body.scope), baseUrl, body) }
+    }
+    account(G.listDeviceTokens) { withContext(io) { auth.listTokens(identity.user).map { it.accessInfo() } } }
+    account(G.createDeviceToken) { request -> globalOutcome {
         val wireRole = if (request.role == AccessDeviceRole.Frontend) "frontend" else "agent"
         val target = DeviceTokenTarget.parse(wireRole, request.label, request.environmentId)
             ?: throw IllegalArgumentException(
@@ -227,32 +193,33 @@ internal fun CloudBusinessRoutes.registerAccountAccessDomains(
             Clock.System.now() + it.days
         }
         withContext(io) {
-            val issued = auth.createToken(target, expiresAt)
+            val issued = auth.createToken(identity.user, target, expiresAt, request.scope)
             IssuedAccessDeviceToken(issued.record.accessInfo(), issued.plaintextToken)
         }
     } }
-    account(G.revokeDeviceToken) { request, _ ->
+    account(G.revokeDeviceToken) { request ->
         val id = request.id.trim()
-        val revoked = withContext(io) { auth.revokeToken(id) }
+        val revoked = withContext(io) { auth.revokeToken(identity.user, id) }
         if (revoked) onTokenRevoked(id)
         revoked
     }
-    account(G.listPasskeys) { _, _ -> withContext(io) {
-        auth.listPasskeys().map { AccessPasskey(it.id, it.label, it.createdAt, it.lastUsedAt) }
+    account(G.listPasskeys) { withContext(io) {
+        auth.listPasskeys(identity.user).map { AccessPasskey(it.id, it.label, it.createdAt, it.lastUsedAt) }
     } }
-    account(G.deletePasskey) { request, _ -> withContext(io) { auth.deletePasskey(request.id) } }
-    account(G.changeAccessPassword) { request, rateLimitIp ->
+    account(G.deletePasskey) { request -> withContext(io) { auth.deletePasskey(identity.user, request.id) } }
+    account(G.changeAccessPassword) { request ->
+        val rateLimitIp = clientIpRateLimitKey(requestCall, proxies)
         val current = request.currentPassword.toCharArray()
         val replacement = request.newPassword.toCharArray()
         try {
-            withContext(io) { auth.changePassword(rateLimitIp, current, replacement) }
+            withContext(io) { auth.changePassword(identity.user, rateLimitIp, current, replacement) }
         } finally {
             current.fill('\u0000')
             replacement.fill('\u0000')
         }
     }
 
-    account(G.logoutAllBrowserSessions) { _, _ -> withContext(io) { auth.logoutAllBrowserSessions() } }
+    account(G.logoutAllBrowserSessions) { withContext(io) { auth.logoutAllBrowserSessions(identity.user) } }
 }
 
 internal class InvalidAccessDeviceTarget : Exception()
@@ -325,12 +292,6 @@ internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): T
     }
     if (marker != null) return BusinessRejected(marker.code, marker.effect, message = failure.message, cause = failure)
     return when (val classified = original.cause) {
-        is InvalidFrontendErrorHooks -> BusinessRejected(
-            BusinessErrorCode.INVALID_SETTINGS,
-            BusinessEffect.NotApplied,
-            message = failure.message,
-            cause = failure,
-        )
         is InvalidAccessDeviceTarget -> BusinessRejected(
             BusinessErrorCode.INVALID_ACCESS_TARGET,
             BusinessEffect.NotApplied,

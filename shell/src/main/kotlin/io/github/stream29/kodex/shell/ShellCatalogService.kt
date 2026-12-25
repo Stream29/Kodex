@@ -26,10 +26,9 @@ public fun interface ShellProbePort {
 
 public class ShellCatalogService(
     private val store: EnvironmentShellStore,
+    public val resolver: EnvironmentShellResolver,
     private val probe: ShellProbePort,
 ) {
-    public val resolver: EnvironmentShellResolver = EnvironmentShellResolver(store)
-
     public suspend fun list(envId: EnvironmentId): EnvironmentShellCatalog = ShellRules.buildCatalog(store.read(envId))
 
     public suspend fun availableNames(envId: EnvironmentId): List<String> =

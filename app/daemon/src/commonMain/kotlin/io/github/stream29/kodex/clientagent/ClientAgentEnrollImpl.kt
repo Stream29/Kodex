@@ -65,6 +65,7 @@ internal suspend fun executeClientAgentEnrollInternal(
             httpBaseUrl = endpoint.httpBaseUrl,
             request = EnvironmentEnrollmentRedeemRequest(
                 enrollmentToken = cleanToken,
+                scope = options.scope,
                 displayName = normalizedName,
                 hostname = hostname,
                 osPlatform = osPlatform,
@@ -150,7 +151,7 @@ private suspend fun redeemEnrollmentToken(
     if (reply.status != 200) {
         reply.reject(
             summary = when (reply.status) {
-                401 -> "The enrollment token was not accepted."
+                422 -> "The enrollment token is invalid, expired or bound to a different scope."
                 403 -> "The backend refused access to the enrollment service."
                 429 -> "Too many enrollment attempts. Try again later."
                 else -> "The backend rejected the enrollment request."

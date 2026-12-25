@@ -7,6 +7,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
@@ -86,7 +87,7 @@ public sealed interface RemoteExecutionResult<out T> {
 
         /** Diagnostics must never perform a second owner lookup after a possibly effective call. */
         public fun workspaceToolMessage(channel: EnvironmentChannel): String {
-            val name = channel.inventory.runtimeEnvironments.value
+            val name = channel.inventory.snapshot(currentUser())
                 .firstOrNull { it.environmentId == environmentId }
                 ?.displayName?.trim()?.takeIf(String::isNotEmpty)
                 ?.protectEnvironmentDiagnostic()?.singleLineDiagnostic()

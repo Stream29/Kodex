@@ -59,6 +59,22 @@ val directWakeupTest by testSuite {
         }
     }
 
+    test("target deletion settles listeners without an owner delivery or deleted target metadata") {
+        val body = DynamicEventBody.TargetDeleted
+        val payload = DynamicEventRecordPayload(body = body)
+        val fact = PendingEvent("agent:7:completed", payload = payload, deadline = deadline)
+        assertNull(body.toOwnerSteerableOrNull())
+        assertEquals(emptyList(), fact.emissionWakeups(emptyList()))
+        val wakeup = fact.emissionWakeups(listOf(observer)).single()
+        assertEquals(observer, wakeup.agentId)
+        val steer = assertIs<TurnControl.Steer>(wakeup.command)
+        assertNull(steer.ownerAgentId)
+        assertIs<Work.Event.DynamicEventObserved>(steer.events.single())
+        val occurred = assertNotNull(steer.occurredEvent)
+        assertEquals("""{"type":"target_deleted"}""", occurred.payloadJson)
+        assertEquals(body, occurred.decodeBody())
+    }
+
     test("late terminal registration reuses the frozen command only for the new listener") {
         val ref = EnvironmentTerminalRef.fromSequence(42L)
         val body = DynamicEventBody.TerminalExited(ref, "build", "make", StableTerminalExitedEvent.Status.Exited, 0)

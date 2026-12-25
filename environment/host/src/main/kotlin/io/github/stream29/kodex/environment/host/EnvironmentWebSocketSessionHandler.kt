@@ -25,6 +25,7 @@ import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.utils.zlib.BlockCodecErrorKind
 import io.github.stream29.kodex.utils.zlib.BlockCodecException
 import io.github.stream29.kodex.utils.zlib.ZlibFormat
@@ -519,6 +520,7 @@ public class LiveAgentSession internal constructor(
     public val generation: ConnectionGeneration,
     internal val kodexHome: String,
     internal val wsSession: EnvironmentFrameSession,
+    public val envOwner: ResourceOwner,
     internal val outgoing: AgentSessionOutgoing = AgentSessionOutgoing(generation),
     @Volatile internal var lastActivityMark: ComparableTimeMark = TimeSource.Monotonic.markNow(),
     @Volatile internal var sessionJob: Job? = null,
@@ -527,7 +529,7 @@ public class LiveAgentSession internal constructor(
     internal val closed: Boolean get() = phase == SessionPhase.Closed
     internal val socketCloseDone = CompletableDeferred<Unit>()
     @Volatile internal var disconnect: EnvironmentDisconnect? = null
-    public fun owner(replicaId: String): EnvironmentOwner = EnvironmentOwner(generation, replicaId, kodexHome)
+    public fun owner(replicaId: String): EnvironmentOwner = EnvironmentOwner(generation, replicaId, kodexHome, envOwner)
     // Accessed only under the hub state lock.
     internal val admittingRelayKeys: MutableSet<String> = mutableSetOf()
     internal val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
@@ -594,6 +596,7 @@ internal suspend fun LiveAgentSession.claimOwner(
 public suspend fun EnvironmentChannel.runAgentWebSocketSession(
     session: EnvironmentFrameSession,
     tokenContext: AuthenticatedTokenContext,
+    envOwner: ResourceOwner,
     expectedProtocolVersion: String,
 ) {
     val parent = currentCoroutineContext()[Job]
@@ -626,6 +629,10 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 return@withLock null
             }
 
+            if (envOwner == ResourceOwner.Platform) {
+                reject(HandshakeErrorCode.ENVIRONMENT_MISMATCH, "Invalid environment owner.")
+                return@withLock null
+            }
             if (!isAcceptingConnections) return@withLock null
             val nextGeneration = withContext(store.ioDispatcher) {
                 store.registerHandshake(
@@ -676,6 +683,7 @@ public suspend fun EnvironmentChannel.runAgentWebSocketSession(
                 generation = nextGeneration,
                 kodexHome = hello.kodexHome,
                 wsSession = session,
+                envOwner = envOwner,
                 lastActivityMark = connectedAt,
                 sessionJob = loopJob,
                 phase = SessionPhase.Staging,

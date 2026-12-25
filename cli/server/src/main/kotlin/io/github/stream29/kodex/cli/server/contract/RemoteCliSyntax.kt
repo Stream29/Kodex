@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentSessionType
 import io.github.stream29.kodex.app.settings.contract.GeminiStorageDisclosure
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId.*
+import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
 import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
@@ -182,7 +183,7 @@ private val mcpOAuthConfig = listOf(
     opt("authorization-endpoint", "URL", "Explicit OAuth authorization endpoint URL."),
     opt("token-endpoint", "URL", "Explicit OAuth token endpoint URL."),
     opt("resource", "URI", "Explicit OAuth target resource URI."),
-    opt("scope", "SCOPE", "OAuth scope (repeatable or comma-separated).", repeat = true),
+    opt("oauth-scope", "SCOPE", "OAuth scope (repeatable or comma-separated).", repeat = true),
 )
 
 internal val remoteCliLeaves: List<CliLeaf> = listOf(
@@ -457,23 +458,22 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     },
     CliLeaf(HookList, "List notification hooks and their target environments as JSON.", listOf(
         opt("scope", "all|backend|frontend", "Which hook section to list (default: all)."),
-    )),
-    CliLeaf(HookAdd, "Add a notification hook for a client-agent environment.", listOf(
+    )) { validateHookSection(list = true) },
+    CliLeaf(HookAdd, "Add a personal hook. Filter events in the command.", listOf(
         opt("name", "NAME", "Unique hook name within the selected scope."),
         opt("env", "ENV_NAME", "Target client-agent environment name."),
         opt("command", "COMMAND", "Shell command executed on the target client-agent."),
-        opt("type", "TYPE", "Notification event type (repeatable).", repeat = true),
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
     )) {
         required("--name", "--env", "--command")
-        ParsedStaticArgs.None
+        validateHookSection()
     },
     CliLeaf(HookRemove, "Remove a configured notification hook by name.", listOf(
         opt("name", "NAME", "Name of the hook to remove."),
         opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
     )) {
         required("--name")
-        ParsedStaticArgs.None
+        validateHookSection()
     },
     CliLeaf(Image, "Generate or edit a PNG or animated GIF image.", listOf(
         opt("prompt", "PROMPT", "Image generation or edit prompt.", "p"),
@@ -579,9 +579,9 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         operands = providerId,
         epilog = "Gemini may trigger or join a catalog refresh subject to cooldown. A Responses check does not populate the catalog or verify Web Search access. Success exits 0 with the remote list count (distinct candidates for Gemini, listed remote rows for Responses; may be zero); failure exits 1. Check catalogOutcome; this does not verify inference access.",
     ),
-    CliLeaf(ProviderRouting, "Show or update global tool routing.", listOf(
-        opt("web-search", "ID|none", "Bind a provider with a webSearchModel candidate, or 'none' to disable. Run 'provider models refresh ID' first if needed. Only the ID is saved."),
-        opt("image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
+    CliLeaf(ProviderRouting, "Show effective tool routing or update a settings layer.", listOf(
+        opt("web-search", "ID|none|default", "Set a search provider, disable with 'none', or inherit with 'default'."),
+        opt("image", "ID|none|default", "Set an image provider, disable with 'none', or inherit with 'default'."),
     )),
     CliLeaf(
         ProviderModelsList,
@@ -619,8 +619,8 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(
         ScheduleList,
         "List persisted schedules.",
-        listOf(scheduleTarget, flag("all", "List across all root Agents (Operator only).")),
-        epilog = "Enabled schedules first by trigger time and ID, then paused by ID. --all requires Operator access and cannot combine with --agent.",
+        listOf(scheduleTarget, flag("all", "List schedules across your root Agents.")),
+        epilog = "Enabled schedules first by trigger time and ID, then paused by ID. --all cannot combine with --agent.",
     ) {
         exclusive("--agent", "--all")
         ParsedStaticArgs.None
@@ -691,10 +691,10 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         required("--agent")
         ParsedStaticArgs.None
     },
-    CliLeaf(SettingsGet, "Print backend settings."),
-    CliLeaf(SettingsSet, "Replace the full backend settings snapshot if it has not changed since read.", listOf(
-        opt("json", "JSON", "Complete BackendSettings JSON, not a partial update."),
-        file.copy(description = "Read complete BackendSettings JSON from a Daemon file ([<env>:]<path>)."),
+    CliLeaf(SettingsGet, "Print effective settings or an editable layer with its revision."),
+    CliLeaf(SettingsSet, "Replace one layer using the expectedRevision from settings get --scope user or tenant.", listOf(
+        opt("json", "JSON", "Complete layer JSON with expectedRevision, patch and context directories."),
+        file.copy(description = "Read the layer JSON from a Daemon file ([<env>:]<path>)."),
     )) {
         either("--json", "--file")
         ParsedStaticArgs.None
@@ -781,10 +781,27 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
             "Summaries are single-line display text (ISO controls and U+2028/U+2029 become spaces). " +
             "Non-Bash callers must pass the raw server name as a single argv element instead of evaluating the quoted text, and must never execute summaries.",
     ),
-)
+).map { leaf ->
+    val read = leaf.id == SettingsGet
+    if (!read && !leaf.id.acceptsWriteScope) return@map leaf
+    val scope = if (read) opt("scope", "user|tenant|effective", "Settings layer (default: effective).")
+    else opt("scope", "user|tenant", "Resource owner (default: user). Tenant writes require an Owner.")
+    leaf.copy(options = leaf.options + scope) {
+        requireSyntax(CliScope.parse(option("--scope"), read) != null) { "Invalid --scope. Choose ${scope.value}." }
+        leaf.validate(this)
+    }
+}
 
 internal inline fun requireSyntax(condition: Boolean, message: () -> String) {
     if (!condition) throw UsageError(message())
+}
+
+private fun CliArguments.validateHookSection(list: Boolean = false): ParsedStaticArgs {
+    val scope = option("--scope")
+    requireSyntax(scope == null || scope == "backend" || scope == "frontend" || list && scope == "all") {
+        if (list) "Choose all, backend or frontend for --scope." else "Choose backend or frontend for --scope."
+    }
+    return ParsedStaticArgs.None
 }
 
 internal fun CliArguments.exclusive(vararg options: String) {

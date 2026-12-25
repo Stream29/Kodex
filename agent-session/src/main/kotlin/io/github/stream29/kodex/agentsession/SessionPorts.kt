@@ -10,6 +10,9 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -17,6 +20,7 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 
 /** Verified Agent invocation identity supplied by the transport/authentication boundary. */
 public data class AuthenticatedCaller(
@@ -63,19 +67,44 @@ public fun TurnStore.asTimelineHeadBus(): TimelineHeadBus =
             this@asTimelineHeadBus.headInvalidations(agentId)
     }
 
-internal class AgentAccess(private val agents: AgentReadService, val checkAdmission: () -> Unit) {
-    suspend fun record(agentId: AgentId): StoredAgent {
+internal class AgentAccess(
+    private val agents: AgentReadService,
+    private val checkAdmission: () -> Unit,
+    private val activeAgentOwner: suspend (AgentId) -> UserContext?,
+) {
+    fun caller(): UserContext {
         checkAdmission()
+        return currentUser()
+    }
+
+    suspend fun ownerOrNull(agentId: AgentId): UserContext? {
+        val caller = caller()
+        return activeAgentOwner(agentId)?.takeIf { it.tenantId == caller.tenantId }
+    }
+
+    suspend fun owner(agentId: AgentId): UserContext = ownerOrNull(agentId) ?: throw AgentNotFound()
+
+    suspend fun <T> asOwner(agentId: AgentId, action: suspend () -> T): T =
+        withContext(userContextElement(owner(agentId))) { action() }
+
+    suspend fun requireStreamOwner(agentId: AgentId) {
+        if (owner(agentId).userId != currentUser().userId) throw AgentNotFound()
+    }
+
+    suspend fun record(agentId: AgentId): StoredAgent {
+        owner(agentId)
         return agents.getAgentRecord(agentId) ?: throw AgentNotFound()
     }
 
-    suspend fun storage(agentId: AgentId): KodexAgentStorage {
-        checkAdmission()
+    suspend fun storage(agentId: AgentId, stream: Boolean = false): KodexAgentStorage {
+        if (stream) requireStreamOwner(agentId) else owner(agentId)
         return agents.getAgentStorage(agentId) ?: throw AgentNotFound()
     }
+}
 
-    suspend fun mutableStorage(agentId: AgentId): MutableKodexAgentStorage =
-        checkNotNull(storage(agentId) as? MutableKodexAgentStorage) { "Agent $agentId storage is read-only." }
+internal suspend fun AgentReadService.mutableStorage(agentId: AgentId): MutableKodexAgentStorage {
+    val storage = getAgentStorage(agentId) ?: throw AgentNotFound()
+    return checkNotNull(storage as? MutableKodexAgentStorage) { "Agent $agentId storage is read-only." }
 }
 
 internal suspend fun InvocationVerifierPort.requireLive(agentId: AgentId, expected: String?) {
@@ -88,8 +117,8 @@ internal suspend fun StableUserMessage.withVerifiedAuthor(
     invocations: InvocationVerifierPort,
 ): StableUserMessage {
     val caller = callerContext.currentCaller() ?: return this
-    invocations.requireLive(caller.agentId, caller.invocationId)
     checkAccess(caller.agentId)
+    invocations.requireLive(caller.agentId, caller.invocationId)
     // The author ID is stable. A display-name lookup would change the FIFO fingerprint on rename.
     return copy(authorAgentId = caller.agentId)
 }

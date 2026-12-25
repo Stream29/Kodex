@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
 import io.github.stream29.kodex.agentstorage.postgres.refreshScheduleSessionTypeInTx
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.eventbus.postgres.FireScheduleJob
@@ -29,6 +30,8 @@ import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.eventbus.postgres.scheduleFireJobRef
 import io.github.stream29.kodex.eventbus.postgres.schedulesChangedChannel
 import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.scheduler.contract.Guard
 import io.github.stream29.kodex.scheduler.contract.JobSnapshot
 import io.github.stream29.kodex.scheduler.contract.Mutation
@@ -53,6 +56,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption.PostgreSQL
@@ -117,6 +121,8 @@ public class PostgresScheduleStore(
 
     public override suspend fun <T> write(block: ScheduleWriteTransaction.() -> T): T {
         currentCoroutineContext().ensureActive()
+        // Only the scheduler's lease-verified effect may enter without a caller.
+        currentUser()
         return withContext(NonCancellable) {
             var committedChange = false
             val result = database.suspendTransactionRetryingDrift(dispatcher) {
@@ -151,7 +157,7 @@ public class PostgresScheduleTargetGuard(
         database.suspendTransaction(dispatcher) {
             requireAccess()
             AgentsTable.select(AgentsTable.parentAgentId)
-                .where { AgentsTable.agentId eq agentId.value }
+                .where { (AgentsTable.agentId eq agentId.value) and (AgentsTable.tenantId eq currentUser().tenantId.value) }
                 .singleOrNull()
                 ?.get(AgentsTable.parentAgentId) != null
         }
@@ -183,8 +189,9 @@ public class PostgresScheduleWakeupPort(
         command: TurnControl.Steer,
         createdAt: Instant,
     ) {
-        val pgTx = tx.requirePostgresTransaction()
-        PostgresEventLedger(pgTx, schema).enqueueDirectWakeup(agentId, command, createdAt)
+        val pgTx = tx.requirePgSchedule()
+        PostgresEventLedger(pgTx.tx, schema, checkNotNull(pgTx.lockedTenant))
+            .enqueueDirectWakeup(agentId, command, createdAt)
     }
 }
 
@@ -260,7 +267,19 @@ internal class PgScheduleWriteTransaction(
         it.setTrigger(trigger)
     }.single()[SchedulesTable.scheduleId]
 
-    override fun lockScheduleTree(scheduleId: Long): AgentId? = tx.lockScheduleTreeInTx(scheduleId)
+    var lockedTenant: TenantId? = null
+        private set
+
+    override fun lockScheduleTree(scheduleId: Long): AgentId? {
+        val row = SchedulesTable.select(SchedulesTable.rootAgentId)
+            .where { SchedulesTable.scheduleId eq scheduleId }.singleOrNull() ?: return null
+        val root = AgentId(row[SchedulesTable.rootAgentId])
+        // Membership precedes the tree lock, as in removal. The fence spans fire_seq and outbox commit.
+        val owner = tx.activeAgentOwner(root, lock = true) ?: return null
+        lockedTenant = owner.tenantId
+        tx.acquireSessionTreeSharedLock(root)
+        return root
+    }
 
     override fun lockSchedule(scheduleId: Long, expectedRootAgentId: AgentId): StoredScheduleRow? =
         lockScheduleInTx(scheduleId, expectedRootAgentId)
@@ -314,9 +333,11 @@ internal class PgScheduleWriteTransaction(
         throw LockOrderDriftException(message)
 }
 
-internal fun ScheduleTxContext.requirePostgresTransaction(): JdbcTransaction =
-    (this as? PgScheduleWriteTransaction)?.tx
+private fun ScheduleTxContext.requirePgSchedule(): PgScheduleWriteTransaction =
+    this as? PgScheduleWriteTransaction
         ?: error("Expected a PostgreSQL schedule transaction context, got ${this::class.qualifiedName}.")
+
+internal fun ScheduleTxContext.requirePostgresTransaction(): JdbcTransaction = requirePgSchedule().tx
 
 private fun UpdateBuilder<*>.setTrigger(trigger: StoredScheduleTrigger) {
     when (trigger) {
@@ -333,14 +354,6 @@ private fun UpdateBuilder<*>.setTrigger(trigger: StoredScheduleTrigger) {
             this[SchedulesTable.zoneId] = trigger.zoneId
         }
     }
-}
-
-private fun JdbcTransaction.lockScheduleTreeInTx(id: Long): AgentId? {
-    val row = SchedulesTable.select(SchedulesTable.rootAgentId)
-        .where { SchedulesTable.scheduleId eq id }.singleOrNull() ?: return null
-    val root = AgentId(row[SchedulesTable.rootAgentId])
-    acquireSessionTreeSharedLock(root)
-    return root
 }
 
 private fun lockScheduleInTx(id: Long, root: AgentId): StoredScheduleRow? {
@@ -377,16 +390,24 @@ private fun JdbcTransaction.querySchedulesJoined(
     rootAgentId: AgentId? = null,
     scheduleId: Long? = null,
 ): List<ScheduleRecord> {
-    val where = when {
-        scheduleId != null -> "WHERE s.schedule_id = ?"
-        rootAgentId != null -> "WHERE s.root_agent_id = ?"
-        else -> ""
+    val caller = currentUser()
+    val target = when {
+        scheduleId != null -> "s.schedule_id = ?"
+        rootAgentId != null -> "s.root_agent_id = ?"
+        else -> "a.owner_user_id = ?"
     }
     return (connection.connection as Connection).prepareStatement(
-        "SELECT $ScheduleColumns $ScheduleJoin $where $ScheduleOrder",
+        """SELECT $ScheduleColumns $ScheduleJoin
+           JOIN agents a ON a.agent_id = s.root_agent_id
+           JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
+           WHERE a.tenant_id = ? AND u.deleting_at IS NULL AND $target $ScheduleOrder""",
     ).use { stmt ->
-        if (scheduleId != null) stmt.setLong(1, scheduleId)
-        else if (rootAgentId != null) stmt.setInt(1, rootAgentId.value)
+        stmt.setString(1, caller.tenantId.value)
+        when {
+            scheduleId != null -> stmt.setLong(2, scheduleId)
+            rootAgentId != null -> stmt.setInt(2, rootAgentId.value)
+            else -> stmt.setString(2, caller.userId.value)
+        }
         stmt.executeQuery().use { rows ->
             buildList { while (rows.next()) add(decodeScheduleTriggerAndRecord(rows)) }
         }
@@ -395,6 +416,7 @@ private fun JdbcTransaction.querySchedulesJoined(
 
 /** Caller runs inside the write transaction; acquires Level 1 tree lock then Level 2 root row lock. */
 private fun JdbcTransaction.lockAndInspectCreateTargetInTx(agentId: AgentId): ScheduleTargetStatus {
+    activeAgentOwner(agentId, lock = true) ?: return ScheduleTargetStatus.NotFound
     acquireSessionTreeSharedLock(agentId)
     val agentRow = AgentsTable.select(AgentsTable.sessionType)
         .where { AgentsTable.agentId eq agentId.value }

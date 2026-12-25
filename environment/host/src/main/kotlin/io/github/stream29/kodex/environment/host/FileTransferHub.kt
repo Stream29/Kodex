@@ -7,6 +7,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWrit
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.identity.currentUser
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.readAvailable
 import java.io.ByteArrayOutputStream
@@ -144,7 +145,7 @@ public class FileTransferHub internal constructor(
         fun failure(state: RemoteCallState) =
             RemoteExecutionResult.Failure(state, environmentId, formatRemoteCallFailureForAgent(environmentId, state))
         return try {
-            val owner = owners.current(environmentId) ?: return failure(
+            val owner = owners.current(environmentId)?.takeIf { it.permits(currentUser()) } ?: return failure(
                 expectedGeneration?.let { expectedGenerationNotDispatched(environmentId, it, currentGeneration = null) }
                     ?: RemoteCallState.FailedNotDispatched(
                         NotDispatchedReason.EnvironmentOffline,

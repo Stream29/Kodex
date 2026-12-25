@@ -7,8 +7,8 @@ import io.github.stream29.kodex.shell.ShellRejected
 import io.github.stream29.kodex.shell.ShellRejectionReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.shell.*
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
@@ -46,21 +46,22 @@ private val AutoDetectedShellListSerializer = ListSerializer(AutoDetectedShell.s
  */
 public class PostgresEnvironmentShellStore(
     private val database: PostgresDatabase,
-    private val caller: UserContext,
     private val clock: Clock = Clock.System,
 ) : EnvironmentShellStore {
+    private val caller get() = currentUser()
+
     override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
         loadState(environmentId, forUpdate = false, forLaunch = false)
     }
 
     /** Reject unauthorized refreshes before dispatch, then recheck when persisting the result. */
-    public fun catalog(probe: ShellProbePort): ShellCatalogService = ShellCatalogService(this) { id ->
+    public fun catalog(probe: ShellProbePort): ShellCatalogService = ShellCatalogService(this, runtimeResolver()) { id ->
         database.suspendTransaction { writableEnvironment(caller, id) ?: unavailable(id) }
         probe.probe(id)
     }
 
     /** A launch needs the actual script. Do not expose the unredacted store to catalog callers. */
-    public fun runtimeResolver(): EnvironmentShellResolver {
+    private fun runtimeResolver(): EnvironmentShellResolver {
         val store = object : EnvironmentShellStore by this@PostgresEnvironmentShellStore {
             override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
                 loadState(environmentId, forUpdate = false, forLaunch = true)

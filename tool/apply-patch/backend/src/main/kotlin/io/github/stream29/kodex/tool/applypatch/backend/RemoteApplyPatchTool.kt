@@ -21,6 +21,7 @@ import io.github.stream29.kodex.environment.host.offlineGatewayFailureMessage
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.environment.host.resolveRemoteSubpath
 import io.github.stream29.kodex.environment.host.resolveRequestedEnvironment
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolDispatchResult
 import io.github.stream29.kodex.tool.contract.ToolDispatchTarget
@@ -115,7 +116,7 @@ private suspend fun resolveApplyPatchTarget(
         )
     }
     val target = requested?.let {
-        when (val match = bound.hub.inventory.list().resolveRequestedEnvironment(it)) {
+        when (val match = bound.hub.inventory.list(currentUser()).resolveRequestedEnvironment(it)) {
             is RequestedEnvironmentResolution.Failure -> return ApplyPatchTargetResolution.Rejected(match.message)
             is RequestedEnvironmentResolution.Matched -> match.descriptor
         }

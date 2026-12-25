@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogSummaryColum
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionSummaryRow
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.identity.currentUser
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -83,7 +84,12 @@ internal class PostgresSessionProjections(
 
     private fun selectCatalogRows(includeArchived: Boolean, columns: List<Column<*>>): Query =
         SessionCatalogViewTable.select(columns)
-            .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
+            .where {
+                val caller = currentUser()
+                (SessionCatalogViewTable.tenantId eq caller.tenantId.value) and
+                    (SessionCatalogViewTable.ownerUserId eq caller.userId.value) and
+                    (if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull())
+            }
             .orderBy(
                 SessionCatalogViewTable.updatedAt to SortOrder.DESC_NULLS_LAST,
                 SessionCatalogViewTable.rootAgentId to SortOrder.DESC,
@@ -136,7 +142,7 @@ internal class PostgresSessionProjections(
                     else -> sessionType inList listOf(AgentSessionType.Active.wireName, AgentSessionType.Scheduled.wireName)
                 }
                 select(agentId, parentAgentId, sessionType, name, cwdEnvironment, cwdPath, createdAt, updatedAt)
-                    .where { filter }
+                    .where { (tenantId eq currentUser().tenantId.value) and filter }
                     .orderBy(updatedAt to SortOrder.DESC_NULLS_LAST, agentId to SortOrder.DESC)
                     .limit(query.limit + 1).offset(query.offset.toLong()).toList()
             }
@@ -173,7 +179,10 @@ internal class PostgresSessionProjections(
             requireOpen()
             requireRoot(rootAgentId)
             val entry = SessionCatalogViewTable.select(catalogColumns)
-                .where { SessionCatalogViewTable.rootAgentId eq rootAgentId.value }
+                .where {
+                    (SessionCatalogViewTable.rootAgentId eq rootAgentId.value) and
+                        (SessionCatalogViewTable.tenantId eq currentUser().tenantId.value)
+                }
                 .single().toPostgresSessionCatalogRow()
             entry to checkNotNull((connection.connection as Connection).readAgentState(rootAgentId))
         }

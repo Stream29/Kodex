@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
@@ -75,7 +77,7 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.lockAgentCacheNonce(agentId: AgentId): Long? =
         AgentsTable
             .select(AgentsTable.revertClock)
-            .where { AgentsTable.agentId eq agentId.value }
+            .where { tenantAgent(agentId) }
             .forUpdate()
             .singleOrNull()
             ?.get(AgentsTable.revertClock)
@@ -86,7 +88,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.agentId,
                 AgentsTable.parentAgentId,
             )
-            .where { AgentsTable.agentId eq agentId.value }
+            .where { tenantAgent(agentId) }
             .singleOrNull()
             ?.let { row -> lookupRootAgentId(agentId)?.let { root -> row.toStoredAgent(root) } }
 
@@ -94,12 +96,13 @@ internal object PostgresAgentRecords {
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
         sessionName: String? = null,
+        owner: UserContext,
     ): AgentId {
         val nextId = Table.Dual.select(NextAgentIdExpr).single()[NextAgentIdExpr].toInt()
         AgentsTable.insert {
             it[agentId] = nextId
             it[parentAgentId] = null
-            it.initializeSessionType(parentAgentId = null)
+            it.initializeSessionType(parentAgentId = null, owner = owner)
             it[name] = sessionName
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
@@ -111,7 +114,7 @@ internal object PostgresAgentRecords {
     fun JdbcTransaction.readRootName(rootAgentId: AgentId): String? =
         AgentsTable
             .select(AgentsTable.name)
-            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
+            .where { tenantAgent(rootAgentId) and AgentsTable.parentAgentId.isNull() }
             .singleOrNull()
             ?.get(AgentsTable.name)
             ?.takeIf(String::isNotBlank)
@@ -124,10 +127,12 @@ internal object PostgresAgentRecords {
             WHERE agent_id = ?
               AND parent_agent_id IS NULL
               AND (name IS NULL OR btrim(name, ?) = '')
+              AND tenant_id = ?
             """.trimIndent(),
         ).use { stmt ->
             stmt.setInt(1, rootAgentId.value)
             stmt.setString(2, KotlinWhitespaceChars)
+            stmt.setString(3, currentUser().tenantId.value)
             stmt.executeQuery().use { rs -> if (rs.next()) RevertClock(rs.getLong(1)) else null }
         }
 
@@ -144,6 +149,7 @@ internal object PostgresAgentRecords {
                   AND a.parent_agent_id IS NULL
                   AND (a.name IS NULL OR btrim(a.name, ?) = '')
                   AND a.revert_clock = ?
+                  AND a.tenant_id = ?
                   AND NOT EXISTS (
                       SELECT 1
                       FROM agent_commits c
@@ -165,27 +171,30 @@ internal object PostgresAgentRecords {
             stmt.setInt(1, rootAgentId.value)
             stmt.setString(2, KotlinWhitespaceChars)
             stmt.setLong(3, expectedRevertClock.value)
-            stmt.setString(4, KotlinWhitespaceChars)
+            stmt.setString(4, currentUser().tenantId.value)
+            stmt.setString(5, KotlinWhitespaceChars)
             stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
 
     fun JdbcTransaction.readAgentName(agentId: AgentId): String? =
         AgentsTable.select(AgentsTable.name)
-            .where { AgentsTable.agentId eq agentId.value }
+            .where { tenantAgent(agentId) }
             .singleOrNull()?.get(AgentsTable.name)?.takeIf(String::isNotBlank)
 
     fun JdbcTransaction.renameAgent(agentId: AgentId, name: String) {
+        activeAgentOwner(agentId, lock = true) ?: throw AgentNotFound()
         lockSingleAgentInTree(agentId) ?: throw AgentNotFound()
         updateLockedName(agentId, name)
     }
 
     fun JdbcTransaction.renameRoot(rootAgentId: AgentId, name: String) {
+        activeAgentOwner(rootAgentId, lock = true) ?: throw SessionNotFound()
         if (lockSingleAgentInTree(rootAgentId)?.isRoot != true) throw SessionNotFound()
         updateLockedName(rootAgentId, name)
     }
 
     private fun JdbcTransaction.updateLockedName(agentId: AgentId, name: String) {
-        val updated = AgentsTable.update({ AgentsTable.agentId eq agentId.value }) {
+        val updated = AgentsTable.update({ tenantAgent(agentId) }) {
             it[AgentsTable.name] = name
         }
         check(updated == 1) { "Missing Agent $agentId." }
@@ -200,7 +209,7 @@ internal object PostgresAgentRecords {
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
         val trimmedName = CustomFunction("btrim", TextColumnType(), AgentsTable.name)
         return AgentsTable.update({
-            (AgentsTable.agentId eq rootAgentId.value) and
+            tenantAgent(rootAgentId) and
                 (AgentsTable.revertClock eq expectedRevertClock.value) and
                 (AgentsTable.name.isNull() or (trimmedName eq ""))
         }) {
@@ -217,7 +226,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.parentAgentId,
                 AgentsTable.revertClock,
             )
-            .where { AgentsTable.agentId eq parentAgentId.value }
+            .where { tenantAgent(parentAgentId) }
             .forUpdate()
             .singleOrNull()
             ?: return null
@@ -234,6 +243,7 @@ internal object PostgresAgentRecords {
         cwd: AgentCwd,
         providerConfig: AgentProviderConfig,
         agentName: String?,
+        owner: UserContext,
     ): Pair<StoredAgent, RevertClock> {
         val row = AgentsTable.insertReturning(
             listOf(
@@ -242,7 +252,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.revertClock,
             ),
         ) {
-            it.initializeSessionType(parentAgentId)
+            it.initializeSessionType(parentAgentId, owner)
             it[name] = agentName
             it[AgentsTable.parentAgentId] = parentAgentId.value
             it[cwdEnvironment] = cwd.environmentId
@@ -254,11 +264,11 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.archiveRootSession(rootAgentId: AgentId, now: Instant): SessionArchiveResult? {
-        // Level 1 -> Level 2 -> Level 3.
+        activeAgentOwner(rootAgentId, lock = true) ?: return null
         acquireSessionTreeSharedLock(rootAgentId)
         val row = AgentsTable
             .select(AgentsTable.sessionType, AgentsTable.archivedAt)
-            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
+            .where { tenantAgent(rootAgentId) and AgentsTable.parentAgentId.isNull() }
             .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
             ?: return null
@@ -274,11 +284,12 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.unarchiveRootSession(rootAgentId: AgentId): SessionArchiveResult? {
+        activeAgentOwner(rootAgentId, lock = true) ?: return null
         // Level 1 -> Level 2 -> Level 3.
         acquireSessionTreeSharedLock(rootAgentId)
         val row = AgentsTable
             .select(AgentsTable.sessionType, AgentsTable.archivedAt)
-            .where { (AgentsTable.agentId eq rootAgentId.value) and AgentsTable.parentAgentId.isNull() }
+            .where { tenantAgent(rootAgentId) and AgentsTable.parentAgentId.isNull() }
             .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
             .singleOrNull()
             ?: return null

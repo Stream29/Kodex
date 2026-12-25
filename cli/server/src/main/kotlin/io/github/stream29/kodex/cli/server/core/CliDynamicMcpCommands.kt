@@ -22,6 +22,7 @@ import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
@@ -29,7 +30,7 @@ import kotlinx.serialization.json.*
 private suspend fun CliCoreBackend.currentMcpServers(): List<McpManagedServerState> {
     val servers = observeMcpServers()
     currentCoroutineContext().ensureActive()
-    return servers.value
+    return servers.first()
 }
 
 internal suspend fun CliCoreBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = currentMcpServers().asSequence()

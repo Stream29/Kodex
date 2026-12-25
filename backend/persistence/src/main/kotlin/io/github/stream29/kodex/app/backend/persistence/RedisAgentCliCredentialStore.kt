@@ -40,9 +40,10 @@ public suspend fun monitorCloudCredentialRevocations(
     namespace: String,
     authReverifyIntervalMs: Long,
     reverifyConnections: suspend () -> Unit,
+    reverifyUser: suspend (UserId) -> Unit,
     reverifySubscriptions: suspend (AuthRevocationScope) -> Unit,
 ): Unit = monitorAuthRevocations(
-    { notify -> listenForAuthRevocations(bus, namespace, notify) },
+    { notify -> listenForAuthRevocations(bus, namespace, notify, reverifyUser) },
     authReverifyIntervalMs.coerceAtMost(5_000L), reverifyConnections, reverifySubscriptions,
 )
 
@@ -247,15 +248,17 @@ public class RedisAgentCliCredentialStore(
                 }
             end
             local revoked = {}
+            local users = {}
             local function revoke(id, row)
                 if not row then return end
                 local reverse = root .. 'id:' .. id
                 redis.call('DEL', root .. 'token:' .. redis.call('GET', reverse), reverse)
                 for _, key in ipairs(indexes(row)) do redis.call('ZREM', key, id) end
                 revoked[#revoked+1] = id
+                users[row[8]] = true
             end
             local function publish()
-                if #revoked > 0 then redis.call('PUBLISH', KEYS[2], 'cli') end
+                for user in pairs(users) do redis.call('PUBLISH', KEYS[2], 'user:' .. user) end
                 return revoked
             end
         """

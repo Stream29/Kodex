@@ -89,7 +89,7 @@ public fun interface MemberDeletionEffects {
 public class PostgresUserTenantStore(
     private val database: PostgresDatabase,
     private val effects: MemberDeletionEffects,
-    private val onRevoked: () -> Unit,
+    private val onRevoked: (UserId) -> Unit,
 ) : UserStore, TenantStore {
     private fun account(id: UserId, lock: Boolean): UserPasswordRecord? = with(AuthUsers) {
         val query = select(userId, tenantId, role, passwordHash).where { (userId eq id.value) and deletingAt.isNull() }
@@ -112,14 +112,14 @@ public class PostgresUserTenantStore(
         }
         AuthSessions.deleteWhere { userId eq id.value }
         true
-    }.also { if (it) onRevoked() }
+    }.also { if (it) onRevoked(expected.user.userId) }
 
     override fun revokeBrowserSessions(caller: UserContext) {
         database.transaction {
             lockCaller(caller)
             AuthSessions.deleteWhere { userId eq caller.userId.value }
         }
-        onRevoked()
+        onRevoked(caller.userId)
     }
 
     override suspend fun membership(caller: UserContext): TenantMembership = database.suspendTransaction {
@@ -168,7 +168,7 @@ public class PostgresUserTenantStore(
             requireMemberTransition(caller, lockMembers(caller).active(), target, role)
             AuthUsers.update({ AuthUsers.userId eq target.value }) { it[AuthUsers.role] = role.name.lowercase() }
         }
-        onRevoked()
+        onRevoked(target)
     }
 
     override suspend fun beginRemoval(caller: UserContext, target: UserId): RemovalFence = database.suspendTransaction {
@@ -181,7 +181,7 @@ public class PostgresUserTenantStore(
             }.single()[AuthUsers.deletingAt]!!
         }
         RemovalFence(ResourceOwner.User(target, caller.tenantId), timestamp)
-    }.also { onRevoked() }
+    }.also { onRevoked(target) }
 
     override suspend fun pendingRemovals(): List<RemovalFence> = database.suspendTransaction {
         with(AuthUsers) {

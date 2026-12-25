@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
@@ -13,13 +14,11 @@ import io.ktor.http.HttpStatusCode
 
 internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
     command(CliCommandId.ShellList) { args ->
-        runShellCommand("list_shells") {
-            backend.listEnvironmentShells(resolveTargetEnvironmentId(backend, args.option("--env")))
-        }
+        runShellCommand(backend, args.option("--env"), "list_shells", backend::listEnvironmentShells)
     }
     command(CliCommandId.ShellRefresh) { args ->
-        runShellCommand("refresh_shells") {
-            backend.refreshEnvironmentShells(resolveTargetEnvironmentId(backend, args.option("--env")))
+        runShellCommand(backend, args.option("--env"), "refresh_shells") { envId ->
+            backend.refreshEnvironmentShells(envId, args.writeScope)
         }
     }
     command(CliCommandId.ShellAdd) { args ->
@@ -30,9 +29,8 @@ internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
     }
     command(CliCommandId.ShellRemove) { args ->
         val name = parseShellNameArg(args.positionals.single())
-        runShellCommand("remove_shell") {
-            val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
-            backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name))
+        runShellCommand(backend, args.option("--env"), "remove_shell") { envId ->
+            backend.deleteEnvironmentShell(DeleteEnvironmentShellRequest(envId, name, args.writeScope))
         }
     }
 }
@@ -55,8 +53,7 @@ private suspend fun CliContext.handleShellUpsert(
     if (script != null && (script.isBlank() || '\u0000' in script)) {
         cliUsage("Derived shell script must not be blank or contain NUL bytes.")
     }
-    return runShellCommand(phase) {
-        val envId = resolveTargetEnvironmentId(backend, rawEnv)
+    return runShellCommand(backend, rawEnv, phase) { envId ->
         backend.upsertEnvironmentShell(
             environmentId = envId,
             name = name,
@@ -64,15 +61,22 @@ private suspend fun CliContext.handleShellUpsert(
             base = base,
             script = script,
             description = description,
+            scope = args.writeScope,
         )
     }
 }
 
-private suspend fun runShellCommand(
+private suspend fun CliContext.runShellCommand(
+    backend: CliCoreBackend,
+    rawSelector: String?,
     phase: String,
-    block: suspend () -> EnvironmentShellCatalog,
+    block: suspend (EnvironmentId) -> EnvironmentShellCatalog,
 ): CliResult = try {
-    cliJson(EnvironmentShellCatalog.serializer(), withCliRejections { block() })
+    withCliRejections {
+        val target = resolveTargetEnvironment(backend, rawSelector)
+        val catalog = block(target.environmentId)
+        cliJson(CliJson.encodeToJsonElement(EnvironmentShellCatalog.serializer(), catalog).withOwner(target.owner.cliOwner()))
+    }
 } catch (rejected: CliOperationRejected) {
     operationFailure(
         code = rejected.code,
@@ -99,14 +103,14 @@ private suspend fun runShellCommand(
     )
 }
 
-private suspend fun CliContext.resolveTargetEnvironmentId(
+private suspend fun CliContext.resolveTargetEnvironment(
     backend: CliCoreBackend,
     rawSelector: String?,
-): EnvironmentId {
+): EnvironmentDescriptor {
     val environments = backend.getEnvironments()
     if (rawSelector != null) {
         if (rawSelector.isBlank()) cliUsage("--env must not be blank.")
-        return resolveEnvironmentByName(environments, rawSelector).environmentId
+        return resolveEnvironmentByName(environments, rawSelector)
     }
 
     val active = environments
@@ -118,7 +122,7 @@ private suspend fun CliContext.resolveTargetEnvironmentId(
         val boundId = snapshot.settings.cwd.environmentId.trim()
         if (boundId.isNotEmpty()) {
             val matched = active.firstOrNull { it.environmentId.value == boundId }
-            if (matched != null) return matched.environmentId
+            if (matched != null) return matched
             throw CliOperationRejected(
                 "unknown_environment",
                 "Bound environment '$boundId' for Agent $callerAgentId is no longer active.",
@@ -127,8 +131,8 @@ private suspend fun CliContext.resolveTargetEnvironmentId(
     }
 
     val online = active.filter { it.status == EnvironmentStatus.Online }
-    if (online.size == 1) return online.single().environmentId
-    if (online.isEmpty() && active.size == 1) return active.single().environmentId
+    if (online.size == 1) return online.single()
+    if (online.isEmpty() && active.size == 1) return active.single()
     if (active.isEmpty()) {
         throw CliOperationRejected(
             "unknown_environment",

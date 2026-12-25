@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.eventbus.postgres
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.scheduler.postgres.schedulerDeadLetterChannel
 import io.github.stream29.kodex.scheduler.postgres.schedulerWakeupChannel
 import kotlinx.coroutines.CancellationException
@@ -20,6 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.postgresql.PGConnection
@@ -73,7 +75,6 @@ public class PostgresListenHub(
     private val _schedulerWakeups = conflatedSignal()
     private val _schedulerDeadLetters = conflatedSignal()
     private val _outboxWakeups = conflatedSignal()
-    private val _dynamicEventWakeups = conflatedSignal()
     private val _scheduleWakeups = conflatedSignal()
     private val _catalogWakeups = conflatedSignal()
     private val _acpConfigWakeups = conflatedSignal()
@@ -81,7 +82,11 @@ public class PostgresListenHub(
     public val schedulerWakeups: Flow<Unit> = _schedulerWakeups.asSharedFlow()
     public val schedulerDeadLetters: Flow<Unit> = _schedulerDeadLetters.asSharedFlow()
     public val outboxWakeups: Flow<Unit> = _outboxWakeups.asSharedFlow()
-    public val dynamicEventWakeups: Flow<Unit> = _dynamicEventWakeups.asSharedFlow()
+    public val dynamicEventWakeups: Flow<Unit> = flow {
+        withDynamicKeys(setOf(pendingEventKey(currentUser().tenantId))) { wake ->
+            for (pulse in wake) emit(pulse)
+        }
+    }
     public val scheduleWakeups: Flow<Unit> = _scheduleWakeups.asSharedFlow()
     public val catalogWakeups: Flow<Unit> = _catalogWakeups.asSharedFlow()
     public val acpConfigWakeups: Flow<Unit> = _acpConfigWakeups.asSharedFlow()
@@ -95,11 +100,16 @@ public class PostgresListenHub(
         block: suspend (ReceiveChannel<Unit>) -> T,
     ): T {
         require(eventIds.isNotEmpty()) { "eventIds must not be empty." }
+        val tenant = currentUser().tenantId
         val keys = LinkedHashSet<String>(eventIds.size)
         for (eventId in eventIds) {
             require(eventId.isNotBlank()) { "eventId must not be blank." }
-            keys += eventId
+            keys += pendingEventKey(tenant, eventId)
         }
+        return withDynamicKeys(keys, block)
+    }
+
+    private suspend fun <T> withDynamicKeys(keys: Set<String>, block: suspend (ReceiveChannel<Unit>) -> T): T {
         val wake = Channel<Unit>(Channel.CONFLATED)
         synchronized(dynamicWaitersLock) {
             allDynamicWaiters.add(wake)
@@ -210,13 +220,12 @@ public class PostgresListenHub(
     }
 
     private fun notifyDynamicEvent(payload: String?) {
-        _dynamicEventWakeups.tryEmit(Unit)
-        if (payload.isNullOrEmpty()) return
-        val waiters = synchronized(dynamicWaitersLock) {
-            dynamicWaitersByEventId[payload]?.toTypedArray()
-        } ?: return
-        for (waiter in waiters) {
-            waiter.trySend(Unit)
+        if (payload == null || ':' !in payload) return
+        for (key in listOf(payload, payload.substringBefore(':'))) {
+            val waiters = synchronized(dynamicWaitersLock) {
+                dynamicWaitersByEventId[key]?.toTypedArray()
+            } ?: continue
+            for (waiter in waiters) waiter.trySend(Unit)
         }
     }
 
@@ -224,7 +233,6 @@ public class PostgresListenHub(
         _schedulerWakeups.tryEmit(Unit)
         _schedulerDeadLetters.tryEmit(Unit)
         _outboxWakeups.tryEmit(Unit)
-        _dynamicEventWakeups.tryEmit(Unit)
         _scheduleWakeups.tryEmit(Unit)
         _catalogWakeups.tryEmit(Unit)
         _acpConfigWakeups.tryEmit(Unit)

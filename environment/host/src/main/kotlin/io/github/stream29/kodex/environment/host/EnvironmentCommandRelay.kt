@@ -11,6 +11,9 @@ import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.StdioMcpDispatchAdmission
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
@@ -165,6 +168,7 @@ internal class RelayByteBudget(private val maxBytes: Long) {
 // Never serialize DispatchCall or AcpBridgeOpen: both may contain owner-issued credentials.
 @Serializable
 internal data class EnvironmentCommandRequest(
+    val caller: UserContext,
     val callId: ExecutionCallId,
     val operation: EnvironmentOperation,
     val agentId: AgentId?,
@@ -329,6 +333,7 @@ internal suspend fun flushRelayFailures(
 }
 
 public suspend fun EnvironmentChannel.forwardAcpOpen(liveOwner: EnvironmentOwner, request: AcpOpenRequest) {
+    check(request.caller == currentUser() && liveOwner.permits(request.caller)) { "Environment unavailable." }
     if (liveOwner.replicaId == replicaId) {
         val live = synchronized(stateLock) {
             liveSessions[request.environmentId]?.takeIf { it.phase == SessionPhase.Live && it.owner(replicaId) == liveOwner }
@@ -379,7 +384,7 @@ internal suspend fun EnvironmentChannel.relayEnvironmentCommand(
     stdioAdmission: StdioMcpDispatchAdmission?,
 ): RemoteCallState {
     val route = commands.route(environmentId, owner, config.deadTimeoutMillis)
-    val payload = Json.encodeToString(EnvironmentCommandRequest(callId, operation, agentId, invocationId, stdioAdmission))
+    val payload = Json.encodeToString(EnvironmentCommandRequest(currentUser(), callId, operation, agentId, invocationId, stdioAdmission))
     return route.withCallReply { key, wakeups ->
         try {
             route.enqueue(key, "call", payload).relayState(owner.generation, { classifyRelayDisconnect(environmentId) }) {
@@ -541,7 +546,7 @@ internal suspend fun EnvironmentChannel.runEnvironmentCommands(live: LiveAgentSe
                 val entered = relayByteBudget.processClaim(bytes, pending.cancelled, { route.claim(key, entryId) }) { payload ->
                     try {
                         val request = Json.decodeFromString<AcpOpenRequest>(payload)
-                        if (request.environmentId == live.environmentId && route.admit(key)) {
+                        if (request.environmentId == live.environmentId && live.owner(replicaId).permits(request.caller) && route.admit(key)) {
                             openAcp(live, request)
                         }
                     } catch (failure: Exception) {
@@ -727,7 +732,7 @@ private suspend fun EnvironmentChannel.enqueueRelayedCallWithCancellation(
     settled: CompletableDeferred<Unit>,
     enqueuedRef: AtomicReference<EnqueuedDispatch?>,
 ): EnqueueDispatchResult? = coroutineScope {
-    val task = async {
+    val task = async(userContextElement(request.caller)) {
         enqueueDispatchCall(
             environmentId = live.environmentId,
             operation = request.operation,
@@ -818,6 +823,7 @@ internal suspend fun commitRelayReply(
 
 @Serializable
 public data class AcpOpenRequest(
+    public val caller: UserContext,
     public val environmentId: EnvironmentId,
     public val bridgeId: String,
     public val workerReplicaId: String,

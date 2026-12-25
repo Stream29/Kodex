@@ -82,15 +82,11 @@ private suspend fun RoutingCall.claimOrReject(
 ): BoundedByteStream? = when (
     val result = transfers.claim(
         parameters["transferId"].orEmpty(),
-        principal<AgentPrincipal>()?.tokenContext?.boundEnvironmentId,
+        principal<AgentPrincipal>()?.record?.boundEnvironmentId,
         direction,
     )
 ) {
-    Claim.Forbidden -> {
-        respondFileTransferStatus(direction, "claim_reject", HttpStatusCode.Forbidden)
-        null
-    }
-    Claim.Gone -> {
+    Claim.Forbidden, Claim.Gone -> {
         respondFileTransferStatus(direction, "claim_reject", HttpStatusCode.Gone)
         null
     }

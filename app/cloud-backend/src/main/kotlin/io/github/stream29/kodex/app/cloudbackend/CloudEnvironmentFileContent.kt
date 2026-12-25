@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.requireConditionalWrite
 import io.github.stream29.kodex.environment.host.requireValue
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessDecimal
@@ -55,7 +56,7 @@ import kotlinx.serialization.json.put
 import java.security.MessageDigest
 
 internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -> EnvironmentConnectionHub?) {
-    binary("EnvironmentFileRead", EnvironmentFileContentPath, HttpMethod.Get) { observation ->
+    binary("EnvironmentFileRead", EnvironmentFileContentPath, HttpMethod.Get) { observation, user ->
         val (id, target) = environmentTarget("maxBytes", EnvironmentFileIfVersionParameter, allowWorkingDirectory = true)
         val limit = request.queryParameters["maxBytes"]?.let {
             BusinessDecimal.longOrNull(it)?.takeIf { n -> n > 0 }
@@ -66,7 +67,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
                 rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Expected a environment file version.")
             }
         }
-        val gateway = EnvironmentFileSystem.bind(currentHub()?.channel, id)
+        val gateway = currentHub().bindFiles(user, id)
         // E3 only returns the canonical path after the body. Stat reads metadata, never file contents.
         val stat = observation.measure(BusinessStage.Daemon) { gateway.stat(target).requireValue() }
         if (!stat.exists) rejectBusiness(BusinessErrorCode.NOT_FOUND)
@@ -93,7 +94,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         }
         streamEnvironmentFile(gateway, target, stat, size, limit, version, observation)
     }
-    binary("EnvironmentFileWrite", EnvironmentFileContentPath, HttpMethod.Put) { observation ->
+    binary("EnvironmentFileWrite", EnvironmentFileContentPath, HttpMethod.Put) { observation, user ->
         val (id, target) = environmentTarget("expectedSha256", allowWorkingDirectory = false)
         val expected = request.queryParameters["expectedSha256"]
         if (expected == null || expected.length != 64 || expected.any { it !in '0'..'9' && it !in 'a'..'f' }) {
@@ -110,7 +111,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
         if (length != null && length > EnvironmentTextMaxBytes) {
             rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE, "File exceeds the $EnvironmentTextMaxBytes-byte editing limit.")
         }
-        val gateway = EnvironmentFileSystem.bind(currentHub()?.channel, id)
+        val gateway = currentHub().bindFiles(user, id)
         val result = observation.measure(BusinessStage.Daemon) {
             gateway.writeFileStream(
                 target.path, FileWriteCondition.IfCanonicalMatch(expected), createParents = false,
@@ -148,6 +149,12 @@ internal fun CloudBusinessRoutes.registerEnvironmentFileContent(currentHub: () -
             }
         }
     }
+}
+
+private suspend fun EnvironmentConnectionHub?.bindFiles(user: UserContext, rawId: String): EnvironmentFileSystem {
+    val gateway = EnvironmentFileSystem.bind(this?.channel, rawId)
+    gateway.hub.inventory.requireEnvironment(user, gateway.environmentId)
+    return gateway
 }
 
 private fun RoutingCall.environmentTarget(

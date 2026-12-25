@@ -1,6 +1,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
+import kotlin.coroutines.EmptyCoroutineContext
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +30,8 @@ internal class CloudAdmission(private val scope: CoroutineScope, private val che
     suspend fun <T> run(cancelWithCaller: Boolean = false, block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
         ensureOperationAdmission()
-        val operation = operations.async {
+        val agentCaller = currentCoroutineContext()[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
+        val operation = operations.async(userContextElement(currentUser()) + agentCaller) {
             ensureOperationAdmission()
             block()
         }

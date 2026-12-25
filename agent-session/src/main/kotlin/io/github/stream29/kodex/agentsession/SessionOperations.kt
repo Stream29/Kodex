@@ -29,6 +29,9 @@ import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnostic
 import io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier
@@ -71,14 +74,14 @@ private const val MaxOpenAiDiagnosticCauseDepth: Int = 16
 public class SessionTitleGenerationConfig(
     public val backgroundScope: CoroutineScope,
     public val readControls: suspend (AgentId) -> ControlsSnapshot,
-    public val settings: () -> SessionTitleSettings,
+    public val settings: suspend () -> SessionTitleSettings,
     public val generator: SessionTitleGenerator,
     public val resolveTarget: (suspend () -> PreparedSessionTitleTarget?)? = null,
     public val sanitizeFailure: (Throwable) -> Throwable = { it },
 )
 
 /** Snapshot captured before interactive submit so title generation launches only on first admission. */
-public data class PreparedSessionTitle(
+internal data class PreparedSessionTitle(
     public val agentId: AgentId,
     public val epoch: RevertClock,
     public val userText: String,
@@ -94,16 +97,18 @@ public class SessionOperations(
     private val catalogChanges: Flow<Long> = emptyFlow(),
     private val checkAdmission: () -> Unit = {},
     private val titleGeneration: SessionTitleGenerationConfig? = null,
+    activeAgentOwner: suspend (AgentId) -> UserContext?,
 ) {
+    private val access = AgentAccess(repository, checkAdmission, activeAgentOwner)
     private val inFlightTitles = mutableMapOf<Pair<AgentId, RevertClock>, Job>()
 
     public fun observeSessionCatalog(): Flow<Long> = flow {
-        checkAdmission()
+        access.caller()
         emitAll(catalogChanges)
     }
 
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
-        checkAdmission()
+        access.caller()
         return repository.listEntries(includeArchived).map {
             SessionCatalogEntry(
                 rootAgentId = it.rootAgentId,
@@ -120,17 +125,19 @@ public class SessionOperations(
     }
 
     public suspend fun listSessionSummaries(includeArchived: Boolean): List<SessionCatalogSummary> {
-        checkAdmission()
+        access.caller()
         return repository.listSessionSummaries(includeArchived)
     }
 
     public suspend fun listAgents(query: AgentCatalogQuery): AgentCatalogPage {
-        checkAdmission()
+        val parent = query.parentAgentId
+        if (parent == null) access.caller()
+        else if (access.ownerOrNull(parent) == null) return AgentCatalogPage(emptyList(), hasMore = false)
         return repository.listAgents(query)
     }
 
     public suspend fun readCreationFacts(agentId: AgentId): CreationFacts? {
-        checkAdmission()
+        access.ownerOrNull(agentId) ?: return null
         return readCreationSource(repository, agentId)?.creationFacts()
     }
 
@@ -138,13 +145,14 @@ public class SessionOperations(
         request: SessionSpawnRequest,
         conditions: CreationConditions? = null,
     ): SessionSpawnResult {
-        checkAdmission()
+        access.caller()
         val name = request.name?.let {
             normalizeSingleLineAgentName(it)
                 ?: return SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidConfiguration)
         }
         val invalidSource = SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidSource)
         val inherited = request.source?.let {
+            access.ownerOrNull(it.agentId) ?: return invalidSource
             if (!invocations.isLive(it.agentId, it.invocationId)) return invalidSource
             readCreationSource(repository, it.agentId) ?: return invalidSource
         }
@@ -181,7 +189,15 @@ public class SessionOperations(
         request: SubagentSpawnRequest,
         conditions: CreationConditions? = null,
     ): SubagentSpawnResult {
-        checkAdmission()
+        val owner = access.ownerOrNull(request.source.agentId)
+            ?: return SubagentSpawnResult.Rejected(SubagentSpawnRejection.InvalidSource)
+        return withContext(userContextElement(owner)) { spawnChild(request, conditions) }
+    }
+
+    private suspend fun spawnChild(
+        request: SubagentSpawnRequest,
+        conditions: CreationConditions?,
+    ): SubagentSpawnResult {
         val parentId = request.source.agentId
         val invocation = request.source.invocationId
         fun reject(reason: SubagentSpawnRejection): SubagentSpawnResult = SubagentSpawnResult.Rejected(reason)
@@ -225,13 +241,12 @@ public class SessionOperations(
     }
 
     public suspend fun isRootAgent(agentId: AgentId): Boolean {
-        checkAdmission()
+        access.ownerOrNull(agentId) ?: return false
         return repository.getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
     }
 
     public suspend fun getSessionName(agentId: AgentId): String? {
-        checkAdmission()
-        val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
+        val record = access.record(agentId)
         if (record.parentAgentId != null) throw SessionNotFound()
         return repository.getSessionName(agentId)
     }
@@ -239,11 +254,10 @@ public class SessionOperations(
     public suspend fun renameAgent(agentId: AgentId, name: String): String {
         val canonical = normalizeSingleLineAgentName(name)
             ?: throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
-        checkAdmission()
-        val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
-        repository.renameAgent(agentId, canonical)
-        if (record.parentAgentId == null) {
-            cancelInFlightTitles(agentId)
+        access.asOwner(agentId) {
+            val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
+            repository.renameAgent(agentId, canonical)
+            if (record.parentAgentId == null) cancelInFlightTitles(agentId)
         }
         return canonical
     }
@@ -251,11 +265,12 @@ public class SessionOperations(
     public suspend fun renameSession(agentId: AgentId, name: String): String {
         val canonical = normalizeSingleLineAgentName(name)
             ?: throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, "Session name must be non-blank single-line text.")
-        checkAdmission()
-        val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
-        if (record.parentAgentId != null) throw SessionNotFound()
-        repository.renameSession(agentId, canonical)
-        cancelInFlightTitles(agentId)
+        access.asOwner(agentId) {
+            val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
+            if (record.parentAgentId != null) throw SessionNotFound()
+            repository.renameSession(agentId, canonical)
+            cancelInFlightTitles(agentId)
+        }
         return canonical
     }
 
@@ -267,10 +282,10 @@ public class SessionOperations(
      * @throws SessionHasRunningSubagents if a descendant has an active lease.
      */
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean {
-        checkAdmission()
+        val owner = access.ownerOrNull(rootAgentId) ?: return false
         currentCoroutineContext().ensureActive()
         val deleted = try {
-            repository.delete(rootAgentId)
+            withContext(userContextElement(owner)) { repository.delete(rootAgentId) }
         } catch (_: RunningSubagentsPreventDeletion) {
             throw SessionHasRunningSubagents()
         }
@@ -279,9 +294,9 @@ public class SessionOperations(
     }
 
     public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
-        checkAdmission()
+        val owner = access.ownerOrNull(rootAgentId) ?: throw SessionNotFound()
         val result = try {
-            repository.archiveSession(rootAgentId) ?: throw SessionNotFound()
+            withContext(userContextElement(owner)) { repository.archiveSession(rootAgentId) } ?: throw SessionNotFound()
         } catch (_: SchedulesPreventArchiving) {
             throw SessionHasSchedules()
         }
@@ -289,8 +304,9 @@ public class SessionOperations(
     }
 
     public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
-        checkAdmission()
-        val result = repository.unarchiveSession(rootAgentId) ?: throw SessionNotFound()
+        val owner = access.ownerOrNull(rootAgentId) ?: throw SessionNotFound()
+        val result = withContext(userContextElement(owner)) { repository.unarchiveSession(rootAgentId) }
+            ?: throw SessionNotFound()
         return SessionArchiveReceipt(rootAgentId = rootAgentId, lifecycle = result.lifecycle, changed = result.changed)
     }
 
@@ -300,39 +316,25 @@ public class SessionOperations(
         fork(agentId, untilExclusive, RevertClock(expectedCacheNonce))
 
     public suspend fun <T> withPersistedAgent(agentId: AgentId, action: suspend (StoredAgent) -> T): T {
-        checkAdmission()
-        return action(repository.getAgentRecord(agentId) ?: throw AgentNotFound())
+        return action(access.record(agentId))
     }
 
-    /** Runs before submit; a rejected submit must leave no in-flight reservation. */
-    public suspend fun prepareSubmitTitle(
+    /** Runs under the target owner before submit; a rejected submit leaves no reservation. */
+    internal suspend fun prepareSubmitTitle(
         agentId: AgentId,
         targetEpoch: RevertClock?,
         content: List<ContentItem>,
     ): PreparedSessionTitle? {
         val config = titleGeneration ?: return null
-        val currentSettings = try {
-            config.settings()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            currentCoroutineContext().ensureActive()
-            logTitleFailure(
-                stage = "eligibility",
-                agentId = agentId,
-                epoch = targetEpoch,
-                settings = null,
-                failure = failure,
-                sanitizeFailure = config.sanitizeFailure,
-            )
-            return null
-        }
-        if (currentSettings.providerId == null) return null
         val text = content.firstNonblankInputText() ?: return null
+        var currentSettings: SessionTitleSettings? = null
         var observedEpoch = targetEpoch
         return try {
             when (val probe = withTimeoutOrNull(SessionTitleEligibilityTimeout) {
-                readTitleCandidate(config, currentSettings, agentId, targetEpoch, text) { observedEpoch = it }
+                val settings = config.settings()
+                if (settings.providerId == null) return@withTimeoutOrNull EligibilityProbeResult.NotEligible
+                currentSettings = settings
+                readTitleCandidate(config, settings, agentId, targetEpoch, text) { observedEpoch = it }
             }) {
                 null -> {
                     logTitleTimeout(
@@ -363,13 +365,13 @@ public class SessionOperations(
         }
     }
 
-    public fun launchPreparedTitle(prepared: PreparedSessionTitle?) {
+    internal fun launchPreparedTitle(prepared: PreparedSessionTitle?) {
         val config = titleGeneration ?: return
         if (prepared == null) return
         val key = prepared.agentId to prepared.epoch
         val job = synchronized(inFlightTitles) {
             if (key in inFlightTitles) return
-            val created = config.backgroundScope.launch(start = CoroutineStart.LAZY) {
+            val created = config.backgroundScope.launch(userContextElement(currentUser()), start = CoroutineStart.LAZY) {
                 runPreparedTitle(config, prepared)
             }
             inFlightTitles[key] = created
@@ -404,6 +406,9 @@ public class SessionOperations(
         var stage = "precheck"
         val stepResult = try {
             withTimeoutOrNull(SessionTitleGenerationTimeout) {
+                if (access.ownerOrNull(prepared.agentId)?.userId != currentUser().userId) {
+                    return@withTimeoutOrNull TitleGenerationStepResult.Skipped
+                }
                 val liveSettings = config.settings()
                 if (liveSettings.providerId == null) return@withTimeoutOrNull TitleGenerationStepResult.Skipped
                 if (prepared.target != null && liveSettings.providerId != prepared.target.providerId) {
@@ -531,7 +536,8 @@ public class SessionOperations(
     }
 
     private suspend fun fork(agentId: AgentId, boundary: Long?, epoch: RevertClock?): AgentId {
-        checkAdmission()
+        // A fork is a new root owned by the caller, not the source's owner.
+        access.owner(agentId)
         return mapRevertMismatch(SessionRejectionReason.CACHE_NONCE_MISMATCH) {
             withContext(NonCancellable) {
                 try {

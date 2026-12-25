@@ -8,12 +8,18 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
+import io.github.stream29.kodex.identity.userContextElement
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -270,6 +276,27 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
+    val owner = UserContext(UserId("u"), TenantId("t"), TenantRole.Owner)
+
+    test("error feeds partition by tenant and user, independently of role and collection order") {
+        coroutineScope {
+            val store = InMemoryTurnStore()
+            val feed = store.subscribeTurnErrors()
+            val users = listOf(owner, owner.copy(userId = UserId("peer")), owner.copy(tenantId = TenantId("other")))
+            val feeds = users.map { user ->
+                async(userContextElement(user), start = CoroutineStart.UNDISPATCHED) { feed.toList() }
+            }
+            val errors = users.indices.map { AgentTurnError(AgentId(it), TurnError("cmd", "stop", "code", "error")) }
+            for (index in users.indices.reversed()) {
+                withContext(userContextElement(users[index].copy(role = TenantRole.Member))) {
+                    store.publishTurnError(errors[index].agentId, errors[index].error)
+                }
+            }
+            store.close()
+            assertEquals(errors.map { listOf(it) }, feeds.map { it.await() })
+        }
+    }
+
     test("close ends all subscriptions, is idempotent, and rejects further operations") {
         coroutineScope {
             val store = InMemoryTurnStore()
@@ -278,7 +305,7 @@ val inMemoryTurnStoreTest by testSuite(
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnState(agent).toList() },
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeControls(agent).toList() },
                 async(start = CoroutineStart.UNDISPATCHED) { store.subscribeHead(agent).toList() },
-                async(start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors().toList() },
+                async(userContextElement(owner), start = CoroutineStart.UNDISPATCHED) { store.subscribeTurnErrors().toList() },
             )
             store.close()
             store.close()

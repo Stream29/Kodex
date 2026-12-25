@@ -13,6 +13,7 @@ import io.github.stream29.kodex.environment.host.isAbsolutePathForPlatform
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.ktor.http.HttpStatusCode
 import kotlin.io.encoding.Base64
@@ -131,7 +132,13 @@ public class CliMediaGateway(
 }
 
 public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMediaFiles {
+    private suspend fun requireVisible(target: CliMediaTarget) {
+        hub.inventory.bindEnvironment(currentUser(), target.environmentId)
+            ?: throw CliMediaFailure("Execution environment not found.", HttpStatusCode.NotFound)
+    }
+
     override suspend fun read(target: CliMediaTarget, path: String, maxBytes: Long): ByteArray? {
+        requireVisible(target)
         val file = EnvironmentFileSystem(hub, target.environmentId)
             .readFile(path, maxBytes, target.workingDirectory).requireMediaValue()
         return when (file.outcome) {
@@ -142,6 +149,7 @@ public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMedia
     }
 
     override suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String {
+        requireVisible(target)
         val kodexHome = hub.kodexHome(target.environmentId)
             ?: throw CliMediaFailure("The selected execution environment went offline.", HttpStatusCode.ServiceUnavailable)
         val path = "${kodexHome.trimEnd('/', '\\')}/$homeRelativePath"

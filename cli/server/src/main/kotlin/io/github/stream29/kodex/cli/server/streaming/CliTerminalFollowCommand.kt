@@ -4,6 +4,9 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.server.core.*
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.terminal.TerminalStore
@@ -15,8 +18,11 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 
-public fun CliHandlers.registerCliTerminalFollowCommand(backend: TerminalStore): Unit {
+public fun CliHandlers.registerCliTerminalFollowCommand(backend: TerminalStore, inventory: EnvironmentInventory): Unit {
     suspend fun open(ref: EnvironmentTerminalRef, offset: ULong): CliResult.Stream {
+        val terminal = backend.get(ref) ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
+        inventory.bindEnvironment(currentUser(), EnvironmentId(terminal.environmentId))
+            ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
         backend.readOutput(ref, offset, 0u).requireChunk()
         return CliResult.Stream(backend.streamTerminalFollow(ref, offset))
     }

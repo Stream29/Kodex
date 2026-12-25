@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnWorkBoundary
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import io.github.stream29.kodex.identity.UserContext
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -43,7 +44,11 @@ internal class RedisTurnKeys(
     fun headChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:head"
     fun headKey(agentId: AgentId): String = "${agentPrefix(agentId)}:head"
     fun sealedStreamKey(agentId: AgentId): String = "${agentPrefix(agentId)}:sealed_stream"
-    val errorChannel: String = "$prefix:events:error"
+    // Tenant and user IDs can both contain separators. Role changes must not move the subscription.
+    fun errorChannel(user: UserContext): String {
+        val tenant = user.tenantId.value
+        return "$prefix:events:error:${tenant.length}:$tenant:${user.userId.value}"
+    }
     val activeTurnsChannel: String = "$prefix:events:active_turns"
     val watchdogKey: String = "$prefix:watchdog:active_turns"
     val watchdogStatesKey: String = "$prefix:watchdog:turn_states"

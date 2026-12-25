@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.compactionReceipt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.RunnerPatch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
@@ -35,6 +36,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
+import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
+import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUnifiedSettingsStore
 import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri as resolveBackendMcpOAuthRedirectUri
 import io.github.stream29.kodex.cli.server.core.CliAgentConfigChange
@@ -59,11 +62,14 @@ import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.mcp.contract.McpClient
-import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.backend.McpLogin
 import io.github.stream29.kodex.mcp.backend.McpBackendManager
@@ -85,7 +91,8 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentSnapshotQuery
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CompareAndSetTenantSettingsRequest
+import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
@@ -95,25 +102,33 @@ import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.models.SaveMcpServerRequest
+import io.github.stream29.kodex.rpc.models.SaveUserNotificationHookRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlin.time.Clock
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
 
 internal class CloudCliBackend(
+    private val database: PostgresDatabase,
     private val admission: CloudAdmission,
     private val sessions: SessionOperations,
     private val schedules: ScheduleService,
     private val providers: ProviderManager,
     private val unified: PostgresUnifiedSettingsStore,
-    private val edits: CloudSettingsEdits,
+    private val hooks: PostgresUserNotificationHookStore,
+    private val mcpStore: PostgresMcpServerStore,
     private val acp: AcpClientConfigService,
     private val usage: AcpAccountUsageStore,
     private val shells: ShellCatalogService,
@@ -143,19 +158,34 @@ internal class CloudCliBackend(
             is McpOAuthRedirectUriResolution.Invalid -> CliMcpOAuthRedirectUri.Invalid(resolved.reason)
         }
 
+    private val user: UserContext get() = currentUser()
+
     override suspend fun getEnvironments() = admission.read { environmentBridge.getEnvironments() }
     override suspend fun getEnvironmentsForCwdDisplay() =
-        admission.read { environmentBridge.currentMount()?.environments.orEmpty() }
+        admission.read { connectStore.snapshot(user) }
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         globalOutcome {
-            connectStore.createConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
+            connectStore.createConnectCommand(
+                user, user.requireWriteOwner(request.scope), publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request,
+            )
         }
-    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
-        globalOutcome { admission.run { connectStore.renameChecked(environmentId, displayName) } }
-    override suspend fun revokeEnvironment(environmentId: EnvironmentId) = admission.run { connectStore.revoke(environmentId) }
+
+    private suspend fun <T> environmentWrite(id: EnvironmentId, scope: ResourceScope?, write: suspend () -> T) =
+        globalOutcome { admission.run {
+            connectStore.requireEnvironment(user, id, user.requireWriteOwner(scope))
+            write()
+        } }
+
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope) =
+        environmentWrite(environmentId, scope) { connectStore.renameChecked(user, environmentId, displayName) }
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope) =
+        environmentWrite(environmentId, scope) { connectStore.revoke(user, environmentId) }
 
     override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
-        globalOutcome { admission.read { shells.list(environmentId) } }
+        globalOutcome { admission.read {
+            connectStore.requireEnvironment(user, environmentId)
+            shells.list(environmentId)
+        } }
     override suspend fun upsertEnvironmentShell(
         environmentId: EnvironmentId,
         name: String,
@@ -163,11 +193,12 @@ internal class CloudCliBackend(
         base: String?,
         script: String?,
         description: String?,
-    ) = globalOutcome { admission.run { shells.upsert(environmentId, name, mode, base, script, description) } }
+        scope: ResourceScope,
+    ) = environmentWrite(environmentId, scope) { shells.upsert(environmentId, name, mode, base, script, description) }
     override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
-        globalOutcome { admission.run { shells.removeDerived(request) } }
-    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
-        globalOutcome { admission.run { shells.refresh(environmentId) } }
+        environmentWrite(request.environmentId, request.scope) { shells.removeDerived(request) }
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope) =
+        environmentWrite(environmentId, scope) { shells.refresh(environmentId) }
 
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
         terminals.spawn(host, request)
@@ -257,19 +288,24 @@ internal class CloudCliBackend(
         )
     }
 
-    override suspend fun readAgentCwd(agentId: AgentId): AgentCwd? =
-        repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+    override suspend fun readAgentCwd(agentId: AgentId): AgentCwd {
+        database.requireAgentOwner(agentId)
+        val cwd = repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        connectStore.requireEnvironment(user, EnvironmentId(cwd.environmentId))
+        return cwd
+    }
 
     override suspend fun commitProgress(agentId: AgentId, commandId: String, message: String) =
         agent.commitProgress(agentId, commandId, message)
 
     override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
+        val owner = database.requireAgentOwner(agentId)
         val storage = storage(agentId)
         val head = storage.currentHead()
         val previous = storage.getSettingsAt(head.headIndex)
         val old = previous.runner.providerConfig
         val workspace = change.cwd?.let { raw ->
-            val resolved = when (val cwd = resolveCliCwd(raw, environmentBridge::getEnvironments)) {
+            val resolved = when (val cwd = resolveCliCwd(raw, ::getEnvironments)) {
                 null -> throw CliOperationRejected("InvalidWorkspace", CLI_CWD_USAGE)
                 is CliCwd.Collision -> throw CliOperationRejected("InvalidWorkspace", cwd.message)
                 is CliCwd.Path -> return@let ExecutionWorkspace(cwd.path)
@@ -328,8 +364,8 @@ internal class CloudCliBackend(
                 is RunnerPatch -> workspace?.let { ExecutionConfigurationIntent.Target(it, runnerChange) } ?: runnerChange
                 is ExecutionRunnerTarget -> ExecutionConfigurationIntent.Target(workspace, runnerChange)
             }.also {
-                // Queue the intent, never the settings or permission observed during preflight.
-                executionAdmission.resolve(previous, it).releaseGuard?.invoke()
+                // A peer's opaque references are resolved only by the target's execution owner.
+                if (owner.userId == user.userId) executionAdmission.resolve(previous, it).releaseGuard?.invoke()
             }
         } catch (rejected: RejectedControl) {
             throw CliOperationRejected(rejected.code, requireNotNull(rejected.message))
@@ -360,8 +396,10 @@ internal class CloudCliBackend(
 
     override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean) =
         agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
-    override suspend fun getActiveTurnLeaseId(agentId: AgentId) =
-        (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
+    override suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId? {
+        database.requireAgentOwner(agentId)
+        return (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
+    }
     override suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest) =
         agent.stop(agentId, request)
     override suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String) =
@@ -369,32 +407,66 @@ internal class CloudCliBackend(
 
     override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { sessions.forkAgent(agentId) }
 
-    override suspend fun listAcpEnvironments() = admission.read { acp.listEnvironments() }
-    override suspend fun listAcpClientConfigs() = admission.run { acp.listClientConfigs() }
-    override suspend fun getAcpClientAccountUsage(id: String) = globalOutcome { admission.run(cancelWithCaller = true) { usage.readUsage(id) } }
-    override suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?) =
-        globalOutcome { admission.run { usage.refreshChecked(id, maxAgeSeconds) } }
+    override suspend fun listAcpEnvironments() = admission.read { acp.listEnvironments(user) }
+    override suspend fun listAcpClientConfigs() = admission.read { acp.listClientConfigs(user) }
+    override suspend fun getAcpClientAccountUsage(id: String) =
+        globalOutcome { admission.run(cancelWithCaller = true) { usage.readUsage(user, id) } }
+    override suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?, scope: ResourceScope) =
+        globalOutcome { admission.run {
+            acp.requireClientScope(user, id, scope)
+            usage.refreshChecked(user, id, maxAgeSeconds)
+        } }
     override suspend fun upsertAcpClientConfig(
         id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
-    ) = globalOutcome { admission.run { acp.upsertChecked(id, name, environmentId, command, args, defaults) } }
-    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?) =
-        globalOutcome { admission.run { acp.probeChecked(id, cwd) } }
-    override suspend fun deleteAcpClientConfig(id: String) =
-        globalOutcome { admission.run { acp.deleteClientConfig(id) } }
+        scope: ResourceScope,
+    ) = globalOutcome { admission.run {
+        acp.upsertChecked(user, user.requireWriteOwner(scope), id, name, environmentId, command, args, defaults)
+    } }
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?, scope: ResourceScope) =
+        globalOutcome { admission.run {
+            acp.requireClientScope(user, id, scope)
+            acp.probeChecked(user, id, cwd)
+        } }
+    override suspend fun deleteAcpClientConfig(id: String, scope: ResourceScope) =
+        globalOutcome { admission.run { acp.deleteClientConfig(user, user.requireWriteOwner(scope), id) } }
 
     override suspend fun getMcpServers() = admission.read {
         refreshMcpAuthorizing()
-        mcp.servers.value
+        mcpStore.servers(user, mcp).first()
     }
-    override fun observeMcpServers() = admission.read { mcp.servers }
-    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
-        globalOutcome { admission.run { edits.setMcpServerEnabled(serverName, enabled) } }
-    override suspend fun reconnectMcpServer(serverName: String) =
-        globalOutcome { admission.run { mcp.reconnect(serverName) } }
-    override suspend fun logoutMcpServer(serverName: String) =
-        globalOutcome { admission.run { login.logout(serverName, oauthStore) } }
+    override fun observeMcpServers() = admission.read { mcpStore.servers(user, mcp) }
+    override suspend fun saveMcpServer(request: SaveMcpServerRequest) = admission.run {
+        val owner = user.requireWriteOwner(request.scope)
+        val expected = request.expected?.let { target ->
+            mcpStore.requireServer(user, owner, target.serverName).takeIf { it.serverId == target.serverId }
+                ?: rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
+        }
+        try {
+            settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+                mcpStore.save(user, owner, request.draft, expected)
+            }
+        } catch (failure: BusinessRejected) {
+            if (failure.code != BusinessErrorCode.INVALID_SETTINGS) throw failure
+            rejectBusiness(BusinessErrorCode.RESOURCE_NAME_CONFLICT)
+        }
+        Unit
+    }
+    override suspend fun deleteMcpServer(serverName: String, scope: ResourceScope) = admission.run {
+        val ref = mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName)
+        settingsOutcome { mcpStore.delete(user, ref) }
+    }
+    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope) = admission.run {
+        val ref = mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName)
+        val saved = settingsOutcome { mcpStore.setEnabled(user, ref, enabled) }
+        mcpStore.servers(user, mcp).first().singleOrNull { it.serverId == saved.serverId && it.enabled == enabled }
+            ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Accepted)
+    }
+    override suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope) =
+        globalOutcome { admission.run { mcp.reconnect(mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName).serverId) } }
+    override suspend fun logoutMcpServer(serverName: String, scope: ResourceScope) =
+        globalOutcome { admission.run { mcpStore.logout(user, user.requireWriteOwner(scope), serverName, login) } }
     override suspend fun mcpClient(serverName: String): McpClient? = admission.read {
-        remote.clients.value[serverName]
+        mcpStore.clients(user, remote)[serverName]
     }
 
     override suspend fun callMcpTool(
@@ -406,28 +478,7 @@ internal class CloudCliBackend(
         val parsedArguments = arguments()
         return globalOutcome {
             admission.run(cancelWithCaller = true) {
-                val serverName = client.serverName
-                val current = remote.clients.value[serverName]
-                if (current == null) {
-                    val code = when (unified.settings.value.mcpServers[serverName]?.enabled) {
-                        null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
-                        false -> BusinessErrorCode.MCP_SERVER_DISABLED
-                        true -> BusinessErrorCode.UNAVAILABLE
-                    }
-                    throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
-                }
-                if (current !== client) {
-                    if (current.state.value == McpClientState.Healthy && current.listTools().none { it.toolName == toolName }) {
-                        throw globalRejection(
-                            BusinessErrorCode.MCP_TOOL_NOT_FOUND,
-                            "MCP server '$serverName' has no tool named '$toolName'.",
-                        )
-                    }
-                    throw globalRejection(
-                        BusinessErrorCode.UNAVAILABLE,
-                        "MCP server '$serverName' was replaced before tool '$toolName' was invoked.",
-                    )
-                }
+                // The bound tool revalidates the user, server generation and stdio environment at dispatch.
                 val raw = tool.call(parsedArguments)
                 raw.validateImagePayloadBudget()
                 raw
@@ -435,22 +486,51 @@ internal class CloudCliBackend(
         }
     }
 
-    override suspend fun listProviders() = admission.read { providers.list() }
-    override suspend fun getProviderCatalogs() = admission.read { providers.catalog.currentCatalogs() }
+    override suspend fun listProviders() = admission.read { providers.list(user) }
+    override suspend fun getProviderCatalogs() = admission.read { providers.catalog(user).currentCatalogs() }
     override suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest) =
-        globalOutcome { admission.run { providers.upsertApiKey(request) } }
+        globalOutcome { admission.run {
+            user.requireWriteOwner(request.scope)
+            providers.upsertApiKey(user, request)
+        } }
     override suspend fun updateProvider(request: UpdateProviderRequest) =
-        globalOutcome { admission.run { providers.update(request) } }
-    override suspend fun deleteProvider(providerId: String) =
-        globalOutcome { admission.run { providers.delete(providerId) } }
-    override suspend fun testProviderConnection(providerId: String) =
-        globalOutcome { admission.run { providers.testConnection(providerId) } }
-    override suspend fun refreshProviderModelCatalog(providerId: String) =
-        globalOutcome { admission.run { providers.catalog.refreshModelCatalog(providerId) } }
+        globalOutcome { admission.run {
+            user.requireWriteOwner(request.scope)
+            providers.update(user, request)
+        } }
+    private suspend fun <T> providerWrite(id: String, scope: ResourceScope, write: suspend () -> T) =
+        globalOutcome { admission.run {
+            providers.requireProviderScope(user, id, scope)
+            write()
+        } }
+    override suspend fun deleteProvider(providerId: String, scope: ResourceScope) =
+        providerWrite(providerId, scope) { providers.delete(user, providerId) }
+    override suspend fun testProviderConnection(providerId: String, scope: ResourceScope) =
+        providerWrite(providerId, scope) { providers.testConnection(user, providerId) }
+    override suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope) =
+        providerWrite(providerId, scope) { providers.catalog(user).refreshModelCatalog(providerId) }
 
-    override suspend fun getSettings() = admission.read { unified.settings.value }
-    override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
-        globalOutcome { admission.run { edits.updateBackend(expect, update, providers, acp) } }
+    override suspend fun getNewSessionSettings() = admission.read { unified.bind(user).newSessionSettings() }
+    override suspend fun getSharedSettings() = admission.read { unified.read(user) }
+    override suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest) = admission.run {
+        settingsOutcome {
+            unified.compareAndSetUser(
+                user, request.expectedRevision, request.patch, request.rejectedTenantContextDirs, request.userCustomContextDirs,
+            )
+        }
+    }
+    override suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest) = admission.run {
+        user.requireWriteOwner(ResourceScope.Tenant)
+        settingsOutcome { unified.compareAndSetTenant(user, request.expectedRevision, request.patch, request.tenantContextDirs) }
+    }
+    override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind) = admission.read { hooks.list(user, kind) }
+    override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) = admission.run {
+        if (request.name.isBlank() || request.command.isBlank()) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
+        settingsOutcome(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+            hooks.save(user, request.kind, request.name, request.environmentId, request.command, request.enabled, request.hookId)
+        }
+    }
+    override suspend fun deleteUserNotificationHook(hookId: String) = admission.run { hooks.delete(user, hookId) }
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
         globalOutcome {
@@ -464,7 +544,7 @@ internal class CloudCliBackend(
         }
 
     private suspend fun search(commands: SearchCommands, sessionId: String, code: BusinessErrorCode): SearchResponse {
-        val route = providers.execution.resolveWebSearchClient { rejectBusiness(code, it) }
+        val route = providers.execution(user).resolveWebSearchClient { rejectBusiness(code, it) }
             ?: rejectBusiness(code, "No Web Search provider is configured in Settings > Providers > Tool routing.")
         return try {
             client.searchForCli(commands, sessionId, route)
@@ -501,13 +581,13 @@ internal class CloudCliBackend(
     ): GeneratedImagePayload = globalOutcome {
         try {
             if (agentId == null) admission.run {
-                val (target, model) = providers.execution.resolveImageClient() ?: throw globalRejection(
+                val (target, model) = providers.execution(user).resolveImageClient() ?: throw globalRejection(
                     BusinessErrorCode.UNAVAILABLE,
                     "No Image Generation provider is configured in Settings > Providers > Tool routing.",
                 )
                 client.generateImageForCli(arguments, imageModel = model, target = target)
             } else sessions.withPersistedAgent(agentId) {
-                val (target, model) = providers.execution.resolveImageClient()
+                val (target, model) = providers.execution(user).resolveImageClient()
                     ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
                 client.generateImageForCli(arguments, imageModel = model, target = target)
             }
@@ -527,7 +607,11 @@ internal class CloudCliBackend(
         }
     }
 
-    override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauthStore.startAttempt(target) }
+    override suspend fun startOAuthAttempt(target: OAuthTarget, scope: ResourceScope) = oauthOutcome {
+        val owner = user.requireWriteOwner(scope)
+        if (target is OAuthTarget.Mcp) mcpStore.requireServer(user, owner, target.serverName)
+        oauthStore.startAttempt(user, owner, target)
+    }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {
         val expected = when (target) {
             is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
@@ -536,9 +620,12 @@ internal class CloudCliBackend(
             is CliOAuthResumeTarget.McpLogin -> OAuthTarget.Mcp(target.serverName)
             is CliOAuthResumeTarget.McpAdd -> OAuthTarget.Mcp(target.serverName)
         }
-        oauthStore.readAttempt(ref, expectedTarget = expected)
+        oauthStore.readAttempt(user, oauthStore.attemptOwner(user, ref), ref, expectedTarget = expected)
     }
-    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.readAttempt(ref)
-    override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observeAttempt(ref)
-    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauthStore.releasePending(ref)
+    override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.readAttempt(user, oauthStore.attemptOwner(user, ref), ref)
+    override fun observeOAuthAttempt(ref: AttemptRef) = flow {
+        emitAll(oauthStore.observeAttempt(user, oauthStore.attemptOwner(user, ref), ref))
+    }
+    override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) =
+        oauthStore.releasePending(user, oauthStore.attemptOwner(user, ref), ref)
 }

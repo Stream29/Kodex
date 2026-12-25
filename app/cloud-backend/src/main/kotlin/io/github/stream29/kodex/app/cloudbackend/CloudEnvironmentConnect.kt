@@ -4,6 +4,9 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import com.github.luben.zstd.ZstdInputStream
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.app.backend.persistence.CloudEnvironmentAuth
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
@@ -14,12 +17,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentCliTarget
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectUnixScriptPath
 import io.github.stream29.kodex.env.protocol.EnvironmentConnectWindowsScriptPath
-import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemPath
-import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemRequest
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.environment.host.RedeemEnrollmentResult
 import io.github.stream29.kodex.environment.host.posixSingleQuote
 import io.github.stream29.kodex.environment.host.psSingleQuote
+import io.github.stream29.kodex.rpc.contract.http.AuthRoutes
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -27,15 +29,12 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.defaultForFile
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
-import io.ktor.server.plugins.bodylimit.RequestBodyLimit
-import io.ktor.server.request.receive
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondText
 import io.ktor.server.routing.Routing
 import io.ktor.server.routing.get
-import io.ktor.server.routing.post
 import io.ktor.server.routing.route
 import java.io.File
 import java.io.InputStream
@@ -577,7 +576,8 @@ private suspend fun ApplicationCall.respondCliCore(routeLabel: String, core: Clo
 internal fun Routing.installCloudEnvironmentConnectRoutes(
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
-    connectStore: EnvironmentInventory?,
+    connectStore: EnvironmentInventory,
+    environmentAuth: CloudEnvironmentAuth,
     cliAssets: CloudCliAssetService,
 ) {
     route(EnvironmentConnectUnixScriptPath) {
@@ -681,25 +681,13 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
         }
     }
 
-    if (connectStore != null) {
-        route(EnvironmentEnrollmentRedeemPath) {
-            install(NoStoreHeadersPlugin)
-            install(RequestBodyLimit) {
-                bodyLimit { MaxJsonBodyBytes.toLong() }
-            }
-            post {
-                val request = call.receive<EnvironmentEnrollmentRedeemRequest?>()
-                    ?: return@post call.respond(HttpStatusCode.BadRequest, CloudErrorResponse("Invalid JSON body."))
-                val clientIp = clientIpRateLimitKey(call, trustedProxies)
-                when (val result = connectStore.redeem(clientIp, request)) {
-                    RedeemEnrollmentResult.RateLimited ->
-                        call.respond(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many enrollment attempts. Retry later."))
-                    RedeemEnrollmentResult.InvalidOrExpired ->
-                        call.respond(HttpStatusCode.Unauthorized, CloudErrorResponse("Enrollment token is invalid, expired, or already used."))
-                    is RedeemEnrollmentResult.Redeemed ->
-                        call.respond(HttpStatusCode.OK, result.response)
-                }
-            }
+    authEndpoint(AuthRoutes.redeemEnvironment) { input ->
+        if (request.headers[HttpHeaders.Authorization] != null) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+        val ip = clientIpRateLimitKey(this, trustedProxies)
+        when (val result = environmentAuth.redeem(connectStore, ip, input)) {
+            RedeemEnrollmentResult.RateLimited -> rejectBusiness(BusinessErrorCode.RATE_LIMITED)
+            RedeemEnrollmentResult.InvalidOrExpired -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET)
+            is RedeemEnrollmentResult.Redeemed -> result.response
         }
     }
 }
@@ -741,17 +729,23 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String, pub
         STATIC_ORIGIN=${posixSingleQuote(publicStaticBaseUrl.orEmpty())}
         TOKEN=""
         ENV_NAME=""
+        SCOPE=""
         FOREGROUND=0
 
         while [ "${'$'}#" -gt 0 ]; do
           case "${'$'}1" in
             --token) TOKEN="${'$'}{2:-}"; shift 2 ;;
             --name) ENV_NAME="${'$'}{2:-}"; shift 2 ;;
+            --scope)
+              case "${'$'}{2:-}" in
+                user|tenant) SCOPE=${'$'}2; shift 2 ;;
+                *) echo "Expected --scope user|tenant." >&2; exit 1 ;;
+              esac ;;
             --foreground) FOREGROUND=1; shift 1 ;;
             --backend-url) BACKEND_URL="${'$'}{2:-}"; STATIC_ORIGIN=""; shift 2 ;;
             --version) CLI_VERSION="${'$'}{2:-}"; STATIC_ORIGIN=""; shift 2 ;;
             -h|--help)
-              echo "Usage: curl -qfsS --proto '=https' ${'$'}BACKEND_URL/connect.sh | sh -s -- --token <TOKEN> [--name <NAME>] [--foreground]"
+              echo "Usage: curl -qfsS --proto '=https' ${'$'}BACKEND_URL/connect.sh | sh -s -- --token <TOKEN> [--name <NAME>] [--scope user|tenant] [--foreground]"
               exit 0
               ;;
             *)
@@ -852,6 +846,9 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String, pub
         if [ -n "${'$'}ENV_NAME" ]; then
           set -- "${'$'}@" --name "${'$'}ENV_NAME"
         fi
+        if [ -n "${'$'}SCOPE" ]; then
+          set -- "${'$'}@" --scope "${'$'}SCOPE"
+        fi
         if [ "${'$'}FOREGROUND" -eq 1 ]; then
           set -- "${'$'}@" --foreground
         fi
@@ -869,6 +866,7 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String, 
             [Parameter(Mandatory=${'$'}true)][string]${'$'}Token,
             [switch]${'$'}Foreground,
             [string]${'$'}Name = "",
+            [ValidateSet('user','tenant')][string]${'$'}Scope,
             [string]${'$'}BackendUrl = ${psSingleQuote(safeUrl)},
             [string]${'$'}Version = ${psSingleQuote(safeVer)}
         )
@@ -952,6 +950,7 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String, 
 
             ${'$'}args = @("daemon", "enroll", "--backend-url", ${'$'}BackendUrl, "--token", ${'$'}Token, "--kodex-bin", ${'$'}exeDst)
             if (${'$'}Name) { ${'$'}args += @("--name", ${'$'}Name) }
+            if (${'$'}Scope) { ${'$'}args += @("--scope", ${'$'}Scope.ToLowerInvariant()) }
             if (${'$'}Foreground) { ${'$'}args += "--foreground" }
             & ${'$'}exeDst @args
             exit ${'$'}LASTEXITCODE

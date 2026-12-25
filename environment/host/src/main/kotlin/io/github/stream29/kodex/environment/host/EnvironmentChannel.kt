@@ -15,6 +15,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
@@ -304,13 +305,20 @@ public class EnvironmentChannel(
     public fun admissionLockFor(environmentId: EnvironmentId): Mutex =
         admissionLocks.computeIfAbsent(environmentId) { Mutex() }
 
+    public suspend fun boundOwner(environmentId: EnvironmentId): EnvironmentOwner? {
+        val caller = currentUser()
+        val owner = owners.current(environmentId)?.takeIf { it.permits(caller) } ?: return null
+        val registered = withContext(store.ioDispatcher) { store.bindEnvironment(caller, environmentId) }
+        return owner.takeIf { registered?.owner == it.envOwner }
+    }
+
     public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
-        owners.current(environmentId)?.generation
+        boundOwner(environmentId)?.generation
 
     public suspend fun isCurrentDirectoryOwner(id: EnvironmentId, generation: ConnectionGeneration): Boolean =
         withContext(store.ioDispatcher) { store.isCurrentGeneration(id, generation) } && activeGeneration(id) == generation
 
-    public suspend fun kodexHome(environmentId: EnvironmentId): String? = owners.current(environmentId)?.kodexHome
+    public suspend fun kodexHome(environmentId: EnvironmentId): String? = boundOwner(environmentId)?.kodexHome
 
     public suspend fun dispatchCall(
         environmentId: EnvironmentId,

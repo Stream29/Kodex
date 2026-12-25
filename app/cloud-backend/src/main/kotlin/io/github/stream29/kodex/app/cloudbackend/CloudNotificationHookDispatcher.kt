@@ -4,6 +4,8 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.notification.Notification
 import io.github.stream29.kodex.agentsession.notification.resolveNotification
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -11,9 +13,11 @@ import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
 import io.github.stream29.kodex.eventing.router.TurnFact
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.Notification as HookNotification
-import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.github.stream29.kodex.rpc.models.UserNotificationHook
+import io.github.stream29.kodex.rpc.models.UserNotificationHookKind
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import java.util.concurrent.atomic.AtomicLong
@@ -22,17 +26,11 @@ import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 
 private val hookDispatcherLogger = KotlinLogging.logger {}
 internal const val NotificationHookQueueCapacity: Int = 64
-
-private val TurnFact.hookType: NotificationHookType
-    get() = when (this) {
-        is TurnFact.TurnCompleted -> NotificationHookType.StopAssistantMessage
-        is TurnFact.AskCreated -> NotificationHookType.AskUserCreated
-        is TurnFact.TurnFailed -> NotificationHookType.StopUnhandledError
-    }
 
 private val TurnFact.isTerminal: Boolean get() = this !is TurnFact.AskCreated
 
@@ -45,19 +43,20 @@ private fun Notification.toHookNotification(): HookNotification = when (this) {
 /**
  * Single-layer bounded asynchronous notification hook dispatcher registered before server readiness.
  *
- * - Short-circuits with zero storage/Redis queries when no matching hook is configured.
+ * - Resolves the root owner and visible hook environments in the worker, never on the event producer.
  * - Uses one bounded queue; on overflow, logs a structured warning, increments [droppedCount],
  *   and prioritizes retaining terminal events (`TurnCompleted` / `TurnFailed`) over non-terminal events.
  * - Drops stale queued items after session deletion or history revert.
- * - Executes each matching hook on its explicitly bound client-agent ([NotificationHook.environmentId])
+ * - Sends the full event to each enabled hook on its bound client-agent ([UserNotificationHook.environmentId])
  *   via [EnvironmentOperation.InvokeEnvironmentHook] (non-login, non-TTY, no replay, no `AgentCli` credentials).
  */
 internal class CloudNotificationHookDispatcher(
     parentScope: CoroutineScope,
-    private val hooksProvider: () -> List<NotificationHook>,
+    private val hooks: PostgresUserNotificationHookStore,
+    private val ownerOf: suspend (AgentId) -> UserContext?,
     private val agents: AgentReadService,
     private val queueCapacity: Int = NotificationHookQueueCapacity,
-    private val executeHook: suspend (NotificationHook, String) -> Unit,
+    private val executeHook: suspend (UserContext, UserNotificationHook, String) -> Unit,
 ) {
     init {
         require(queueCapacity > 0) { "queueCapacity must be positive, got $queueCapacity." }
@@ -73,14 +72,8 @@ internal class CloudNotificationHookDispatcher(
 
     val droppedCount: Long get() = droppedCounter.get()
 
-    /**
-     * Non-blocking single-queue admission. Short-circuits with zero I/O when no configured hook
-     * matches [event]. On overflow, preserves terminal events ahead of non-terminal events and logs
-     * a structured warning with cumulative drop count.
-     */
+    /** Non-blocking admission. Preserve terminal events ahead of non-terminal events on overflow. */
     fun submit(event: TurnFact): Boolean {
-        if (closed) return false
-        if (hooksProvider().none { event.hookType in it.types }) return false
         var dropped: TurnFact? = null
         var droppedTotal = 0L
         var accepted = false
@@ -110,8 +103,8 @@ internal class CloudNotificationHookDispatcher(
         dropped?.let { evicted ->
             hookDispatcherLogger.warn {
                 "Notification hook queue overflow (capacity=$queueCapacity, droppedTotal=$droppedTotal): " +
-                    "dropped=${evicted.hookType.name} droppedAgent=${evicted.agentId.value} " +
-                    "incoming=${event.hookType.name} incomingAgent=${event.agentId.value}."
+                    "dropped=${evicted::class.simpleName} droppedAgent=${evicted.agentId.value} " +
+                    "incoming=${event::class.simpleName} incomingAgent=${event.agentId.value}."
             }
         }
         if (accepted) {
@@ -152,13 +145,16 @@ internal class CloudNotificationHookDispatcher(
     }
 
     private suspend fun dispatchEvent(event: TurnFact) {
-        val selected = hooksProvider().filter { event.hookType in it.types }
+        // History reads are tenant-scoped. A subagent must still belong to its root's owner.
+        val owner = ownerOf(event.agentId) ?: return
+        val notification = withContext(userContextElement(owner)) { resolveNotification(agents, event) } ?: return
+        if (notification.rootAgentId != event.agentId && ownerOf(notification.rootAgentId) != owner) return
+        val selected = hooks.forDispatch(owner, UserNotificationHookKind.Notification)
         if (selected.isEmpty()) return
-        val notification = resolveNotification(agents, event) ?: return
         val payloadJson = Json.encodeToString(HookNotification.serializer(), notification.toHookNotification())
         for (hook in selected) {
             try {
-                executeHook(hook, payloadJson)
+                executeHook(owner, hook, payloadJson)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
@@ -171,12 +167,16 @@ internal class CloudNotificationHookDispatcher(
 }
 
 internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
-    hook: NotificationHook,
+    owner: UserContext,
+    hook: UserNotificationHook,
     payloadJson: String,
-): String? {
+): String? = withContext(userContextElement(owner)) {
+    val environmentId = EnvironmentId(hook.environmentId)
+    // Queued events can outlive the environment binding seen when the hooks were selected.
+    if (channel.inventory.bindEnvironment(owner, environmentId) == null) return@withContext "Environment unavailable."
     val gateway = EnvironmentFileSystem(
         hub = channel,
-        environmentId = EnvironmentId(hook.environmentId),
+        environmentId = environmentId,
         agentId = null, // Never issue or inject AgentCli credentials for hooks.
     )
     val result = gateway.invokeHook(
@@ -186,11 +186,11 @@ internal suspend fun EnvironmentConnectionHub.invokeRemoteHook(
             payloadJson = payloadJson,
         ),
     )
-    return (result as? RemoteExecutionResult.Failure)?.agentFacingMessage
+    (result as? RemoteExecutionResult.Failure)?.agentFacingMessage
 }
 
-internal suspend fun EnvironmentConnectionHub.executeBackendHook(hook: NotificationHook, payload: String) {
-    invokeRemoteHook(hook, payload)?.let { message ->
+internal suspend fun EnvironmentConnectionHub.executeBackendHook(owner: UserContext, hook: UserNotificationHook, payload: String) {
+    invokeRemoteHook(owner, hook, payload)?.let { message ->
         hookDispatcherLogger.warn {
             "Remote notification hook '${hook.name}' failed on env='${hook.environmentId}': ${message.protectDiagnosticCredentials().singleLineDiagnostic()}"
         }

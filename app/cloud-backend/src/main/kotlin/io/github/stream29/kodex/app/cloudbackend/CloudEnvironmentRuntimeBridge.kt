@@ -28,6 +28,8 @@ import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -59,7 +61,7 @@ internal class MountedEnvironmentHub(
     private val mountState: StateFlow<MountedEnvironmentHub?>? = null,
 ) : AcpEnvironmentMount, WorkspaceMount {
     override val acp get() = hub.acp
-    override val environments get() = hub.channel.inventory.environmentsFlow.value
+    override val environments get() = currentUserOrNull()?.let(hub.channel.inventory::snapshot).orEmpty()
     override fun backendUrl(): String = hub.backendUrlProvider().ifBlank(fallbackBackendUrl)
 
     override val channelIdentity: Any get() = hub.channel
@@ -67,7 +69,7 @@ internal class MountedEnvironmentHub(
         get() = (mountState == null || mountState.value === this) && hub.channel.isAcceptingConnections
 
     override fun changes(environmentId: String): Flow<Unit> {
-        val target = hub.channel.inventory.environmentsFlow
+        val target = hub.channel.inventory.observe(currentUser())
             .map { descriptors ->
                 descriptors.firstOrNull { it.environmentId.value == environmentId }
                     ?.let { it.status to it.connectionGeneration }
@@ -78,8 +80,7 @@ internal class MountedEnvironmentHub(
     }
 
     override suspend fun lookup(environmentId: String): WorkspaceOwner? {
-        val descriptor = hub.channel.inventory.get(EnvironmentId(environmentId)) ?: return null
-        if (descriptor.status == EnvironmentStatus.Revoked) return null
+        val descriptor = hub.channel.inventory.bindEnvironment(currentUser(), EnvironmentId(environmentId)) ?: return null
         return WorkspaceOwner(
             generation = descriptor.connectionGeneration?.value,
             displayName = descriptor.displayName.trim().takeIf(String::isNotEmpty)?.protectEnvironmentDiagnostic(),
@@ -194,12 +195,18 @@ public class CloudEnvironmentRuntimeBridge(
 
     public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         val hub = currentHub() ?: return emptyList()
-        return withContext(dispatcher) { hub.channel.inventory.list() }
+        return withContext(dispatcher) { hub.channel.inventory.list(currentUser()) }
     }
 
     public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
         hubs.flatMapLatest { hub ->
-            hub?.channel?.inventory?.environmentsFlow ?: flowOf(emptyList())
+            hub?.channel?.inventory?.observe(currentUser()) ?: flowOf(emptyList())
+        }.distinctUntilChanged()
+
+    /** Infrastructure reconciliation only. Client subscriptions use getEnvironmentsFlow. */
+    internal fun runtimeEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> =
+        hubs.flatMapLatest { hub ->
+            hub?.channel?.inventory?.runtimeEnvironments ?: flowOf(emptyList())
         }.distinctUntilChanged()
 
     internal fun createRemoteToolSet(
@@ -213,7 +220,8 @@ public class CloudEnvironmentRuntimeBridge(
             val workspace = workspaceStorage?.getWorkspace() ?: storage.getSettingsAt(storage.latestIndex()).cwd
             val id = EnvironmentId(workspace.environmentId)
             val hub = currentHub()
-            val gateway = hub?.let { EnvironmentFileSystem(it.channel, id, agentId, invocationId) }
+            val gateway = hub?.takeIf { it.channel.inventory.bindEnvironment(currentUser(), id) != null }
+                ?.let { EnvironmentFileSystem(it.channel, id, agentId, invocationId) }
             return RemoteWorkspaceTarget(id, workspace.path, gateway) to hub?.let { TerminalShellPort(it.shellCatalog.resolver::lowerLaunch) }
         }
         val tools = listOf(createRemoteApplyPatchTool { target().first }, createRemoteReadMediaTool({ target().first }))

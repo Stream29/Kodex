@@ -23,6 +23,8 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
@@ -36,7 +38,7 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -83,8 +85,8 @@ public interface CliCoreBackend {
      */
     public suspend fun getEnvironmentsForCwdDisplay(): List<EnvironmentDescriptor>
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
-    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
-    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope): EnvironmentDescriptor
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope): Boolean
 
     // --- Environment Shells ---
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
@@ -95,9 +97,10 @@ public interface CliCoreBackend {
         base: String? = null,
         script: String? = null,
         description: String? = null,
+        scope: ResourceScope,
     ): EnvironmentShellCatalog
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
-    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId, scope: ResourceScope): EnvironmentShellCatalog
 
     // --- Terminals (non-follow) ---
     public suspend fun spawnEnvironmentTerminal(
@@ -183,7 +186,7 @@ public interface CliCoreBackend {
     public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
     public suspend fun getAcpClientAccountUsage(id: String): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
-    public suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+    public suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?, scope: ResourceScope): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
     public suspend fun upsertAcpClientConfig(
         id: String?,
         name: String,
@@ -191,18 +194,21 @@ public interface CliCoreBackend {
         command: String,
         args: List<String>,
         defaults: Map<String, String>,
+        scope: ResourceScope,
     ): AcpClientConfig
-    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig
-    public suspend fun deleteAcpClientConfig(id: String): Boolean
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null, scope: ResourceScope): AcpClientConfig
+    public suspend fun deleteAcpClientConfig(id: String, scope: ResourceScope): Boolean
 
     // --- MCP (non-OAuth management + dynamic tools) ---
     /** Actively refreshes authorization progress before returning states sorted ascending by `serverName`. */
     public suspend fun getMcpServers(): List<McpManagedServerState>
-    /** Exposes states sorted ascending by `serverName` in both [StateFlow.value] and emissions, without refreshing authorization progress. */
-    public fun observeMcpServers(): StateFlow<List<McpManagedServerState>>
-    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState
-    public suspend fun reconnectMcpServer(serverName: String): Unit
-    public suspend fun logoutMcpServer(serverName: String): Unit
+    /** Emits the caller's visible servers sorted by name without refreshing authorization progress. */
+    public fun observeMcpServers(): Flow<List<McpManagedServerState>>
+    public suspend fun saveMcpServer(request: SaveMcpServerRequest)
+    public suspend fun deleteMcpServer(serverName: String, scope: ResourceScope)
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean, scope: ResourceScope): McpManagedServerState
+    public suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope): Unit
+    public suspend fun logoutMcpServer(serverName: String, scope: ResourceScope): Unit
     public suspend fun mcpClient(serverName: String): McpClient?
     public suspend fun callMcpTool(
         client: McpClient,
@@ -215,13 +221,18 @@ public interface CliCoreBackend {
     public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry>
     public suspend fun upsertApiKeyProvider(request: UpsertApiKeyProviderRequest): ProviderSummary
     public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary
-    public suspend fun deleteProvider(providerId: String): Boolean
-    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
-    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
+    public suspend fun deleteProvider(providerId: String, scope: ResourceScope): Boolean
+    public suspend fun testProviderConnection(providerId: String, scope: ResourceScope): TestProviderConnectionResult
+    public suspend fun refreshProviderModelCatalog(providerId: String, scope: ResourceScope): ModelCatalogRefreshResult
 
     // --- Settings & Hooks ---
-    public suspend fun getSettings(): BackendSettings
-    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
+    public suspend fun getNewSessionSettings(): KodexNewSessionSettings
+    public suspend fun getSharedSettings(): SharedSettingsSnapshot
+    public suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest): SharedSettingsSnapshot?
+    public suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest): SharedSettingsSnapshot?
+    public suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
+    public suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest): UserNotificationHook
+    public suspend fun deleteUserNotificationHook(hookId: String): Boolean
 
     // --- Search ---
     public suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse
@@ -268,6 +279,7 @@ internal enum class CliOperationOutcome {
 @Serializable
 internal data class CliEnvironmentListRow(
     @SerialName("env_name") val envName: String?,
+    val owner: String,
     val status: String,
     @SerialName("cwd_unusable_reason") val cwdUnusableReason: String? = null,
 )
@@ -368,12 +380,14 @@ internal data class CliContextWindowSummary(
 @Serializable
 internal data class CliMcpServerSummary(
     val state: McpManagedServerState,
+    val owner: String = state.owner.cliOwner(),
     @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
 )
 
 @Serializable
 internal data class CliMcpServerDetail(
     val state: McpManagedServerState,
+    val owner: String = state.owner.cliOwner(),
     @SerialName("reserved_name_conflict") val reservedNameConflict: Boolean,
     val tools: List<McpCatalogTool>,
 )
@@ -403,7 +417,7 @@ internal data class CliMcpLogoutOutput(
 internal data class CliProviderListOutput(
     @SerialName("tool_routing") val toolRouting: ToolRoutingSettings,
     @SerialName("default_provider_id") val defaultProviderId: String? = null,
-    val providers: List<ProviderSummary>,
+    val providers: List<JsonObject>,
 )
 
 @Serializable
@@ -418,7 +432,7 @@ internal data class CliHookRow(
     val name: String,
     @SerialName("env_name") val envName: String?,
     @SerialName("env_status") val envStatus: String,
-    val types: List<NotificationHookType>,
+    val enabled: Boolean,
     val command: String,
 )
 

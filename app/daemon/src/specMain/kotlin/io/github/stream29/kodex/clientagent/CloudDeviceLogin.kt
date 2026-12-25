@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.identity.ResourceScope
 import kotlin.time.TimeMark
 
 /** The two durable on-device credentials issued by the cloud login facade. */
@@ -9,6 +10,8 @@ public data class CloudDeviceLoginTarget(
     public val role: CloudDeviceLoginRole,
     public val label: String,
     public val environmentId: String? = null,
+    public val hostname: String? = null,
+    public val scope: ResourceScope? = null,
 )
 
 /** Safe display values and a private, backend-bound polling capability. Do not persist the challenge. */
@@ -32,10 +35,10 @@ public expect suspend fun requestCloudDeviceLogin(
 /** Waits for approval respecting the backend's polling cadence; returns the device token once. */
 public expect suspend fun awaitCloudDeviceLogin(challenge: CloudDeviceLoginChallenge): String
 
-/** Exchanges an administrator password for a durable token of the requested role and environment. */
+/** Exchanges a user ID and password for a token of the requested role and environment. */
 public expect suspend fun loginCloudDeviceWithPassword(
     backendUrl: String,
-    username: String,
+    userId: String,
     password: String,
     target: CloudDeviceLoginTarget,
     allowInsecureLoopback: Boolean = false,

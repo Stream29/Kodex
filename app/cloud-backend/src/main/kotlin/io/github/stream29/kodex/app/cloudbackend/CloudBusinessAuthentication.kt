@@ -15,6 +15,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.toBusinessRejected
+import io.github.stream29.kodex.identity.UserContext
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.request.httpMethod
@@ -38,8 +39,8 @@ internal class CloudBusinessAuthentication(
     private val proxies: TrustedProxyAllowlist,
     private val agentCli: AgentCliCredentialRegistry,
     private val resolvePrincipal: suspend (RoutingCall) -> AuthenticatedPrincipal?,
-    private val isBrowserActive: suspend (String) -> Boolean,
-    private val isTokenActive: suspend (String) -> Boolean,
+    private val browserUser: suspend (String) -> UserContext?,
+    private val tokenUser: suspend (String) -> UserContext?,
     private val isLiveHost: AgentCliHostLiveness,
 ) : BusinessAuthenticator {
     constructor(
@@ -53,8 +54,8 @@ internal class CloudBusinessAuthentication(
     ) : this(
         protocolVersion, config, proxies, agentCli,
         { it.resolveOptionalSessionPrincipal(database, tokens, agentCli) },
-        { id -> withContext(database.ioDispatcher) { tokens.verifyBrowserSession(id) != null } },
-        { id -> withContext(database.ioDispatcher) { tokens.isTokenActive(id) } },
+        { id -> withContext(database.ioDispatcher) { tokens.verifyBrowserSession(id)?.user } },
+        { id -> withContext(database.ioDispatcher) { tokens.tokenUser(id) } },
         isLiveHost,
     )
 
@@ -64,10 +65,10 @@ internal class CloudBusinessAuthentication(
             rejectBusiness(BusinessErrorCode.UPGRADE_REQUIRED)
         }
         return when (val identity = authenticateCaller(call)) {
-            is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.credential)
-            is CallerIdentity.OperatorBearer -> CloudBusinessIdentity(BusinessCaller.OperatorBearer, identity.credential)
-            is CallerIdentity.AgentCli -> CloudBusinessIdentity(BusinessCaller.AgentCli, identity.credential, identity.host)
-            CallerIdentity.EnvironmentAgent -> CloudBusinessIdentity(BusinessCaller.EnvironmentAgent)
+            is CallerIdentity.OperatorCookie -> CloudBusinessIdentity(BusinessCaller.OperatorCookie, identity.user, identity.credential)
+            is CallerIdentity.OperatorBearer -> CloudBusinessIdentity(BusinessCaller.OperatorBearer, identity.user, identity.credential)
+            is CallerIdentity.AgentCli -> CloudBusinessIdentity(BusinessCaller.AgentCli, identity.user, identity.credential, identity.host)
+            is CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
     }
 
@@ -75,7 +76,7 @@ internal class CloudBusinessAuthentication(
     suspend fun authenticateCli(call: RoutingCall): CallerIdentity.Cli =
         when (val identity = authenticateCaller(call)) {
             is CallerIdentity.Cli -> identity
-            is CallerIdentity.OperatorCookie, CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            is CallerIdentity.OperatorCookie, is CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
 
     suspend fun authenticateCaller(call: RoutingCall): CallerIdentity = translateAuthRejection {
@@ -83,7 +84,7 @@ internal class CloudBusinessAuthentication(
         // when any Authorization header was present, including duplicate/malformed values.
         val principal = resolvePrincipal(call)
             ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-        classifyCaller(principal, agentCli, isLiveHost, isBrowserActive, isTokenActive) { requireCookieOrigin(call) }
+        classifyCaller(principal, agentCli, isLiveHost, browserUser, tokenUser) { requireCookieOrigin(call) }
     }
 
     private fun requireCookieOrigin(call: RoutingCall) {
@@ -122,6 +123,7 @@ internal class CloudBusinessAuthentication(
 
 internal class CloudBusinessIdentity(
     val caller: BusinessCaller,
+    val user: UserContext,
     val credential: BusinessCredential? = null,
     val host: AgentCliHostKey? = null,
 ) {

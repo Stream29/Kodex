@@ -77,7 +77,8 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
     val updates = Channel<R>(Channel.RENDEZVOUS)
     val reader = launch {
         try {
-            source.collect { updates.send(it) }
+            // End the underlying subscription on revocation even when its source is idle.
+            lease.whileValid { source.collect { updates.send(it) } }
             updates.close()
         } catch (failure: CancellationException) {
             updates.close(failure)

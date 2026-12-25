@@ -76,6 +76,7 @@ public sealed interface DynamicEventBody {
             is DynamicEventBody.SubagentCompleted -> "Agent #${event.childAgentId} completed (${event.outcome.wireName})" +
                 (event.reason?.let { ": $it" } ?: "")
             is DynamicEventBody.AgentStopped -> "Agent #${event.agentId} stopped turn ${event.turnClock.value}"
+            DynamicEventBody.TargetDeleted -> "Event target deleted"
         }
         return Work.Event.DynamicEventObserved(
             eventId = eventId,
@@ -106,6 +107,7 @@ public sealed interface DynamicEventBody {
                 completionEventId = DynamicEventId.Completed(b.childAgentId).encode(),
             )
             is DynamicEventBody.AgentStopped,
+            DynamicEventBody.TargetDeleted,
             -> null
         }
     }
@@ -148,6 +150,9 @@ public sealed interface DynamicEventBody {
         @SerialName("turn_clock") public val turnClock: TurnClock,
     ) : DynamicEventBody
 
+    @Serializable
+    @SerialName("target_deleted")
+    public data object TargetDeleted : DynamicEventBody
 }
 
 private fun DynamicEventBody.publicPayloadElement(): JsonElement =

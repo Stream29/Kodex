@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultJson
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultRows
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaOutcome
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaResult
+import io.github.stream29.kodex.identity.currentUserOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -111,6 +112,7 @@ public class PostgresAgentSql(
         calls: Set<String>,
         read: (ResultSet) -> T,
     ): T = withContext(Dispatchers.Default) {
+        val caller = currentUserOrNull() ?: denied()
         val pool = database.readOnlyDataSource ?: throw SqlRejection(
             AgentSqlError.UNAVAILABLE, "The read-only PostgreSQL pool (kodex_sql_ro) is not configured.",
         )
@@ -126,6 +128,8 @@ public class PostgresAgentSql(
                         conn.createStatement().use { setup ->
                             active.set(setup)
                             setup.execute("SET LOCAL TRANSACTION READ ONLY")
+                            setup.execute("SET LOCAL kodex.current_tenant_id = ${pgLiteral(caller.tenantId.value)}")
+                            setup.execute("SET LOCAL kodex.current_user_id = ${pgLiteral(caller.userId.value)}")
                             setup.execute("SET LOCAL statement_timeout = '${remaining}ms'")
                             setup.execute("SET LOCAL lock_timeout = '${PostgresAgentSqlLockTimeoutMillis}ms'")
                             setup.execute("SET LOCAL idle_in_transaction_session_timeout = '${PostgresAgentSqlIdleInTransactionTimeoutMillis}ms'")
@@ -272,6 +276,9 @@ public class PostgresAgentSql(
 
 private val AgentSqlLogger = KotlinLogging.logger {}
 
+// PostgreSQL SET cannot take a bind parameter. E strings have explicit backslash semantics.
+private fun pgLiteral(value: String): String = "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
+
 internal fun postgresAgentSqlDiagnostic(
     error: Throwable,
     secrets: Collection<String>,
@@ -347,8 +354,10 @@ private const val CheckReadOnlySql = """
              AND has_function_privilege(p.oid, 'EXECUTE')
        )
        AND current_schema() = ? AND NOT has_schema_privilege(current_schema(), 'CREATE')
-       AND pg_catalog.row_security_active('agent_commits'::regclass)
-       AND NOT pg_catalog.has_table_privilege('agent_commits'::regclass, 'INSERT')
+       AND NOT EXISTS (
+           SELECT FROM unnest(ARRAY['agents', 'agent_commits', 'schedules', 'acp_client_configs']::regclass[]) AS t(rel)
+           WHERE NOT pg_catalog.row_security_active(t.rel) OR pg_catalog.has_table_privilege(t.rel, 'INSERT')
+       )
        AND NOT EXISTS (
            SELECT FROM pg_catalog.pg_class c
            WHERE c.relnamespace = current_schema()::regnamespace
@@ -496,8 +505,8 @@ private val SchemaGuide = AgentSqlSchemaResult(
     ),
     examples = listOf(
         AgentSqlExample(
-            title = "Recently updated sessions (Responses and ACP)",
-            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, session_type, frontier_is_error, updated_at FROM session_catalog_view " +
+            title = "Recently updated sessions across your tenant (owner_user_id identifies the session owner)",
+            sql = "SELECT root_agent_id, owner_user_id, cwd_environment, cwd_path, provider_config, name, session_type, frontier_is_error, updated_at FROM session_catalog_view " +
                 "WHERE archived_at IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         AgentSqlExample(

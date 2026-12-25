@@ -21,6 +21,9 @@ import io.github.stream29.kodex.agentstorage.contract.revertExecutionDecision
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.agentstorage.postgres.lockActiveUser
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.readAgentHistoryBoundary
@@ -63,6 +66,9 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     expectedRevertClock: RevertClock?,
     timestamp: Instant,
 ): AgentForkTxOutcome? {
+    val caller = currentUser()
+    lockActiveUser(caller)
+    activeAgentOwner(sourceAgentId) ?: return null
     // Level 1 -> Level 2: shared session-tree lock before locking source agent row.
     val preRoot = lookupRootAgentId(sourceAgentId) ?: return null
     acquireSessionTreeSharedLock(preRoot)
@@ -121,7 +127,7 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     } else {
         readAgentName(sourceAgentId)?.trim() ?: "Agent #$sourceAgentId"
     }
-    val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig, sessionName = "[fork] $sourceTitle")
+    val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig, sessionName = "[fork] $sourceTitle", owner = caller)
     val target = targetAgent.value
     val jdbc = connection.connection as java.sql.Connection
     val boundary = checkNotNull(jdbc.readAgentHistoryBoundary(sourceAgentId, last)) {

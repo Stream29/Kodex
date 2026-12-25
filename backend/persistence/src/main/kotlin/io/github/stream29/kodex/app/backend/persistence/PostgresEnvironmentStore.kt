@@ -14,6 +14,7 @@ import io.github.stream29.kodex.environment.host.PersistedEnvironmentRecord
 import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.identity.isVisibleTo
@@ -69,7 +70,7 @@ internal fun JdbcTransaction.writableEnvironment(caller: UserContext, id: Enviro
 public class PostgresEnvironmentStore(
     private val database: PostgresDatabase,
     private val clock: Clock = Clock.System,
-    private val onRevoked: () -> Unit = {},
+    private val onRevoked: (UserId) -> Unit = {},
 ) : EnvironmentStore {
     override val ioDispatcher: CoroutineDispatcher get() = database.ioDispatcher
     private val env = OwnedEnvironments
@@ -181,7 +182,7 @@ public class PostgresEnvironmentStore(
             } > 0
             val revoked = tokens.revokeBoundTokens(this, environmentId, now)
             (updated || revoked.isNotEmpty()) to revoked
-        }.also { if (it.first) onRevoked() }
+        }.also { if (it.first) onRevoked(caller.userId) }
 
     private fun record(row: ResultRow): PersistedEnvironmentRecord {
         val platform = row[env.osPlatform].trim()

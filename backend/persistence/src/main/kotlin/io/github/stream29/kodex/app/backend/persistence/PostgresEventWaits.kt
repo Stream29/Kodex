@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.agentstorage.postgres.findPendingAsks
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -59,6 +61,8 @@ public class PostgresEventWaits(
         message: String?,
         turns: TurnStore,
     ): EventOutcome? {
+        val caller = currentUser()
+        if (database.activeAgentOwner(agent)?.tenantId != caller.tenantId) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         val active = turns.getTurnState(agent) as? TurnState.Active
         val turn = active?.turnClock
         if (turn == null || active.phase !is TurnPhase.RequestLlm) {
@@ -141,12 +145,15 @@ public class PostgresEventWaits(
             if (candidates.isEmpty()) return@suspendTransaction hit?.toOccurredOrNull()
             val states = jdbc.readWaitStates(candidates.mapNotNullTo(hashSetOf()) { (target, _) ->
                 when (target) {
-                    is DynamicEventId.Exited -> null
+                    is DynamicEventId.Exited -> target.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
                     is DynamicEventId.Resolved -> target.agent
                     is DynamicEventId.Completed -> target.agent
                     is DynamicEventId.Stopped -> target.agent
                 }
             })
+            // Redis provenance alone cannot authorize a wait. CLI terminals have a tenant-bound
+            // reservation in pending_events; agent terminals inherit the creator's tenant.
+            val reserved = jdbc.reservedExits(pendingExits)
             val pendingAsks = jdbc.findPendingAsks(candidates.mapNotNull { (target, _) ->
                 if (target is DynamicEventId.Resolved && states[target.agent]?.revertClock == target.revertClock.value) {
                     target.agent to target.ask
@@ -156,7 +163,11 @@ public class PostgresEventWaits(
             var retired: EventOutcome.Retired? = null
             for ((target, id) in candidates) {
                 val reason = when (target) {
-                    is DynamicEventId.Exited -> if (target.ref !in pendingExits) "TERMINAL_UNAVAILABLE" else null
+                    is DynamicEventId.Exited -> {
+                        val creator = target.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
+                        val visible = if (creator != null) creator in states else id in reserved
+                        if (!visible || target.ref !in pendingExits) "TERMINAL_UNAVAILABLE" else null
+                    }
                     is DynamicEventId.Resolved -> {
                         val state = states[target.agent]
                         when {
@@ -199,6 +210,16 @@ private fun PostgresEventLedger.firstOccurred(ids: List<String>): PendingEvent? 
     return ids.firstNotNullOfOrNull(rows::get)
 }
 
+private fun Connection.reservedExits(refs: Set<EnvironmentTerminalRef>): Set<String> {
+    val ids = refs.filter { it.parseAgentAddressOrNull() == null }.map { DynamicEventId.Exited(it).encode() }
+    if (ids.isEmpty()) return emptySet()
+    return prepareStatement("SELECT event_id FROM pending_events WHERE tenant_id = ? AND event_id = ANY(?)").use { stmt ->
+        stmt.setString(1, currentUser().tenantId.value)
+        stmt.setObject(2, ids.toTypedArray())
+        stmt.executeQuery().use { rows -> buildSet { while (rows.next()) add(rows.getString(1)) } }
+    }
+}
+
 private data class AgentWaitState(val revertClock: Long, val clock: Long, val open: Boolean) {
     val lastStopped: Long get() = if (open) clock - 1L else clock
 }
@@ -208,9 +229,12 @@ private fun Connection.readWaitStates(agents: Set<AgentId>): Map<AgentId, AgentW
     val ids = createArrayOf("integer", agents.map { it.value }.toTypedArray())
     try {
         return prepareStatement(
-            "SELECT agent_id, revert_clock, turn_clock, turn_open FROM agents WHERE agent_id = ANY(?)",
+            """SELECT a.agent_id, a.revert_clock, a.turn_clock, a.turn_open FROM agents a
+               JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id
+               WHERE a.agent_id = ANY(?) AND a.tenant_id = ? AND u.deleting_at IS NULL""",
         ).use { stmt ->
             stmt.setArray(1, ids)
+            stmt.setString(2, currentUser().tenantId.value)
             stmt.executeQuery().use { rows ->
                 buildMap {
                     while (rows.next()) {

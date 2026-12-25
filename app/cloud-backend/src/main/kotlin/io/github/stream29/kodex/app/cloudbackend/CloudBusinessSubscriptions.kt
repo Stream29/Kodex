@@ -11,6 +11,8 @@ import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
@@ -67,7 +69,9 @@ internal class CloudBusinessSubscriptions(
     private val perInstance = config.sseMaxPerInstance
     private val lock = Any()
     private val frameLock = Any()
-    private val groups = mutableMapOf<BusinessCredentialKey, Group>()
+    // A role change can leave an old reader draining while a new one authenticates with the same key.
+    private data class ReaderKey(val user: UserContext, val credential: BusinessCredentialKey)
+    private val groups = mutableMapOf<ReaderKey, Group>()
     private var inFlightBytes = 0
     private var pending = 0
     private var open = 0
@@ -133,20 +137,25 @@ internal class CloudBusinessSubscriptions(
         }
     }
 
-    suspend fun <T> registered(credential: BusinessCredential, wait: Duration, use: suspend (Lease) -> T): T {
+    suspend fun <T> registered(
+        user: UserContext, credential: BusinessCredential, wait: Duration, use: suspend (Lease) -> T,
+    ): T {
+        val key = ReaderKey(user, credential.key)
         val lease = Lease(credential)
         val registration: Long
         val group = synchronized(lock) {
             if (stopping) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-            val existing = groups[credential.key]
-            // When both limits are full, report the instance-wide bottleneck.
+            // Role changes split verification groups, not the credential's capacity allowance.
             val limit = when {
                 pending + open >= perInstance -> BusinessSseLimitReason.InstanceFull
-                (existing?.leases?.size ?: 0) >= perCredential -> BusinessSseLimitReason.CredentialFull
+                pending + open >= perCredential && groups.values.sumOf {
+                    if (it.credential.key == credential.key) it.leases.size else 0
+                } >= perCredential -> BusinessSseLimitReason.CredentialFull
                 else -> null
             }
             if (limit != null) throw BusinessRejected(BusinessErrorCode.BUSY, BusinessEffect.NotApplied, limit)
-            val group = existing ?: Group(credential).also { groups[credential.key] = it }
+            val existing = groups[key]
+            val group = existing ?: Group(credential).also { groups[key] = it }
             group.leases.add(lease)
             registration = ++group.registeredThrough
             pending++
@@ -174,7 +183,7 @@ internal class CloudBusinessSubscriptions(
             synchronized(lock) {
                 if (group.leases.remove(lease)) lease.releaseCapacity()
                 if (group.leases.isEmpty()) {
-                    groups.remove(credential.key, group)
+                    groups.remove(key, group)
                     group.expiry?.cancel()
                 }
             }
@@ -209,13 +218,17 @@ internal class CloudBusinessSubscriptions(
         }
     }
 
-    suspend fun reverifyActive(scope: AuthRevocationScope = AuthRevocationScope.All) = coroutineScope {
-        val snapshot = synchronized(lock) {
-            when (scope) {
-                AuthRevocationScope.All -> groups.values.toList()
-                AuthRevocationScope.AgentCli -> groups.values.filter { it.credential.key is BusinessCredentialKey.AgentCli }
-            }
+    suspend fun reverifyUser(userId: UserId) = reverifyMatching { it.user.userId == userId }
+
+    suspend fun reverifyActive(scope: AuthRevocationScope = AuthRevocationScope.All) = reverifyMatching { key ->
+        when (scope) {
+            AuthRevocationScope.All -> true
+            AuthRevocationScope.AgentCli -> key.credential is BusinessCredentialKey.AgentCli
         }
+    }
+
+    private suspend fun reverifyMatching(matches: (ReaderKey) -> Boolean) = coroutineScope {
+        val snapshot = synchronized(lock) { groups.mapNotNull { (key, group) -> if (matches(key)) group else null } }
         // Bound simultaneous storage work; one lookup per group, not per reader.
         for (batch in snapshot.chunked(8)) {
             batch.map { async { reverify(it) } }.awaitAll()

@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.identity.currentUser
 import java.sql.Connection
 import java.sql.ResultSet
 
@@ -32,9 +33,10 @@ public fun Connection.readAgentStates(agentIds: Collection<AgentId>): Map<AgentI
     val ids = createArrayOf("integer", agentIds.map { it.value }.toTypedArray())
     try {
         return prepareStatement(
-            "SELECT a.agent_id, agent_state.* FROM agents a ${agentStateJoinSql("a.agent_id")} WHERE a.agent_id = ANY(?)",
+            "SELECT a.agent_id, agent_state.* FROM agents a ${agentStateJoinSql("a.agent_id")} WHERE a.agent_id = ANY(?) AND a.tenant_id = ?",
         ).use { stmt ->
             stmt.setArray(1, ids)
+            stmt.setString(2, currentUser().tenantId.value)
             stmt.executeQuery().use { rows ->
                 buildMap { while (rows.next()) put(AgentId(rows.getInt(1)), rows.agentState()) }
             }
@@ -48,10 +50,11 @@ internal inline fun <T> Connection.readAgentStateRow(
     agentId: AgentId, throughIndex: Long = Long.MAX_VALUE, read: ResultSet.() -> T,
 ): T? =
     prepareStatement(
-        "SELECT agent_state.* FROM agents a ${agentStateJoinSql("a.agent_id", "?")} WHERE a.agent_id = ?",
+        "SELECT agent_state.* FROM agents a ${agentStateJoinSql("a.agent_id", "?")} WHERE a.agent_id = ? AND a.tenant_id = ?",
     ).use { stmt ->
         stmt.setLong(1, throughIndex)
         stmt.setInt(2, agentId.value)
+        stmt.setString(3, currentUser().tenantId.value)
         stmt.executeQuery().use { rows -> if (rows.next()) rows.read() else null }
     }
 

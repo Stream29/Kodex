@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnRecoveryStatus
 import io.github.stream29.kodex.agentturn.contract.TurnReleasePhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -423,13 +424,13 @@ internal class RedisTurnStoreImpl(
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
         val payload = TurnControlJson.encodeToString(AgentTurnError.serializer(), AgentTurnError(agentId, error))
-        commands().publish(keys.errorChannel, payload).awaitRedisCancellable()
+        commands().publish(keys.errorChannel(currentUser()), payload).awaitRedisCancellable()
     }
 
     override fun subscribeTurnErrors(): Flow<AgentTurnError> = flow {
         checkOpen()
         pubSubBus.withSubscription(
-            keys.errorChannel,
+            keys.errorChannel(currentUser()),
             TURN_ERROR_CHANNEL_CAPACITY,
             BufferOverflow.DROP_OLDEST,
             until = closed,

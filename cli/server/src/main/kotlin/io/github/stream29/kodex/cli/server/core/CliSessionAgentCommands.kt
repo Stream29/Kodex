@@ -83,7 +83,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
             }
         }
         val issued = backend.createEnvironmentConnectCommand(
-            EnvironmentConnectRequest(displayName = displayName, foreground = args.flag("--foreground")),
+            EnvironmentConnectRequest(displayName = displayName, foreground = args.flag("--foreground"), scope = args.writeScope),
         )
         cliJson(
             CliEnvironmentConnectOutput.serializer(),
@@ -109,7 +109,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
-        val updated = backend.renameEnvironment(target.environmentId, newName)
+        val updated = backend.renameEnvironment(target.environmentId, newName, args.writeScope)
         cliJson(
             CliEnvironmentRenameOutput.serializer(),
             CliEnvironmentRenameOutput(envName = updated.displayName, status = updated.status.wireName()),
@@ -123,7 +123,7 @@ private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
         } catch (rejected: CliOperationRejected) {
             return@command operationFailure(rejected.code, rejected.diagnostic, "resolve_environment", CliOperationOutcome.Rejected)
         }
-        val removed = backend.revokeEnvironment(target.environmentId)
+        val removed = backend.revokeEnvironment(target.environmentId, args.writeScope)
         cliJson(
             CliEnvironmentRemoveOutput.serializer(),
             CliEnvironmentRemoveOutput(envName = target.displayName, removed = removed),
@@ -416,7 +416,7 @@ internal suspend fun foldSpawnOptions(
         environments ?: backend.getEnvironments().also { environments = it }
     var defaults: KodexNewSessionSettings? = null
     suspend fun loadDefaults(): KodexNewSessionSettings =
-        defaults ?: backend.getSettings().newSession.also { defaults = it }
+        defaults ?: backend.getNewSessionSettings().also { defaults = it }
     var caller: CreationFacts? = null
     suspend fun loadCaller(src: SessionSpawnSource): CreationFacts =
         caller ?: backend.readCreationFacts(src.agentId).also { caller = it }
@@ -863,6 +863,7 @@ internal fun projectCliEnvironments(environments: List<EnvironmentDescriptor>): 
         }
         CliEnvironmentListRow(
             envName = publicName,
+            owner = env.owner.cliOwner(),
             status = env.status.wireName(),
             cwdUnusableReason = reason,
         )

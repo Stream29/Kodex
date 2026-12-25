@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentTurnSettlement
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.scanUnclosedTurnAgents
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -46,7 +48,10 @@ internal suspend fun reconcileUnclosedTurnsOnce(
             try {
                 val recovery = turnStore.inspectTurnRecoveryState(row.agentId)
                 if (recovery.liveTurn != null || recovery.retainedState != null || recovery.hasActiveClaim) continue
-                val settlement = database.settleAgentStopWithHead(row.agentId, row.turnClock)
+                val owner = database.activeAgentOwner(row.agentId) ?: continue
+                val settlement = withContext(userContextElement(owner)) {
+                    database.settleAgentStopWithHead(row.agentId, row.turnClock)
+                }
                 if (settlement.withdrawnAcpNativeAsks && settlement.updatedHead != null && onTurnSettled != null) {
                     try {
                         onTurnSettled(row.agentId, settlement)

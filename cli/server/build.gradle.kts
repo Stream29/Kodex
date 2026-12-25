@@ -7,6 +7,7 @@ dependencies {
     implementation(libs.clikt.core)
     api(project(":cli-usage"))
     api(project(":rpc-protocol"))
+    api(project(":rpc-routes"))
     implementation(project(":rpc-rejections"))
     api(project(":auth-contract"))
     api(project(":agent-session-models"))

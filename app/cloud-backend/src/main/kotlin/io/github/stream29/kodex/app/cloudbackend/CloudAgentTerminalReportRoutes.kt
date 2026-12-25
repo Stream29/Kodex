@@ -113,8 +113,7 @@ internal fun Route.installCloudAgentTerminalReportRoutes(
                     return@post
                 }
                 val ref = EnvironmentTerminalRef(rawRef)
-                val agentPrincipal = call.principal<AgentPrincipal>()!!
-                val boundEnvId = agentPrincipal.tokenContext.boundEnvironmentId
+                val boundEnvId = call.principal<AgentPrincipal>()?.record?.boundEnvironmentId
                 if (boundEnvId == null) {
                     call.respondTerminalReport(
                         HttpStatusCode.Forbidden,
@@ -266,11 +265,7 @@ internal fun Route.installCloudAgentTerminalReportRoutes(
                             expectedOffset = outcome.expectedOffset,
                         ),
                     )
-                    TerminalHttpReportResult.Forbidden -> call.respondTerminalReport(
-                        HttpStatusCode.Forbidden,
-                        CloudErrorResponse("Terminal '${ref.value}' does not belong to environment '${boundEnvId.value}'."),
-                    )
-                    TerminalHttpReportResult.Gone -> call.respondTerminalReport(
+                    TerminalHttpReportResult.Forbidden, TerminalHttpReportResult.Gone -> call.respondTerminalReport(
                         HttpStatusCode.Gone,
                         CloudErrorResponse("Terminal '${ref.value}' is killed, expired, or no longer registered."),
                     )

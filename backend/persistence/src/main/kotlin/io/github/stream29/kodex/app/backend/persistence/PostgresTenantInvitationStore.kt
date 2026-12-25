@@ -16,13 +16,16 @@ import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import org.jetbrains.exposed.v1.core.ResultRow
+import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.greater
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.select
 
 public fun cloudTenantInvitations(
     database: PostgresDatabase, redis: SharedRedisClient, namespace: String,
@@ -33,6 +36,30 @@ public fun cloudTenantInvitations(
 )
 
 public class PostgresTenantInvitationStore(private val database: PostgresDatabase) : TenantInvitationStore {
+    private val fields = AuthInvitations.columns - AuthInvitations.tokenHash
+
+    private fun invitation(row: ResultRow): TenantInvitationInfo = with(AuthInvitations) {
+        TenantInvitationInfo(
+            row[inviteId], TenantId(row[tenantId]), tenantRole(row[role]), row[invitedBy]?.let(::UserId),
+            row[expiresAt], row[acceptedAt], row[acceptedUserId]?.let(::UserId), row[createdAt],
+        )
+    }
+
+    override suspend fun list(caller: UserContext): List<TenantInvitationInfo> = database.suspendTransaction {
+        lockCaller(caller, ownerOnly = true)
+        with(AuthInvitations) {
+            select(fields).where { tenantId eq caller.tenantId.value }
+                .orderBy(createdAt to SortOrder.DESC, inviteId to SortOrder.ASC).map(::invitation)
+        }
+    }
+
+    override suspend fun revoke(caller: UserContext, inviteId: String): Boolean = database.suspendTransaction {
+        lockCaller(caller, ownerOnly = true)
+        AuthInvitations.deleteWhere {
+            (tenantId eq caller.tenantId.value) and (AuthInvitations.inviteId eq inviteId) and acceptedAt.isNull()
+        } == 1
+    }
+
     override suspend fun issue(
         caller: UserContext, request: CreateTenantInvitationRequest, hash: String,
     ): TenantInvitationInfo = database.suspendTransaction {
@@ -55,13 +82,8 @@ public class PostgresTenantInvitationStore(private val database: PostgresDatabas
     }
 
     private fun pending(hash: String, lock: Boolean): TenantInvitationInfo? = with(AuthInvitations) {
-        val query = selectAll().where { (tokenHash eq hash) and acceptedAt.isNull() and (expiresAt greater Clock.System.now()) }
-        (if (lock) query.forUpdate() else query).singleOrNull()?.let {
-            TenantInvitationInfo(
-                it[inviteId], TenantId(it[tenantId]), tenantRole(it[role]), it[invitedBy]?.let(::UserId),
-                it[expiresAt], null, null, it[createdAt],
-            )
-        }
+        val query = select(fields).where { (tokenHash eq hash) and acceptedAt.isNull() and (expiresAt greater Clock.System.now()) }
+        (if (lock) query.forUpdate() else query).singleOrNull()?.let(::invitation)
     }
 
     override suspend fun pending(hash: String): TenantInvitationInfo? = database.suspendTransaction { pending(hash, false) }

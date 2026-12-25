@@ -42,7 +42,7 @@ internal class RuntimeStreams(
     private val streaming: StreamingContentReader,
 ) {
     fun head(agentId: AgentId, acp: AcpBridgeRegistry?): Flow<TimelineHead> = channelFlow {
-        val storage = access.storage(agentId)
+        val storage = access.storage(agentId, stream = true)
         val heads = turns.headInvalidations(agentId).durableHeads { storage.currentHead() }
         if (acp == null) return@channelFlow heads.collect { send(it) }
         heads.map { head ->
@@ -61,7 +61,7 @@ internal class RuntimeStreams(
         observe(agentId) { streaming.follow(agentId, cursor) }
 
     private fun <T> observe(agentId: AgentId, source: () -> Flow<T>): Flow<T> = flow {
-        access.record(agentId)
+        access.requireStreamOwner(agentId)
         emitAll(source())
     }
 }

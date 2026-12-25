@@ -16,8 +16,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -34,6 +38,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
 
 private val reconfigureLogger = KotlinLogging.logger {}
 
@@ -54,13 +59,13 @@ private data class GeminiCatalogBasis(
 internal fun cloudExecutionAdmission(
     bridge: CloudEnvironmentRuntimeBridge,
     providers: ProviderManager,
-    findAcpClient: suspend (String) -> AcpClientConfig?,
+    findAcpClient: suspend (UserContext, String) -> AcpClientConfig?,
 ): ExecutionAdmission = ExecutionAdmission(
-    resolveResponses = providers.execution::resolveResponses,
-    resolveGemini = providers.execution::resolveGemini,
+    resolveResponses = { previous, patch -> providers.execution(currentUser()).resolveResponses(previous, patch) },
+    resolveGemini = { providers.execution(currentUser()).resolveGemini(it) },
     acpDefaultModel = { id, environment ->
         fun reject(message: String): Nothing = throw RejectedControl(SwitchLlmRejection.AcpEnvironmentMismatch.name, message)
-        when (val binding = resolveAcpClientBinding(id, environment, findAcpClient(id))) {
+        when (val binding = resolveAcpClientBinding(id, environment, findAcpClient(currentUser(), id))) {
             is AcpClientBinding.Valid -> binding.config.defaults["model"]
             is AcpClientBinding.Unknown -> reject(binding.message)
             is AcpClientBinding.EnvironmentMismatch -> reject(binding.message)
@@ -76,7 +81,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
         is AgentRunnerSettings.Responses -> {
             val config = runner.providerConfig
             suspend fun resolve(): ResponsesCatalogBasis {
-                val resolved = execution.resolveLlmExecutionTarget(config.providerId)?.takeIf {
+                val resolved = execution(currentUser()).resolveLlmExecutionTarget(config.providerId)?.takeIf {
                     it.providerId == config.providerId &&
                         it.catalogIdentity != null &&
                         it.protocol != OpenAiResponsesProtocol.Unknown
@@ -125,7 +130,7 @@ private suspend fun ProviderManager.captureCatalogBasis(settings: KodexAgentSett
         is AgentRunnerSettings.Gemini -> {
             val config = runner.providerConfig
             suspend fun resolve(): GeminiCatalogBasis {
-                val resolved = execution.resolveGeminiExecutionTarget(config.providerId)?.takeIf {
+                val resolved = execution(currentUser()).resolveGeminiExecutionTarget(config.providerId)?.takeIf {
                     it.providerId == config.providerId &&
                         it.apiKey.isNotBlank() &&
                         it.catalogIdentity != null
@@ -185,7 +190,7 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
     lock.lock()
     var handoff = false
     try {
-        val generation = hub.activeGeneration(id)
+        val generation = hub.channel.activeGeneration(id)
             ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment is offline.")
         val crossEnvironment = target.environmentId != previous.environmentId
         val validation = EnvironmentFileSystem.validateDirectory(
@@ -243,7 +248,10 @@ internal class CloudExecutionReconfigureHooks(
     ) {
         if (applied.cwd.environmentId != previous.cwd.environmentId) {
             revokeRetiredTerminalCredentialsBestEffort(agentId)
-            bridge.currentHub()?.retireAgentEnvironment(agentId, EnvironmentId(previous.cwd.environmentId))
+            val owner = bridge.currentDatabase()?.activeAgentOwner(agentId) ?: return
+            withContext(userContextElement(owner)) {
+                bridge.currentHub()?.retireAgentEnvironment(agentId, EnvironmentId(previous.cwd.environmentId))
+            }
         }
     }
 

@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.clientagent
 
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.validUserId
 import io.github.stream29.kodex.utils.ktorclientext.useOwned
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
@@ -64,13 +67,13 @@ public actual suspend fun awaitCloudDeviceLogin(challenge: CloudDeviceLoginChall
 
 public actual suspend fun loginCloudDeviceWithPassword(
     backendUrl: String,
-    username: String,
+    userId: String,
     password: String,
     target: CloudDeviceLoginTarget,
     allowInsecureLoopback: Boolean,
 ): String {
     val endpoint = validateBackendEndpoint(backendUrl, allowInsecureLoopback, stripAgentConnectSuffix = true).httpBaseUrl
-    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).password(username, password, target) }
+    return withCloudAuthHttp { CloudDeviceLoginTransport(endpoint, it).password(userId, password, target) }
 }
 
 internal suspend fun <T> withCloudAuthHttp(
@@ -146,7 +149,15 @@ internal class CloudDeviceLoginTransport(
     suspend fun start(target: CloudDeviceLoginTarget): CloudDeviceLoginChallenge {
         val started = TimeSource.Monotonic.markNow()
         val validated = target.validated()
-        val reply = post("device/start", LoginStartRequest(validated.wireRole, validated.label, validated.environmentId))
+        val agent = validated.role == CloudDeviceLoginRole.Agent
+        val reply = post("device/start", LoginStartRequest(
+            role = validated.wireRole,
+            label = validated.label,
+            environmentId = validated.environmentId,
+            hostname = if (agent) validated.hostname ?: defaultHostname() else null,
+            osPlatform = if (agent) currentOsPlatform() else null,
+            scope = validated.scope,
+        ))
         if (reply.status != 200) reply.rejectLogin()
         val grant = reply.decode(LoginStartReply.serializer())
         if (!UserCodePattern.matches(grant.userCode)) reply.fail("invalid user_code format")
@@ -154,7 +165,8 @@ internal class CloudDeviceLoginTransport(
         if (grant.intervalSeconds !in 1..60) reply.fail("interval_seconds must be between 1 and 60")
         // The login UI is a single exact route of the backend the user selected. Never launch
         // an arbitrary URL returned from a proxy or forward the private device code to a browser.
-        val expectedUri = "$backendUrl/auth/device?user_code=${grant.userCode}"
+        val hint = if (validated.scope == ResourceScope.Tenant) "&scope=tenant" else ""
+        val expectedUri = "$backendUrl/auth/device?user_code=${grant.userCode}$hint"
         if (grant.verificationUri != expectedUri) {
             reply.fail("Device approval URL does not match this backend. Connect using its public backend URL.")
         }
@@ -202,10 +214,10 @@ internal class CloudDeviceLoginTransport(
                 200 -> return reply.issuedToken(challenge.target)
                 400 -> {
                     val rejected = reply.decode(CloudAuthErrorReply.serializer())
-                    when (rejected.error) {
-                        "pending" -> updateTransientFailure(null)
-                        "denied" -> reply.rejectLogin(rejected, "Device authorization was denied.")
-                        "expired" -> {
+                    when (rejected.code) {
+                        "DEVICE_AUTH_PENDING" -> updateTransientFailure(null)
+                        "DEVICE_AUTH_DENIED" -> reply.rejectLogin(rejected, "Device authorization was denied.")
+                        "DEVICE_AUTH_EXPIRED" -> {
                             val previous = lastTransientFailure()
                             val reason = if (previous == null) {
                                 ExpiredLoginMessage
@@ -219,9 +231,10 @@ internal class CloudDeviceLoginTransport(
                 }
                 429 -> {
                     val rejected = reply.decode(CloudAuthErrorReply.serializer())
-                    if (rejected.error != "slow_down") reply.rejectLogin(rejected)
+                    if (rejected.code != "DEVICE_AUTH_SLOW_DOWN") reply.rejectLogin(rejected)
                     updateTransientFailure(null)
-                    waitSeconds = maxOf(waitSeconds + 5, reply.retryAfter ?: 0).coerceAtMost(300)
+                    waitSeconds = maxOf(waitSeconds + 5, reply.retryAfter ?: 0, rejected.details?.retryAfterSeconds ?: 0)
+                        .coerceAtMost(300)
                 }
                 in TransientPollHttpStatuses -> updateTransientFailure(reply.transientDiagnostic())
                 else -> reply.rejectLogin()
@@ -229,15 +242,13 @@ internal class CloudDeviceLoginTransport(
         }
     }
 
-    suspend fun password(username: String, password: String, target: CloudDeviceLoginTarget): String {
+    suspend fun password(userId: String, password: String, target: CloudDeviceLoginTarget): String {
         val validated = target.validated()
-        require(username.isNotBlank() && username.length <= 128 && username.none(Char::isISOControl)) {
-            "Enter the administrator username."
-        }
-        require(password.isNotEmpty() && password.length <= 1024) { "Enter the administrator password." }
+        require(validUserId(userId)) { "Enter a valid user ID." }
+        require(password.isNotEmpty() && password.length <= 1024) { "Enter your password." }
         val reply = post(
             "cli/login/password",
-            LoginPasswordRequest(username, password, validated.wireRole, validated.label, validated.environmentId),
+            LoginPasswordRequest(userId, password, validated.wireRole, validated.label, validated.environmentId, validated.scope),
             listOf(password),
         )
         if (reply.status != 201) reply.rejectLogin()
@@ -263,7 +274,9 @@ private fun CloudDeviceLoginTarget.validated(): CloudDeviceLoginTarget {
     val clean = copy(label = label.trim(), environmentId = environmentId?.trim())
     require(clean.label.length in 1..128 && clean.label.none(Char::isISOControl)) { "Enter a device label (1–128 characters)." }
     when (role) {
-        CloudDeviceLoginRole.Frontend -> require(clean.environmentId == null) { "Frontend devices do not have an environment ID." }
+        CloudDeviceLoginRole.Frontend -> require(clean.environmentId == null && clean.hostname == null && clean.scope == null) {
+            "Frontend devices cannot specify an environment or owner."
+        }
         CloudDeviceLoginRole.Agent -> {
             val id = clean.environmentId
             require(id != null && id.length in 1..128 && id.none(Char::isISOControl)) { "Enter an environment ID (1–128 characters)." }
@@ -307,16 +320,14 @@ internal class CloudAuthReply(
         } catch (invalid: IllegalStateException) {
             fail("$summary ${invalid.cause?.message ?: "Invalid ${operation.lowercase()} error response."}", invalid.cause)
         }
-        val detail = listOfNotNull(error.error, error.description).filter(String::isNotBlank)
-            .joinToString(": ").redactClientAgentCredentials(secrets)
+        val detail = error.code.redactClientAgentCredentials(secrets)
         fail(if (detail.isBlank()) summary else "$summary $detail")
     }
 
     fun transientDiagnostic(): String {
         val detail = try {
             val error = CloudAuthJson.decodeFromString(CloudAuthErrorReply.serializer(), body)
-            listOfNotNull(error.error, error.description).filter(String::isNotBlank)
-                .joinToString(": ").redactClientAgentCredentials(secrets)
+            error.code.redactClientAgentCredentials(secrets)
         } catch (_: SerializationException) {
             ""
         } catch (_: IllegalArgumentException) {
@@ -346,8 +357,9 @@ private fun CloudAuthReply.rejectLogin(
     reason: String? = null,
 ): Nothing = reject(
     summary = reason ?: when (status) {
-        401 -> "The username or password was not accepted."
+        401 -> "The user ID or password was not accepted."
         403 -> "The backend refused access to the login service."
+        422 -> "Invalid login target. To register a new environment, use browser approval."
         429 -> "Too many login attempts. Try again later."
         else -> "The backend rejected the login request."
     },
@@ -359,15 +371,19 @@ private class LoginStartRequest(
     val role: String,
     val label: String,
     @SerialName("environment_id") val environmentId: String?,
+    val hostname: String?,
+    @SerialName("os_platform") val osPlatform: OsPlatform?,
+    val scope: ResourceScope?,
 )
 
 @Serializable
 private class LoginPasswordRequest(
-    val username: String,
+    @SerialName("user_id") val userId: String,
     val password: String,
     val role: String,
     val label: String,
     @SerialName("environment_id") val environmentId: String?,
+    val scope: ResourceScope?,
 )
 
 @Serializable
@@ -383,9 +399,11 @@ private class LoginPollRequest(@SerialName("device_code") val deviceCode: String
 
 @Serializable
 internal class CloudAuthErrorReply(
-    val error: String,
-    @SerialName("error_description") val description: String? = null,
-)
+    val code: String,
+    val details: Details? = null,
+) {
+    @Serializable class Details(@SerialName("retry_after_seconds") val retryAfterSeconds: Int? = null)
+}
 
 @Serializable
 private class LoginTokenReply(val token: String, val record: Record) {
