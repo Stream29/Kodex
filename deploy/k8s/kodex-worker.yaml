@@ -1,0 +1,215 @@
+# Kodex Worker Deployment (x1, Recreate) + internal ClusterIP Service on 8081.
+# Never expose kodex-worker publicly; port 8081 serves private /healthz and /readyz only.
+apiVersion: v1
+kind: Service
+metadata:
+  name: kodex-worker
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: kodex-worker
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: probe
+      port: 8081
+      targetPort: probe
+  selector:
+    app.kubernetes.io/name: kodex-worker
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kodex-worker
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: kodex-worker
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-worker
+        app.kubernetes.io/part-of: kodex
+        kodex.stream29.github.io/role: worker
+    spec:
+      terminationGracePeriodSeconds: 120
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: kodex-worker
+          # Exact same immutable release image and AOT cache shared with kodex-api.
+          image: kodex-cloud-backend:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - serve
+            - --role
+            - worker
+            - --pg-host
+            - postgres.kodex.svc.cluster.local
+            - --pg-port
+            - "5432"
+            - --pg-database
+            - kodex
+            - --pg-user
+            - kodex_app
+            - --pg-pool-max-size
+            - "8"
+            - --pg-ro-pool-max-size
+            - "0"
+            - --worker-probe-port
+            - "8081"
+            - --redis-uri
+            - redis://redis.kodex.svc.cluster.local:6379
+          ports:
+            - name: probe
+              containerPort: 8081
+          env:
+            - name: KODEX_AOT_MODE
+              value: "on"
+            - name: KODEX_AOT_LOG
+              value: "false"
+            - name: KODEX_PUBLIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_PUBLIC_BASE_URL
+            - name: KODEX_PUBLIC_STATIC_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_PUBLIC_STATIC_BASE_URL
+            - name: KODEX_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_PG_PASSWORD
+            - name: KODEX_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_REDIS_PASSWORD
+            - name: KODEX_DEPLOYMENT_ENVIRONMENT
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_DEPLOYMENT_ENVIRONMENT
+            - name: KODEX_OTEL_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_OTEL_ENABLED
+            - name: KODEX_OTEL_EXPORTER_OTLP_ENDPOINT
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_OTEL_EXPORTER_OTLP_ENDPOINT
+            - name: KODEX_OTEL_ROOT_SAMPLE_RATIO
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_OTEL_ROOT_SAMPLE_RATIO
+            - name: KODEX_JFR_PROFILING_ENABLED
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_JFR_PROFILING_ENABLED
+            - name: KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-otel-secrets
+                  key: otlp_token
+            - name: HTTP_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: HTTP_PROXY
+            - name: HTTPS_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: HTTPS_PROXY
+            - name: NO_PROXY
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: NO_PROXY
+            - name: http_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: HTTP_PROXY
+            - name: https_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: HTTPS_PROXY
+            - name: no_proxy
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: NO_PROXY
+          lifecycle:
+            preStop:
+              exec:
+                # Brief settle before SIGTERM starts the 90s natural turn drain with lease renewal.
+                command:
+                  - sh
+                  - -c
+                  - sleep 2
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 2
+            timeoutSeconds: 3
+            failureThreshold: 30
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: probe
+              scheme: HTTP
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "768Mi"
+            limits:
+              cpu: "3"
+              memory: "1408Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: kodex-home
+              mountPath: /var/lib/kodex
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: kodex-home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

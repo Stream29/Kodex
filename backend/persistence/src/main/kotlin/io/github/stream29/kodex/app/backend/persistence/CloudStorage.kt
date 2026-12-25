@@ -79,7 +79,7 @@ public suspend fun openCloudStorage(
     database: PostgresDatabase,
     turnStore: TurnStore,
     clock: Clock,
-    runtimeFactory: AgentRuntimeFactory,
+    runtimeFactory: AgentRuntimeFactory?,
     checkAdmission: () -> Unit,
     redis: SharedRedisClient?,
     environments: () -> List<EnvironmentDescriptor>,
@@ -98,7 +98,11 @@ public suspend fun openCloudStorage(
             database = database,
             turnStore = turnStore,
             clock = clock,
-            runtimeFactory = runtimeFactory,
+            // The session repository shares its read/write model with execution. API processes
+            // never call newRuntime; fail closed if a future caller crosses that boundary.
+            runtimeFactory = runtimeFactory ?: AgentRuntimeFactory { _, _, _, _, _ ->
+                error("Turn execution is unavailable on a query-only cloud backend.")
+            },
             dispatcher = dispatcher,
             catalogNotifier = refresh,
             publishCatalogOnDelete = false,
@@ -108,6 +112,12 @@ public suspend fun openCloudStorage(
             },
             onTreeDeleted = { agentIds ->
                 for (agentId in agentIds) {
+                    val retirement = try {
+                        withTimeout(2.seconds) { acpBridges.captureRetirement(agentId) }
+                    } catch (failure: Exception) {
+                        persistenceLogger.warn(failure) { "Could not capture bridge for deleted Agent $agentId." }
+                        null
+                    }
                     try {
                         withTimeout(2.seconds) {
                             (turnStore as? RedisTurnStoreHandle)?.clearDeletedAgentWork(agentId)
@@ -116,7 +126,7 @@ public suspend fun openCloudStorage(
                         persistenceLogger.warn(failure) { "Watchdog must clear deleted Agent $agentId." }
                     }
                     try {
-                        withTimeout(2.seconds) { acpBridges.closeAgent(agentId) }
+                        withTimeout(2.seconds) { retirement?.retire() }
                     } catch (failure: Exception) {
                         persistenceLogger.warn(failure) { "Could not close bridge for deleted Agent $agentId." }
                     }
@@ -172,7 +182,7 @@ public suspend fun openCloudStorage(
         },
         checkAdmission = checkAdmission,
     )
-    val schedulerEngine = postgresScheduler(
+    val schedulerEngine = if (runtimeFactory == null) null else postgresScheduler(
         transactions = object : PgTransactionRunner {
             override suspend fun <R> write(block: JdbcTransaction.() -> R): R =
                 database.suspendTransactionRetryingDrift(dispatcher, block = block)
@@ -228,7 +238,7 @@ public class CloudStorage internal constructor(
     public val scheduleService: ScheduleService,
     public val catalog: PostgresUnifiedSessionCatalog,
     public val listenHub: PostgresListenHub,
-    private val schedulerEngine: SchedulerEngine,
+    private val schedulerEngine: SchedulerEngine?,
     private val checkAdmission: () -> Unit,
     private val dispatcher: CoroutineDispatcher,
     environmentChanges: Flow<List<EnvironmentDescriptor>>,
@@ -312,12 +322,14 @@ public class CloudStorage internal constructor(
     public fun startScheduleRunner() {
         synchronized(schedulerStartLock) {
             if (stopping || scheduleRunnerJob != null) return
+            val engine = checkNotNull(schedulerEngine) { "Cannot start a scheduler on a query-only cloud backend." }
             scheduleRunnerJob = persistenceScope.launch(CoroutineName("cloud-l0-scheduler")) {
                 try {
                     database.suspendTransaction(dispatcher) {
                         ensureCollectEventsJobScheduled()
                     }
-                    schedulerEngine.run()
+                    engine.run()
+                    if (!stopping) error("Cloud scheduler exited unexpectedly.")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Throwable) {

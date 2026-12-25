@@ -21,10 +21,12 @@ import io.github.stream29.kodex.agentsession.StreamingContentReader
 import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.app.backend.persistence.schema.canGrantReadOnlySqlRole
 import io.github.stream29.kodex.app.backend.persistence.schema.ensureKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.grantReadOnlySqlRole
+import io.github.stream29.kodex.app.backend.persistence.schema.migrateKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
 import io.github.stream29.kodex.app.backend.persistence.schema.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
@@ -47,6 +49,7 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.OpenAiClientConfig
 import io.github.stream29.kodex.openai.client.OpenAiTransportObserver
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
+import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -57,7 +60,6 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
-import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
@@ -73,7 +75,7 @@ private val CliJson: Json = Json {
     explicitNulls = false
 }
 
-/** CLI entrypoint for `kodex-cloud-backend` (`serve`, `user`, `token`, `env`). */
+/** CLI entrypoint for `kodex-cloud-backend`. */
 public fun main(args: Array<String>) {
     buildCloudBackendCli().cliktMain(args)
 }
@@ -81,6 +83,8 @@ public fun main(args: Array<String>) {
 internal fun buildCloudBackendCli(serve: ServeCommand = ServeCommand()): CoreCliktCommand =
     KodexCloudBackendCommand().subcommands(
         serve,
+        MigrateCommand(),
+        AotTrainCommand(),
         UserCommand().subcommands(UserInitCommand(), UserResetPasswordCommand()),
         TokenCommand().subcommands(
             TokenCreateCommand(),
@@ -140,7 +144,17 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
         help = "Optional CA certificate path for PostgreSQL TLS",
     )
 
-    protected fun openPostgresDatabase(includeReadOnly: Boolean = true): PostgresDatabase {
+    private val pgPoolMaxSize: Int by option(
+        "--pg-pool-max-size", envvar = "KODEX_PG_POOL_MAX_SIZE", help = "Maximum PostgreSQL app pool size",
+    ).int().default(PostgresPoolConfig.DefaultAppPoolMaxSize)
+    private val pgRoPoolMaxSize: Int? by option(
+        "--pg-ro-pool-max-size", envvar = "KODEX_PG_RO_POOL_MAX_SIZE", help = "Maximum read-only pool size (0 disables)",
+    ).int()
+
+    protected fun openPostgresDatabase(
+        includeReadOnly: Boolean = true,
+        role: CloudBackendRole = CloudBackendRole.All,
+    ): PostgresDatabase {
         val ssl = parsePostgresSslMode(pgSslMode)
         val config = PostgresConfig(
             host = pgHost,
@@ -149,9 +163,13 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
             schema = pgSchema,
             sslMode = ssl,
             sslRootCert = pgSslRootCert,
+        ).withPoolSizes(
+            appMaxPoolSize = pgPoolMaxSize,
+            readOnlyMaxPoolSize = pgRoPoolMaxSize
+                ?: if (role == CloudBackendRole.Worker) 0 else PostgresPoolConfig.DefaultReadOnlyPoolMaxSize,
         )
         val appCreds = PostgresCredentials(username = pgUser, password = pgPassword)
-        val roCreds = if (includeReadOnly) {
+        val roCreds = if (includeReadOnly && config.readOnlyPoolEnabled) {
             pgRoUser?.takeIf { it.isNotBlank() }?.let { user ->
                 PostgresCredentials(username = user, password = pgRoPassword.orEmpty())
             }
@@ -176,6 +194,27 @@ internal abstract class PostgresCliCommand(name: String) : CoreCliktCommand(name
         }
         return result
     }
+}
+
+private class MigrateCommand : PostgresCliCommand(name = "migrate") {
+    override fun help(context: Context): String = "Initialize or migrate the PostgreSQL schema and exit."
+
+    override fun run() {
+        openPostgresDatabase(includeReadOnly = false).use { database ->
+            migrateKodexPostgresSchema(database)
+            pgRoUser?.takeIf { database.config.readOnlyPoolEnabled && it.isNotBlank() }?.let { roUser ->
+                if (canGrantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)) {
+                    grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
+                }
+                verifyReadOnlySqlRole(database, roUser)
+            }
+        }
+    }
+}
+
+private class AotTrainCommand : CoreCliktCommand(name = "aot-train") {
+    override fun help(context: Context): String = "Train the cloud backend AOT cache and exit."
+    override fun run() = runCloudAotTrain()
 }
 
 internal class UserCommand : CoreCliktCommand(name = "user") {
@@ -255,11 +294,19 @@ internal class UserResetPasswordCommand : AdminPasswordCommand(name = "reset-pas
 
 internal open class ServeCommand(
     private val createClient: (() -> ModelClient)? = null,
-    private val enableTurnWakeupWorker: Boolean = true,
-    private val enableTurnWatchdog: Boolean = true,
 ) : PostgresCliCommand(name = "serve") {
     override fun help(context: Context): String = "Start the Kodex Cloud JVM Backend server."
 
+    private val roleOption: String by option("--role", envvar = "KODEX_ROLE", help = "api, worker or all").default("all")
+    private val workerProbeHost: String by option(
+        "--worker-probe-host", envvar = "KODEX_WORKER_PROBE_HOST", help = "Worker-only probe bind host",
+    ).default(CloudBackendServerConfig.DefaultWorkerProbeHost)
+    private val workerProbePort: Int by option(
+        "--worker-probe-port", envvar = "KODEX_WORKER_PROBE_PORT", help = "Worker-only probe bind port",
+    ).int().default(CloudBackendServerConfig.DefaultWorkerProbePort)
+    private val turnDrainTimeoutMs: Long by option(
+        "--turn-drain-timeout-ms", envvar = "KODEX_TURN_DRAIN_TIMEOUT_MS", help = "Grace period for running turns in milliseconds",
+    ).long().default(CloudBackendServerConfig.DefaultTurnDrainTimeoutMs)
     private val host: String by option("--host", envvar = "KODEX_HOST", help = "Bind host").default("127.0.0.1")
     private val port: Int by option("--port", envvar = "KODEX_PORT", help = "Bind port").int().default(8443)
     private val tlsCert: String? by option("--tls-cert", envvar = "KODEX_TLS_CERT", help = "PEM certificate chain path for direct TLS")
@@ -278,7 +325,12 @@ internal open class ServeCommand(
     private val publicBaseUrl: String? by option(
         "--public-base-url",
         envvar = "KODEX_PUBLIC_BASE_URL",
-        help = "Optional canonical public origin (e.g. https://kodex.example.com)",
+        help = "Canonical public URL (HTTPS required for api and worker)",
+    )
+    private val publicStaticBaseUrl: String? by option(
+        "--public-static-base-url",
+        envvar = "KODEX_PUBLIC_STATIC_BASE_URL",
+        help = "Optional HTTPS origin for immutable Web and CLI assets (empty disables it)",
     )
     private val staticDir: String? by option(
         "--static-dir",
@@ -368,7 +420,10 @@ internal open class ServeCommand(
 
     override fun run() {
         openAiWsV2Enabled = parseOpenAiWsV2Enabled(openAiWsV2Raw)
+        val role = CloudBackendRole.entries.singleOrNull { it.wireValue == roleOption }
+            ?: throw UsageError("--role must be api, worker or all.")
         val tls = when {
+            !role.runsApi -> null
             tlsCert != null && tlsKey != null -> CloudTlsConfig(
                 certificatePath = requireNotNull(tlsCert),
                 privateKeyPath = requireNotNull(tlsKey),
@@ -381,12 +436,17 @@ internal open class ServeCommand(
         }
 
         val serverConfig = CloudBackendServerConfig(
+            role = role,
+            workerProbeHost = workerProbeHost,
+            workerProbePort = workerProbePort,
+            turnDrainTimeoutMs = turnDrainTimeoutMs,
             host = host,
             port = port,
             tls = tls,
             trustedProxies = trustedProxies.filter { it.isNotBlank() },
             insecureHttp = insecureHttp,
             publicBaseUrl = publicBaseUrl,
+            publicStaticBaseUrl = publicStaticBaseUrl?.takeUnless { it.isBlank() },
             staticDir = staticDir,
             cliAssetsDir = cliAssetsDir?.trim()?.takeIf { it.isNotEmpty() },
             cliReleaseBaseUrl = cliReleaseBaseUrl.trim().takeIf { it.isNotEmpty() },
@@ -401,7 +461,7 @@ internal open class ServeCommand(
             sseMaxPerCredential = sseMaxPerCredential,
             sseMaxPerInstance = sseMaxPerInstance,
         )
-        validateTransportConfig(serverConfig)
+        if (role.runsApi) validateTransportConfig(serverConfig)
         val logging = CloudBackendLogging.install(env = { name -> currentContext.readEnvvar(name) })
         try {
             serve(serverConfig)
@@ -411,6 +471,9 @@ internal open class ServeCommand(
     }
 
     protected open fun serve(serverConfig: CloudBackendServerConfig) {
+        val role = serverConfig.role
+        val bindHost = if (role.runsApi) host else workerProbeHost
+        val bindPort = if (role.runsApi) port else workerProbePort
         val redisConnectionConfig = RedisConnectionConfig(
             uri = redisUri,
             password = redisPassword,
@@ -422,7 +485,7 @@ internal open class ServeCommand(
         val wakeupStreamKey = "${serverConfig.turnKeyPrefix.trimEnd(':')}:wakeups"
 
         cliLogger.info {
-            "Starting kodex-cloud-backend host=$host port=$port tls=${serverConfig.tls != null} " +
+            "Starting kodex-cloud-backend role=${role.wireValue} host=$bindHost port=$bindPort tls=${serverConfig.tls != null} " +
                 "trustedProxies=${serverConfig.trustedProxies.size} insecureHttp=$insecureHttp " +
                 "sseMaxPerCredential=${serverConfig.sseMaxPerCredential} sseMaxPerInstance=${serverConfig.sseMaxPerInstance} " +
                 "pg=$pgHost:$pgPort/$pgDatabase redis=$redisConnectionConfig " +
@@ -433,6 +496,7 @@ internal open class ServeCommand(
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
         val telemetry = if (telemetryEnabled) CloudTelemetry.create(
             enabled = true,
+            serviceRole = role.wireValue,
             profilingEnabled = System.getenv("KODEX_JFR_PROFILING_ENABLED").equals("true", ignoreCase = true),
             endpoint = System.getenv("KODEX_OTEL_EXPORTER_OTLP_ENDPOINT"),
             bearerToken = System.getenv("KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN"),
@@ -464,14 +528,9 @@ internal open class ServeCommand(
             Runtime.getRuntime().addShutdownHook(hook)
             registeredHook = hook
 
-            openPostgresDatabase().use { database ->
-                ensureKodexPostgresSchema(database)
-                pgRoUser?.takeIf { it.isNotBlank() }?.let { roUser ->
-                    if (canGrantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)) {
-                        grantReadOnlySqlRole(database, roUser, enforceReadOnlyRole = false)
-                    }
-                    verifyReadOnlySqlRole(database, roUser)
-                }
+            openPostgresDatabase(role = role).use { database ->
+                requireKodexPostgresSchema(database)
+                if (database.hasReadOnlyPool) verifyReadOnlySqlRole(database, checkNotNull(pgRoUser))
                 SharedRedisClient.open(redisConnectionConfig).use { sharedRedis ->
                     RedisTurnStore(
                         client = sharedRedis,
@@ -480,10 +539,8 @@ internal open class ServeCommand(
                         leaseTtlMs = serverConfig.turnLeaseTtlMs,
                         claimTtlMs = serverConfig.turnClaimTtlMs,
                     ).use { turnStore ->
-                        RedisTurnWakeups(
-                            sharedClient = sharedRedis,
-                            streamKey = wakeupStreamKey,
-                        ).use { turnWakeups ->
+                        val wakeups = if (role.runsWorker) RedisTurnWakeups(sharedRedis, wakeupStreamKey) else null
+                        wakeups.use { turnWakeups ->
                             runBlocking {
                                 val environmentBridge = CloudEnvironmentRuntimeBridge(
                                     dispatcher = database.ioDispatcher,
@@ -493,7 +550,7 @@ internal open class ServeCommand(
                                 val streamingStore = RedisStreamingStore(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
-                                val streaming = CloudTurnStreaming(streamingStore)
+                                val streaming = if (role.runsWorker) CloudTurnStreaming(streamingStore) else null
                                 val effectiveCreateClient: () -> ModelClient = createClient ?: {
                                     createCloudOpenAiClient(
                                         responsesWebSocketEnabled = openAiWsV2Enabled,
@@ -501,7 +558,8 @@ internal open class ServeCommand(
                                     )
                                 }
                                 try {
-                                    withCloudBackendServer(
+                                    val assembly = CloudBackendAssembly(
+                                        scope = this,
                                         protocolVersion = CloudBackendBuildInfo.version,
                                         config = serverConfig,
                                         database = database,
@@ -511,19 +569,22 @@ internal open class ServeCommand(
                                         sharedRedis = sharedRedis,
                                         environmentBridge = environmentBridge,
                                         turnStore = turnStore,
-                                        turnWakeupSource = turnWakeups.asTurnWakeupSource(),
-                                        enableTurnWakeupWorker = enableTurnWakeupWorker,
-                                        enableTurnWatchdog = enableTurnWatchdog,
+                                        turnWakeupSource = turnWakeups?.asTurnWakeupSource(),
                                         turnStreaming = streaming,
-                                        streamingReader = StreamingContentReader(streamingStore::follow),
-                                    ) { handle ->
-                                        cliLogger.info {
-                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                        streamingReader = if (role.runsApi) StreamingContentReader(streamingStore::follow) else null,
+                                    )
+                                    assembly.use { backend ->
+                                        shutdownSignal.invokeOnCompletion { backend.beginDrain() }
+                                        backend.assemble { handle ->
+                                            val scheme = if (handle.isTls) "https" else "http"
+                                            cliLogger.info {
+                                                "kodex-cloud-backend ${role.wireValue} listening on $scheme://$bindHost:${handle.boundPort}"
+                                            }
+                                            shutdownSignal.await()
                                         }
-                                        shutdownSignal.await()
                                     }
                                 } finally {
-                                    streaming.close()
+                                    streaming?.close()
                                     streamingStore.close()
                                 }
                             }

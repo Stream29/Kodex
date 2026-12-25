@@ -119,10 +119,25 @@ groups:
     # 15s ticks, including the baseline at the left edge: 5 ticks / 21 ticks.
     interval: 15s
     rules:
+      # Normalize expected counts per role; legacy unlabelled MacBook rules default to service_role="all".
+      - record: kodex:expected_jvms_by_role
+        expr: |
+          max by (deployment_environment_name, service_role) (
+            kodex:expected_jvms{service_role=~"api|worker|all"}
+            or label_replace(
+              kodex:expected_jvms{service_role=""},
+              "service_role", "all", "", ".*"
+            )
+          )
+      - record: kodex:http_expected_jvms
+        expr: kodex:expected_jvms_by_role{service_role=~"api|all"}
+      - record: kodex:worker_expected_jvms
+        expr: kodex:expected_jvms_by_role{service_role="worker"}
+
       - record: kodex:instance_heartbeat_age_seconds
         expr: |
-          time() - max by (deployment_environment_name, service_instance_id) (
-            last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_instance_id!=""}[60s])
+          time() - max by (deployment_environment_name, service_role, service_instance_id) (
+            last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role=~"api|worker|all",service_instance_id!=""}[60s])
           )
       - record: kodex:instance_heartbeat_fresh
         expr: |
@@ -133,31 +148,39 @@ groups:
           ) * 0 + 1
       - record: kodex:instance_class_count_present_60s
         expr: |
-          count by (deployment_environment_name, service_instance_id) (
-            max by (deployment_environment_name, service_instance_id, request_class) (
+          count by (deployment_environment_name, service_role, service_instance_id) (
+            max by (deployment_environment_name, service_role, service_instance_id, request_class) (
               present_over_time(
                 kodex_http_server_completions_total{
                   job="kodex-otel",
+                  service_role=~"api|all",
                   request_class=~"terminal_report|file_transfer|probe|static|business|other"
                 }[60s]
               )
             )
           )
+      - record: kodex:http_instance_ready
+        expr: |
+          kodex:instance_heartbeat_fresh{service_role=~"api|all"}
+          and on (deployment_environment_name, service_role, service_instance_id)
+          (kodex:instance_class_count_present_60s == 6)
+      - record: kodex:worker_instance_ready
+        expr: |
+          kodex:instance_heartbeat_fresh{service_role="worker"}
       - record: kodex:instance_ready
         expr: |
-          kodex:instance_heartbeat_fresh
-          and on (deployment_environment_name, service_instance_id)
-          (kodex:instance_class_count_present_60s == 6)
+          kodex:http_instance_ready
+          or kodex:worker_instance_ready
 
-      # Count source-fresh identities, not the Collector's 3m cache of retired UUIDs.
+      # Count source-fresh identities per role, not the Collector's 3m cache of retired UUIDs.
       - record: kodex:instances_seen_in_1m_count
         expr: |
-          count by (deployment_environment_name) (
+          count by (deployment_environment_name, service_role) (
             present_over_time(kodex:instance_heartbeat_fresh[75s])
           )
       - record: kodex:instances_seen_in_5m_count
         expr: |
-          count by (deployment_environment_name) (
+          count by (deployment_environment_name, service_role) (
             present_over_time(kodex:instance_heartbeat_fresh[315s])
           )
 
@@ -165,26 +188,27 @@ groups:
       # evaluation ticks because min/max ignore holes, including long outages.
       - record: kodex:http_instance_eligible_1m
         expr: |
-          (count_over_time(kodex:instance_ready[75s]) == 5)
-          and on (deployment_environment_name, service_instance_id)
+          (count_over_time(kodex:http_instance_ready[75s]) == 5)
+          and on (deployment_environment_name, service_role, service_instance_id)
           (
             (
-              max by (deployment_environment_name, service_instance_id) (
-                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[1m])
+              max by (deployment_environment_name, service_role, service_instance_id) (
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role=~"api|all"}[1m])
               )
               -
-              min by (deployment_environment_name, service_instance_id) (
-                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[1m])
+              min by (deployment_environment_name, service_role, service_instance_id) (
+                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role=~"api|all"}[1m])
               )
             ) > 0
           )
-          and on (deployment_environment_name, service_instance_id)
+          and on (deployment_environment_name, service_role, service_instance_id)
           (
-            count by (deployment_environment_name, service_instance_id) (
-              max by (deployment_environment_name, service_instance_id, request_class) (
+            count by (deployment_environment_name, service_role, service_instance_id) (
+              max by (deployment_environment_name, service_role, service_instance_id, request_class) (
                 count_over_time(
                   kodex_http_server_completions_total{
                     job="kodex-otel",
+                    service_role=~"api|all",
                     request_class=~"terminal_report|file_transfer|probe|static|business|other"
                   }[1m]
                 ) >= 2
@@ -194,26 +218,27 @@ groups:
 
       - record: kodex:http_instance_eligible_5m
         expr: |
-          (count_over_time(kodex:instance_ready[315s]) == 21)
-          and on (deployment_environment_name, service_instance_id)
+          (count_over_time(kodex:http_instance_ready[315s]) == 21)
+          and on (deployment_environment_name, service_role, service_instance_id)
           (
             (
-              max by (deployment_environment_name, service_instance_id) (
-                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[5m])
+              max by (deployment_environment_name, service_role, service_instance_id) (
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role=~"api|all"}[5m])
               )
               -
-              min by (deployment_environment_name, service_instance_id) (
-                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel"}[5m])
+              min by (deployment_environment_name, service_role, service_instance_id) (
+                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role=~"api|all"}[5m])
               )
             ) > 0
           )
-          and on (deployment_environment_name, service_instance_id)
+          and on (deployment_environment_name, service_role, service_instance_id)
           (
-            count by (deployment_environment_name, service_instance_id) (
-              max by (deployment_environment_name, service_instance_id, request_class) (
+            count by (deployment_environment_name, service_role, service_instance_id) (
+              max by (deployment_environment_name, service_role, service_instance_id, request_class) (
                 count_over_time(
                   kodex_http_server_completions_total{
                     job="kodex-otel",
+                    service_role=~"api|all",
                     request_class=~"terminal_report|file_transfer|probe|static|business|other"
                   }[5m]
                 ) >= 2
@@ -221,78 +246,143 @@ groups:
             ) == 6
           )
 
+      - record: kodex:worker_instance_eligible_1m
+        expr: |
+          (count_over_time(kodex:worker_instance_ready[75s]) == 5)
+          and on (deployment_environment_name, service_role, service_instance_id)
+          (
+            (
+              max by (deployment_environment_name, service_role, service_instance_id) (
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker"}[1m])
+              )
+              -
+              min by (deployment_environment_name, service_role, service_instance_id) (
+                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker"}[1m])
+              )
+            ) > 0
+          )
+
+      - record: kodex:worker_instance_eligible_5m
+        expr: |
+          (count_over_time(kodex:worker_instance_ready[315s]) == 21)
+          and on (deployment_environment_name, service_role, service_instance_id)
+          (
+            (
+              max by (deployment_environment_name, service_role, service_instance_id) (
+                last_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker"}[5m])
+              )
+              -
+              min by (deployment_environment_name, service_role, service_instance_id) (
+                min_over_time(kodex_telemetry_heartbeat_seconds{job="kodex-otel",service_role="worker"}[5m])
+              )
+            ) > 0
+          )
+
       - record: kodex:http_window_valid_1m
         expr: |
           (
             (
-              count by (deployment_environment_name) (kodex:http_instance_eligible_1m)
-              == on (deployment_environment_name)
-              kodex:expected_jvms
+              count by (deployment_environment_name, service_role) (kodex:http_instance_eligible_1m)
+              == on (deployment_environment_name, service_role)
+              kodex:http_expected_jvms
             )
-            and on (deployment_environment_name)
+            and on (deployment_environment_name, service_role)
             (
-              kodex:instances_seen_in_1m_count
-              == on (deployment_environment_name)
-              kodex:expected_jvms
+              kodex:instances_seen_in_1m_count{service_role=~"api|all"}
+              == on (deployment_environment_name, service_role)
+              kodex:http_expected_jvms
             )
           ) * 0 + 1
       - record: kodex:http_window_valid_5m
         expr: |
           (
             (
-              count by (deployment_environment_name) (kodex:http_instance_eligible_5m)
-              == on (deployment_environment_name)
-              kodex:expected_jvms
+              count by (deployment_environment_name, service_role) (kodex:http_instance_eligible_5m)
+              == on (deployment_environment_name, service_role)
+              kodex:http_expected_jvms
             )
-            and on (deployment_environment_name)
+            and on (deployment_environment_name, service_role)
             (
-              kodex:instances_seen_in_5m_count
-              == on (deployment_environment_name)
-              kodex:expected_jvms
+              kodex:instances_seen_in_5m_count{service_role=~"api|all"}
+              == on (deployment_environment_name, service_role)
+              kodex:http_expected_jvms
+            )
+          ) * 0 + 1
+
+      - record: kodex:worker_window_valid_1m
+        expr: |
+          (
+            (
+              count by (deployment_environment_name, service_role) (kodex:worker_instance_eligible_1m)
+              == on (deployment_environment_name, service_role)
+              kodex:worker_expected_jvms
+            )
+            and on (deployment_environment_name, service_role)
+            (
+              kodex:instances_seen_in_1m_count{service_role="worker"}
+              == on (deployment_environment_name, service_role)
+              kodex:worker_expected_jvms
+            )
+          ) * 0 + 1
+      - record: kodex:worker_window_valid_5m
+        expr: |
+          (
+            (
+              count by (deployment_environment_name, service_role) (kodex:worker_instance_eligible_5m)
+              == on (deployment_environment_name, service_role)
+              kodex:worker_expected_jvms
+            )
+            and on (deployment_environment_name, service_role)
+            (
+              kodex:instances_seen_in_5m_count{service_role="worker"}
+              == on (deployment_environment_name, service_role)
+              kodex:worker_expected_jvms
             )
           ) * 0 + 1
 
       - record: kodex:http_server_completions:rate1m_by_class
         expr: |
-          sum by (deployment_environment_name, request_class) (
+          sum by (deployment_environment_name, service_role, request_class) (
             rate(
               kodex_http_server_completions_total{
                 job="kodex-otel",
+                service_role=~"api|all",
                 request_class=~"terminal_report|file_transfer|probe|static|business|other"
               }[1m]
             )
-            and on (deployment_environment_name, service_instance_id)
-            (kodex:http_instance_eligible_1m and on (deployment_environment_name) kodex:http_window_valid_1m)
+            and on (deployment_environment_name, service_role, service_instance_id)
+            (kodex:http_instance_eligible_1m and on (deployment_environment_name, service_role) kodex:http_window_valid_1m)
           )
       - record: kodex:http_server_completions:rate1m_total
         expr: |
-          sum by (deployment_environment_name) (kodex:http_server_completions:rate1m_by_class)
+          sum by (deployment_environment_name, service_role) (kodex:http_server_completions:rate1m_by_class)
       - record: kodex:http_server_completions:rate5m_by_class
         expr: |
-          sum by (deployment_environment_name, request_class) (
+          sum by (deployment_environment_name, service_role, request_class) (
             rate(
               kodex_http_server_completions_total{
                 job="kodex-otel",
+                service_role=~"api|all",
                 request_class=~"terminal_report|file_transfer|probe|static|business|other"
               }[5m]
             )
-            and on (deployment_environment_name, service_instance_id)
-            (kodex:http_instance_eligible_5m and on (deployment_environment_name) kodex:http_window_valid_5m)
+            and on (deployment_environment_name, service_role, service_instance_id)
+            (kodex:http_instance_eligible_5m and on (deployment_environment_name, service_role) kodex:http_window_valid_5m)
           )
       - record: kodex:http_server_completions:rate5m_total
         expr: |
-          sum by (deployment_environment_name) (kodex:http_server_completions:rate5m_by_class)
+          sum by (deployment_environment_name, service_role) (kodex:http_server_completions:rate5m_by_class)
 
       # Choose the newest source timestamp BEFORE pairing. An incomplete latest
       # sample must not silently select an older JVM (or one side of a tie).
       - record: kodex:agent_snapshot_observed_at_fresh
         expr: |
-          max by (deployment_environment_name, service_instance_id) (
+          max by (deployment_environment_name, service_role, service_instance_id) (
             (kodex_agents_observed_at_seconds{job="kodex-otel"} <= time())
             and
             (kodex_agents_observed_at_seconds{job="kodex-otel"} > time() - 60)
           )
-          and on (deployment_environment_name, service_instance_id)
+          and on (deployment_environment_name, service_role, service_instance_id)
           kodex:instance_heartbeat_fresh
       - record: kodex:agents_latest_observed_at_seconds
         expr: |
@@ -304,7 +394,7 @@ groups:
           kodex:agents_latest_observed_at_seconds
       - record: kodex:agent_snapshot_latest_running_by_instance
         expr: |
-          max by (deployment_environment_name, service_instance_id) (
+          max by (deployment_environment_name, service_role, service_instance_id) (
             kodex_agents_running{job="kodex-otel"}
             and
             (
@@ -312,7 +402,7 @@ groups:
               == timestamp(kodex_agents_observed_at_seconds{job="kodex-otel"})
             )
           )
-          and on (deployment_environment_name, service_instance_id)
+          and on (deployment_environment_name, service_role, service_instance_id)
           kodex:agent_snapshot_latest_by_instance
       - record: kodex:agents_running:current
         expr: |
@@ -329,7 +419,7 @@ groups:
           unless on (deployment_environment_name)
           (
             (kodex_agents_running{job="kodex-otel"} unless kodex_agents_observed_at_seconds{job="kodex-otel"})
-            and on (deployment_environment_name, service_instance_id) kodex:instance_heartbeat_fresh
+            and on (deployment_environment_name, service_role, service_instance_id) kodex:instance_heartbeat_fresh
           )
       - record: kodex:agents_observed_at_seconds:current
         expr: |
@@ -341,39 +431,121 @@ groups:
         expr: |
           (
             (
-              (count by (deployment_environment_name) (kodex:instance_ready))
+              (count by (deployment_environment_name, service_role) (kodex:instance_ready))
               or
-              (kodex:expected_jvms * 0)
+              (kodex:expected_jvms_by_role * 0)
             )
-            < bool on (deployment_environment_name)
-            kodex:expected_jvms
+            < bool on (deployment_environment_name, service_role)
+            kodex:expected_jvms_by_role
           )
-          or label_replace(absent(kodex:expected_jvms), "deployment_environment_name", "unconfigured", "", ".*")
+          or label_replace(
+            label_replace(absent(kodex:expected_jvms_by_role), "deployment_environment_name", "unconfigured", "", ".*"),
+            "service_role", "unconfigured", "", ".*"
+          )
       - record: kodex:instances_over_expected:flag
         expr: |
           (
-            (count by (deployment_environment_name) (kodex:instance_ready))
+            (count by (deployment_environment_name, service_role) (kodex:instance_ready))
             or
-            (kodex:expected_jvms * 0)
+            (kodex:expected_jvms_by_role * 0)
           )
-          > bool on (deployment_environment_name)
-          kodex:expected_jvms
+          > bool on (deployment_environment_name, service_role)
+          kodex:expected_jvms_by_role
+      - record: kodex:worker_missing:breach
+        expr: |
+          (
+            (count by (deployment_environment_name, service_role) (kodex:worker_instance_ready))
+            or
+            (kodex:worker_expected_jvms * 0)
+          )
+          < bool on (deployment_environment_name, service_role)
+          kodex:worker_expected_jvms
+      - record: kodex:worker_enqueue_wait_p95_seconds
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (deployment_environment_name, service_role, le) (
+              rate(kodex_turn_enqueue_wait_seconds_bucket{job="kodex-otel",service_role=~"worker|all"}[5m])
+            )
+          )
+      - record: kodex:worker_queue_backlog:breach
+        expr: |
+          (
+            (kodex:worker_enqueue_wait_p95_seconds > 10)
+            and on (deployment_environment_name, service_role)
+            (
+              sum by (deployment_environment_name, service_role) (
+                increase(kodex_turn_enqueue_wait_seconds_count{job="kodex-otel",service_role=~"worker|all"}[5m])
+              ) >= 5
+            )
+          ) * 0 + 1
+      - record: kodex:worker_enqueue_wait_p95_10m_seconds
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (deployment_environment_name, service_role, le) (
+              rate(kodex_turn_enqueue_wait_seconds_bucket{job="kodex-otel",service_role=~"worker|all"}[10m])
+            )
+          )
+      - record: kodex:worker_recovery_delay:breach
+        expr: |
+          label_replace(
+            (
+              (kodex:worker_enqueue_wait_p95_10m_seconds > 30)
+              and on (deployment_environment_name, service_role)
+              (
+                sum by (deployment_environment_name, service_role) (
+                  increase(kodex_turn_enqueue_wait_seconds_count{job="kodex-otel",service_role=~"worker|all"}[10m])
+                ) >= 1
+              )
+            ) * 0 + 1,
+            "reason", "handoff_wait_gt_30s", "", ".*"
+          )
+          or label_replace(
+            (
+              sum by (deployment_environment_name, service_role) (
+                increase(kodex_turn_execution_duration_seconds_count{job="kodex-otel",service_role=~"worker|all",outcome="interrupted"}[10m])
+              ) >= 3
+            ) * 0 + 1,
+            "reason", "interrupted_turns_burst", "", ".*"
+          )
       - record: kodex:agent_snapshot_missing:breach
         expr: |
           (
             (kodex:agents_running:current * 0)
             or
-            (kodex:expected_jvms * 0 + 1)
+            (max by (deployment_environment_name) (kodex:expected_jvms_by_role) * 0 + 1)
           )
-          or label_replace(absent(kodex:expected_jvms), "deployment_environment_name", "unconfigured", "", ".*")
+          or label_replace(absent(kodex:expected_jvms_by_role), "deployment_environment_name", "unconfigured", "", ".*")
 
       - alert: KodexInstancesMissing
-        expr: kodex:instances_missing:breach > 0
+        expr: kodex:instances_missing:breach{service_role!="worker"} > 0
         for: 1m
         labels: {severity: critical}
         annotations:
-          summary: "Fewer than expected fresh, six-class-complete JVM instances"
-          description: "Fires when fresh instances with all 6 request_class series are fewer than kodex:expected_jvms (or when expected count is unconfigured) for 1m. Overlap (> N) and historical window warm-up do not trigger this alert."
+          summary: "Fewer than expected fresh, six-class-complete HTTP JVM instances"
+          description: "Fires when fresh HTTP-serving instances (service_role=api or all) with all 6 request_class series are fewer than kodex:expected_jvms (or when expected count is unconfigured) for 1m. Overlap (> N) and historical window warm-up do not trigger this alert."
+      - alert: KodexWorkerMissing
+        expr: kodex:worker_missing:breach > 0
+        for: 1m
+        labels: {severity: critical}
+        annotations:
+          summary: "Fewer than expected fresh Kodex worker instances"
+          description: "Fires when fresh worker instances (service_role=worker with heartbeat age in [0, 60s)) are fewer than kodex:expected_jvms{service_role=\"worker\"} for 1m. Does not fire in single-role (service_role=all) deployments."
+      - alert: KodexWorkerQueueBacklog
+        expr: kodex:worker_queue_backlog:breach > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Worker turn queue wait latency is elevated"
+          description: "Fires when 5m p95 kodex_turn_enqueue_wait_seconds exceeds 10s with >=5 claimed turns in 5m for 2m on worker/all roles. Recovers when p95 drops at or below 10s or below the volume gate."
+      - alert: KodexWorkerRecoveryDelay
+        expr: kodex:worker_recovery_delay:breach > 0
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Worker turn recovery or handoff is delayed"
+          description: "Fires when 10m p95 turn claim/handoff wait exceeds 30s (above default lease+watchdog recovery budget) with >=1 claimed turn, or when >=3 turns are interrupted in 10m, for 2m."
       - alert: KodexAgentSnapshotMissing
         expr: kodex:agent_snapshot_missing:breach > 0
         for: 1m

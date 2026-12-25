@@ -6,7 +6,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.provider.llm.checkpointItem
-import io.github.stream29.kodex.provider.llm.deepseek.plaintext
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_PURE_DISPATCH
 import io.github.stream29.kodex.provider.llm.gemini.GEMINI_STORED_DISPATCH
 
@@ -15,6 +14,13 @@ private val DeepSeekEmptyThinkingCallId = Regex("call_[0-9]+_ET_\\S+")
 internal fun String.isDeepSeekEmptyThinkingCallId(): Boolean =
     DeepSeekEmptyThinkingCallId.matches(this)
 
+/** Only a closed settlement set inherits the binding of its generating Success. */
+internal data class ReplayToolGroup(
+    val callIds: Set<String>,
+    val providerId: String?,
+    val requestedModel: String?,
+)
+
 /** Positions belong to the visible timeline, never to a handoff's read-back range. */
 internal data class ReplaySlot(
     val item: AgentCommit,
@@ -22,7 +28,7 @@ internal data class ReplaySlot(
     val delivered: Boolean = false,
     val inbound: Boolean = false,
     val generation: Long? = null,
-    val expected: List<PendingToolCall>? = null,
+    val group: ReplayToolGroup? = null,
 )
 
 private fun AgentCommit.expandInto(out: MutableList<AgentCommit>, retained: Boolean) {
@@ -89,7 +95,7 @@ internal fun List<ReplaySlot>.recoverSlots(items: List<AgentCommit>): List<Repla
                 delivered = previous.delivered && source.delivered,
                 inbound = previous.inbound && source.inbound,
                 generation = previous.generation.takeIf { it == source.generation },
-                expected = previous.expected.takeIf { previous.generation == source.generation && it == source.expected },
+                group = previous.group.takeIf { previous.generation == source.generation && it == source.group },
             )
         }
         common ?: ReplaySlot(item)
@@ -119,9 +125,10 @@ internal suspend fun KodexAgentStorage.responsesSlots(
 ): List<ReplaySlot> {
     val layers = mutableListOf<List<IndexedAgentCommit>>()
     var window = rows
-    val hasTools = settled.isNotEmpty() || rows.any { row -> row.commit.expanded().any { it is AgentCommit.CompletedTool } }
-    val trace = selecting || deepSeek && hasTools
-    if (!trace) return buildList {
+    val needPending = deepSeek && (settled.isNotEmpty() || rows.any { row ->
+        row.commit.expanded().any { it is AgentCommit.CompletedTool }
+    })
+    if (!selecting && !needPending) return buildList {
         for (row in rows) for (item in row.commit.expanded()) {
             add(ReplaySlot(item, row.position.takeUnless { row.commit is CompactionPoint }))
         }
@@ -138,13 +145,9 @@ internal suspend fun KodexAgentStorage.responsesSlots(
         window = beforePoint(first.position, epoch)
     }
     val history = layers.asReversed().flatten()
-    val lower = history.firstOrNull()?.commitIndex ?: through.commitIndex
-    val needPending = deepSeek && hasTools && (rows.any { row ->
-        row.commit.expanded().any {
-            it is StableReasoning && it.plaintext() != null ||
-                it is AgentCommit.CompletedTool && it.callId?.isDeepSeekEmptyThinkingCallId() == true
-        }
-    } || settled.any { it.callId?.isDeepSeekEmptyThinkingCallId() == true })
+    // A tool-only generation has no visible row before its first settlement.
+    val first = history.firstOrNull()
+    val lower = if (needPending && first?.commit !is CompactionPoint) 1L else first?.commitIndex ?: through.commitIndex
     val types = if (needPending) ResponsesReceiptTypes + CommitType.SnapshotPendingTools else ResponsesReceiptTypes
     val evidence = getCommitsIn(lower..through.commitIndex, types, epoch)
         .filter { it.position <= through }
@@ -153,7 +156,7 @@ internal suspend fun KodexAgentStorage.responsesSlots(
     val geminiSteps = steps.keys
     val gemini = evidence.filter { it.commit.responsesReceipt()?.responses?.outcome == "Gemini:Success" }
     val ordinary = receipts.groupBy { it.commitIndex }.filterValues { it.size == 1 }
-        .mapValues { it.value.single().position } - (geminiSteps + gemini.map { it.commitIndex })
+        .mapValues { it.value.single() } - (geminiSteps + gemini.map { it.commitIndex })
     // Await settlement writes [remaining, local results..., steerables...]. Neither
     // the reduced snapshot nor a local result is model output. Hosted calls are.
     val generated = history.filter { it.commit is StableReasoning || it.commit is AssistantMessage ||
@@ -227,17 +230,17 @@ internal suspend fun KodexAgentStorage.responsesSlots(
                 } else for (item in items) {
                     val tool = item is AgentCommit.CompletedTool
                     val owner = if (tool) generation else row.commitIndex.takeIf {
-                        it in modelGroups && (item !is StableReasoning || ordinary[it]?.let { end -> row.position < end } == true)
+                        it in modelGroups && (item !is StableReasoning || ordinary[it]?.let { end -> row.position < end.position } == true)
                     }
                     add(ReplaySlot(item, row.position, delivered(item, row.position),
                         inbound = item is StableUserMessage && row.commitIndex !in generated,
-                        generation = owner, expected = if (tool) owners[owner] else null))
+                        generation = owner, group = if (tool) owners[owner] else null))
                 }
             }
         }
     }
     val frozenOwner = modelGroups.maxOrNull()
-    return slots + settled.map { ReplaySlot(it, generation = frozenOwner, expected = owners[frozenOwner]) }
+    return slots + settled.map { ReplaySlot(it, generation = frozenOwner, group = owners[frozenOwner]) }
 }
 
 private fun PendingToolCall.canTransitionTo(next: PendingToolCall): Boolean = when {
@@ -261,14 +264,14 @@ private fun PendingToolCall.settles(result: AgentCommit.CompletedTool): Boolean 
 
 /** Validate original groups, including results omitted by a later checkpoint. Publish only closed sets. */
 private fun settlementOwners(
-    history: List<IndexedAgentCommit>, evidence: List<IndexedAgentCommit>, ordinary: Map<Long, HistoryPosition>,
+    history: List<IndexedAgentCommit>, evidence: List<IndexedAgentCommit>, ordinary: Map<Long, IndexedAgentCommit>,
     generations: Set<Long>, settled: List<AgentCommit.CompletedTool>,
-): Map<Long, List<PendingToolCall>> {
+): Map<Long, ReplayToolGroup> {
     val snapshots = evidence.filter { it.commit is Snapshot.PendingTools }.groupBy { it.commitIndex }
     val results = history.filter { it.commit is AgentCommit.CompletedTool }.groupBy { it.commitIndex }
-    val valid = mutableMapOf<Long, List<PendingToolCall>>()
+    val valid = mutableMapOf<Long, ReplayToolGroup>()
     var owner: Long? = null
-    var initial = emptyList<PendingToolCall>()
+    var initial = emptySet<String>()
     val remaining = mutableMapOf<String, PendingToolCall>()
     fun consume(result: AgentCommit.CompletedTool): Boolean {
         val call = result.toResponseHistoryItems().firstOrNull() as? ResponseItem.ToolCall ?: return false
@@ -277,21 +280,23 @@ private fun settlementOwners(
     }
     fun close() {
         val group = owner ?: return
-        if (remaining.isEmpty()) valid[group] = initial
+        if (remaining.isNotEmpty()) return
+        val receipt = ordinary.getValue(group).commit.responsesReceipt()
+        valid[group] = ReplayToolGroup(initial, receipt?.responses?.providerId, receipt?.requestedModel)
     }
     for (group in (generations + snapshots.keys + results.keys).sorted()) {
         val records = snapshots[group].orEmpty()
         val snapshot = records.singleOrNull()?.commit as? Snapshot.PendingTools
         val calls = snapshot?.items?.filterIsInstance<PendingToolCall>().orEmpty()
-        val complete = snapshot != null && snapshot.items.size == calls.size &&
-            calls.distinctBy { it.callId }.size == calls.size
+        val ids = calls.mapTo(mutableSetOf()) { it.callId }
+        val complete = snapshot != null && snapshot.items.size == calls.size && ids.size == calls.size
         val completed = results[group].orEmpty()
         if (group in generations) {
             close()
             val receipt = ordinary[group]
-            owner = group.takeIf { receipt != null && complete && records.single().position > receipt &&
+            owner = group.takeIf { receipt != null && complete && records.single().position > receipt.position &&
                 calls.isNotEmpty() && completed.isEmpty() }
-            initial = calls
+            initial = ids
             remaining.clear()
             calls.associateByTo(remaining) { it.callId }
         } else if (owner != null) {
@@ -308,7 +313,7 @@ private fun settlementOwners(
 private fun PendingToolCall.custom(): Boolean =
     this is PendingPatch || this is PendingInvalidToolCall && invocation is PendingInvalidToolInvocation.Custom
 
-internal fun PendingToolCall.matches(call: ResponseItem.ToolCall): Boolean {
+private fun PendingToolCall.matches(call: ResponseItem.ToolCall): Boolean {
     if (callId != call.callId || toolNamespace != null) return false
     val custom = custom()
     return when (call) {

@@ -441,13 +441,28 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
             if (startSeq !in inFlight) emptySet() else commitLocked(rows, catalog, missing, retained)
         }
 
+        override fun commitPage(catalog: Any, rows: List<AgentSummary>): Boolean = synchronized(lock) {
+            // Preflight under the same lock: even replacing catalog ownership would evict old rows.
+            if (startSeq !in inFlight || !rows.all(::admissible)) return@synchronized false
+            val accepted = commitLocked(rows, catalog, emptySet(), emptySet())
+            // Synchronous observers may have released this catalog or deleted a root.
+            catalogs[catalog] == accepted && accepted.all { slots[it]?.missing == false }
+        }
+
+        private fun admissible(row: AgentSummary): Boolean {
+            val id = row.agentId
+            if (startSeq < (missingFloor[id] ?: 0L) || deleted(row.rootAgentId ?: id)) return false
+            val slot = slots[id] ?: return true
+            return !slot.missing && startSeq >= slot.born
+        }
+
         private fun commitLocked(
             rows: List<AgentSummary>, catalog: Any?, missing: Set<AgentId>, retained: Set<AgentId>,
         ): Set<AgentId> {
             val accepted = mutableSetOf<AgentId>()
             for (row in rows) {
                 val id = row.agentId
-                if (id in missing || startSeq < (missingFloor[id] ?: 0L) || deleted(row.rootAgentId ?: id)) continue
+                if (id in missing || !admissible(row)) continue
                 val slot = slots.getOrPut(id) {
                     val restored = Slot(AgentSummary(id), 0L)
                     protections[id]?.let { fields ->
@@ -456,7 +471,6 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
                     }
                     restored
                 }
-                if (slot.missing || startSeq < slot.born) continue
                 slot.merge(row, startSeq, globalSeq)
                 accepted += id
             }

@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import com.github.luben.zstd.ZstdInputStream
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -24,6 +25,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.defaultForFile
+import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.install
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.receive
@@ -64,9 +66,13 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 
 internal object CloudBackendBuildInfo {
     val version: String by lazy {
@@ -118,6 +124,13 @@ internal class CloudCliAssetService(
     )
     internal data class Manifest(val bytes: ByteArray) {
         val etag: String = "\"${MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()}\""
+
+        fun withStaticOrigin(origin: String?): Manifest {
+            if (origin == null) return this
+            val fields = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+            val response = JsonObject(fields + ("static_base_url" to JsonPrimitive(origin)))
+            return Manifest(Json.encodeToString(response).encodeToByteArray())
+        }
     }
 
     private class FetchSlot {
@@ -529,6 +542,33 @@ internal class CloudCliAssetService(
     }
 }
 
+private val cliGzipTranscodes = Semaphore(2)
+
+private suspend fun ApplicationCall.respondCliCore(routeLabel: String, core: CloudCliAssetService.CoreAsset) {
+    val transcode = core.sourceEncoding == CloudCliAssetService.CoreSourceEncoding.Zstd && core.responseGzip
+    if (transcode && !cliGzipTranscodes.tryAcquire()) {
+        return respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("CLI download busy. Try again later."))
+    }
+    try {
+        respondAssetStream(
+            routeLabel, environmentConnectLogger, ContentType.Application.OctetStream, core.open,
+            decode = { input ->
+                when (core.sourceEncoding) {
+                    CloudCliAssetService.CoreSourceEncoding.Raw -> input
+                    CloudCliAssetService.CoreSourceEncoding.Gzip -> if (core.responseGzip) input else GZIPInputStream(input)
+                    CloudCliAssetService.CoreSourceEncoding.Zstd -> ZstdInputStream(input)
+                }
+            },
+            gzipTranscode = transcode,
+        ) {
+            response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
+            if (core.responseGzip) response.header(HttpHeaders.ContentEncoding, "gzip")
+        }
+    } finally {
+        if (transcode) cliGzipTranscodes.release()
+    }
+}
+
 internal fun Routing.installCloudEnvironmentConnectRoutes(
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
@@ -539,7 +579,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
         install(NoStoreHeadersPlugin)
         get {
             val baseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl
-            val script = renderUnixConnectScript(baseUrl, CloudBackendBuildInfo.version)
+            val script = renderUnixConnectScript(baseUrl, CloudBackendBuildInfo.version, config.publicStaticBaseUrl)
             call.respondText(script, ContentType.Text.Plain.withParameter("charset", "utf-8"))
         }
     }
@@ -548,7 +588,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
         install(NoStoreHeadersPlugin)
         get {
             val baseUrl = resolveEffectiveOrigin(call, config, trustedProxies).effectivePublicBaseUrl
-            val script = renderWindowsConnectScript(baseUrl, CloudBackendBuildInfo.version)
+            val script = renderWindowsConnectScript(baseUrl, CloudBackendBuildInfo.version, config.publicStaticBaseUrl)
             call.respondText(script, ContentType.Text.Plain.withParameter("charset", "utf-8"))
         }
     }
@@ -556,7 +596,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
     get(EnvironmentCliManifestPath) {
         call.trackBusinessDisconnect()
         val routeLabel = "GET $EnvironmentCliManifestPath"
-        val manifest = cliAssets.resolveManifest()
+        val manifest = cliAssets.resolveManifest()?.withStaticOrigin(config.publicStaticBaseUrl)
         if (manifest == null) {
             call.respondPureWrite(routeLabel, HttpStatusCode.NotFound, environmentConnectLogger) {
                 call.respond(HttpStatusCode.NotFound, CloudErrorResponse("CLI manifest is not staged on this backend."))
@@ -597,21 +637,7 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                         routeLabel, HttpStatusCode.NotFound, environmentConnectLogger,
                         CloudErrorResponse("CLI core '$asset' is not staged on this backend."),
                     )
-                return@get call.respondAssetStream(
-                    routeLabel, environmentConnectLogger, ContentType.Application.OctetStream, core.open,
-                    decode = { input ->
-                        when (core.sourceEncoding) {
-                            CloudCliAssetService.CoreSourceEncoding.Raw -> input
-                            CloudCliAssetService.CoreSourceEncoding.Gzip ->
-                                if (core.responseGzip) input else GZIPInputStream(input)
-                            CloudCliAssetService.CoreSourceEncoding.Zstd -> ZstdInputStream(input)
-                        }
-                    },
-                    gzipTranscode = core.sourceEncoding == CloudCliAssetService.CoreSourceEncoding.Zstd && core.responseGzip,
-                ) {
-                    call.response.header(HttpHeaders.Vary, HttpHeaders.AcceptEncoding)
-                    if (core.responseGzip) call.response.header(HttpHeaders.ContentEncoding, "gzip")
-                }
+                return@get call.respondCliCore(routeLabel, core)
             }
             when (val resolved = cliAssets.resolveAsset(asset)) {
                 CliAssetResolution.InvalidName ->
@@ -627,14 +653,14 @@ internal fun Routing.installCloudEnvironmentConnectRoutes(
                                 resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
                         ),
                     )
-                is CliAssetResolution.Failed ->
-                    call.respondWithPureWrite(
-                        routeLabel, resolved.responseStatus, environmentConnectLogger,
-                        CloudErrorResponse(
-                            "CLI asset '${resolved.assetName}' could not be served. ${resolved.details}" +
-                                resolved.upstreamStatus?.let { " Release server returned HTTP $it." }.orEmpty(),
-                        ),
-                    )
+                is CliAssetResolution.Failed -> {
+                    val failure = call.publicFailure()
+                    environmentConnectLogger.error {
+                        "CLI asset ${resolved.assetName} failed (requestId=${failure.requestId}, " +
+                            "upstreamStatus=${resolved.upstreamStatus}): ${resolved.details.singleLineDiagnostic()}"
+                    }
+                    call.respondWithPureWrite(routeLabel, resolved.responseStatus, environmentConnectLogger, failure)
+                }
                 is CliAssetResolution.LocalFile ->
                     call.respondAssetStream(
                         routeLabel, environmentConnectLogger, ContentType.defaultForFile(resolved.file), resolved.file::inputStream,
@@ -698,7 +724,7 @@ private fun sha256Stream(input: InputStream): Pair<String, Long> {
     return digest.digest().toHexString() to size
 }
 
-internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): String {
+internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String, publicStaticBaseUrl: String?): String {
     val safeUrl = backendUrl.trimEnd('/')
     val safeVer = cliVersion.trim()
     return """
@@ -707,6 +733,7 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
 
         BACKEND_URL=${posixSingleQuote(safeUrl)}
         CLI_VERSION=${posixSingleQuote(safeVer)}
+        STATIC_ORIGIN=${posixSingleQuote(publicStaticBaseUrl.orEmpty())}
         TOKEN=""
         ENV_NAME=""
         FOREGROUND=0
@@ -716,10 +743,10 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
             --token) TOKEN="${'$'}{2:-}"; shift 2 ;;
             --name) ENV_NAME="${'$'}{2:-}"; shift 2 ;;
             --foreground) FOREGROUND=1; shift 1 ;;
-            --backend-url) BACKEND_URL="${'$'}{2:-}"; shift 2 ;;
-            --version) CLI_VERSION="${'$'}{2:-}"; shift 2 ;;
+            --backend-url) BACKEND_URL="${'$'}{2:-}"; STATIC_ORIGIN=""; shift 2 ;;
+            --version) CLI_VERSION="${'$'}{2:-}"; STATIC_ORIGIN=""; shift 2 ;;
             -h|--help)
-              echo "Usage: curl -fsSL ${'$'}BACKEND_URL/connect.sh | sh -s -- --token <TOKEN> [--name <NAME>] [--foreground]"
+              echo "Usage: curl -qfsS --proto '=https' ${'$'}BACKEND_URL/connect.sh | sh -s -- --token <TOKEN> [--name <NAME>] [--foreground]"
               exit 0
               ;;
             *)
@@ -756,32 +783,49 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
         }
         trap cleanup EXIT INT TERM
 
-        echo "Downloading Kodex launcher (${'$'}TARGET) from ${'$'}BACKEND_URL..."
-        curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}ARCHIVE" -o "${'$'}TMP_DIR/${'$'}ARCHIVE"
-        curl -fsSL "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}CHECKSUMS" -o "${'$'}TMP_DIR/SHA256SUMS.txt"
-
-        EXPECTED_HASH=${'$'}(awk -v a="${'$'}ARCHIVE" -v b="kodex-${'$'}{TARGET}.tar.gz" '${'$'}2 == a || ${'$'}2 == b || ${'$'}2 == ("*" a) || ${'$'}2 == ("*" b) { print ${'$'}1; exit }' "${'$'}TMP_DIR/SHA256SUMS.txt")
+        download() {
+          status=${'$'}(curl -q -fsS --proto '=https' --globoff --max-time "${'$'}3" -w '%{http_code}' -o "${'$'}2" -- "${'$'}1") || return 1
+          [ "${'$'}status" = 200 ]
+        }
+        echo "Downloading Kodex launcher (${'$'}TARGET)..."
+        download "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}CHECKSUMS" "${'$'}TMP_DIR/SHA256SUMS.txt" 90 || {
+          echo "Cannot download ${'$'}CHECKSUMS from backend." >&2
+          exit 1
+        }
+        EXPECTED_HASH=${'$'}(awk -v a="${'$'}ARCHIVE" -v b="kodex-${'$'}{TARGET}.tar.gz" '
+          { sub(/\r${'$'}/, ""); sub(/^\*/, "", ${'$'}2) }
+          NF == 2 && (${'$'}2 == a || ${'$'}2 == b) && length(${'$'}1) == 64 && ${'$'}1 ~ /^[0-9a-fA-F]+${'$'}/ { print tolower(${'$'}1); exit }
+        ' "${'$'}TMP_DIR/SHA256SUMS.txt")
         if [ -z "${'$'}EXPECTED_HASH" ]; then
           echo "Missing SHA-256 entry for ${'$'}ARCHIVE in ${'$'}CHECKSUMS" >&2
           exit 1
         fi
-        if command -v sha256sum >/dev/null 2>&1; then
-          ACTUAL_HASH=${'$'}(sha256sum "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}1}')
-        elif command -v shasum >/dev/null 2>&1; then
-          ACTUAL_HASH=${'$'}(shasum -a 256 "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}1}')
-        elif command -v openssl >/dev/null 2>&1; then
-          ACTUAL_HASH=${'$'}(openssl dgst -sha256 "${'$'}TMP_DIR/${'$'}ARCHIVE" | awk '{print ${'$'}NF}')
-        else
-          echo "Cannot verify SHA-256 checksum: missing sha256sum/shasum/openssl." >&2
-          exit 1
-        fi
-        if [ "${'$'}EXPECTED_HASH" != "${'$'}ACTUAL_HASH" ]; then
-          echo "Checksum mismatch for ${'$'}ARCHIVE" >&2
-          exit 1
+        archive_path="${'$'}TMP_DIR/${'$'}ARCHIVE"
+        verified_archive() {
+          download "${'$'}1" "${'$'}archive_path" "${'$'}2" || return 1
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual=${'$'}(sha256sum < "${'$'}archive_path") || return 1
+          elif command -v shasum >/dev/null 2>&1; then
+            actual=${'$'}(shasum -a 256 < "${'$'}archive_path") || return 1
+          elif command -v openssl >/dev/null 2>&1; then
+            actual=${'$'}(openssl dgst -sha256 < "${'$'}archive_path") || return 1
+            actual=${'$'}{actual##* }
+          else
+            echo "Cannot verify SHA-256 checksum: missing sha256sum/shasum/openssl." >&2
+            exit 1
+          fi
+          [ "${'$'}EXPECTED_HASH" = "${'$'}(printf '%s' "${'$'}{actual%% *}" | tr 'A-F' 'a-f')" ]
+        }
+        if [ -z "${'$'}STATIC_ORIGIN" ] || ! verified_archive "${'$'}STATIC_ORIGIN/cli/${'$'}CLI_VERSION/${'$'}ARCHIVE" 30; then
+          rm -f "${'$'}archive_path"
+          verified_archive "${'$'}BACKEND_URL$EnvironmentCliDownloadPrefix/${'$'}ARCHIVE" 90 || {
+            echo "Download or SHA-256 verification failed for ${'$'}ARCHIVE." >&2
+            exit 1
+          }
         fi
 
         mkdir -p "${'$'}TMP_DIR/extract" "${'$'}HOME/.local/bin"
-        tar -xzf "${'$'}TMP_DIR/${'$'}ARCHIVE" -C "${'$'}TMP_DIR/extract"
+        tar -xzf "${'$'}archive_path" -C "${'$'}TMP_DIR/extract"
         BIN_SRC=""
         if [ -f "${'$'}TMP_DIR/extract/kodex" ]; then
           BIN_SRC="${'$'}TMP_DIR/extract/kodex"
@@ -812,7 +856,7 @@ internal fun renderUnixConnectScript(backendUrl: String, cliVersion: String): St
     """.trimIndent() + "\n"
 }
 
-internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String): String {
+internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String, publicStaticBaseUrl: String?): String {
     val safeUrl = backendUrl.trimEnd('/')
     val safeVer = cliVersion.trim()
     return """
@@ -824,6 +868,29 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
             [string]${'$'}Version = ${psSingleQuote(safeVer)}
         )
         ${'$'}ErrorActionPreference = "Stop"
+        ${'$'}staticOrigin = ${psSingleQuote(publicStaticBaseUrl.orEmpty())}
+        if (${'$'}PSBoundParameters.ContainsKey('BackendUrl') -or ${'$'}PSBoundParameters.ContainsKey('Version')) {
+            ${'$'}staticOrigin = ''
+        }
+
+        function Save-KodexDownload([uri]${'$'}Url, [string]${'$'}Destination, [int]${'$'}Timeout = 90) {
+            if (${'$'}Url.Scheme -ne 'https') { throw 'HTTPS is required.' }
+            ${'$'}response = Invoke-WebRequest -UseBasicParsing -Uri ${'$'}Url -MaximumRedirection 0 -TimeoutSec ${'$'}Timeout
+            if (${'$'}response.StatusCode -ne 200) { throw 'Expected HTTP 200.' }
+            ${'$'}stream = [IO.File]::Create(${'$'}Destination)
+            try {
+                ${'$'}response.RawContentStream.Position = 0
+                ${'$'}response.RawContentStream.CopyTo(${'$'}stream)
+            } finally {
+                ${'$'}stream.Dispose()
+            }
+        }
+
+        function Save-VerifiedArchive([string]${'$'}Url, [int]${'$'}Timeout) {
+            Save-KodexDownload ${'$'}Url ${'$'}archivePath ${'$'}Timeout
+            ${'$'}actualHash = (Get-FileHash -LiteralPath ${'$'}archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+            if (${'$'}expectedHash -cne ${'$'}actualHash) { throw "Checksum mismatch for ${'$'}archive" }
+        }
 
         ${'$'}arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
         if (${'$'}arch -ne "x64") {
@@ -837,9 +904,8 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
         try {
             ${'$'}archivePath = Join-Path ${'$'}tmp ${'$'}archive
             ${'$'}sumsPath = Join-Path ${'$'}tmp "SHA256SUMS.txt"
-            Write-Host "Downloading Kodex launcher (windows-x64) from ${'$'}BackendUrl..."
-            Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}archive" -OutFile ${'$'}archivePath
-            Invoke-WebRequest -UseBasicParsing -Uri "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}checksums" -OutFile ${'$'}sumsPath
+            Write-Host "Downloading Kodex launcher (windows-x64)..."
+            Save-KodexDownload "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}checksums" ${'$'}sumsPath
 
             ${'$'}expectedLine = Get-Content ${'$'}sumsPath | Where-Object {
                 ${'$'}_ -match ("^([0-9a-fA-F]{64})\s+\*?(" + [regex]::Escape(${'$'}archive) + "|kodex-windows-x64\.zip)${'$'}")
@@ -848,9 +914,17 @@ internal fun renderWindowsConnectScript(backendUrl: String, cliVersion: String):
                 throw "Missing SHA-256 entry for ${'$'}archive in ${'$'}checksums"
             }
             ${'$'}expectedHash = (${'$'}expectedLine -split "\s+")[0].ToLowerInvariant()
-            ${'$'}actualHash = (Get-FileHash -Path ${'$'}archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if (${'$'}expectedHash -ne ${'$'}actualHash) {
-                throw "Checksum mismatch for ${'$'}archive"
+            ${'$'}verified = ${'$'}false
+            if (${'$'}staticOrigin) {
+                try {
+                    Save-VerifiedArchive "${'$'}staticOrigin/cli/${'$'}Version/${'$'}archive" 30
+                    ${'$'}verified = ${'$'}true
+                } catch {
+                    Write-Warning 'Static download or verification failed; retrying from backend.'
+                }
+            }
+            if (-not ${'$'}verified) {
+                Save-VerifiedArchive "${'$'}BackendUrl$EnvironmentCliDownloadPrefix/${'$'}archive" 90
             }
 
             ${'$'}extractDir = Join-Path ${'$'}tmp "extract"

@@ -1,0 +1,142 @@
+# Redis 7 single-replica StatefulSet + headless Service.
+# Memory budget: maxmemory 256mb + noeviction; 768Mi limit reserves headroom for BGREWRITEAOF fork/COW.
+# Migration note: Redis 7+ ignores dump.rdb when appendonly=yes on an empty AOF directory.
+# During quiescent RDB import, temporarily set KODEX_REDIS_APPENDONLY="no" in kodex-runtime-config,
+# verify loaded keys/TTL/Streams, run `CONFIG SET appendonly yes` and wait for rewrite completion,
+# then restore KODEX_REDIS_APPENDONLY="yes" and restart to confirm persistence.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: redis-config
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+data:
+  redis.conf: |
+    bind 0.0.0.0
+    protected-mode yes
+    port 6379
+    dir /data
+    maxmemory 256mb
+    maxmemory-policy noeviction
+    appendonly yes
+    appendfsync everysec
+    auto-aof-rewrite-percentage 100
+    auto-aof-rewrite-min-size 64mb
+    save 900 1
+    save 300 10
+    save 60 10000
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+spec:
+  clusterIP: None
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+  selector:
+    app.kubernetes.io/name: redis
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: redis
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: redis
+    app.kubernetes.io/part-of: kodex
+spec:
+  serviceName: redis
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: redis
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: redis
+        app.kubernetes.io/part-of: kodex
+    spec:
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          imagePullPolicy: IfNotPresent
+          command:
+            - sh
+            - -ec
+            - exec redis-server /etc/redis/redis.conf --requirepass "$REDIS_PASSWORD" --appendonly "${KODEX_REDIS_APPENDONLY:-yes}"
+          ports:
+            - name: redis
+              containerPort: 6379
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_REDIS_PASSWORD
+            - name: KODEX_REDIS_APPENDONLY
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_REDIS_APPENDONLY
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
+              cpu: "1"
+              memory: "768Mi"
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - redis-cli -a "$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG
+            initialDelaySeconds: 15
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: redis-data
+              mountPath: /data
+            - name: redis-config
+              mountPath: /etc/redis/redis.conf
+              subPath: redis.conf
+              readOnly: true
+      volumes:
+        - name: redis-data
+          persistentVolumeClaim:
+            claimName: redis-data
+        - name: redis-config
+          configMap:
+            name: redis-config

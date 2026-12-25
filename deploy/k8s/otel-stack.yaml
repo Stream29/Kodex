@@ -1,0 +1,602 @@
+# Five-component OpenTelemetry observability stack for xiaoxin-ubuntu single-node k3s.
+# Service DNS names (collector, prometheus, tempo, grafana, probe) match deploy/otel/*
+# verbatim so deploy/otel/otel-collector-config.yaml, prometheus.yml, alerts/kodex-alerts.yml,
+# tempo.yaml, grafana provisioning, and scripts/probe-kodex.py stay single-source-of-truth.
+#
+# Memory limits (sum = 1472 MiB):
+#   collector 128/256Mi | prometheus 192/512Mi | tempo 128/384Mi | grafana 96/256Mi | probe 32/64Mi
+# CPU requests/limits: 50m / 500m each.
+# Never expose Grafana, Prometheus, Tempo, or Collector publicly; access Grafana via Tailscale/port-forward only.
+
+# Role-split expected JVM counts matching kodex-api (x2) + kodex-worker (x1) in deploy/otel/alerts/kodex-alerts.yml.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-expected-jvms
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: observability
+data:
+  kodex-expected-jvms.yml: |
+    groups:
+      - name: kodex-topology
+        rules:
+          - record: kodex:expected_jvms
+            labels:
+              deployment_environment_name: production
+              service_role: api
+            expr: vector(2)
+          - record: kodex:expected_jvms
+            labels:
+              deployment_environment_name: production
+              service_role: worker
+            expr: vector(1)
+---
+# 1. OpenTelemetry Collector Contrib (128Mi / 256Mi; memory_limiter 180/48 MiB in otel-collector-config.yaml)
+apiVersion: v1
+kind: Service
+metadata:
+  name: collector
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+    - name: otlp-http
+      port: 4318
+      targetPort: otlp-http
+    - name: internal-metrics
+      port: 8888
+      targetPort: internal
+    - name: app-metrics
+      port: 9464
+      targetPort: prom-export
+  selector:
+    app.kubernetes.io/name: otel-collector
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: otel-collector
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: otel-collector
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: otel-collector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: otel-collector
+        app.kubernetes.io/part-of: kodex
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: collector
+          image: otel/opentelemetry-collector-contrib:0.132.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config=/etc/otelcol-contrib/config.yaml
+          ports:
+            - name: otlp-grpc
+              containerPort: 4317
+            - name: otlp-http
+              containerPort: 4318
+            - name: internal
+              containerPort: 8888
+            - name: prom-export
+              containerPort: 9464
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: internal
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: internal
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Populated from deploy/otel/otel-collector-config.yaml
+            - name: collector-config
+              mountPath: /etc/otelcol-contrib/config.yaml
+              subPath: otel-collector-config.yaml
+              readOnly: true
+            # Contains keys: otlp_token, otlp_cert, otlp_key
+            - name: collector-secrets
+              mountPath: /run/secrets
+              readOnly: true
+      volumes:
+        - name: collector-config
+          configMap:
+            name: kodex-otel-collector-config
+        - name: collector-secrets
+          secret:
+            secretName: kodex-otel-secrets
+            defaultMode: 0440
+---
+# 2. Prometheus (192Mi / 512Mi)
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 9090
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: prometheus
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: prometheus
+        app.kubernetes.io/part-of: kodex
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: prometheus
+          image: prom/prometheus:v3.5.3
+          imagePullPolicy: IfNotPresent
+          args:
+            - --config.file=/etc/prometheus/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=30d
+            - --storage.tsdb.retention.size=2GB
+            - --enable-feature=exemplar-storage
+          ports:
+            - name: http
+              containerPort: 9090
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "192Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /-/healthy
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Populated from deploy/otel/prometheus.yml
+            - name: prometheus-config
+              mountPath: /etc/prometheus/prometheus.yml
+              subPath: prometheus.yml
+              readOnly: true
+            # Populated from deploy/otel/alerts/kodex-alerts.yml (service.role-split rules)
+            - name: alerts-config
+              mountPath: /etc/prometheus/alerts
+              readOnly: true
+            - name: expected-jvms
+              mountPath: /etc/prometheus/kodex-expected-jvms.yml
+              subPath: kodex-expected-jvms.yml
+              readOnly: true
+            - name: prometheus-data
+              mountPath: /prometheus
+      volumes:
+        - name: prometheus-config
+          configMap:
+            name: kodex-otel-prometheus-config
+        - name: alerts-config
+          configMap:
+            name: kodex-otel-alerts
+        - name: expected-jvms
+          configMap:
+            name: kodex-expected-jvms
+        - name: prometheus-data
+          persistentVolumeClaim:
+            claimName: otel-prometheus-data
+---
+# 3. Tempo (128Mi / 384Mi; backed by quota-enforced /var/lib/kodex-k3s/otel-tempo PVC)
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3200
+      targetPort: http
+    - name: otlp-grpc
+      port: 4317
+      targetPort: otlp-grpc
+  selector:
+    app.kubernetes.io/name: tempo
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: tempo
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: tempo
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: tempo
+        app.kubernetes.io/part-of: kodex
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: tempo
+          image: grafana/tempo:2.9.2
+          imagePullPolicy: IfNotPresent
+          args:
+            - -config.file=/etc/tempo.yaml
+          ports:
+            - name: http
+              containerPort: 3200
+            - name: otlp-grpc
+              containerPort: 4317
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "128Mi"
+            limits:
+              cpu: "500m"
+              memory: "384Mi"
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /ready
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Populated from deploy/otel/tempo.yaml
+            - name: tempo-config
+              mountPath: /etc/tempo.yaml
+              subPath: tempo.yaml
+              readOnly: true
+            - name: tempo-data
+              mountPath: /var/tempo
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tempo-config
+          configMap:
+            name: kodex-otel-tempo-config
+        - name: tempo-data
+          persistentVolumeClaim:
+            claimName: otel-tempo-data
+        - name: tmp
+          emptyDir: {}
+---
+# 4. Grafana (96Mi / 256Mi; internal ClusterIP only, JFR overlay excluded by default)
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: http
+      port: 3000
+      targetPort: http
+  selector:
+    app.kubernetes.io/name: grafana
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: grafana
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: grafana
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: grafana
+        app.kubernetes.io/part-of: kodex
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+      containers:
+        - name: grafana
+          image: grafana/grafana:12.3.6
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3000
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD__FILE
+              value: /run/secrets/grafana_password
+            - name: GF_USERS_ALLOW_SIGN_UP
+              value: "false"
+            - name: GF_AUTH_ANONYMOUS_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_REPORTING_ENABLED
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+              value: "false"
+            - name: GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES
+              value: "false"
+            - name: GF_PLUGINS_PREINSTALL_DISABLED
+              value: "true"
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "96Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          readinessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            initialDelaySeconds: 20
+            periodSeconds: 20
+            timeoutSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: grafana-secret
+              mountPath: /run/secrets
+              readOnly: true
+            - name: grafana-alerting
+              mountPath: /etc/grafana/provisioning/alerting
+              readOnly: true
+            - name: grafana-dashboards-prov
+              mountPath: /etc/grafana/provisioning/dashboards
+              readOnly: true
+            # Mount prometheus.yaml and tempo.yaml only (exclude Pyroscope JFR datasource).
+            - name: grafana-datasources
+              mountPath: /etc/grafana/provisioning/datasources
+              readOnly: true
+            - name: grafana-dashboard-json
+              mountPath: /var/lib/grafana/dashboards
+              readOnly: true
+            - name: grafana-data
+              mountPath: /var/lib/grafana
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: grafana-secret
+          secret:
+            secretName: kodex-otel-grafana-secret
+            defaultMode: 0440
+        - name: grafana-alerting
+          configMap:
+            name: kodex-otel-grafana-alerting
+        - name: grafana-dashboards-prov
+          configMap:
+            name: kodex-otel-grafana-dashboards-prov
+        - name: grafana-datasources
+          configMap:
+            name: kodex-otel-grafana-datasources
+        - name: grafana-dashboard-json
+          configMap:
+            name: kodex-otel-grafana-dashboard-json
+        - name: grafana-data
+          persistentVolumeClaim:
+            claimName: otel-grafana-data
+        - name: tmp
+          emptyDir: {}
+---
+# 5. Independent HTTP Probe (32Mi / 64Mi)
+apiVersion: v1
+kind: Service
+metadata:
+  name: probe
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: kodex-probe
+    app.kubernetes.io/part-of: kodex
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: 9115
+      targetPort: metrics
+  selector:
+    app.kubernetes.io/name: kodex-probe
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kodex-probe
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: kodex-probe
+    app.kubernetes.io/part-of: kodex
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: kodex-probe
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-probe
+        app.kubernetes.io/part-of: kodex
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+      containers:
+        - name: probe
+          image: python:3.13.12-alpine3.23
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -B
+            - /opt/probe-kodex.py
+            - --listen
+            - 0.0.0.0
+            - --port
+            - "9115"
+          ports:
+            - name: metrics
+              containerPort: 9115
+          env:
+            - name: KODEX_PROBE_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: kodex-runtime-config
+                  key: KODEX_PROBE_BASE_URL
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "500m"
+              memory: "64Mi"
+          readinessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /metrics
+              port: metrics
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            # Populated from deploy/otel/scripts/probe-kodex.py
+            - name: probe-script
+              mountPath: /opt/probe-kodex.py
+              subPath: probe-kodex.py
+              readOnly: true
+      volumes:
+        - name: probe-script
+          configMap:
+            name: kodex-otel-probe-script

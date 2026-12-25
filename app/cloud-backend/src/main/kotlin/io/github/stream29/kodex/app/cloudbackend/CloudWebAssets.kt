@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.GZIPInputStream
 
 internal const val KodexWebReleaseHeader: String = "X-Kodex-Web-Release"
+internal const val KodexStaticOriginHeader: String = "X-Kodex-Static-Origin"
 internal const val WebAssetManifestPath: String = "asset-manifest.json"
 
 private val webAssetsLogger = KotlinLogging.logger {}
@@ -161,11 +162,11 @@ internal interface CloudWebAssetLookup {
     suspend fun materialize(encoding: CloudWebContentEncoding): SelectedStaticRepresentation?
 }
 
-internal fun Routing.installCloudWebAssetsRoutes(webAssets: CloudWebAssetIndex) {
-    get("/") { handleCloudStaticWebRequest(call, webAssets, headOnly = false) }
-    head("/") { handleCloudStaticWebRequest(call, webAssets, headOnly = true) }
-    get("/{path...}") { handleCloudStaticWebRequest(call, webAssets, headOnly = false) }
-    head("/{path...}") { handleCloudStaticWebRequest(call, webAssets, headOnly = true) }
+internal fun Routing.installCloudWebAssetsRoutes(webAssets: CloudWebAssetIndex, publicStaticBaseUrl: String?) {
+    get("/") { handleCloudStaticWebRequest(call, webAssets, publicStaticBaseUrl, headOnly = false) }
+    head("/") { handleCloudStaticWebRequest(call, webAssets, publicStaticBaseUrl, headOnly = true) }
+    get("/{path...}") { handleCloudStaticWebRequest(call, webAssets, publicStaticBaseUrl, headOnly = false) }
+    head("/{path...}") { handleCloudStaticWebRequest(call, webAssets, publicStaticBaseUrl, headOnly = true) }
 }
 
 /**
@@ -242,6 +243,7 @@ internal fun ifNoneMatchMatches(headerValues: List<String>?, currentStrongEtag: 
 private suspend fun handleCloudStaticWebRequest(
     call: ApplicationCall,
     webAssets: CloudWebAssetIndex,
+    publicStaticBaseUrl: String?,
     headOnly: Boolean,
 ) {
     call.trackBusinessDisconnect()
@@ -309,6 +311,9 @@ private suspend fun handleCloudStaticWebRequest(
     }
 
     val responseHeaders = Headers.build {
+        if (parsedPath.logicalPath == WebAssetManifestPath && publicStaticBaseUrl != null) {
+            append(KodexStaticOriginHeader, publicStaticBaseUrl)
+        }
         append(HttpHeaders.ETag, representation.strongEtag)
         append(HttpHeaders.CacheControl, decision.cacheControl)
         append(HttpHeaders.Vary, VaryAcceptEncoding)

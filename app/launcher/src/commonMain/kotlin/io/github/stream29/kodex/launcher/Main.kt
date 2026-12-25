@@ -6,22 +6,29 @@ import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateRestartExitCode
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestSchemaVersion
 import io.github.stream29.kodex.env.protocol.LauncherDaemonAutoUpdateHandoffEnvVar
+import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.utils.osenvironment.ProcessHandoffException
 import io.github.stream29.kodex.utils.osenvironment.currentNativeExecutablePath
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.handoffProcess
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.io.files.Path
 import kotlin.system.exitProcess
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 internal data class LauncherPlatform(val target: String, val windows: Boolean) {
     val coreName: String get() = if (windows) "kodex-core.exe" else "kodex-core"
 }
 
 private val ReleaseVersion = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
+private const val StaticDownloadTimeoutMs = 30_000L
+// The daemon allows 120 seconds for the entire launcher, including manifest, publication and exit.
+private const val DownloadBudgetMs = 90_000L
 internal const val FirstRunHelp: String =
     "No Kodex core is cached. Set KODEX_BACKEND_URL, run 'kodex config login --backend-url <url>' " +
         "or 'kodex launcher update --backend-url <url>', or use the backend's connect script."
@@ -237,10 +244,74 @@ private suspend fun refreshCore(
         Clock.System.now().toEpochMilliseconds(), core.size,
     )
     if (cached != null && cached.copy(updatedAt = next.updatedAt) == next) return cached
-    return cache.publish(core, next) { consume ->
+    val start = TimeSource.Monotonic.markNow()
+    suspend fun publish(url: String, gzipObject: Boolean): BackendCore = cache.publish(core, next) { consume ->
         launcherStderr("Downloading Kodex core ${manifest.version} (${platform.target})…")
-        http.download(backend, core, consume)
+        val remaining = DownloadBudgetMs - start.elapsedNow().inWholeMilliseconds
+        http.download(
+            url = url,
+            timeoutMs = if (gzipObject) minOf(StaticDownloadTimeoutMs, remaining) else remaining,
+            acceptGzip = core.gzipAvailable,
+            gzipObject = gzipObject,
+            consume = consume,
+        )
     }
+    val origin = manifest.staticBaseUrl?.takeIf(::isCanonicalStaticOrigin)
+    if (origin != null && core.gzipAvailable) {
+        val objectUrl = "$origin/cli/${manifest.version}/${core.path.substringAfterLast('/')}.gz"
+        try {
+            return publish(objectUrl, gzipObject = true)
+        } catch (_: CoreDownloadFailure) {
+            currentCoroutineContext().ensureActive()
+            launcherStderr("Static core unavailable; retrying from the backend.")
+        }
+    }
+    return publish("$backend${core.path}", gzipObject = false)
+}
+
+private val HostLabel = Regex("[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+private val NumericHostSuffix = Regex("[0-9]+|0x[0-9a-f]*")
+private val Ipv6Group = Regex("0|[1-9a-f][0-9a-f]{0,3}")
+
+private fun isCanonicalStaticOrigin(value: String): Boolean {
+    val endpoint = try {
+        validateBackendEndpoint(value)
+    } catch (_: IllegalArgumentException) {
+        return false
+    }
+    if (!endpoint.isSecure || endpoint.origin != value) return false
+    val host = endpoint.host
+    if (host.startsWith('[')) return isCanonicalIpv6(host.substring(1, host.lastIndex))
+    val labels = host.split('.')
+    if (host.length > 253 || !labels.all(HostLabel::matches)) return false
+    if (!NumericHostSuffix.matches(labels.last())) return true
+    return labels.size == 4 && labels.all { label ->
+        val octet = label.toIntOrNull()
+        octet != null && octet in 0..255 && octet.toString() == label
+    }
+}
+
+private fun isCanonicalIpv6(address: String): Boolean {
+    val sides = address.split("::")
+    if (sides.size > 2) return false
+    fun groups(side: String) = if (side.isEmpty()) emptyList() else side.split(':')
+    val left = groups(sides.first())
+    val right = groups(sides.getOrNull(1).orEmpty())
+    if (!(left + right).all(Ipv6Group::matches)) return false
+    // URL.origin compresses the first longest run of at least two zero groups.
+    fun longestRun(groups: List<String>): Int {
+        var longest = 0
+        var run = 0
+        for (group in groups) {
+            run = if (group == "0") run + 1 else 0
+            longest = maxOf(longest, run)
+        }
+        return longest
+    }
+    if (sides.size == 1) return left.size == 8 && longestRun(left) < 2
+    val omitted = 8 - left.size - right.size
+    return omitted >= 2 && left.lastOrNull() != "0" && right.firstOrNull() != "0" &&
+        longestRun(left) < omitted && longestRun(right) <= omitted
 }
 
 internal expect fun launcherPlatform(): LauncherPlatform

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.launcher
 
-import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifest
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
@@ -22,7 +21,6 @@ import kotlinx.io.readByteArray
 
 internal const val MaxCoreBytes = 256L * 1024 * 1024
 private const val ManifestTimeoutMs = 2_000L
-private const val DownloadTimeoutMs = 120_000L
 private const val MaxManifestBytes = 64L * 1024
 private val StrongTag = Regex("\"[!#-~]*\"")
 
@@ -79,22 +77,37 @@ internal class LauncherHttp(private val http: HttpClient) {
         }
     }
 
-    suspend fun download(backend: String, core: EnvironmentCliCore, consume: (ByteArray, Int) -> Unit) {
-        withTimeoutOrNull(DownloadTimeoutMs) {
-            http.prepareGet("$backend${core.path}") {
+    suspend fun download(
+        url: String,
+        timeoutMs: Long,
+        acceptGzip: Boolean,
+        gzipObject: Boolean,
+        consume: (ByteArray, Int) -> Unit,
+    ) {
+        withTimeoutOrNull(timeoutMs) {
+            http.prepareGet(url) {
                 timeout {
-                    requestTimeoutMillis = DownloadTimeoutMs
-                    socketTimeoutMillis = DownloadTimeoutMs
+                    requestTimeoutMillis = timeoutMs
+                    socketTimeoutMillis = timeoutMs
                 }
-                header(HttpHeaders.AcceptEncoding, if (core.gzipAvailable) "gzip" else "identity")
+                header(HttpHeaders.AcceptEncoding, if (acceptGzip && !gzipObject) "gzip" else "identity")
             }.execute { response ->
                 check(response.status == HttpStatusCode.OK) {
                     "Core download failed (HTTP ${response.status.value})."
                 }
-                streamCoreBytes(response.bodyAsChannel(), consume)
+                if (gzipObject) {
+                    check(response.headers[HttpHeaders.ContentEncoding] == null) {
+                        "Static core must be a bare gzip object."
+                    }
+                }
+                streamCoreBytes(response.bodyAsChannel(), gzipObject, consume)
             }
         } ?: error("Timed out downloading Kodex core.")
     }
 }
 
-internal expect suspend fun streamCoreBytes(channel: ByteReadChannel, consume: (ByteArray, Int) -> Unit)
+internal expect suspend fun streamCoreBytes(
+    channel: ByteReadChannel,
+    requireGzip: Boolean,
+    consume: (ByteArray, Int) -> Unit,
+)

@@ -240,6 +240,11 @@ public sealed interface AcpBridgeState {
     @SerialName("ready")
     public data object Ready : AcpBridgeState
 
+    /** Reply to an idempotent Close, after process teardown (not merely stdout EOF). */
+    @Serializable
+    @SerialName("terminated")
+    public data object Terminated : AcpBridgeState
+
     @Serializable
     @SerialName("exited")
     public data class Exited(

@@ -41,36 +41,41 @@ internal suspend fun ModelRequest.commitRemoteResponsesWindow(
     }
 }
 
-private class Segments(val slots: List<ReplaySlot>, private val deepSeek: Boolean) {
+private class Segments(slots: List<ReplaySlot>, deepSeekTarget: AgentProviderConfig.Responses?) {
     val boundaries = mutableSetOf<Int>()
     val tools = mutableListOf<IntRange>()
-    val missing = mutableSetOf<Int>()
-    val user = slots.indexOfLast { it.inbound }
+    val cuts = mutableSetOf<Int>()
 
     init {
+        val user = slots.indexOfLast { it.inbound }
         var start = -1
         var owner: Long? = null
         val pairs = mutableListOf<Int>()
+        fun needsTitle(range: IntRange): Boolean {
+            val target = deepSeekTarget ?: return false
+            if (range.last <= user) return false
+            val generation = owner ?: return true
+            val group = slots[pairs.first()].group ?: return true
+            if (group.callIds.size != pairs.size) return true
+            // Settlement verified the payloads; a retained group must still contain every original ID.
+            val ids = pairs.mapTo(mutableSetOf()) { i ->
+                val slot = slots[i]
+                if (slot.generation != generation || slot.group != group) return true
+                (slot.item as AgentCommit.CompletedTool).callId ?: return true
+            }
+            if (ids != group.callIds) return true
+
+            // Native groups need no reasoning proof. Imports must carry their own plaintext or ET marker.
+            if (group.providerId == target.providerId && group.requestedModel == target.model.value) return false
+            return ids.none { it.isDeepSeekEmptyThinkingCallId() } && range.none {
+                slots[it].generation == generation && (slots[it].item as? StableReasoning)?.plaintext() != null
+            }
+        }
         fun finish() {
             if (pairs.isNotEmpty()) {
                 val range = start..pairs.last()
                 tools += range
-                val expected = slots[pairs.first()].expected
-                val calls = pairs.map { i ->
-                    slots[i].item.toResponseHistoryItems().firstOrNull() as? ResponseItem.ToolCall
-                }
-                val reasoning = owner != null && range.any {
-                    slots[it].generation == owner && (slots[it].item as? StableReasoning)?.plaintext() != null
-                }
-                val emptyThinking = deepSeek && owner != null && pairs.indices.any { i ->
-                    slots[pairs[i]].generation == owner &&
-                        calls[i]?.callId?.isDeepSeekEmptyThinkingCallId() == true
-                }
-                if (pairs.last() > user && (!(reasoning || emptyThinking) || expected == null ||
-                        expected.size != pairs.size || pairs.indices.any { i ->
-                            val call = calls[i]
-                            slots[pairs[i]].generation != owner || call == null || expected.none { it.matches(call) }
-                        })) missing += pairs
+                if (needsTitle(range)) cuts += pairs
             }
             pairs.clear()
             owner = null
@@ -106,18 +111,17 @@ internal class ResponsesWindow(
     private val opaque: Boolean = protocol.policy.nativeCompaction,
 ) {
     private val runner = settings.runner as AgentRunnerSettings.Responses
-    private val deepSeek = protocol.policy === DeepSeekResponses
+    private val deepSeekTarget = runner.providerConfig.takeIf { protocol.policy === DeepSeekResponses }
 
     fun project(slots: List<ReplaySlot>): ResponsesRequestInput = project(slots, null)
 
-    // Only the original, uncut window may defer the missing-R check. All other
-    // projection failures must escape before we consider even the first cut.
+    // Validate the original pairs and payloads before replacing any group with titles.
     private fun project(slots: List<ReplaySlot>, beforeCut: Segments?): ResponsesRequestInput {
         if (!protocol.policy.supports(runner, tools)) throw ReplayProjectionFailure(-1, "Unsupported options or tools.")
         val items = slots.map { it.item }
         if (items.hasUnreplayableRecord(opaque)) throw ReplayProjectionFailure(0, "Incompatible Responses history.")
-        val input = if (deepSeek) {
-            val segments = beforeCut ?: Segments(slots, deepSeek)
+        val input = if (deepSeekTarget != null) {
+            val segments = beforeCut ?: Segments(slots, deepSeekTarget)
             val projected = projectDeepSeekHistory(items.renderHandoffs(agent, epoch), runner.providerConfig.model,
                 segments.boundaries, retainedProgress = true)
             for ((index, item) in projected.withIndex()) {
@@ -131,8 +135,8 @@ internal class ResponsesWindow(
                     throw ReplayProjectionFailure(index, "Encrypted tool output cannot be replayed by DeepSeek.")
                 }
             }
-            if (beforeCut == null) segments.missing.firstOrNull()?.let {
-                throw ReplayProjectionFailure(it, "Missing same-generation reasoning.")
+            if (beforeCut == null) segments.cuts.firstOrNull()?.let {
+                throw ReplayProjectionFailure(it, "Incompatible active DeepSeek tool group.")
             }
             projected
         } else ModelHistoryProjection(agent, epoch).project(listOf(CompactionPoint.Repaired(items)))
@@ -149,11 +153,11 @@ internal class ResponsesWindow(
     fun select(
         slots: List<ReplaySlot>, pointer: CompactionPoint.Handoff, limit: Long?, cause: HandoffCause, capacity: Long?,
     ): CompactionPoint? {
-        val segments = Segments(slots, deepSeek)
-        val cuts = if (deepSeek) segments.missing else emptySet()
+        val segments = Segments(slots, deepSeekTarget)
+        val cuts = segments.cuts
         val cipher = cause == HandoffCause.Cipher
         val rejected = cause == HandoffCause.Rejected
-        val nativeRejected = cipher && !deepSeek && slots.any { it.item is CompactionPoint.Native }
+        val nativeRejected = cipher && deepSeekTarget == null && slots.any { it.item is CompactionPoint.Native }
         var removedNative = false
         var prune = cuts.isNotEmpty()
         val compatible = slots.map { slot ->

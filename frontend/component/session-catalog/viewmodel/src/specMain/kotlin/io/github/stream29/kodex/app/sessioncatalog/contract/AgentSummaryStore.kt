@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.SubagentSummary
-import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -90,6 +89,13 @@ public interface SummaryRead : AutoCloseable {
     public fun commit(rows: List<AgentSummary>, catalog: Any? = null, missing: Set<AgentId> = emptySet(), retained: Set<AgentId> = emptySet()): Set<AgentId>
 
     /**
+     * Replaces the catalog only if every row is admissible. A closed ticket or a rejected
+     * row leaves the previous page and summaries untouched. An admitted empty page clears it.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
+    public fun commitPage(catalog: Any, rows: List<AgentSummary>): Boolean
+
+    /**
      * Confirms the name sent by a successful rename. Pass the summary's [rootAtStart] after
      * taking this ticket and before sending, or null if unknown. Conflicting roots invalidate
      * the receipt. If ownership remains unknown only the follow-up read can supply a name.
@@ -125,17 +131,6 @@ public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSu
     running = running, durablePosition = state.durablePosition, hasPendingAsk = hasPendingAsk,
     runnerKind = providerConfig.runnerKind(), clientConfigId = Known((providerConfig as? AgentProviderConfig.Acp)?.clientConfigId),
     updatedAt = Known(updatedAt), createdAt = Known(createdAt), online = online,
-)
-
-/**
- * The caller filters children by the requested parent. An empty page releases old catalog IDs.
- * @throws Throwable if notification fails without a normally returning handler.
- */
-public fun SummaryRead.subagents(owner: Any, snapshot: SubagentsSnapshot): Set<AgentId> = commit(
-    snapshot.children.filter { it.parentAgentId != null && it.agentId != it.parentAgentId }
-        .distinctBy { it.agentId }
-        .map { it.summary() },
-    owner,
 )
 
 /** Publishing operations throw the aggregate observer failure after notifying all observers. */

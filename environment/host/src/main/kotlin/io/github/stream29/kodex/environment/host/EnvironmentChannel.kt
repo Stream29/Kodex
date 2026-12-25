@@ -205,6 +205,20 @@ public class EnvironmentChannel(
     @Volatile
     public var onAcpEnvironmentDisconnected: (suspend (environmentId: String, generation: Long) -> Unit)? = null
 
+    @Volatile
+    public var onAcpTerminated: ((EnvironmentId, Long, String) -> Unit)? = null
+
+    public fun requestAcpTermination(id: EnvironmentId, generation: ConnectionGeneration, bridgeId: String) {
+        val live = synchronized(stateLock) {
+            liveSessions[id]?.takeIf { it.phase == SessionPhase.Live && it.generation == generation }
+        } ?: return
+        val bridge = currentAcpBridge(live, generation, bridgeId)
+        if (bridge?.end(AcpBridgeCloseCause.LostOwner) != true) {
+            // A reconnected socket has no local handle. Ask the Daemon for proof of absence.
+            live.outgoing.openAcpBridge(bridgeId).enqueueUrgentClose()
+        }
+    }
+
     public fun attachAcpBridge(live: LiveAgentSession, id: String, maxChunks: Int): EnvironmentAcpTransport =
         synchronized(stateLock) {
             check(live.phase == SessionPhase.Live && liveSessions[live.environmentId] === live)
@@ -215,8 +229,28 @@ public class EnvironmentChannel(
             bridge
         }
 
-    public suspend fun sendAcpOpen(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeOpen): Boolean =
-        live.outgoing.sendControl(frame)
+    public suspend fun sendAcpOpen(
+        live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeOpen,
+        authorized: suspend () -> Boolean = { true },
+    ): Boolean {
+        val bytes = estimateControlFrameBytes(frame)
+        while (live.outgoing.awaitControlCapacity(bytes) && authorized()) {
+            // Removal uses the same lock before enqueueing Close. An Open delayed by
+            // backpressure must never appear after the Daemon has acknowledged absence.
+            val result = synchronized(stateLock) {
+                if (liveSessions[live.environmentId] !== live || live.generation != frame.generation ||
+                    live.acpBridges[frame.bridgeId]?.isOpen != true
+                ) return false
+                live.outgoing.tryEnqueueControl(frame, bytes)
+            }
+            when (result) {
+                ControlEnqueueResult.Enqueued -> return true
+                ControlEnqueueResult.Closed -> return false
+                ControlEnqueueResult.NeedSpace -> continue
+            }
+        }
+        return false
+    }
 
     private fun currentAcpBridge(live: LiveAgentSession, generation: ConnectionGeneration, bridgeId: String) =
         synchronized(stateLock) {
@@ -243,13 +277,15 @@ public class EnvironmentChannel(
     }
 
     internal fun acceptAcpState(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpBridgeStatePush) {
-        val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
+        if (frame.generation != live.generation) return
+        val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId)
         when (val state = frame.state) {
-            AcpBridgeState.Ready -> bridge.markReady()
+            AcpBridgeState.Ready -> bridge?.markReady()
+            AcpBridgeState.Terminated -> onAcpTerminated?.invoke(live.environmentId, frame.generation.value, frame.bridgeId)
             // Closing this transport notifies its provider through the incoming stream. A
             // generation-wide broadcast here can close a different or newly recovered bridge.
             // The arbitrary process-exit message is not transport metadata and may be raw stderr.
-            is AcpBridgeState.Exited -> bridge.end(AcpBridgeCloseCause.RemoteExit(state.exitCode))
+            is AcpBridgeState.Exited -> bridge?.end(AcpBridgeCloseCause.RemoteExit(state.exitCode))
         }
     }
 
@@ -270,6 +306,9 @@ public class EnvironmentChannel(
 
     public suspend fun activeGeneration(environmentId: EnvironmentId): ConnectionGeneration? =
         owners.current(environmentId)?.generation
+
+    public suspend fun isCurrentDirectoryOwner(id: EnvironmentId, generation: ConnectionGeneration): Boolean =
+        withContext(store.ioDispatcher) { store.isCurrentGeneration(id, generation) } && activeGeneration(id) == generation
 
     public suspend fun kodexHome(environmentId: EnvironmentId): String? = owners.current(environmentId)?.kodexHome
 

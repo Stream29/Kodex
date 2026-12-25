@@ -12,7 +12,11 @@ import platform.zlib.*
  * The gzip signature distinguishes an encoded body from any supported executable format;
  * the manifest's raw size and digest authenticate the result regardless of transport headers.
  */
-internal actual suspend fun streamCoreBytes(channel: ByteReadChannel, consume: (ByteArray, Int) -> Unit) {
+internal actual suspend fun streamCoreBytes(
+    channel: ByteReadChannel,
+    requireGzip: Boolean,
+    consume: (ByteArray, Int) -> Unit,
+) {
     val input = ByteArray(64 * 1024)
     var first = 0
     while (first < 2) {
@@ -23,6 +27,7 @@ internal actual suspend fun streamCoreBytes(channel: ByteReadChannel, consume: (
     if (first == 2 && input[0] == 0x1f.toByte() && input[1] == 0x8b.toByte()) {
         inflateCore(channel, input, first, consume)
     } else {
+        check(!requireGzip) { "Missing gzip header on static core." }
         if (first > 0) consume(input, first)
         while (true) {
             val count = channel.readAvailable(input, 0, input.size)

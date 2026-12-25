@@ -1,0 +1,84 @@
+# One-shot PostgreSQL schema migration & read-only role grant Job template.
+# Cross-protocol / schema upgrade workflow:
+#   1. Stop writes and scale kodex-api and kodex-worker to 0 replicas.
+#   2. Remove any prior completed kodex-migrate Job, pin the target release image, and apply this Job.
+#   3. Wait for `kubectl -n kodex wait --for=condition=complete job/kodex-migrate --timeout=600s`.
+#   4. Verify schema version and permissions before starting new kodex-api and kodex-worker workloads.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kodex-migrate
+  namespace: kodex
+  labels:
+    app.kubernetes.io/name: kodex-migrate
+    app.kubernetes.io/part-of: kodex
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kodex-migrate
+        app.kubernetes.io/part-of: kodex
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: migrate
+          image: kodex-cloud-backend:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - migrate
+            - --pg-host
+            - postgres.kodex.svc.cluster.local
+            - --pg-port
+            - "5432"
+            - --pg-database
+            - kodex
+            - --pg-user
+            - kodex_app
+            - --pg-ro-user
+            - kodex_sql_ro
+          env:
+            - name: KODEX_AOT_MODE
+              value: "on"
+            - name: KODEX_AOT_LOG
+              value: "false"
+            - name: KODEX_PG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_PG_PASSWORD
+            - name: KODEX_PG_RO_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kodex-app-secrets
+                  key: KODEX_PG_RO_PASSWORD
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "384Mi"
+            limits:
+              cpu: "1"
+              memory: "768Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: kodex-home
+              mountPath: /var/lib/kodex
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: kodex-home
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}

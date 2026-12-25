@@ -3,6 +3,10 @@ package io.github.stream29.kodex.acp.backend
 import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
+import io.github.stream29.kodex.agentruntime.contract.AcpTurn
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.emitAll
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -22,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference
 public interface RemoteAcpBridgeTransport : AcpBridgeDirectory {
     public suspend fun open(
         id: EnvironmentId, command: String, args: List<String>, agent: AgentId?, invocationId: String?, url: String,
+        turnLease: TurnLeaseId? = null,
     ): Pair<Long, AcpTransport>
 }
 
@@ -59,13 +64,16 @@ public class HubAcpEnvironmentBridgeProvider(
         agentId: AgentId, invocationId: String, envId: String, generation: Long,
     ): LiveAcpAttachment? = currentMount()?.acp?.currentLiveAttachment(agentId, invocationId, envId, generation)
 
-    public override suspend fun publishAttachment(attachment: LiveAcpAttachment) {
-        checkNotNull(currentMount()).acp.publishAttachment(attachment)
+    public override suspend fun publishAttachment(write: AcpProjectionWrite): Boolean =
+        checkNotNull(currentMount()).acp.publishAttachment(write)
+
+    public override fun observeProjection(agentId: AgentId, environmentId: String): Flow<AcpConfigProjection?> = flow {
+        val directory = currentMount()?.acp
+        if (directory == null) emit(null) else emitAll(directory.observeProjection(agentId, environmentId))
     }
 
-    public override suspend fun closeAgent(agentId: AgentId) {
-        currentMount()?.acp?.closeAgent(agentId)
-    }
+    public override suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement? =
+        currentMount()?.acp?.captureProcess(agentId)
 
     public override suspend fun openTransport(
         environmentId: String, command: String, args: List<String>, agentId: AgentId?,
@@ -86,7 +94,10 @@ public class HubAcpEnvironmentBridgeProvider(
         val url = if (agentId == null) "" else mount.backendUrl().trim().also {
             check(it.isNotEmpty()) { "The ACP backend URL is not available." }
         }
-        return mount.acp.open(EnvironmentId(environmentId), command, args, agentId, invocationId, url)
+        val lease = agentId?.let { id ->
+            checkNotNull(currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == id }).lease
+        }
+        return mount.acp.open(EnvironmentId(environmentId), command, args, agentId, invocationId, url, lease)
     }
 }
 

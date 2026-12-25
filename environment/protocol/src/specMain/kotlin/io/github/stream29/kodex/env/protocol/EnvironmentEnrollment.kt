@@ -25,6 +25,7 @@ public data class EnvironmentCliManifest(
     public val version: String,
     @SerialName("business_protocol") public val businessProtocol: String,
     public val targets: Map<String, EnvironmentCliTarget>,
+    @SerialName("static_base_url") public val staticBaseUrl: String? = null,
 )
 
 @Serializable

@@ -5,14 +5,21 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.backend.persistence.CloudMcpOAuthCallbackPath
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresOAuthAttemptStore
+import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
+import io.github.stream29.kodex.backend.http.singleLineDiagnostic
+import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
+import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
+import io.ktor.server.application.createRouteScopedPlugin
 import io.ktor.server.application.install
+import io.ktor.server.application.isHandled
 import io.ktor.server.plugins.bodylimit.RequestBodyLimit
 import io.ktor.server.request.receive
 import io.ktor.server.response.header
@@ -26,10 +33,10 @@ import io.ktor.server.sessions.get
 import io.ktor.server.sessions.sessions
 import io.ktor.util.toMap
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -46,30 +53,37 @@ internal class CloudRedisReadiness(private val client: SharedRedisClient) {
 }
 
 internal suspend fun runReadinessChecks(
+    protocolVersion: String? = null,
+    isDraining: () -> Boolean,
     timeout: Duration = 2.seconds,
     checkPostgres: suspend () -> Boolean,
     checkRedis: suspend () -> Boolean,
-    checkTurnWakeupWorker: suspend () -> Boolean,
-    onFailure: (component: String, diagnostic: String) -> Unit = { _, _ -> },
-): Triple<Boolean, Boolean, Boolean> = coroutineScope {
-    val probes = listOf("postgres" to checkPostgres, "redis" to checkRedis, "turn_wakeup_worker" to checkTurnWakeupWorker)
-    val failures = probes.map { (_, check) ->
-        async {
-            try {
-                when (withTimeoutOrNull(timeout) { check() }) {
-                    true -> null
-                    false -> "Probe reported not ready."
-                    null -> "Readiness probe timed out after $timeout."
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Exception) {
-                failure.businessDiagnostic()
+    checkTurnWakeupWorker: (suspend () -> Boolean)?,
+): ReadyzResponse = coroutineScope {
+    if (isDraining()) return@coroutineScope ReadyzResponse("not_ready", protocolVersion)
+    fun probe(component: String, check: suspend () -> Boolean) = async {
+        val failure = try {
+            when (withTimeoutOrNull(timeout) { check() }) {
+                true -> null
+                false -> "Probe reported not ready."
+                null -> "Readiness probe timed out after $timeout."
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            failure.businessDiagnostic()
         }
-    }.awaitAll()
-    failures.forEachIndexed { index, failure -> if (failure != null) onFailure(probes[index].first, failure) }
-    Triple(failures[0] == null, failures[1] == null, failures[2] == null)
+        if (failure != null) httpRoutesLogger.warn { "Readiness failed for $component: ${failure.singleLineDiagnostic()}" }
+        failure == null
+    }
+    val pg = probe("postgres", checkPostgres)
+    val redis = probe("redis", checkRedis)
+    val worker = checkTurnWakeupWorker?.let { probe("turn_wakeup_worker", it) }
+    val pgOk = pg.await()
+    val redisOk = redis.await()
+    val workerOk = worker?.await()
+    val ready = pgOk && redisOk && workerOk != false && !isDraining()
+    ReadyzResponse(if (ready) "ready" else "not_ready", protocolVersion, pgOk, redisOk, workerOk)
 }
 
 private val httpRoutesLogger = KotlinLogging.logger {}
@@ -79,7 +93,7 @@ internal fun Routing.installCloudHealthRoutes(
     backendInstanceId: () -> String,
     checkPostgresReady: suspend () -> Boolean,
     checkRedisReady: suspend () -> Boolean,
-    checkTurnWakeupWorkerReady: suspend () -> Boolean,
+    checkTurnWakeupWorkerReady: (suspend () -> Boolean)?,
     isDraining: () -> Boolean = { false },
     readinessTimeout: Duration = 2.seconds,
     webRelease: () -> String? = { null },
@@ -108,26 +122,16 @@ internal fun Routing.installCloudHealthRoutes(
         install(PureResponseWritePlugin)
         get {
             call.trackBusinessDisconnect()
-            val failures = linkedMapOf<String, String>()
-            val (pgOk, redisOk, wakeupWorkerOk) = runReadinessChecks(
+            val payload = runReadinessChecks(
+                protocolVersion = protocolVersion,
+                isDraining = isDraining,
                 timeout = readinessTimeout,
                 checkPostgres = checkPostgresReady,
                 checkRedis = checkRedisReady,
                 checkTurnWakeupWorker = checkTurnWakeupWorkerReady,
-                onFailure = { component, diagnostic -> failures[component] = diagnostic },
             )
-            if (isDraining()) failures["backend"] = "Backend is draining."
-            val ready = failures.isEmpty()
-            val status = if (ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
-            val payload = ReadyzResponse(
-                status = if (ready) "ready" else "not_ready",
-                businessProtocol = protocolVersion,
-                postgres = pgOk,
-                redis = redisOk,
-                turnWakeupWorker = wakeupWorkerOk,
-                failures = failures,
-            )
-            if (ready) {
+            val status = if (payload.ready) HttpStatusCode.OK else HttpStatusCode.ServiceUnavailable
+            if (payload.ready) {
                 webRelease()?.let { release ->
                     call.response.header(KodexWebReleaseHeader, release)
                 }
@@ -155,10 +159,27 @@ internal fun Routing.installCloudHttpRoutes(
     oauthAttempts: PostgresOAuthAttemptStore?,
     onBrowserSessionRevoked: suspend (sessionId: String) -> Unit,
     checkRedisReady: suspend () -> Boolean,
-    checkTurnWakeupWorkerReady: suspend () -> Boolean,
+    checkTurnWakeupWorkerReady: (suspend () -> Boolean)?,
     webAssets: CloudWebAssetIndex = CloudWebAssetIndex.load(config),
     isDraining: () -> Boolean = { false },
 ) {
+    // Ktor reuses these route nodes when the handlers are registered. Parent validators
+    // run before the nested bearer authentication and only once per HTTP handshake.
+    fun limitPublicRoute(path: String, bucket: String, perMinute: Int) {
+        val limiter = RedisIpAttemptLimiter(sharedRedis, config.commandAdmissionNamespace, bucket, perMinute, 1.minutes)
+        route(path) {
+            install(createRouteScopedPlugin("IpLimit-$bucket") {
+                onCallValidators { call ->
+                    if (!call.isHandled) call.allowIpAttempt(limiter, trustedProxies)
+                }
+            })
+        }
+    }
+    limitPublicRoute(AgentConnectWebSocketPath, "agent-handshake", 60)
+    limitPublicRoute(EnvironmentCliManifestPath, "cli-manifest", 120)
+    limitPublicRoute("$EnvironmentCliDownloadPrefix/{asset}", "cli-asset", 30)
+    val loginLimiter = RedisIpAttemptLimiter(sharedRedis, config.commandAdmissionNamespace, "token-login", 10, 5.minutes)
+
     installCloudHealthRoutes(
         protocolVersion = protocolVersion,
         backendInstanceId = { activeHub.channel.backendInstanceId.value },
@@ -195,11 +216,12 @@ internal fun Routing.installCloudHttpRoutes(
                 setupRequired = admin.username == null,
                 passkeyAvailable = admin.passkeyAvailable &&
                     PasskeyRelyingParty.from(resolveEffectiveOrigin(call, config, trustedProxies)) != null,
-                username = admin.username,
+                username = if (principal != null) admin.username else null,
             )
             webAssets.release?.let { release ->
                 call.response.header(KodexWebReleaseHeader, release)
             }
+            config.publicStaticBaseUrl?.let { call.response.header(KodexStaticOriginHeader, it) }
             call.respond(HttpStatusCode.OK, payload)
         }
 
@@ -213,6 +235,7 @@ internal fun Routing.installCloudHttpRoutes(
         installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, auth)
 
         post("/auth/login") {
+            if (!call.allowIpAttempt(loginLimiter, trustedProxies)) return@post
             val effectiveOrigin = resolveEffectiveOrigin(call, config, trustedProxies)
             if (!call.allowAuthFacadeRequest(database, tokenStore, agentCliRegistry, effectiveOrigin)) return@post
             val token = call.receive<LoginRequest?>()?.token?.trim()
@@ -299,7 +322,7 @@ internal fun Routing.installCloudStaticWebRoutes(
             call.respond(HttpStatusCode.NotFound)
         }
     }
-    installCloudWebAssetsRoutes(webAssets)
+    installCloudWebAssetsRoutes(webAssets, config.publicStaticBaseUrl)
 }
 
 private val OAuthCallbackSuccessHtml: String = """

@@ -12,6 +12,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.time.Duration.Companion.milliseconds
 
+private const val MaxSummaryRereads = 2
+
 internal class SubagentsSidebarViewModelImpl(
     scope: CoroutineScope,
     private val catalog: SubagentReads,
@@ -75,26 +77,33 @@ internal class SubagentsSidebarViewModelImpl(
         }
         retrying = false
         beginRefresh(request)
-        if (!request.isCurrent()) return@observeQuery
         val id = request.tab.agentId
-        store.beginRead().use { read ->
-            val result = catalog.list(id, request.query)
+        repeat(MaxSummaryRereads + 1) {
             currentCoroutineContext().ensureActive()
-            if (!request.isCurrent()) return@use
-            val children = result.children.filter { it.parentAgentId == id && it.agentId != id }
-                .distinctBy { it.agentId }
-            val accepted = read.subagents(this, result.copy(children = children))
-            if (!request.isCurrent()) return@use
-            val ready = Ready(
-                agentId = id,
-                childIds = children.mapNotNull { it.agentId.takeIf(accepted::contains) },
-                selectedCwd = result.selectedCwd,
-                query = request.query,
-                hiddenCompletedCount = if (request.query.includeCompleted) result.hiddenCompletedCount else 0,
-            )
-            lastSuccess = started?.let { Snapshot(request, it, ready) }
-            publish(request, ready, started)
+            if (!request.isCurrent()) return@observeQuery
+            val observed = revision
+            store.beginRead().use { read ->
+                val result = catalog.list(id, request.query)
+                currentCoroutineContext().ensureActive()
+                if (!request.isCurrent()) return@observeQuery
+                val children = result.children.filter { it.parentAgentId == id && it.agentId != id }
+                    .distinctBy { it.agentId }
+                val complete = read.commitPage(this, children.map { it.summary() })
+                if (!request.isCurrent()) return@observeQuery
+                if (!complete) return@use
+                val ready = Ready(
+                    agentId = id,
+                    childIds = children.map { it.agentId },
+                    selectedCwd = result.selectedCwd,
+                    query = request.query,
+                    hiddenCompletedCount = if (request.query.includeCompleted) result.hiddenCompletedCount else 0,
+                )
+                lastSuccess = observed?.let { Snapshot(request, it, ready) }
+                publish(request, ready, observed)
+                return@observeQuery
+            }
         }
+        error("Subagent summaries changed during every read.")
     }
 
     init {

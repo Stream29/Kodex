@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+---
+# Shared non-secret runtime defaults consumed by kodex-api, kodex-worker,
+# kodex-migrate, redis, and the independent OTel probe.
+# Adjust KODEX_TRUSTED_PROXIES, HTTP_PROXY/HTTPS_PROXY, and KODEX_PROBE_BASE_URL
+# to match the target xiaoxin-ubuntu host and aliyun-ecs Tailscale IP before apply.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kodex-runtime-config
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+data:
+  KODEX_PUBLIC_BASE_URL: "https://kodex.stream0.top"
+  KODEX_PUBLIC_STATIC_BASE_URL: "https://assets.kodex.stream0.top"
+  # Restrict to aliyun-ecs Tailscale IP (/32) plus loopback; update <ALIYUN_ECS_TAILSCALE_IP> before production apply.
+  KODEX_TRUSTED_PROXIES: "127.0.0.1/32,100.64.0.0/10"
+  KODEX_DEPLOYMENT_ENVIRONMENT: "production"
+  # OTel Collector reachable strictly inside the cluster; set KODEX_OTEL_ENABLED="true" once OTLP cert/CA trust is verified.
+  KODEX_OTEL_ENABLED: "true"
+  KODEX_OTEL_EXPORTER_OTLP_ENDPOINT: "https://collector.kodex.svc.cluster.local:4318"
+  KODEX_OTEL_ROOT_SAMPLE_RATIO: "1.0"
+  KODEX_JFR_PROFILING_ENABLED: "false"
+  # Independent probe target (must match a valid SAN on kodex-tailnet-tls or mount private CA via SSL_CERT_FILE).
+  KODEX_PROBE_BASE_URL: "https://kodex-api.kodex.svc.cluster.local:8443"
+  # Headless systemd mihomo explicit proxy on xiaoxin-ubuntu (Flannel bridge gateway IP; never enable host TUN).
+  HTTP_PROXY: "http://10.42.0.1:7890"
+  HTTPS_PROXY: "http://10.42.0.1:7890"
+  NO_PROXY: "127.0.0.1,localhost,.svc,.svc.cluster.local,postgres,redis,collector,prometheus,tempo,grafana,probe,kodex-api,kodex-worker,10.42.0.0/16,10.43.0.0/16,100.64.0.0/10"
+  # Toggle to "no" ONLY during quiescent RDB import on empty PVC, then flip back to "yes" after BGREWRITEAOF.
+  KODEX_REDIS_APPENDONLY: "yes"

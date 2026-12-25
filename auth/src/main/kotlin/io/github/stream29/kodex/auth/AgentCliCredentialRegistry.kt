@@ -123,7 +123,7 @@ public class AgentCliCredentialRegistry(
         generation: Long? = null,
     ): Set<String> = revoke("env:$environmentId", generation)
 
-    public suspend fun revokeOwnedEphemeral(replicaId: String): Set<String> {
+    public suspend fun revokeOwnedEphemeral(replicaId: String = this.replicaId): Set<String> {
         require(replicaId == this.replicaId) { "Cannot shut down another replica's credentials." }
         return revoke("owner:$replicaId")
     }

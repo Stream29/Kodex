@@ -16,9 +16,68 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
-import java.sql.Types
 import java.time.OffsetDateTime
 import kotlin.time.Instant
+
+private fun Connection.hasSubagentDirectory(): Boolean = createStatement().use { statement ->
+    statement.executeQuery(
+        "SELECT pg_catalog.has_table_privilege(pg_catalog.to_regclass('subagent_directory'), 'SELECT')",
+    ).use { it.next() && it.getBoolean(1) }
+}
+
+// Unmodified v20 with a non-owner backend: no persistent count or waiting index.
+// Read only the two indexed boundaries per child, never the full history frontier.
+private const val LegacyChildren = """
+    legacy_children AS MATERIALIZED (
+        SELECT a.agent_id, a.parent_agent_id,
+               (SELECT created_at FROM agent_commits WHERE agent_id = a.agent_id
+                ORDER BY commit_index DESC, part_index DESC LIMIT 1) AS activity_at,
+               (SELECT COALESCE(bool_and(COALESCE(item->>'type', '') IN ('await_event', 'spawn_terminal_await')), FALSE)
+                FROM (SELECT payload FROM agent_commits
+                      WHERE agent_id = a.agent_id AND commit_type = 'Snapshot.PendingTools'
+                      ORDER BY commit_index DESC, part_index DESC LIMIT 1) latest
+                CROSS JOIN LATERAL jsonb_array_elements(latest.payload->'items') item) AS awaiting
+        FROM agents a WHERE a.parent_agent_id = (SELECT agent_id FROM selected)
+    ),
+"""
+
+private fun childCandidates(indexed: Boolean, limit: Int?, runningCount: Int): String {
+    val directory = if (indexed) "subagent_directory" else "legacy_children"
+    // The non-waiting prefix can lose at most |R| rows to live leases. Only this
+    // bounded prefix is filtered and re-sorted; waiting children are never capped.
+    val prefix = when (limit) {
+        null -> "ALL"
+        0 -> "0"
+        else -> (limit.toLong() + runningCount).toString()
+    }
+    // Seek to the start of the parent's contiguous range. With stale statistics,
+    // equality alone can lead to a bitmap scan + sort of every sibling. A short
+    // range may spill into the next parent; discard those IDs before hydration.
+    val seek = if (indexed && limit != null) ">=" else "="
+    return """
+        ${if (indexed) "" else LegacyChildren}
+        required AS MATERIALIZED (
+            SELECT d.agent_id FROM $directory d
+            WHERE d.parent_agent_id = (SELECT agent_id FROM selected) AND d.awaiting
+            UNION
+            SELECT live.agent_id FROM unnest(?::integer[]) r(id)
+            CROSS JOIN LATERAL (
+                SELECT agent_id FROM agents WHERE agent_id = r.id
+                    AND parent_agent_id = (SELECT agent_id FROM selected) LIMIT 1
+            ) live
+        ), prefix AS MATERIALIZED (
+            SELECT parent_agent_id, agent_id, activity_at FROM $directory
+            WHERE parent_agent_id $seek (SELECT agent_id FROM selected) AND NOT awaiting
+            ORDER BY parent_agent_id, activity_at DESC NULLS LAST, agent_id DESC LIMIT $prefix
+        ), chosen AS MATERIALIZED (
+            SELECT agent_id FROM required
+            UNION ALL
+            (SELECT agent_id FROM prefix
+             WHERE parent_agent_id = (SELECT agent_id FROM selected) AND agent_id NOT IN (SELECT agent_id FROM required)
+             ORDER BY activity_at DESC NULLS LAST, agent_id DESC LIMIT ${limit ?: "ALL"})
+        )
+    """.trimIndent()
+}
 
 internal fun JdbcTransaction.readAgentNeighborhood(
     agentId: AgentId,
@@ -30,12 +89,27 @@ internal fun JdbcTransaction.readAgentNeighborhood(
 ): AgentNeighborhood? {
     require(completedLimit == null || completedLimit >= 0) { "completedLimit must not be negative: $completedLimit" }
     val jdbc = connection.connection as Connection
-    val ids = jdbc.createArrayOf("integer", running.map { it.value }.toTypedArray())
+    val indexed = includeChildren && jdbc.hasSubagentDirectory()
+    val candidates = if (includeChildren) {
+        childCandidates(indexed, if (includeCompleted) completedLimit else 0, running.size)
+    } else {
+        """chosen AS (
+            SELECT agent_id FROM selected
+            UNION ALL SELECT parent_agent_id FROM selected WHERE parent_agent_id IS NOT NULL
+        )"""
+    }
+    val hidden = when {
+        !includeChildren || !includeCompleted || completedLimit == null -> "0"
+        indexed -> "(SELECT child_count FROM subagent_directory WHERE agent_id = (SELECT agent_id FROM selected)) - (SELECT count(*) FROM chosen)"
+        else -> "(SELECT count(*) FROM legacy_children) - (SELECT count(*) FROM chosen)"
+    }
+    val ids = if (includeChildren) jdbc.createArrayOf("integer", running.map { it.value }.toTypedArray()) else null
     try {
         return jdbc.prepareStatement(
             """
-            WITH selected AS (
+            WITH selected AS MATERIALIZED (
                 SELECT a.agent_id,
+                       ${rootAgentIdSql("a.agent_id")} AS root_agent_id,
                        a.parent_agent_id,
                        ?::bigint AS head_index,
                        (a.parent_agent_id IS NULL) AS is_root,
@@ -45,84 +119,20 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        a.cwd_path
                 FROM agents a
                 WHERE a.agent_id = ?
-            ), args AS (
-                SELECT ?::integer[] AS running, ?::boolean AS include_completed,
-                       ?::boolean AS include_children, ?::integer AS completed_limit
-            ), child_states AS MATERIALIZED (
-                SELECT a.agent_id, agent_history_frontier(a.agent_id) AS phase
-                FROM selected CROSS JOIN args CROSS JOIN agents a
-                WHERE args.include_children AND a.parent_agent_id = selected.agent_id
-            ), children AS (
-                SELECT a.agent_id,
-                       (NOT (a.agent_id = ANY(args.running)) AND a.phase <> 'await_pending') AS is_completed
-                FROM child_states a CROSS JOIN args
-            ), ordered_completed AS (
-                SELECT c.agent_id,
-                       activity.commit_index,
-                       activity.created_at AS updated_at
-                FROM children c
-                LEFT JOIN LATERAL (
-                    SELECT commit_index, created_at FROM agent_commits
-                    WHERE agent_id = c.agent_id
-                    ORDER BY commit_index DESC, part_index DESC LIMIT 1
-                ) activity ON TRUE
-                WHERE c.is_completed IS TRUE
-                  AND (SELECT include_completed AND completed_limit IS DISTINCT FROM 0 FROM args)
-                ORDER BY updated_at DESC NULLS LAST, c.agent_id DESC
-                LIMIT (SELECT completed_limit FROM args)
-            ), chosen AS (
-                SELECT agent_id,
-                       false AS from_page,
-                       NULL::bigint AS page_index,
-                       NULL::timestamptz AS page_at
-                FROM children
-                WHERE is_completed IS NOT TRUE
-                UNION ALL
-                SELECT agent_id,
-                       true AS from_page,
-                       commit_index AS page_index,
-                       updated_at AS page_at
-                FROM ordered_completed
-                UNION ALL
-                SELECT selected.parent_agent_id,
-                       false AS from_page,
-                       NULL::bigint AS page_index,
-                       NULL::timestamptz AS page_at
-                FROM selected CROSS JOIN args
-                WHERE NOT args.include_children AND selected.parent_agent_id IS NOT NULL
-                UNION ALL
-                SELECT selected.agent_id,
-                       false AS from_page,
-                       NULL::bigint AS page_index,
-                       NULL::timestamptz AS page_at
-                FROM selected CROSS JOIN args
-                WHERE NOT args.include_children
-            )
+            ), $candidates
             SELECT a.agent_id,
-                   ${rootAgentIdSql("a.agent_id")},
+                   selected.root_agent_id,
                    a.parent_agent_id,
                    a.cwd_environment,
                    a.cwd_path,
                    a.provider_config,
                    a.name,
-                   CASE
-                       WHEN chosen.from_page
-                           AND (chosen.page_index IS NULL OR chosen.page_index <= boundary.head_index)
-                           THEN chosen.page_at
-                       ELSE (
-                           SELECT created_at
-                           FROM agent_commits
-                           WHERE agent_id = a.agent_id
-                             AND commit_index <= boundary.head_index
-                           ORDER BY commit_index DESC, part_index DESC
-                           LIMIT 1
-                       )
-                   END AS row_updated_at,
+                   (SELECT created_at FROM agent_commits
+                    WHERE agent_id = a.agent_id AND commit_index <= boundary.head_index
+                    ORDER BY commit_index DESC, part_index DESC LIMIT 1) AS row_updated_at,
                    origin.created_at,
                    ${pendingAskSql("a.agent_id", "boundary.head_index")},
-                   CASE WHEN (SELECT include_completed FROM args) THEN
-                       (SELECT count(*) FROM children WHERE is_completed IS TRUE) - (SELECT count(*) FROM ordered_completed)
-                   ELSE 0 END AS hidden_completed_count,
+                   $hidden AS hidden_completed_count,
                    selected.is_root,
                    selected.root_archived_at,
                    selected.session_type,
@@ -131,7 +141,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                    agent_state.*
             FROM selected
             LEFT JOIN chosen ON TRUE
-            LEFT JOIN agents a ON a.agent_id = chosen.agent_id
+            LEFT JOIN LATERAL (SELECT * FROM agents WHERE agent_id = chosen.agent_id LIMIT 1) a ON TRUE
             CROSS JOIN LATERAL (
                 SELECT CASE WHEN a.agent_id = selected.agent_id THEN selected.head_index
                             ELSE 9223372036854775807::bigint END AS head_index
@@ -148,10 +158,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
         ).use { statement ->
             statement.setLong(1, selectedHead)
             statement.setInt(2, agentId.value)
-            statement.setArray(3, ids)
-            statement.setBoolean(4, includeCompleted)
-            statement.setBoolean(5, includeChildren)
-            if (completedLimit == null) statement.setNull(6, Types.INTEGER) else statement.setInt(6, completedLimit)
+            if (ids != null) statement.setArray(3, ids)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()
@@ -209,6 +216,6 @@ internal fun JdbcTransaction.readAgentNeighborhood(
             }
         }
     } finally {
-        ids.free()
+        ids?.free()
     }
 }

@@ -14,6 +14,7 @@ import io.opentelemetry.api.OpenTelemetry
 import io.opentelemetry.api.common.AttributeKey as OtelAttributeKey
 import io.opentelemetry.api.common.Attributes
 import io.opentelemetry.api.metrics.BatchCallback
+import io.opentelemetry.api.metrics.DoubleHistogram
 import io.opentelemetry.api.metrics.Meter
 import io.opentelemetry.api.metrics.MeterBuilder
 import io.opentelemetry.api.metrics.MeterProvider
@@ -97,7 +98,7 @@ private val HttpCallCompletionKey = AttributeKey<HttpCallCompletion>("kodex-http
 /** Wraps plugins and routing so every call entering Ktor completes once, regardless of outcome. */
 internal fun Application.installCloudHttpCompletionTracking() {
     intercept(ApplicationCallPipeline.Setup) {
-        val telemetry = CloudTelemetry.active() ?: return@intercept proceed()
+        val telemetry = CloudTelemetry.active()?.takeIf { it.httpMetricsEnabled } ?: return@intercept proceed()
         val completion = HttpCallCompletion(telemetry)
         call.attributes.put(HttpCallCompletionKey, completion)
         try {
@@ -130,15 +131,25 @@ internal fun ApplicationCall.completeHttpRequest() {
 internal class CloudTelemetry private constructor(
     private val sdk: OpenTelemetrySdk,
     val diagnostics: CloudTelemetryDiagnostics,
+    val serviceRole: String,
     resource: Resource,
     profilingEnabled: Boolean,
     otlpToken: String?,
 ) : AutoCloseable {
     val openTelemetry: OpenTelemetry get() = sdk
     val tracer: Tracer = sdk.getTracer(SCOPE)
+    val httpMetricsEnabled: Boolean = serviceRole == ROLE_API || serviceRole == ROLE_ALL
     private val meter = sdk.getMeter(SCOPE)
-    private val requests = meter.counterBuilder("kodex.http.server.requests").setUnit("{request}").build()
-    private val httpCompletions = meter.counterBuilder("kodex.http.server.completions").setUnit("{request}").build()
+    private val requests: LongCounter? = if (httpMetricsEnabled) {
+        meter.counterBuilder("kodex.http.server.requests").setUnit("{request}").build()
+    } else {
+        null
+    }
+    private val httpCompletions: LongCounter? = if (httpMetricsEnabled) {
+        meter.counterBuilder("kodex.http.server.completions").setUnit("{request}").build()
+    } else {
+        null
+    }
     private val activeAgentsSnapshot = AtomicReference<ActiveAgentsSnapshot?>(null)
     private val lastSampleWarnNanos = AtomicLong(System.nanoTime() - SAMPLE_WARN_INTERVAL_NANOS)
     private val agentsRunningGauge = meter.gaugeBuilder("kodex.agents.running")
@@ -163,8 +174,16 @@ internal class CloudTelemetry private constructor(
         .buildWithCallback { measurement ->
             measurement.record(System.currentTimeMillis() / 1000.0)
         }
-    private val sseFirstFrame = meter.histogramBuilder("kodex.sse.handshake_to_first_business_frame").setUnit("s").build()
-    private val sseDuration = meter.histogramBuilder("kodex.sse.connection.duration").setUnit("s").build()
+    private val sseFirstFrame: DoubleHistogram? = if (httpMetricsEnabled) {
+        meter.histogramBuilder("kodex.sse.handshake_to_first_business_frame").setUnit("s").build()
+    } else {
+        null
+    }
+    private val sseDuration: DoubleHistogram? = if (httpMetricsEnabled) {
+        meter.histogramBuilder("kodex.sse.connection.duration").setUnit("s").build()
+    } else {
+        null
+    }
     val providerAttemptCount = meter.counterBuilder("kodex.provider.attempts").setUnit("{attempt}").build()
     val providerAttemptDuration = meter.histogramBuilder("kodex.provider.attempt.duration")
         .setExplicitBucketBoundariesAdvice(listOf(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0))
@@ -178,8 +197,10 @@ internal class CloudTelemetry private constructor(
     val transportObserver = modelTransportObserver()
 
     init {
-        for (requestClass in HttpRequestClass.entries) {
-            httpCompletions.add(0L, requestClass.attributes, Context.root())
+        if (httpCompletions != null) {
+            for (requestClass in HttpRequestClass.entries) {
+                httpCompletions.add(0L, requestClass.attributes, Context.root())
+            }
         }
     }
 
@@ -192,7 +213,7 @@ internal class CloudTelemetry private constructor(
     }
 
     fun recordHttpCompletion(requestClass: HttpRequestClass) {
-        httpCompletions.add(1L, requestClass.attributes, Context.root())
+        httpCompletions?.add(1L, requestClass.attributes, Context.root())
     }
 
     /** Samples deduplicated active agents off the request and export callbacks; failures leave the snapshot unchanged. */
@@ -242,12 +263,13 @@ internal class CloudTelemetry private constructor(
     }
 
     fun observe(event: BusinessObservationEvent, context: Context, connectionSeconds: Double?) {
+        if (!httpMetricsEnabled) return
         if (event.stage == BusinessStage.FirstSse && connectionSeconds != null) {
-            sseFirstFrame.record(connectionSeconds, Attributes.builder().put("route", event.route)
+            sseFirstFrame?.record(connectionSeconds, Attributes.builder().put("route", event.route)
                 .put("outcome", "first_frame").build(), context)
         }
         if (event.stage == BusinessStage.End) {
-            requests.add(1, Attributes.builder().put("route", event.route)
+            requests?.add(1, Attributes.builder().put("route", event.route)
                 .put("method", event.method)
                 .put("outcome", when {
                     event.outcome == BusinessOutcome.Cancelled -> "cancelled"
@@ -259,10 +281,10 @@ internal class CloudTelemetry private constructor(
                 .build(), context)
             if (event.sse && connectionSeconds != null) {
                 if (!event.firstFrameObserved) {
-                    sseFirstFrame.record(connectionSeconds, Attributes.builder().put("route", event.route)
+                    sseFirstFrame?.record(connectionSeconds, Attributes.builder().put("route", event.route)
                         .put("outcome", "terminated_before_first_frame").build(), context)
                 }
-                sseDuration.record(connectionSeconds, Attributes.builder().put("route", event.route)
+                sseDuration?.record(connectionSeconds, Attributes.builder().put("route", event.route)
                     .put("first_business_frame", event.firstFrameObserved)
                     .put("termination_reason", when (event.outcome) {
                         BusinessOutcome.Ok, BusinessOutcome.Eof -> "completed"
@@ -289,6 +311,10 @@ internal class CloudTelemetry private constructor(
     }
 
     companion object {
+        const val ROLE_API = "api"
+        const val ROLE_WORKER = "worker"
+        const val ROLE_ALL = "all"
+        private val ALLOWED_SERVICE_ROLES = setOf(ROLE_API, ROLE_WORKER, ROLE_ALL)
         private const val SCOPE = "io.github.stream29.kodex.cloud-backend"
         private const val SHUTDOWN_TIMEOUT_SECONDS = 4L
         private val ACTIVE_AGENTS_SAMPLE_INTERVAL: KotlinDuration = 10.seconds
@@ -332,8 +358,13 @@ internal class CloudTelemetry private constructor(
             spanQueueSize: Int = 2048,
             metricInterval: Duration = Duration.ofSeconds(10),
             profilingEnabled: Boolean = false,
+            serviceRole: String = ROLE_ALL,
         ): CloudTelemetry? {
             if (!enabled) return null
+            val normalizedRole = serviceRole.trim().lowercase()
+            require(normalizedRole in ALLOWED_SERVICE_ROLES) {
+                "Telemetry serviceRole must be one of $ALLOWED_SERVICE_ROLES, got '$serviceRole'."
+            }
             require(rootSampleRatio.isFinite() && rootSampleRatio in 0.0..1.0) {
                 "KODEX_OTEL_ROOT_SAMPLE_RATIO must be a finite number between 0.0 and 1.0, got $rootSampleRatio."
             }
@@ -365,6 +396,7 @@ internal class CloudTelemetry private constructor(
                 .put("service.name", "kodex-cloud-backend")
                 .put("service.instance.id", UUID.randomUUID().toString())
                 .put("service.version", version)
+                .put("service.role", normalizedRole)
                 .put("deployment.environment.name", environment)
                 .build()))
 
@@ -422,7 +454,7 @@ internal class CloudTelemetry private constructor(
                 val diagnostics = CloudTelemetryDiagnostics(diagnosticDirectory, dropped)
                 diagnosticsCleanup = { diagnostics.close() }
 
-                val instance = CloudTelemetry(sdk, diagnostics, resource, profilingEnabled, bearerToken)
+                val instance = CloudTelemetry(sdk, diagnostics, normalizedRole, resource, profilingEnabled, bearerToken)
                 current.set(instance)
                 return instance
             } catch (failure: Throwable) {

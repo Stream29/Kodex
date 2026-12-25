@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.backend.persistence
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
@@ -15,6 +16,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderReques
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
+import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -36,17 +38,33 @@ import io.github.stream29.kodex.provider.validatePatch
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import java.security.MessageDigest
 import java.sql.Connection
+import java.sql.SQLException
 import java.sql.Types
 import java.time.OffsetDateTime
 import java.time.ZoneOffset
+import java.util.HexFormat
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 import kotlin.time.toKotlinInstant
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.SetSerializer
@@ -61,6 +79,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.updateReturning
+import org.postgresql.PGConnection
 
 private val ProviderJson = Json {
     encodeDefaults = true
@@ -81,12 +100,27 @@ internal fun JdbcTransaction.lockChatGptOAuthProvider(id: String): Boolean =
         }
     }
 
+private val ProviderPersistenceLogger = KotlinLogging.logger {}
 private const val RefreshStatusExchanging: String = "EXCHANGING"
 private const val RefreshStatusBackoff: String = "BACKOFF"
 private const val RefreshStatusTerminalInvalid: String = "TERMINAL_INVALID"
 private const val RefreshStatusOutcomeUnknown: String = "OUTCOME_UNKNOWN"
 private val ProviderRefreshLeaseDuration: Duration = 2.minutes
 private const val ProviderRefreshRetentionDays: Long = 36_500L
+private const val ProviderListenMinPoolSize: Int = 4
+private const val ProviderListenSocketWaitMillis: Int = 1_000
+private val DefaultProviderListenReconnectDelay: Duration = 1.seconds
+private val DefaultProviderPollFallbackInterval: Duration = 1.seconds
+private val DefaultProviderFallbackResyncInterval: Duration = 30.seconds
+private val PostgresChannelNamePattern: Regex = Regex("[a-z_][a-z0-9_]{0,62}")
+
+/** Schema-scoped PostgreSQL `NOTIFY`/`LISTEN` channel for committed `cloud_providers` mutations. */
+public fun cloudProvidersChannel(schema: String): String {
+    val hash = HexFormat.of().formatHex(
+        MessageDigest.getInstance("SHA-256").digest(schema.encodeToByteArray()),
+    ).take(24)
+    return "kodex_providers_$hash"
+}
 
 @Serializable
 private data class ProviderRefreshContext(
@@ -105,7 +139,138 @@ public class PostgresProviderStore(
     private val database: PostgresDatabase,
     private val redis: SharedRedisClient? = null,
     private val namespace: String = "",
+    private val notifyChannel: String? = cloudProvidersChannel(database.schema),
+    private val externalChanges: Flow<Unit>? = null,
+    private val reconnectDelay: Duration = DefaultProviderListenReconnectDelay,
+    private val pollFallbackInterval: Duration = DefaultProviderPollFallbackInterval,
+    private val fallbackResyncInterval: Duration = DefaultProviderFallbackResyncInterval,
 ) : ProviderStore {
+    init {
+        if (notifyChannel != null) {
+            require(notifyChannel.matches(PostgresChannelNamePattern)) {
+                "Invalid PostgreSQL notify channel name: '$notifyChannel'."
+            }
+        }
+        require(reconnectDelay.isFinite() && reconnectDelay.isPositive()) {
+            "reconnectDelay must be finite and positive: $reconnectDelay"
+        }
+        require(pollFallbackInterval.isFinite() && pollFallbackInterval.isPositive()) {
+            "pollFallbackInterval must be finite and positive: $pollFallbackInterval"
+        }
+        require(fallbackResyncInterval.isPositive()) {
+            "fallbackResyncInterval must be positive: $fallbackResyncInterval"
+        }
+    }
+
+    override val changes: Flow<Unit> = flow {
+        if (externalChanges != null) {
+            emit(Unit)
+            coroutineScope {
+                val signals = Channel<Unit>(Channel.CONFLATED)
+                val forwarder = launch {
+                    try {
+                        externalChanges.collect { signals.trySend(Unit) }
+                    } finally {
+                        signals.close()
+                    }
+                }
+                try {
+                    while (currentCoroutineContext().isActive) {
+                        val received = if (fallbackResyncInterval.isFinite()) {
+                            withTimeoutOrNull(fallbackResyncInterval) { signals.receiveCatching() }
+                        } else {
+                            signals.receiveCatching()
+                        }
+                        if (received != null && received.isClosed) break
+                        emit(Unit)
+                    }
+                } finally {
+                    forwarder.cancel()
+                    signals.close()
+                }
+            }
+            return@flow
+        }
+        val channel = notifyChannel
+        if (channel == null) {
+            if (!fallbackResyncInterval.isFinite()) return@flow
+            while (currentCoroutineContext().isActive) {
+                delay(fallbackResyncInterval)
+                emit(Unit)
+            }
+            return@flow
+        }
+        if (database.poolSize < ProviderListenMinPoolSize) {
+            ProviderPersistenceLogger.info {
+                "Provider PostgreSQL change listener using periodic polling (pool size ${database.poolSize} < $ProviderListenMinPoolSize)."
+            }
+            while (currentCoroutineContext().isActive) {
+                emit(Unit)
+                delay(pollFallbackInterval)
+            }
+            return@flow
+        }
+        while (currentCoroutineContext().isActive) {
+            try {
+                listenForProviderChanges(channel) { emit(Unit) }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                ProviderPersistenceLogger.warn(database.mapJdbcFailure(failure)) {
+                    "Provider PostgreSQL LISTEN interrupted; reconnecting with resync pulse."
+                }
+                emit(Unit)
+                delay(reconnectDelay)
+            }
+        }
+    }.flowOn(database.ioDispatcher)
+
+    private suspend fun listenForProviderChanges(
+        channel: String,
+        onSignal: suspend () -> Unit,
+    ) {
+        database.jdbcDataSource.connection.use { connection ->
+            connection.autoCommit = true
+            val pg = connection.unwrap(PGConnection::class.java)
+            var subscribed = false
+            try {
+                connection.createStatement().use { stmt ->
+                    stmt.execute("LISTEN $channel")
+                    subscribed = true
+                }
+                // Resync immediately after LISTEN so mutations committed before subscribe are not missed.
+                var lastEmit = TimeSource.Monotonic.markNow()
+                onSignal()
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val notifications = pg.getNotifications(ProviderListenSocketWaitMillis)
+                    val matched = !notifications.isNullOrEmpty() && notifications.any { it.name == channel }
+                    val fallbackDue = fallbackResyncInterval.isFinite() && lastEmit.elapsedNow() >= fallbackResyncInterval
+                    if (matched || fallbackDue) {
+                        lastEmit = TimeSource.Monotonic.markNow()
+                        onSignal()
+                    }
+                }
+            } finally {
+                if (subscribed) {
+                    try {
+                        connection.createStatement().use { stmt ->
+                            stmt.execute("UNLISTEN $channel")
+                        }
+                    } catch (_: SQLException) {
+                        // Connection may already be broken; closing returns or discards it.
+                    }
+                }
+            }
+        }
+    }
+
+    private fun JdbcTransaction.notifyProvidersChanged() {
+        val channel = notifyChannel ?: return
+        pgNotifyChannel(channel)
+    }
+
     private suspend fun <T> providerTransaction(operation: String, block: JdbcTransaction.() -> T): T =
         credentialOperation(operation) { database.suspendTransaction(block) }
 
@@ -153,6 +318,7 @@ public class PostgresProviderStore(
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
             deleteProviderRefreshState(id)
             oauthCommit?.complete(this)
+            notifyProvidersChanged()
             ProviderMutationResult.Success(inserted)
         }
     }
@@ -175,6 +341,7 @@ public class PostgresProviderStore(
             if (updated != null) {
                 deleteProviderRefreshState(id)
                 oauthCommit?.complete(this)
+                notifyProvidersChanged()
             }
             updated
         }
@@ -240,6 +407,7 @@ public class PostgresProviderStore(
                         error = OAuthRefreshLeaseExpiredDiagnostic,
                         failedAt = txNow,
                     ) != null
+                    if (didUpdateProvider) notifyProvidersChanged()
                     return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = didUpdateProvider)
                 }
                 else -> {
@@ -306,6 +474,7 @@ public class PostgresProviderStore(
         }.singleOrNull()?.toStoredProvider()
             ?: return@providerTransaction OAuthRefreshWriteResult.Superseded
         deleteProviderRefreshState(claim.providerId)
+        notifyProvidersChanged()
         OAuthRefreshWriteResult.Updated(updated)
     }
 
@@ -369,6 +538,7 @@ public class PostgresProviderStore(
             failedAt = failedAt,
         )
         if (updated != null) {
+            notifyProvidersChanged()
             OAuthRefreshWriteResult.Updated(updated)
         } else {
             OAuthRefreshWriteResult.Unchanged(current)
@@ -440,6 +610,7 @@ public class PostgresProviderStore(
                 it[createdAt] = now
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
+            notifyProvidersChanged()
             ProviderMutationResult.Success(inserted)
         }
     }
@@ -495,6 +666,7 @@ public class PostgresProviderStore(
                 it[generation] = request.expectedGeneration + 1L
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.GenerationConflict
+            notifyProvidersChanged()
             ProviderMutationResult.Success(updated)
         }
     } catch (failure: PostgresFailure) {
@@ -521,6 +693,7 @@ public class PostgresProviderStore(
             } else {
                 emptyList()
             }
+            notifyProvidersChanged()
             true to cancelled
         }
         if (cancelledRefs.isNotEmpty()) {

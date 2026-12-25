@@ -1,0 +1,247 @@
+# NVMe Local PersistentVolumes with Retain reclaimPolicy and node affinity for xiaoxin-ubuntu.
+# Pre-create the host directories with matching ownership before applying:
+#   /var/lib/kodex-k3s/postgres        (uid 999:999, 0700)
+#   /var/lib/kodex-k3s/redis           (uid 999:999, 0750)
+#   /var/lib/kodex-k3s/otel-prometheus (uid 65534:65534, 0755)
+#   /var/lib/kodex-k3s/otel-tempo      (uid 10001:10001, 0755, MUST be on a dedicated quota-backed mount)
+#   /var/lib/kodex-k3s/otel-grafana    (uid 472:472, 0755)
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: kodex-local-retain
+  labels:
+    app.kubernetes.io/part-of: kodex
+provisioner: kubernetes.io/no-provisioner
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kodex-postgres-pv
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: postgres
+spec:
+  capacity:
+    storage: 64Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: kodex
+    name: postgres-data
+  local:
+    path: /var/lib/kodex-k3s/postgres
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - xiaoxin-ubuntu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: postgres
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: kodex-postgres-pv
+  resources:
+    requests:
+      storage: 64Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kodex-redis-pv
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: redis
+spec:
+  capacity:
+    storage: 8Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: kodex
+    name: redis-data
+  local:
+    path: /var/lib/kodex-k3s/redis
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - xiaoxin-ubuntu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: redis
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: kodex-redis-pv
+  resources:
+    requests:
+      storage: 8Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kodex-otel-prometheus-pv
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: prometheus
+spec:
+  capacity:
+    storage: 8Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: kodex
+    name: otel-prometheus-data
+  local:
+    path: /var/lib/kodex-k3s/otel-prometheus
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - xiaoxin-ubuntu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: otel-prometheus-data
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: prometheus
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: kodex-otel-prometheus-pv
+  resources:
+    requests:
+      storage: 8Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kodex-otel-tempo-pv
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: tempo
+spec:
+  capacity:
+    storage: 4Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: kodex
+    name: otel-tempo-data
+  local:
+    # Must be backed by a dedicated hard-quota mount on xiaoxin-ubuntu (WAL + blocks share the cap).
+    path: /var/lib/kodex-k3s/otel-tempo
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - xiaoxin-ubuntu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: otel-tempo-data
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: tempo
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: kodex-otel-tempo-pv
+  resources:
+    requests:
+      storage: 4Gi
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kodex-otel-grafana-pv
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: grafana
+spec:
+  capacity:
+    storage: 2Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: kodex-local-retain
+  claimRef:
+    namespace: kodex
+    name: otel-grafana-data
+  local:
+    path: /var/lib/kodex-k3s/otel-grafana
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - xiaoxin-ubuntu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: otel-grafana-data
+  namespace: kodex
+  labels:
+    app.kubernetes.io/part-of: kodex
+    app.kubernetes.io/component: grafana
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: kodex-local-retain
+  volumeName: kodex-otel-grafana-pv
+  resources:
+    requests:
+      storage: 2Gi

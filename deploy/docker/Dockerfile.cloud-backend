@@ -1,0 +1,92 @@
+# syntax=docker/dockerfile:1.7
+# Kodex Cloud Backend single-image multi-stage Dockerfile with offline JDK 26 AOT cache.
+#
+# Build requirement (native同构硬约束):
+#   Must be built on a native linux/amd64 BuildKit host (e.g. xiaoxin-ubuntu).
+#   Never train the AOT cache under arm64 cross-emulation / QEMU.
+#
+# Base image digest & vendor patch support record (verified 2026-12-26 via Docker Hub v2 API):
+#   Image:        eclipse-temurin:26-jre-noble (Ubuntu 24.04 Noble, glibc, JAVA_VERSION=jdk-26.0.2.1+1)
+#   Multi-arch:   sha256:adfd44c114916dc79fa9a24087fbac34252096edb9892d1c2d9d82db3f8947b3
+#   linux/amd64:  sha256:84ac38ad927a79b10858292aa3e2bf4f1a249a1b9cb2cff3163a82adfad158bf
+#   Support note: JDK 26 is a 6-month non-LTS feature release (GA 2026-03-17, Eclipse Adoptium
+#                 final patch jdk-26.0.2.1+1, EOSL 2026-09; Azul/BellSoft/Corretto JDK 26 also
+#                 reached EOL 2026-09/2026-10). Do not assume JDK 27 is LTS; plan a scheduled
+#                 runtime upgrade window and override JDK26_BASE_IMAGE via --build-arg when
+#                 advancing to a newer patched JDK release carrying JEP 514/515/516.
+#
+# Example native amd64 BuildKit invocation on xiaoxin-ubuntu:
+#   DOCKER_BUILDKIT=1 docker build \
+#     --platform=linux/amd64 \
+#     -f deploy/docker/Dockerfile.cloud-backend \
+#     --build-arg KODEX_JAR_PATH=kodex-cloud-backend-all.jar \
+#     -t kodex-cloud-backend:<version> .
+
+ARG JDK26_BASE_IMAGE=eclipse-temurin:26-jre-noble@sha256:84ac38ad927a79b10858292aa3e2bf4f1a249a1b9cb2cff3163a82adfad158bf
+ARG KODEX_JAR_PATH=kodex-cloud-backend.jar
+ARG ENTRYPOINT_PATH=deploy/docker/entrypoint-cloud-backend.sh
+
+# ---------------------------------------------------------------------------
+# Stage 1: Shared immutable base (exact same JDK, JAR path, bytes, and mtime)
+# ---------------------------------------------------------------------------
+FROM --platform=linux/amd64 ${JDK26_BASE_IMAGE} AS base
+
+ARG KODEX_JAR_PATH
+
+# Fail fast if invoked outside linux/amd64.
+RUN test "$(uname -m)" = "x86_64" \
+    && groupadd --gid 10001 --system kodex \
+    && useradd --uid 10001 --gid 10001 --system --home-dir /var/lib/kodex --shell /usr/sbin/nologin kodex \
+    && mkdir -p /opt/kodex /var/lib/kodex \
+    && chown -R 10001:10001 /opt/kodex /var/lib/kodex
+
+COPY --chown=10001:10001 ${KODEX_JAR_PATH} /opt/kodex/app.jar
+
+# Freeze JAR mtime so training and runtime layers see identical archive metadata.
+RUN touch -d '2026-01-01T00:00:00Z' /opt/kodex/app.jar \
+    && chmod 0444 /opt/kodex/app.jar
+
+# Unified JVM ergonomics flags shared strictly by aot-train, kodex-api, and kodex-worker.
+# API (2C/1152MiB) and Worker (3C/1408MiB) have different cgroup limits, so pinning heap,
+# GC, compressed oops/class pointers, and ActiveProcessorCount prevents AOT ergonomics drift.
+ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops -XX:+UseCompressedClassPointers"
+
+# ---------------------------------------------------------------------------
+# Stage 2: Offline side-effect-free AOT training (no network, no secrets)
+# ---------------------------------------------------------------------------
+FROM base AS aot-train
+
+USER 10001:10001
+WORKDIR /opt/kodex
+
+RUN --network=none \
+    set -eu; \
+    java ${AOT_COMMON_FLAGS} \
+      -XX:AOTCacheOutput=/opt/kodex/app.aot \
+      -jar /opt/kodex/app.jar aot-train; \
+    test -s /opt/kodex/app.aot; \
+    chmod 0444 /opt/kodex/app.aot
+
+# ---------------------------------------------------------------------------
+# Stage 3: Runtime image (identical base + single /opt/kodex/app.aot artifact)
+# ---------------------------------------------------------------------------
+FROM base AS runtime
+
+ARG ENTRYPOINT_PATH
+
+COPY --from=aot-train --chown=10001:10001 /opt/kodex/app.aot /opt/kodex/app.aot
+COPY --chown=10001:10001 ${ENTRYPOINT_PATH} /opt/kodex/entrypoint.sh
+
+RUN chmod 0555 /opt/kodex/entrypoint.sh
+
+ENV HOME=/var/lib/kodex \
+    KODEX_AOT_MODE=on \
+    KODEX_AOT_LOG=false
+
+USER 10001:10001
+WORKDIR /var/lib/kodex
+
+EXPOSE 8443 8081
+
+ENTRYPOINT ["/opt/kodex/entrypoint.sh"]
+CMD ["serve", "--role", "all"]

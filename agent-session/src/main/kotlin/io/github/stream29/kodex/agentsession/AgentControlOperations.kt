@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstate.contract.canResume
 import io.github.stream29.kodex.agentstate.contract.getStateAndPendingAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Snapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -170,7 +171,11 @@ public class AgentControlOperations(
             }
         }
         val key = result.core.settings.acpBridgeKey(agentId) ?: return result
-        val options = acp?.observeConfigOptions(key)?.first().orEmpty()
+        val persisted = (result.core.settings.runner as AgentRunnerSettings.Acp).lastKnownConfigOptions
+        val options = acp?.observeConfigOptions(key)?.first()?.takeIf {
+            // A historical A67 cut must not be decorated with a successor's live session.
+            access.storage(agentId).currentHead() == result.head
+        } ?: persisted
         val core = result.core.copy(acpConfigOptions = options)
         return when (result) {
             is AgentSnapshotResult.Open -> result.copy(core = core)

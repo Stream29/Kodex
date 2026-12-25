@@ -2,9 +2,15 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentOfflineException
+import io.github.stream29.kodex.acp.backend.AcpConfigProjection
+import io.github.stream29.kodex.acp.backend.AcpProcessRetirement
+import io.github.stream29.kodex.acp.backend.AcpProjectionWrite
 import io.github.stream29.kodex.acp.backend.RemoteAcpBridgeTransport
 import io.github.stream29.kodex.acp.backend.RemoteAcpTransport
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
+import io.github.stream29.kodex.agentruntime.contract.AcpTurn
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.auth.AgentCliCredentialRegistry
 import io.github.stream29.kodex.env.protocol.AcpBridgeCloseCause
@@ -22,6 +28,7 @@ import io.github.stream29.kodex.tool.spawnterminal.KodexInvocationIdEnvironmentV
 import io.github.stream29.kodex.utils.redis.RedisBoundedByteStream
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
+import io.github.stream29.kodex.utils.redis.RedisPubSubEvent
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
@@ -35,7 +42,11 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
@@ -69,8 +80,39 @@ public class RedisAcpBridges(
     private val bus: RedisPubSubBus,
     namespace: String,
     private val replicaId: String,
+    turnKeyPrefix: String = "kodex:turn",
 ) : RemoteAcpBridgeTransport {
     private val prefix = "${namespace.trimEnd(':')}:acp"
+    @Volatile private var turns = turnKeyPrefix.trimEnd(':')
+    private val listening = java.util.concurrent.atomic.AtomicBoolean()
+
+    /** Install before accepting sockets. Repeated close queries also recover a lost Pub/Sub wakeup. */
+    public fun bind(turnKeyPrefix: String) {
+        require(turnKeyPrefix.trimEnd(':').isNotBlank())
+        turns = turnKeyPrefix.trimEnd(':')
+        if (!listening.compareAndSet(false, true)) return
+        channel().onAcpTerminated = { env, generation, bridgeId ->
+            scope.launch { cleanup(bridgeId) { settleTermination(env, generation, bridgeId) } }
+        }
+        scope.launch {
+            while (isActive) {
+                try {
+                    bus.withSubscription("$prefix:retire:$replicaId", capacity = 128) { signals ->
+                        for (signal in signals) {
+                            if (signal !is RedisPubSubEvent.Message) continue
+                            val agent = signal.payload.toIntOrNull() ?: continue
+                            requestTermination(AgentId(agent))
+                        }
+                    }
+                    break
+                } catch (failure: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    logger.warn { "Retrying ACP retirement subscription: ${failure::class.simpleName}" }
+                    delay(500L)
+                }
+            }
+        }
+    }
     private val streams = RedisBoundedByteStream(redis, bus, namespace, replicaId)
     private val creditWindowChunks: Int = AcpStreamCreditWindowChunks.also { window ->
         check(window == RedisBoundedByteStream.MaxChunks) {
@@ -82,41 +124,36 @@ public class RedisAcpBridges(
         val id = request.bridgeId
         val env = request.environmentId
         val gen = environment.generation.value
-        val key = if (request.agentId != null && request.invocationId != null) {
-            "$prefix:owner:${request.agentId}"
-        } else "$prefix:probe:$id"
+        val agent = request.agentId?.let(::AgentId)
+        val key = agent?.let(::ownerKey) ?: "$prefix:probe:$id"
         val owner = Json.encodeToString(BridgeOwner(id, request.workerReplicaId, request.invocationId, env, gen))
         val changes = "$key:changes"
         fun streamId(direction: String) = "acp:$id:$direction"
 
         suspend fun update(op: String, value: String = ""): String = command(
-            key, env, op, owner, Json.encodeToString(environment), value,
+            key, env, op, owner, Json.encodeToString(environment), value, agent,
         )
 
         suspend fun create(direction: String) = streams.create(
             streamId(direction), env.value, direction, gen, creatorWrites = direction == "c2d", ttl = BridgeLease,
         )
 
-        suspend fun acquire() {
-            val result = update("create")
-            if (result == "opening") return
-            if (result == "busy") {
-                // A local close() is non-suspending; the old process may still be flushing
-                // its tail barrier. Only retry after observing actual retirement in Redis.
-                val acquired = withTimeoutOrNull(1.seconds) {
-                    bus.withSubscription(changes, capacity = 1) { signals ->
-                        var state = update("create")
-                        while (state == "busy") {
-                            withTimeoutOrNull(250L) { signals.receive() }
-                            state = update("create")
+        suspend fun acquire(lease: TurnLeaseId?) {
+            val previous = agent?.let { rawOwner(it) }.orEmpty()
+            bus.withSubscription(changes, capacity = 1) { signals ->
+                while (true) {
+                    val result = command(key, env, "create", owner, Json.encodeToString(environment),
+                        lease?.value.orEmpty(), agent, expected = previous)
+                    when (result) {
+                        "opening" -> break
+                        "retiring" -> {
+                            signalTermination(checkNotNull(agent), Json.decodeFromString(previous))
+                            withTimeoutOrNull(500L) { signals.receive() }
                         }
-                        state == "opening"
+                        else -> throw AcpEnvironmentOfflineException(env.value, "ACP launch authority changed.")
                     }
                 }
-                if (acquired == true) return
-                throw AcpEnvironmentOfflineException(env.value, "Another worker still owns the ACP bridge.")
             }
-            throw AcpEnvironmentOfflineException(env.value)
         }
 
         suspend fun claim(direction: String): RedisBoundedByteStream.Endpoint {
@@ -132,9 +169,13 @@ public class RedisAcpBridges(
 
     override suspend fun open(
         id: EnvironmentId, command: String, args: List<String>, agent: AgentId?, invocationId: String?, url: String,
+        turnLease: TurnLeaseId?,
     ): Pair<Long, RemoteAcpTransport> {
+        require(agent == null || (turnLease != null && !invocationId.isNullOrBlank()))
         val environment = owners.current(id) ?: throw AcpEnvironmentOfflineException(id.value)
-        val request = AcpOpenRequest(id, UUID.randomUUID().toString(), replicaId, agent?.value, invocationId, command, args, url)
+        // Route late receipts without a reverse index or a surviving WS-side handle.
+        val bridgeId = (agent?.let { "${it.value}." } ?: "") + UUID.randomUUID().toString()
+        val request = AcpOpenRequest(id, bridgeId, replicaId, agent?.value, invocationId, command, args, url)
         val route = Route(request, environment)
         val c2d = route.create("c2d")
         val d2c = try {
@@ -143,12 +184,16 @@ public class RedisAcpBridges(
             runCatching { c2d.cancel() }.onFailure(failure::addSuppressed)
             throw failure
         }
-        val transport = RemoteAcpTransport(route.id, c2d::send, d2c::consume, d2c::complete)
+        val transport = RemoteAcpTransport(route.id, { bytes ->
+            check(route.update("check") == "ready") { "ACP bridge is no longer writable." }
+            c2d.send(bytes)
+        }, d2c::consume, d2c::complete)
         val ready = CompletableDeferred<Unit>()
         val worker = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 currentCoroutineContext().ensureActive()
-                route.acquire()
+                route.acquire(turnLease)
+                check(route.update("check") == "opening")
                 channel().forwardAcpOpen(environment, request)
                 bus.withSubscription(route.changes, capacity = 1) { signals ->
                     while (!transport.closed.isCompleted) {
@@ -209,6 +254,7 @@ public class RedisAcpBridges(
     /** Called by the environment command pump. Never hold up sibling commands while waiting for Ready. */
     public fun openLocal(live: LiveAgentSession, request: AcpOpenRequest) {
         if (live.environmentId != request.environmentId) return
+        if (!listening.get()) bind(turns)
         val route = Route(request, live.owner(replicaId))
         scope.launch {
             var attached: EnvironmentAcpTransport? = null
@@ -236,11 +282,10 @@ public class RedisAcpBridges(
                         "KODEX_BACKEND_TOKEN" to credential?.plaintextToken.orEmpty(),
                     )
                 }.orEmpty()
-                check(route.update("check") == "opening" && bridge.isOpen)
                 withTimeout(OpenTimeout) {
                     check(channel().sendAcpOpen(live,
                         EnvironmentControlFrame.AcpBridgeOpen(live.generation, route.id, request.command, request.args, environment),
-                    ))
+                    ) { route.update("check") == "opening" })
                     bridge.awaitReady()
                 }
                 check(route.update("ready") == "ready" && (bridge.isOpen || bridge.cleanExit))
@@ -248,7 +293,10 @@ public class RedisAcpBridges(
                     val inbound = launch { bridge.relayFromDaemon(d2c::send) }
                     val ackObserver = launch { d2c.observeAcked(bridge::notifyAcked) }
                     val outbound = launch {
-                        val receipt = c2d.consume(bridge::relayToDaemon)
+                        val receipt = c2d.consume { bytes ->
+                            check(route.update("check") == "ready")
+                            bridge.relayToDaemon(bytes)
+                        }
                         val cause = if (receipt == "consumer-stopped") {
                             AcpBridgeCloseCause.ConsumerStopped
                         } else AcpBridgeCloseCause.LocalClose
@@ -298,6 +346,9 @@ public class RedisAcpBridges(
                     attached?.end(AcpBridgeCloseCause.LostOwner)
                     withContext(NonCancellable) {
                         cleanup(route.id) { route.retire(attached?.closed?.await() ?: AcpBridgeCloseCause.LostOwner) }
+                        if (route.agent != null && attached?.closed?.await()?.notifyDaemon != true) {
+                            cleanup(route.id) { requestTermination(route.agent) }
+                        }
                         credentialId?.let { issued -> cleanup(route.id) { agentCliRegistry.revokeByCredentialId(issued) } }
                     }
                 }
@@ -317,18 +368,30 @@ public class RedisAcpBridges(
         }
     }
 
+    private fun ownerKey(agent: AgentId) = "$prefix:owner:${agent.value}"
+    private suspend fun rawOwner(agent: AgentId): String? =
+        redis.connectStrings().async().hget(ownerKey(agent), "owner").awaitRedisCancellable()
+
     private suspend fun lookup(
-        agentId: AgentId, invocationId: String, envId: String, generation: Long, attachment: Long? = null,
+        agentId: AgentId, invocationId: String?, envId: String, generation: Long?, write: AcpProjectionWrite? = null,
     ): String? {
-        val key = "$prefix:owner:${agentId.value}"
-        val env = EnvironmentId(envId)
-        val environment = owners.current(env)?.takeIf { it.generation.value == generation } ?: return null
-        val raw = redis.connectStrings().async().hget(key, "owner").awaitRedisCancellable() ?: return null
+        val raw = rawOwner(agentId) ?: return null
         val owner = Json.decodeFromString<BridgeOwner>(raw)
-        if (owner.envId != env || owner.gen != generation || owner.invocationId != invocationId) return null
-        val op = if (attachment == null) "lookup" else "attach"
-        return command(key, env, op, raw, Json.encodeToString(environment), attachment?.toString().orEmpty())
-            .takeIf { it.isNotEmpty() }
+        if (owner.envId.value != envId || (generation != null && owner.gen != generation) ||
+            (invocationId != null && owner.invocationId != invocationId) ||
+            (write != null && (owner.bridgeId != write.bridgeId || owner.workerReplicaId != replicaId))
+        ) return null
+        val environment = owners.current(owner.envId)?.takeIf { it.generation.value == owner.gen } ?: return null
+        val op = when {
+            write != null -> "attach"
+            invocationId == null -> "projection"
+            else -> "lookup"
+        }
+        return command(ownerKey(agentId), owner.envId, op, raw, Json.encodeToString(environment),
+            write?.attachment?.attachmentGeneration?.toString().orEmpty(), agentId,
+            expected = write?.expectedAttachment?.toString().orEmpty(), revision = write?.configRev?.toString().orEmpty(),
+            config = write?.let { Json.encodeToString(it.config) }.orEmpty(),
+        ).takeIf { it.isNotEmpty() }
     }
 
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
@@ -340,75 +403,161 @@ public class RedisAcpBridges(
         LiveAcpAttachment(agentId, invocationId, envId, generation, it)
     }
 
-    override suspend fun publishAttachment(attachment: LiveAcpAttachment) {
-        with(attachment) {
-            check(lookup(agentId, invocationId, environmentId, connectionGeneration, attachmentGeneration) != null) {
-                "ACP bridge disconnected while attaching."
+    override suspend fun publishAttachment(write: AcpProjectionWrite): Boolean = with(write.attachment) {
+        require(write.configRev > 0 && attachmentGeneration > 0)
+        lookup(agentId, invocationId, environmentId, connectionGeneration, write) == "ok"
+    }
+
+    override fun observeProjection(agentId: AgentId, environmentId: String): Flow<AcpConfigProjection?> = flow {
+        bus.withSubscription("${ownerKey(agentId)}:changes", capacity = 1) { signals ->
+            while (currentCoroutineContext().isActive) {
+                val raw = lookup(agentId, null, environmentId, null)
+                emit(raw?.let { Json.decodeFromString<AcpConfigProjection>(it) })
+                withTimeoutOrNull(5.seconds) { signals.receive() }
             }
+        }
+    }.retryWhen { failure, _ ->
+        if (failure !is Exception) return@retryWhen false
+        currentCoroutineContext().ensureActive()
+        emit(null)
+        delay(1.seconds)
+        true
+    }
+
+    override suspend fun captureProcess(agentId: AgentId): AcpProcessRetirement? {
+        val raw = rawOwner(agentId) ?: return null
+        val owner = Json.decodeFromString<BridgeOwner>(raw)
+        val turn = currentCoroutineContext()[AcpTurn]?.takeIf { it.agentId == agentId }
+        return AcpProcessRetirement(owner.bridgeId, AcpRetirement {
+            val result = command(ownerKey(agentId), owner.envId, "retire", raw, "",
+                AcpBridgeCloseCause.LostOwner.diagnostic(owner.bridgeId), agentId, expected = turn?.lease?.value.orEmpty())
+            if (result == "retiring") signalTermination(agentId, owner)
+        })
+    }
+
+    private suspend fun signalTermination(agent: AgentId, owner: BridgeOwner) {
+        val target = owners.current(owner.envId) ?: return
+        if (target.replicaId == replicaId) requestTermination(agent)
+        else redis.connectStrings().async().publish("$prefix:retire:${target.replicaId}", agent.value.toString()).awaitRedisCancellable()
+    }
+
+    private suspend fun requestTermination(agent: AgentId) {
+        val raw = rawOwner(agent) ?: return
+        val owner = Json.decodeFromString<BridgeOwner>(raw)
+        val target = owners.current(owner.envId) ?: return
+        if (target.replicaId != replicaId || target.generation.value < owner.gen) return
+        if (command(ownerKey(agent), owner.envId, "pending", raw, Json.encodeToString(target), "", agent) == "retiring") {
+            channel().requestAcpTermination(owner.envId, target.generation, owner.bridgeId)
         }
     }
 
-    override suspend fun closeAgent(agentId: AgentId) {
-        val key = "$prefix:owner:${agentId.value}"
-        val raw = redis.connectStrings().async().hget(key, "owner").awaitRedisCancellable() ?: return
+    private suspend fun settleTermination(env: EnvironmentId, generation: Long, bridgeId: String) {
+        val agent = bridgeId.substringBefore('.', "").toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: return
+        val raw = rawOwner(agent) ?: return
         val owner = Json.decodeFromString<BridgeOwner>(raw)
-        command(key, owner.envId, "close", raw, "", AcpBridgeCloseCause.LostOwner.diagnostic(owner.bridgeId))
+        if (owner.bridgeId != bridgeId || owner.envId != env || generation < owner.gen) return
+        val target = owners.current(env)?.takeIf { it.generation.value == generation && it.replicaId == replicaId } ?: return
+        command(ownerKey(agent), env, "terminated", raw, Json.encodeToString(target), "", agent)
     }
 
     private suspend fun command(
         key: String, env: EnvironmentId, op: String, owner: String, environment: String, value: String,
+        agent: AgentId?, expected: String = "", revision: String = "", config: String = "",
     ): String = redis.connectStrings().evalLuaScript<String, String, String>(
-        bridgeCommand, ScriptOutputType.VALUE, arrayOf(key, owners.key(env)),
-        arrayOf(op, owner, environment, value, BridgeLease.inWholeMilliseconds.toString()),
+        bridgeCommand, ScriptOutputType.VALUE, arrayOf(key, owners.key(env),
+            "$turns:{${agent?.value}}:turn", "$turns:watchdog:active_turns"),
+        arrayOf(op, owner, environment, value, BridgeLease.inWholeMilliseconds.toString(),
+            agent?.value?.toString().orEmpty(), expected, revision, config),
     ) ?: error("Missing ACP directory response.")
 }
 
 // Compare serialized identities, not Lua numbers: both PG generations and attachment epochs are Long.
 private val bridgeCommand = RedisLuaScript(
     """
-    local k, env = KEYS[1], KEYS[2]
-    local op, owner, expected, value, ttl = unpack(ARGV)
+    local k, env, turn, watchdog = unpack(KEYS)
+    local op, owner, lease, value, ttl, agent, expected, rev, config = unpack(ARGV)
+    local t = redis.call('TIME')
+    local now = t[1] * 1000 + math.floor(t[2] / 1000)
     local function signal() redis.call('PUBLISH', k .. ':changes', '1') end
-    if op == 'create' then
-        if redis.call('GET', env) ~= expected then return '' end
-        if redis.call('EXISTS', k) == 1 and not redis.call('HGET', k, 'closed') then
-            -- Only the authoritative replacement generation for this same environment
-            -- can fence a live record. A delayed launch is not proof of ownership.
-            if redis.call('HGET', k, 'env') ~= env or redis.call('HGET', k, 'lease') == expected then
-                return 'busy'
-            end
+    local function authorized(id, cleanup)
+        if agent == '' then return true end
+        if not id or id == '' then return false end
+        local raw = redis.call('GET', turn)
+        local deadline = redis.call('ZSCORE', watchdog, agent)
+        if not raw or not deadline or tonumber(deadline) <= now then return false end
+        local active = cjson.decode(raw)
+        return active.type == 'active' and active.leaseId == id and type(active.phase) == 'table'
+            and type(active.phase.type) == 'string' and (cleanup or active.phase.type ~= 'cancelling')
+    end
+    local function renew()
+        -- Only probes may disappear without a termination receipt. A bound process can
+        -- outlive both the Worker heartbeat and the API that held its socket.
+        redis.call('HSET', k, 'until', string.format('%.0f', now + ttl))
+        if agent == '' then redis.call('PEXPIRE', k, ttl) else redis.call('PERSIST', k) end
+    end
+    local function retire(reason)
+        if redis.call('HGET', k, 'state') ~= 'retiring' then
+            redis.call('HDEL', k, 'attachment', 'config', 'configRev', 'until', 'openingTurn')
+            redis.call('HSET', k, 'state', 'retiring', 'closed', reason)
+            if agent ~= '' then redis.call('PERSIST', k) end
+            signal()
         end
-        redis.call('HDEL', k, 'closed', 'attachment')
-        redis.call('HSET', k, 'owner', owner, 'state', 'opening', 'env', env, 'lease', expected)
-        redis.call('PEXPIRE', k, ttl)
+        return 'retiring'
+    end
+    local current = redis.call('HGET', k, 'owner')
+    if op == 'create' then
+        if redis.call('GET', env) ~= lease or not authorized(value) then return '' end
+        if current then
+            if current == owner then return redis.call('HGET', k, 'state') end
+            if current ~= expected or agent == '' then return '' end
+            return retire('ACP bridge displaced by the active Turn')
+        end
+        redis.call('HSET', k, 'owner', owner, 'state', 'opening', 'env', env, 'lease', lease, 'openingTurn', value)
+        renew()
         signal()
         return 'opening'
     end
-    if redis.call('HGET', k, 'owner') ~= owner then return '' end
-    local closed = redis.call('HGET', k, 'closed')
-    if closed then
-        if op == 'check' or op == 'renew' then return closed end
-        return ''
-    end
-    if op == 'close' then
-        redis.call('HSET', k, 'closed', value)
-        redis.call('PEXPIRE', k, ttl)
-        signal()
-        return ''
-    end
-    if redis.call('GET', env) ~= expected then return '' end
+    if current ~= owner or redis.call('HGET', k, 'env') ~= env then return '' end
+    if op == 'retire' and expected ~= '' and not authorized(expected, true) then return '' end
+    if op == 'close' or op == 'retire' then return retire(value) end
+    if redis.call('GET', env) ~= lease then return '' end
     local state = redis.call('HGET', k, 'state')
+    if op == 'pending' then return state end
+    if op == 'terminated' then
+        -- A same-generation close can finish before the worker's close CAS. A new
+        -- generation may only attest to an explicitly pending predecessor.
+        if state ~= 'retiring' and redis.call('HGET', k, 'lease') ~= lease then return '' end
+        redis.call('DEL', k)
+        signal()
+        return 'terminated'
+    end
+    if redis.call('HGET', k, 'lease') ~= lease then return '' end
+    if state == 'retiring' then
+        if op == 'check' or op == 'renew' then return redis.call('HGET', k, 'closed') end
+        return ''
+    end
+    if tonumber(redis.call('HGET', k, 'until') or '0') <= now then return '' end
+    local opening = redis.call('HGET', k, 'openingTurn')
+    if opening and not authorized(opening) then return '' end
     if op == 'ready' then
+        if state ~= 'opening' then return '' end
         redis.call('HSET', k, 'state', 'ready')
         signal()
         return 'ready'
     end
-    if op == 'renew' then redis.call('PEXPIRE', k, ttl) end
-    if op == 'lookup' or op == 'attach' then
-        if state ~= 'ready' then return '' end
-        if op == 'attach' then redis.call('HSET', k, 'attachment', value) end
-        return redis.call('HGET', k, 'attachment') or 'process'
-    end
-    return state
+    if op == 'renew' then renew() end
+    if op == 'check' or op == 'renew' then return state end
+    if state ~= 'ready' then return '' end
+    local attachment = redis.call('HGET', k, 'attachment')
+    if op == 'lookup' then return attachment or 'process' end
+    if op == 'projection' then return attachment and redis.call('HGET', k, 'config') or '' end
+    if op ~= 'attach' then return '' end
+    local old = redis.call('HGET', k, 'configRev') or '0'
+    if old == rev and attachment == value and redis.call('HGET', k, 'config') == config then return 'ok' end
+    if (attachment or '') ~= expected or #rev < #old or (#rev == #old and rev <= old) then return '' end
+    redis.call('HDEL', k, 'openingTurn')
+    redis.call('HSET', k, 'attachment', value, 'configRev', rev, 'config', config)
+    signal()
+    return 'ok'
     """.trimIndent(),
 )

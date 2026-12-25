@@ -51,23 +51,30 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The settings owner applies the pure merge against the current durable revision. */
 public interface ToolRoutingConfigPort {
@@ -80,6 +87,7 @@ public interface ToolRoutingConfigPort {
 private val ProviderStoreLogger = KotlinLogging.logger {}
 public const val DefaultChatGptBaseUrl: String = "https://chatgpt.com/backend-api/codex"
 public const val DefaultChatGptAccountBaseUrl: String = "https://chatgpt.com/backend-api"
+public val DefaultProviderChangeFallbackInterval: Duration = 30.seconds
 
 /**
  * Unified multi-provider registry, OAuth token refresh manager, per-provider model catalog owner,
@@ -98,7 +106,16 @@ public class ProviderManager(
     internal val defaultChatGptBaseUrl: String = DefaultChatGptBaseUrl,
     internal val defaultChatGptAccountBaseUrl: String = DefaultChatGptAccountBaseUrl,
     private val waitMaintenance: suspend () -> Unit = { delay(1.minutes) },
+    private val changeWakeups: Flow<Unit> = repository.changes,
+    private val changeFallbackInterval: Duration = DefaultProviderChangeFallbackInterval,
+    private val enableOAuthRefreshLoop: Boolean = true,
 ) : AutoCloseable {
+    init {
+        require(changeFallbackInterval.isPositive()) {
+            "changeFallbackInterval must be positive: $changeFallbackInterval"
+        }
+    }
+
     internal val childScope = owner.supervisorChildScope()
     internal val writes = Mutex()
     private val providerMutations = Mutex()
@@ -107,6 +124,7 @@ public class ProviderManager(
     private var loadedRecordsRevision = 0L
     private var lastPublishedRecordsRevision = -1L
     private var lastPublishedSnapshots: Map<String, ProviderCatalogSnapshot> = emptyMap()
+    private var oauthRefreshJob: Job? = null
     private var closed = false
 
     private data class ReconciledRemoteCatalog(
@@ -157,11 +175,51 @@ public class ProviderManager(
     public val catalog: ProviderCatalogAndUsage = ProviderCatalogAndUsage(this)
     public fun list(): List<ProviderSummary> = providersFlow.value
 
-    public suspend fun start() {
+    /**
+     * Loads providers, starts local catalog reconciliation and cross-replica change sync, and
+     * optionally starts the periodic OAuth refresh loop (controlled by [enableOAuthRefreshLoop],
+     * defaulting to the constructor's setting / `true`).
+     */
+    public suspend fun start(
+        enableOAuthRefreshLoop: Boolean = this.enableOAuthRefreshLoop,
+    ) {
         providerMutations.withLock {
             loadAndSyncProviders()
             reconcileSettingsReferences()
         }
+        launchCatalogReconcileLoop()
+        launchChangeSyncLoop()
+        if (enableOAuthRefreshLoop) {
+            startOAuthRefreshLoop()
+        }
+    }
+
+    /**
+     * Starts the periodic OAuth token refresh loop if not already running and returns its [Job],
+     * or `null` if this manager has been closed. Intended for `worker` / `all` roles.
+     */
+    @Synchronized
+    public fun startOAuthRefreshLoop(): Job? {
+        if (closed) return null
+        val existing = oauthRefreshJob
+        if (existing != null && existing.isActive) return existing
+        return childScope.launch {
+            while (currentCoroutineContext().isActive) {
+                try {
+                    refreshAllDueOAuth()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    ProviderStoreLogger.warn(credentialFailure("Provider OAuth maintenance sweep failed", failure)) {
+                        "Retrying provider maintenance next cycle."
+                    }
+                }
+                waitMaintenance()
+            }
+        }.also { oauthRefreshJob = it }
+    }
+
+    private fun launchCatalogReconcileLoop() {
         childScope.launch {
             catalogManager.snapshots.collect {
                 // Re-read snapshots under the lock: a queued emission may predate a key rotation.
@@ -190,18 +248,67 @@ public class ProviderManager(
                 }
             }
         }
+    }
+
+    private fun launchChangeSyncLoop() {
         childScope.launch {
-            while (currentCoroutineContext().isActive) {
+            val signals = Channel<Unit>(Channel.CONFLATED)
+            val forwarder = launch {
                 try {
-                    refreshAllDueOAuth()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    ProviderStoreLogger.warn(credentialFailure("Provider OAuth maintenance sweep failed", failure)) {
-                        "Retrying provider maintenance next cycle."
-                    }
+                    changeWakeups
+                        .retryWhen { failure, _ ->
+                            if (failure is CancellationException) return@retryWhen false
+                            currentCoroutineContext().ensureActive()
+                            ProviderStoreLogger.warn(
+                                credentialFailure("Provider change notification stream interrupted", failure),
+                            ) {
+                                "Reconnecting provider change listener."
+                            }
+                            signals.trySend(Unit)
+                            delay(1.seconds)
+                            true
+                        }
+                        .collect { signals.trySend(Unit) }
+                } finally {
+                    signals.close()
                 }
-                waitMaintenance()
+            }
+            try {
+                while (currentCoroutineContext().isActive) {
+                    val received = if (changeFallbackInterval.isFinite()) {
+                        withTimeoutOrNull(changeFallbackInterval) { signals.receiveCatching() }
+                    } else {
+                        signals.receiveCatching()
+                    }
+                    if (received != null && received.isClosed) {
+                        break
+                    }
+                    syncFromRepositoryWithRetry()
+                }
+            } finally {
+                forwarder.cancel()
+                signals.close()
+            }
+        }
+    }
+
+    private suspend fun syncFromRepositoryWithRetry() {
+        var backoff = 1.seconds
+        while (currentCoroutineContext().isActive) {
+            try {
+                syncFromRepository()
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                ProviderStoreLogger.warn(
+                    credentialFailure("Synchronizing providers after repository change notification", failure),
+                ) {
+                    "Keeping provider change listener active; retrying sync in $backoff."
+                }
+                delay(backoff)
+                backoff = minOf(backoff * 2, 30.seconds)
             }
         }
     }
@@ -1141,6 +1248,7 @@ public class ProviderManager(
     override fun close() {
         if (closed) return
         closed = true
+        oauthRefreshJob = null
         usageStores.values.forEach { runCatching { it.store.close() } }
         usageStores.clear()
         runCatching { catalogManager.close() }

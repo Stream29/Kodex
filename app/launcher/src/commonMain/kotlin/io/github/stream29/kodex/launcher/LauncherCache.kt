@@ -4,6 +4,9 @@ package io.github.stream29.kodex.launcher
 
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.utils.osenvironment.processId
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.io.buffered
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
@@ -19,6 +22,8 @@ internal val LauncherJson = Json { ignoreUnknownKeys = true }
 internal val Sha256Pattern = Regex("[0-9a-f]{64}")
 internal fun launcherSha256(bytes: ByteArray): String = SHA256().digest(bytes).toHexString()
 internal fun originHash(url: String): String = launcherSha256(url.encodeToByteArray()).take(16)
+
+internal class CoreDownloadFailure(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
 
 @Serializable
 internal data class BackendCore(
@@ -64,18 +69,38 @@ internal class LauncherCache(val root: Path, private val executableName: String)
                 temp = stage
                 val digest = SHA256()
                 var size = 0L
-                fs.sink(stage).buffered().use { output ->
-                    download { chunk, count ->
-                        size += count
-                        check(size <= core.size) { "Downloaded core exceeds manifest size." }
-                        digest.update(chunk, 0, count)
-                        output.write(chunk, 0, count)
+                // Report a transport/decoder failure only after a successful local close. A failed
+                // sink must never be mistaken for a network error, even if the client wraps it.
+                val downloadFailure = fs.sink(stage).buffered().use { output ->
+                    var localFailure: Exception? = null
+                    try {
+                        download { chunk, count ->
+                            size += count
+                            check(size <= core.size) { "Downloaded core exceeds manifest size." }
+                            try {
+                                digest.update(chunk, 0, count)
+                                output.write(chunk, 0, count)
+                            } catch (failure: Exception) {
+                                localFailure = failure
+                                throw failure
+                            }
+                        }
+                        null
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        localFailure?.let { throw it }
+                        CoreDownloadFailure(failure.message ?: "Core download failed.", failure)
                     }
                 }
-                check(size == core.size) { "Downloaded core size does not match the manifest." }
-                check(digest.digest().toHexString() == core.sha256) { "Downloaded core SHA-256 does not match the manifest." }
+                if (downloadFailure != null) throw downloadFailure
+                if (size != core.size) throw CoreDownloadFailure("Downloaded core size does not match the manifest.")
+                if (digest.digest().toHexString() != core.sha256) {
+                    throw CoreDownloadFailure("Downloaded core SHA-256 does not match the manifest.")
+                }
                 makeLauncherCoreExecutable(stage)
             }
+            currentCoroutineContext().ensureActive()
             return locked {
                 val existing = readMapping(mappingPath(entry.origin))
                 if (!hasBinary(core.sha256, core.size)) {
@@ -86,6 +111,11 @@ internal class LauncherCache(val root: Path, private val executableName: String)
                 prune()
                 entry
             }
+        } catch (failure: CoreDownloadFailure) {
+            // A failed cleanup is a storage error, not permission to start a second stage.
+            temp?.let { fs.delete(it, mustExist = false) }
+            temp = null
+            throw failure
         } finally {
             temp?.let(::bestEffortDelete)
         }

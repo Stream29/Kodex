@@ -2,6 +2,8 @@ package io.github.stream29.kodex.provider.llm.acp
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpBridgeDirectory
+import io.github.stream29.kodex.acp.backend.AcpConfigProjection
+import io.github.stream29.kodex.acp.backend.AcpProjectionWrite
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentOfflineException
@@ -10,6 +12,7 @@ import io.github.stream29.kodex.acp.backend.RemoteAcpTransport
 import io.github.stream29.kodex.acp.backend.filterVisibleAcpConfigOptions
 import io.github.stream29.kodex.acp.backend.isAgyCommand
 import io.github.stream29.kodex.acp.backend.launchKey
+import io.github.stream29.kodex.acp.backend.projectionHash
 import io.github.stream29.kodex.acp.backend.requireOnlineEnvironment
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
@@ -45,6 +48,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -144,6 +148,8 @@ internal data class AcpSessionConfigSnapshot(
     public val cwd: String,
     public val externalSessionId: String,
     public val options: List<AcpConfigOption>,
+    val attachmentGeneration: Long,
+    val configRev: Long,
 ) {
     /** Compare with a durable cursor already resolved for the current execution settings. */
     public fun matchesContinuation(cursor: Continuation.Acp?): Boolean =
@@ -221,6 +227,7 @@ internal class AcpBridgeHandle(
     }
 
     private var process: Process? = null
+    internal fun processId(): String? = synchronized(attachmentStateLock) { process?.transport?.bridgeId }
     private var retired = false
     private var retiredInterruption: RecoverableTurnInterruptionException? = null
 
@@ -238,6 +245,7 @@ internal class AcpBridgeHandle(
         var pendingFallbackParts: List<AcpPromptPart.Text>,
     ) {
         var plannedRetirement: Boolean = false
+        var configRev: Long = 0
         var disconnectedUnexpectedly: Boolean = false
         var activePromptGate: AcpV1Bridge.PromptRpcGate? = null
     }
@@ -315,11 +323,51 @@ internal class AcpBridgeHandle(
         }
     }
 
-    private fun publishConfig(active: LiveAttachment, options: List<AcpConfigOption>) {
-        mutableSessionConfig.value = AcpSessionConfigSnapshot(
+    private fun publishConfig(active: LiveAttachment, options: List<AcpConfigOption>): AcpSessionConfigSnapshot {
+        return AcpSessionConfigSnapshot(
             active.client.id, active.cwd, active.externalSessionId,
-            filterVisibleAcpConfigOptions(options, isAgyCommand(active.client.command)),
+            filterVisibleAcpConfigOptions(options, isAgyCommand(active.client.command)).map { it.copy(options = it.options.toList()) },
+            active.attachmentGeneration, Math.incrementExact(active.configRev).also { active.configRev = it },
+        ).also { mutableSessionConfig.value = it }
+    }
+
+    private suspend fun deliverProjection(
+        directory: AcpBridgeDirectory, active: LiveAttachment, bridgeId: String, initial: AcpSessionConfigSnapshot,
+    ) {
+        val live = LiveAcpAttachment(agentId, active.invocationId, active.client.environmentId, active.generation, active.attachmentGeneration)
+        val hash = active.client.launchKey().projectionHash()
+        fun write(snapshot: AcpSessionConfigSnapshot, expected: Long?) = AcpProjectionWrite(
+            bridgeId, live, expected, snapshot.configRev,
+            AcpConfigProjection(hash, snapshot.clientConfigId, snapshot.cwd, snapshot.externalSessionId, snapshot.options),
         )
+        if (!directory.publishAttachment(write(initial, null))) throw AcpEnvironmentOfflineException(active.client.environmentId)
+        // StateFlow conflates intermediate updates, including callbacks racing the initial CAS.
+        scope.launch {
+            var published = initial.configRev
+            sessionConfig.takeWhile { it?.attachmentGeneration == live.attachmentGeneration }.collect {
+                while (isActive && attachment === active) {
+                    val latest = sessionConfig.value ?: run {
+                        coroutineContext[Job]?.cancel()
+                        return@collect
+                    }
+                    if (latest.attachmentGeneration != live.attachmentGeneration) {
+                        coroutineContext[Job]?.cancel()
+                        return@collect
+                    }
+                    if (latest.configRev <= published) break
+                    try {
+                        if (!directory.publishAttachment(write(latest, live.attachmentGeneration))) {
+                            coroutineContext[Job]?.cancel()
+                            return@collect
+                        }
+                        published = latest.configRev
+                    } catch (failure: Exception) {
+                        currentCoroutineContext().ensureActive()
+                        delay(500L)
+                    }
+                }
+            }
+        }
     }
 
     public val isAttached: Boolean
@@ -943,15 +991,7 @@ internal class AcpBridgeHandle(
                 delivery = ready.opened.systemPromptDelivery,
                 pendingFallbackParts = initialPendingFallbackParts.map { AcpPromptPart.Text(it) },
             )
-            if (envProvider is AcpBridgeDirectory) {
-                envProvider.publishAttachment(
-                    LiveAcpAttachment(
-                        agentId, active.invocationId, clientConfig.environmentId,
-                        ready.generation, active.attachmentGeneration,
-                    ),
-                )
-            }
-            val visible = synchronized(attachmentStateLock) {
+            val initial = synchronized(attachmentStateLock) {
                 if (retired) {
                     throw copyRetiredInterruption(retiredInterruption)
                 }
@@ -967,8 +1007,17 @@ internal class AcpBridgeHandle(
                 }
                 attachment = active
                 lastDisconnect = null
+                publishConfig(active, ready.bridge.observedConfigOptions(active.externalSessionId).orEmpty())
+            }
+            if (envProvider is AcpBridgeDirectory) {
+                deliverProjection(envProvider, active, checkNotNull(openedTransport?.bridgeId), initial)
+            }
+            currentCoroutineContext().ensureActive()
+            val visible = synchronized(attachmentStateLock) {
+                if (retired || process !== attempt || attachment !== active || !ready.bridge.isOpen) {
+                    throw AcpEnvironmentOfflineException(clientConfig.environmentId)
+                }
                 attempt.attachJob = null
-                ready.bridge.observedConfigOptions(active.externalSessionId)?.let { publishConfig(active, it) }
                 delivered = true
                 sessionConfig.value?.options.orEmpty()
             }

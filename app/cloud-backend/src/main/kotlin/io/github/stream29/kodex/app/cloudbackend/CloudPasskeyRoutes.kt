@@ -34,8 +34,9 @@ private suspend inline fun <T : Any> ApplicationCall.passkeyVerification(
 ): T? = try {
     verify() ?: throw PasskeyRejected("Passkey or administrator record is unavailable or changed during verification.")
 } catch (failure: PasskeyRejected) {
-    passkeyLogger.warn(failure) { "Passkey request rejected." }
-    respondNoStore(rejectionStatus, CloudErrorResponse(failure.businessDiagnostic()))
+    passkeyLogger.warn(failure.forDiagnosticLog()) { "Passkey request rejected." }
+    val message = if (rejectionStatus == HttpStatusCode.Unauthorized) "Passkey verification failed." else failure.businessDiagnostic()
+    respondNoStore(rejectionStatus, CloudErrorResponse(message))
     null
 }
 
@@ -67,6 +68,7 @@ internal fun Route.installCloudPasskeyRoutes(
     redis: SharedRedisClient,
 ) {
     val optionsLimiter = RedisIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-options", 60, 5.minutes)
+    val verifyLimiter = RedisIpAttemptLimiter(redis, config.commandAdmissionNamespace, "passkey-login-verify", 60, 5.minutes)
 
     suspend fun ApplicationCall.resolveRelyingParty(origin: EffectiveRequestOrigin): PasskeyRelyingParty? {
         val rp = PasskeyRelyingParty.from(origin)
@@ -110,6 +112,7 @@ internal fun Route.installCloudPasskeyRoutes(
         }
     }
     post("/auth/passkey/login/verify") {
+        if (!call.allowIpAttempt(verifyLimiter, proxies)) return@post
         val context = call.publicPasskeyContext() ?: return@post
         val input = call.receive<PasskeyVerifyRequest>()
         val sessionId = call.passkeyVerification(HttpStatusCode.Unauthorized) {

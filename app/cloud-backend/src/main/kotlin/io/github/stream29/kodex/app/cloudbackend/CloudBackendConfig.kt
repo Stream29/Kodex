@@ -7,10 +7,17 @@ import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
 import io.github.stream29.kodex.app.backend.persistence.CommandAdmissionRedisRoot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import java.net.URI
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import kotlin.time.Instant
+
+public enum class CloudBackendRole(public val wireValue: String) {
+    Api("api"), Worker("worker"), All("all");
+
+    internal val runsApi: Boolean get() = this != Worker
+    internal val runsWorker: Boolean get() = this != Api
+}
 
 /** Server transport, static hosting, and session configuration for [withCloudBackendServer]. */
 public data class CloudBackendServerConfig(
@@ -37,9 +44,33 @@ public data class CloudBackendServerConfig(
     public val sseMaxPerInstance: Int = DefaultSseMaxPerInstance,
     /** Pin the front door's public clientAuth leaf on a private loopback HTTPS upstream. */
     public val ingressClientCertificatePath: String? = System.getenv("KODEX_INGRESS_CERT"),
+    public val publicStaticBaseUrl: String? = null,
+    public val role: CloudBackendRole = CloudBackendRole.All,
+    public val workerProbeHost: String = DefaultWorkerProbeHost,
+    public val workerProbePort: Int = DefaultWorkerProbePort,
+    public val turnDrainTimeoutMs: Long = DefaultTurnDrainTimeoutMs,
 ) {
     init {
-        if (ingressClientCertificatePath != null) {
+        if (role != CloudBackendRole.All) {
+            val url = publicBaseUrl.orEmpty().trim()
+            val uri = runCatching { URI(url) }.getOrNull()
+            require(uri?.host != null && uri.scheme.equals("https", ignoreCase = true) &&
+                runCatching { parseNormalizedBackendEndpoint(url) }.isSuccess
+            ) { "--role ${role.wireValue} requires a valid HTTPS --public-base-url." }
+        }
+        require(workerProbeHost.isNotBlank()) { "--worker-probe-host must not be blank." }
+        require(workerProbePort in 0..65535) { "Invalid --worker-probe-port: $workerProbePort" }
+        require(turnDrainTimeoutMs >= 0) { "--turn-drain-timeout-ms must be non-negative." }
+        if (publicStaticBaseUrl != null) {
+            val uri = runCatching { URI(publicStaticBaseUrl) }.getOrNull()
+            val host = uri?.host
+            // Round-trip only the HTTPS authority: exclude credentials, paths, queries and fragments.
+            require(uri != null && host != null && '%' !in host &&
+                (uri.port == -1 || uri.port in 1..65535) &&
+                publicStaticBaseUrl == "https://${host.lowercase()}" + if (uri.port == -1) "" else ":${uri.port}"
+            ) { "--public-static-base-url must be an HTTPS origin (https://host[:port])." }
+        }
+        if (role.runsApi && ingressClientCertificatePath != null) {
             require(ingressClientCertificatePath.isNotBlank()) { "KODEX_INGRESS_CERT must not be blank." }
             require(host == "127.0.0.1" && tls != null && !insecureHttp) {
                 "KODEX_INGRESS_CERT requires HTTPS on 127.0.0.1 with --tls-cert and --tls-key, without --insecure-http."
@@ -65,6 +96,9 @@ public data class CloudBackendServerConfig(
     }
 
     public companion object {
+        public const val DefaultWorkerProbeHost: String = "0.0.0.0"
+        public const val DefaultWorkerProbePort: Int = 8081
+        public const val DefaultTurnDrainTimeoutMs: Long = 90_000L
         public const val DefaultBrowserSessionTtlSeconds: Long = 30L * 24L * 3600L
         public const val DefaultTurnKeyPrefix: String = "kodex:turn"
         public const val DefaultTurnLeaseTtlMs: Long = 5_000L

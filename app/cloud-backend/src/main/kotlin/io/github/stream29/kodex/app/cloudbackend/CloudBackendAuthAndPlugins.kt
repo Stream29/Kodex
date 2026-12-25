@@ -12,6 +12,7 @@ import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.auth.verifyDeviceToken
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
+import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
@@ -38,6 +39,7 @@ import io.ktor.server.plugins.BadRequestException
 import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.plugins.PayloadTooLargeException
 import io.ktor.server.plugins.callid.CallId
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.plugins.callid.callIdMdc
 import io.ktor.server.plugins.calllogging.CallLogging
 import io.ktor.server.plugins.calllogging.processingTimeMillis
@@ -53,6 +55,7 @@ import io.ktor.server.plugins.defaultheaders.DefaultHeaders
 import io.ktor.server.plugins.statuspages.StatusPages
 import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
+import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.sessions.SessionSerializer
 import io.ktor.server.sessions.Sessions
@@ -65,8 +68,8 @@ import java.io.IOException
 import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -95,6 +98,14 @@ internal data class CloudSessionCookie(val sessionId: String)
 internal data class CloudErrorResponse(val error: String)
 
 @Serializable
+internal data class PublicFailureResponse(val error: String, @SerialName("request_id") val requestId: String)
+
+internal fun ApplicationCall.publicFailure(): PublicFailureResponse {
+    val id = callId ?: UUID.randomUUID().toString().also { response.header(HttpHeaders.XRequestId, it) }
+    return PublicFailureResponse("Internal server error.", id)
+}
+
+@Serializable
 internal data class HealthzResponse(
     val status: String,
     @SerialName("business_protocol") val businessProtocol: String,
@@ -105,12 +116,13 @@ internal data class HealthzResponse(
 @OptIn(ExperimentalSerializationApi::class)
 internal data class ReadyzResponse(
     val status: String,
-    @SerialName("business_protocol") val businessProtocol: String,
-    val postgres: Boolean,
-    val redis: Boolean,
-    @SerialName("turn_wakeup_worker") val turnWakeupWorker: Boolean,
-    @EncodeDefault(EncodeDefault.Mode.NEVER) val failures: Map<String, String> = emptyMap(),
-)
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("business_protocol") val businessProtocol: String? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val postgres: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) val redis: Boolean? = null,
+    @EncodeDefault(EncodeDefault.Mode.NEVER) @SerialName("turn_wakeup_worker") val turnWakeupWorker: Boolean? = null,
+) {
+    val ready: Boolean get() = status == "ready"
+}
 
 @Serializable
 internal data class LoginRequest(val token: String? = null)
@@ -218,8 +230,12 @@ internal fun Application.installCloudJsonAndStatusPages() {
                 call.respondNoStore(HttpStatusCode.PayloadTooLarge, CloudErrorResponse("Request body exceeds $MaxJsonBodyBytes bytes."))
             } else {
                 val path = call.request.path().protectDiagnosticCredentials().singleLineDiagnostic()
-                authPluginsLogger.error(cause.forDiagnosticLog()) { "Unhandled error on ${call.request.httpMethod.value} $path" }
-                call.respondNoStore(HttpStatusCode.InternalServerError, CloudErrorResponse(cause.businessDiagnostic()))
+                // BusinessWire errors are encoded at the endpoint. The fallback has no verified identity.
+                val failure = call.publicFailure()
+                authPluginsLogger.error(cause.forDiagnosticLog()) {
+                    "Unhandled error on ${call.request.httpMethod.value} $path (requestId=${failure.requestId})"
+                }
+                call.respondNoStore(HttpStatusCode.InternalServerError, failure)
             }
         }
     }
@@ -369,6 +385,12 @@ internal suspend fun ApplicationCall.rejectAuth(status: HttpStatusCode, message:
     respondNoStore(status, CloudErrorResponse(message))
     authentication.challenge.complete()
     return null
+}
+
+internal suspend fun ApplicationCall.allowIpAttempt(limiter: IpAttemptLimiter, proxies: TrustedProxyAllowlist): Boolean {
+    if (limiter.tryAcquire(clientIpRateLimitKey(this, proxies))) return true
+    respondNoStore(HttpStatusCode.TooManyRequests, CloudErrorResponse("Too many requests. Try again later."))
+    return false
 }
 
 internal suspend inline fun <reified T : Any> ApplicationCall.respondNoStore(status: HttpStatusCode, payload: T) {

@@ -22,6 +22,8 @@ import java.util.HexFormat
 import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 
 /** Complete persisted cloud provider record, including backend-private tokens / API keys. */
 public data class StoredProvider(
@@ -270,6 +272,13 @@ public sealed interface OAuthRefreshInspection {
  * providers with capability upper-bound enforcement, atomic `generation` CAS, and unique labels.
  */
 public interface ProviderStore {
+    /**
+     * Wakeup signals emitted after committed provider mutations across replicas, plus listener
+     * subscribe/reconnect and fallback resync pulses.
+     */
+    public val changes: Flow<Unit>
+        get() = emptyFlow()
+
     public suspend fun listAll(): List<StoredProvider>
     public suspend fun findById(id: String): StoredProvider?
     public suspend fun findByLabel(label: String): StoredProvider?

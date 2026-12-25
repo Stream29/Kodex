@@ -277,35 +277,50 @@ internal class ClientAgentAcpHost(
 
     private val hostScope = daemonScope.supervisorChildScope()
     private val mutex = Mutex()
+    private val sessionTransition = Mutex()
     private val bridges = linkedMapOf<String, ManagedBridge>()
     private val opening = mutableMapOf<String, Job>()
+    // Removing an opening or a bridge only claims teardown. Its process may still be alive.
+    private val lifecycles = mutableMapOf<String, Job>()
+    private val unconfirmed = mutableMapOf<String, Deferred<Int>>()
+    private val closing = mutableSetOf<String>()
     private var activeSession: SessionBinding? = null
+
+    // A pipe cleanup failure is not evidence either way. A later successful exit
+    // observation can still discharge the barrier; failed observations cannot.
+    private fun forgetConfirmedExits() {
+        unconfirmed.entries.removeAll { (_, exit) -> exit.isCompleted && !exit.isCancelled }
+    }
 
     suspend fun attachSession(
         generation: ConnectionGeneration,
         sendControl: suspend (EnvironmentControlFrame) -> Unit,
         sendAcpChunk: suspend (generation: ConnectionGeneration, bridgeId: String, chunk: ByteArray) -> Unit = { _, _, _ -> },
         isAccepting: () -> Boolean = { true },
-    ) {
-        val (stale, staleOpenings) = mutex.withLock {
-            val different = activeSession?.generation != generation
-            val stale = if (different) takeBridges() else emptyList()
-            val staleOpenings = if (different) takeOpenings() else emptyList()
+    ) = sessionTransition.withLock {
+        val different = mutex.withLock { activeSession?.generation != generation }
+        if (different) drainSession()
+        mutex.withLock {
+            forgetConfirmedExits()
+            check(unconfirmed.isEmpty()) { "Previous ACP process termination was not confirmed." }
             activeSession = SessionBinding(generation, isAccepting, sendControl, sendAcpChunk)
-            stale to staleOpenings
         }
-        staleOpenings.forEach { it.cancel() }
-        stale.forEach { closeManagedBridge(it) }
     }
 
-    suspend fun detachSession(generation: ConnectionGeneration) {
-        val (toClose, toCancel) = mutex.withLock {
-            if (activeSession?.generation != generation) return
+    suspend fun detachSession(generation: ConnectionGeneration) = sessionTransition.withLock {
+        if (mutex.withLock { activeSession?.generation == generation }) drainSession()
+    }
+
+    private suspend fun drainSession() = withContext(NonCancellable) {
+        val (toClose, jobs) = mutex.withLock {
             activeSession = null
-            takeBridges() to takeOpenings()
+            opening.clear()
+            takeBridges() to lifecycles.values.toList()
         }
-        toCancel.forEach { it.cancel() }
-        toClose.forEach { closeManagedBridge(it) }
+        toClose.forEach { stopClaimedBridge(it, BridgeStopSignal.SessionDetached) }
+        jobs.forEach { it.cancel() }
+        jobs.forEach { it.join() }
+        mutex.withLock { lifecycles.clear() }
     }
 
     suspend fun cancelOpenings(generation: ConnectionGeneration) {
@@ -329,12 +344,15 @@ internal class ClientAgentAcpHost(
             if (current == null || current.generation != frame.generation || !current.canAccept()) {
                 return@withLock false
             }
-            if (frame.bridgeId in opening || frame.bridgeId in bridges) return@withLock false
+            if (frame.bridgeId in lifecycles || frame.bridgeId in closing || frame.bridgeId in unconfirmed) {
+                return@withLock false
+            }
             binding = current
             slotJob = hostScope.launch(start = CoroutineStart.LAZY) {
                 runOpeningBridge(frame, binding, currentCoroutineContext()[Job]!!)
             }
             opening[frame.bridgeId] = slotJob
+            lifecycles[frame.bridgeId] = slotJob
             true
         }
         if (admitted) slotJob.start()
@@ -612,11 +630,13 @@ internal class ClientAgentAcpHost(
                 try {
                     processSession?.closeAndJoin()
                 } catch (failure: Throwable) {
+                    processSession?.exitCode?.let { exit -> mutex.withLock { unconfirmed[frame.bridgeId] = exit } }
                     recordCleanup(failure)
                 } finally {
                     mutex.withLock {
                         takeOpening(frame.bridgeId, slotJob)
                         if (bridges[frame.bridgeId] === acceptedBridge) bridges.remove(frame.bridgeId)
+                        if (lifecycles[frame.bridgeId] === slotJob) lifecycles.remove(frame.bridgeId)
                     }
                     val exit = processSession?.exitCode
                     if (acceptedBridge == null && exit != null && exit.isCompleted && !exit.isCancelled) {
@@ -718,12 +738,28 @@ internal class ClientAgentAcpHost(
     }
 
     suspend fun handleClose(frame: EnvironmentControlFrame.AcpBridgeClose) {
-        val (openingJob, managed) = mutex.withLock {
-            if (activeSession?.generation != frame.generation) return
-            opening.remove(frame.bridgeId) to bridges.remove(frame.bridgeId)
+        val id = frame.bridgeId
+        val (binding, job, managed) = mutex.withLock {
+            val current = activeSession?.takeIf { it.generation == frame.generation } ?: return
+            if (!closing.add(id)) return
+            val lifecycle = lifecycles[id]
+            opening.remove(id)?.cancel()
+            Triple(current, lifecycle, bridges.remove(id))
         }
-        openingJob?.cancel()
         managed?.let { stopClaimedBridge(it, BridgeStopSignal.RemoteClose) }
+        hostScope.launch {
+            try {
+                job?.join()
+                val confirmed = mutex.withLock {
+                    if (lifecycles[id] === job) lifecycles.remove(id)
+                    forgetConfirmedExits()
+                    activeSession === binding && binding.canAccept() && id !in unconfirmed && id !in lifecycles
+                }
+                if (confirmed) pushState(binding, id, AcpBridgeState.Terminated, emptyList())
+            } finally {
+                withContext(NonCancellable) { mutex.withLock { closing.remove(id) } }
+            }
+        }
     }
 
     suspend fun shutdownAndJoin() {

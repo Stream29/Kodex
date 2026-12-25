@@ -51,6 +51,7 @@ public class EnvironmentFileSystem(
 
         public suspend fun validateDirectory(
             hub: EnvironmentChannel?, environmentId: String, query: DirectoryQuery, requireAbsoluteOrHome: Boolean = false,
+            expectedGeneration: ConnectionGeneration? = null,
         ): DirectoryValidationResult {
             if (query.path.isBlank() || '\u0000' in query.path) {
                 return DirectoryValidationResult.Failure(
@@ -64,7 +65,7 @@ public class EnvironmentFileSystem(
             } catch (failure: IllegalArgumentException) {
                 return DirectoryValidationResult.Failure(DirectoryQueryFailure.UnknownEnvironment, details = hub.diagnostics.describe(failure))
             }
-            return EnvironmentFileSystem(hub, id).validateDirectory(query, requireAbsoluteOrHome)
+            return EnvironmentFileSystem(hub, id).validateDirectory(query, requireAbsoluteOrHome, expectedGeneration)
         }
 
         public suspend fun listEntries(
@@ -108,6 +109,7 @@ public class EnvironmentFileSystem(
     private suspend fun validateDirectory(
         query: DirectoryQuery,
         requireAbsoluteOrHome: Boolean = false,
+        expectedGeneration: ConnectionGeneration? = null,
     ): DirectoryValidationResult {
         val descriptor = hub.inventory.get(environmentId)
         descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
@@ -117,7 +119,13 @@ public class EnvironmentFileSystem(
                 details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
                 else "The directory path could not be resolved against the daemon's launch base.",
             )
-        return when (val result = stat(EnvironmentOperation.StatFile(targetPath))) {
+        if (expectedGeneration != null && hub.activeGeneration(environmentId) != expectedGeneration) {
+            return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+        }
+        val result = dispatchTyped<EnvironmentOperationResult.FileStat>(
+            EnvironmentOperation.StatFile(targetPath), expectedGeneration = expectedGeneration,
+        )
+        return when (result) {
             is RemoteExecutionResult.Success -> {
                 val validated = result.value
                 val canonical = validated.canonicalPath

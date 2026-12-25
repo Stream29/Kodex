@@ -2,6 +2,8 @@ package io.github.stream29.kodex.provider.llm.acp
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.backend.AcpBridgeDirectory
+import io.github.stream29.kodex.acp.backend.AcpBridgeQueries
+import io.github.stream29.kodex.acp.backend.readBindingForObservation
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
@@ -13,15 +15,12 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
 import io.github.stream29.kodex.agentruntime.contract.LiveAcpAttachment
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Continuation
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.TimeSource
@@ -45,6 +44,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -98,10 +98,7 @@ internal class DefaultAcpBridgeRegistry(
         val attachmentIdentity: Any?,
     )
 
-    private data class ObservedBinding(
-        val runner: AgentRunnerSettings.Acp,
-        val cursor: Continuation.Acp?,
-    )
+    private val queries = (envProvider as? AcpBridgeDirectory)?.let { AcpBridgeQueries(it, configService, storageForAgent) }
 
     init { require(idleTtl >= Duration.ZERO) { "ACP bridge idle TTL must not be negative." } }
 
@@ -468,6 +465,7 @@ internal class DefaultAcpBridgeRegistry(
 
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>> = flow {
+        queries?.let { return@flow emitAll(it.observeConfigOptions(key)) }
         val storage = storageForAgent(key.agentId)
         // The first frame is also the unary snapshot: resolve the live attachment before falling back to history.
         val entryUpdates = entries.map { it[key] }.distinctUntilChanged().flatMapLatest { entry ->
@@ -515,7 +513,18 @@ internal class DefaultAcpBridgeRegistry(
         beforeWrite: suspend () -> Unit,
         commit: suspend (report: (AcpConfigCommit) -> Unit) -> T,
     ): T {
-        val entry = synchronized(lock) { entries.value[key]?.also { pin(it) } } ?: return commit {}
+        val process = (envProvider as? AcpBridgeDirectory)?.captureProcess(key.agentId)
+        val entry = synchronized(lock) {
+            entries.value[key]?.takeIf { envProvider !is AcpBridgeDirectory ||
+                (process != null && process.bridgeId == it.handle.processId()) }?.also { pin(it) }
+        }
+        if (entry == null) {
+            if (process != null) {
+                beforeWrite()
+                process.action.retire()
+            }
+            return commit {}
+        }
         try {
             return entry.promptMutex.withLock {
                 requireCurrent(key, entry)
@@ -531,24 +540,6 @@ internal class DefaultAcpBridgeRegistry(
         }
     }
 
-    private suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey): ObservedBinding? =
-        try {
-            readBinding(key)
-        } catch (_: RevertClockMismatchException) {
-            readBinding(key)
-        }
-
-    private suspend fun KodexAgentStorage.readBinding(key: AcpBridgeKey): ObservedBinding? {
-        val frontier = currentMainTrackFrontier()
-        if (frontier.mainTrackIndex == 0L) return null
-        val settings = getLastCommitsIn(
-            1L..frontier.mainTrackIndex, setOf(CommitType.SnapshotLlmSettings), limit = 1, expectedRevertClock = frontier.revertClock,
-        ).lastOrNull()?.commit as? KodexAgentSettings ?: return null
-        val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
-        if (settings.cwd != key.cwd || runner.providerConfig.clientConfigId != key.clientConfigId) return null
-        return ObservedBinding(runner, activeAcpContinuationWithIndex(settings, frontier)?.cursor)
-    }
-
     override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) {
         val removed = synchronized(lock) {
             if (closed) return
@@ -560,13 +551,23 @@ internal class DefaultAcpBridgeRegistry(
         removed.forEach { it.handle.retire(AcpEnvironmentOfflineException(envId)) }
     }
 
-    override suspend fun closeAgent(agentId: AgentId) {
-        try {
-            (envProvider as? AcpBridgeDirectory)?.closeAgent(agentId)
-        } finally {
-            removeEntries { key, _ -> key.agentId == agentId }.forEach { it.handle.close() }
+    override suspend fun captureRetirement(agentId: AgentId): AcpRetirement {
+        val local = snapshotActiveEntries().filter { it.key.agentId == agentId }
+        val process = (envProvider as? AcpBridgeDirectory)?.captureProcess(agentId)
+        return AcpRetirement {
+            try {
+                process?.action?.retire()
+            } finally {
+                removeEntries { key, entry ->
+                    local.any { it.key == key && it.entry === entry && it.acquireCount == entry.acquireCount &&
+                        it.attachmentIdentity === entry.handle.currentAttachmentIdentity() } &&
+                        (envProvider !is AcpBridgeDirectory || entry.handle.processId() == process?.bridgeId)
+                }.forEach { it.handle.close() }
+            }
         }
     }
+
+    override suspend fun closeAgent(agentId: AgentId) = captureRetirement(agentId).retire()
 
     override suspend fun close() {
         shutdown()

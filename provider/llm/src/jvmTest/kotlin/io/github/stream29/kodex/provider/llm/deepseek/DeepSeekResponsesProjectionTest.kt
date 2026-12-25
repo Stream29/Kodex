@@ -11,7 +11,6 @@ import io.github.stream29.kodex.agentstate.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.modelWindowAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
@@ -36,7 +35,7 @@ private val reasoning = ResponseItem.Reasoning(
     content = listOf(ReasoningItemContent.Text("first"), ReasoningItemContent.ReasoningText("second")),
 )
 
-private fun assertMediaPair(call: ResponseItem, output: ResponseItem, id: String, path: String) {
+private fun assertMediaPair(call: ResponseItem, output: ResponseItem, id: String, path: String, image: String = "x") {
     val request = assertIs<ResponseItem.FunctionCall>(call)
     assertNull(request.id)
     assertEquals(id, request.callId)
@@ -45,7 +44,8 @@ private fun assertMediaPair(call: ResponseItem, output: ResponseItem, id: String
     val result = assertIs<ResponseItem.FunctionCallOutput>(output)
     assertEquals(id, result.callId)
     val body = assertIs<FunctionCallOutputBody.ContentItems>(result.output.body)
-    assertIs<FunctionCallOutputContentItem.InputImage>(body.items.single())
+    val content = assertIs<FunctionCallOutputContentItem.InputImage>(body.items.single())
+    assertEquals("data:image/png;base64,$image", content.imageUrl)
 }
 
 val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
@@ -77,7 +77,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         val commits = listOf(StableReasoning(reasoning), note, media, note, patch, testAssistantMessage("next"), media)
         val replay = projectDeepSeekHistory(commits, pro)
         assertEquals(10, replay.size)
-        assertMediaPair(replay[1], replay[3], "3", "frame.png")
+        assertMediaPair(replay[1], replay[3], "3", "frame.png", "x".repeat(8192))
         val failed = assertIs<ResponseItem.CustomToolCall>(replay[2])
         assertEquals("1", failed.callId)
         assertEquals("apply_patch", failed.name)
@@ -103,8 +103,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
     test("active rounds cannot lose a known boundary; older rounds stay paired") {
         val media = testCompletedTool(testFunctionCall("image", "1"), "x")
         val window = ResponsesWindow(flashSettings, deepSeek, "", emptyList(), null, 0L)
-        val pending = listOf(PendingReadMedia(media.callId, media.itemId, media.arguments))
-        val first = ReplaySlot(media, generation = 1L, expected = pending)
+        val first = ReplaySlot(media, generation = 1L, group = ReplayToolGroup(setOf(media.callId), null, null))
         val second = first.copy(generation = 2L)
         val plain = StableReasoning(reasoning.copy(encryptedContent = null))
         fun checkBoundary(separator: AgentCommit) {
@@ -165,27 +164,16 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         }
     }
 
-    test("DeepSeek ET replay preserves verified groups and rejects invalid, borrowed, or non-protocol IDs") {
+    test("DeepSeek replay requires closed groups and checks plaintext or ET only for imports") {
         var reqSeq = 1
-        fun receipt() = StableResponsesObservation(TokenCountDiagnostics(
-            responses = ResponsesRequestDiagnostics("r-${reqSeq++}", "ds", "2026-12-25T00:00:00Z", 1L, "Success", emptyList()),
+        fun receipt(provider: String = "ds", model: String? = flash.value) = StableResponsesObservation(TokenCountDiagnostics(
+            requestedModel = model,
+            responses = ResponsesRequestDiagnostics("r-${reqSeq++}", provider, "2026-12-25T00:00:00Z", 1L, "Success", emptyList()),
         ))
-        fun mediaOf(id: String): Pair<PendingReadMedia, StableReadMedia> {
-            val call = testFunctionCall("img", id)
-            val tool = testCompletedTool(call, "x")
+        fun mediaOf(id: String, image: String = "x"): Pair<PendingReadMedia, StableReadMedia> {
+            val call = testFunctionCall(id, id)
+            val tool = testCompletedTool(call, image)
             return PendingReadMedia(tool.callId, tool.itemId, tool.arguments) to tool
-        }
-        class RecordingStorage(private val delegate: KodexAgentStorage) : KodexAgentStorage by delegate {
-            var queriedPending = false
-            override suspend fun getFirstCommitsIn(
-                range: LongRange,
-                types: Set<CommitType>,
-                limit: Int,
-                expectedRevertClock: RevertClock?,
-            ): List<IndexedAgentCommit> {
-                if (CommitType.SnapshotPendingTools in types) queriedPending = true
-                return delegate.getFirstCommitsIn(range, types, limit, expectedRevertClock)
-            }
         }
         suspend fun eval(
             storage: InMemoryKodexAgentStorage,
@@ -194,18 +182,16 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             settled: List<AgentCommit.CompletedTool> = emptyList(),
             cause: HandoffCause = HandoffCause.Unreadable,
             selecting: Boolean = true,
-        ): Triple<Boolean, Result<ResponsesRequestInput>, Result<CompactionPoint?>> {
+        ): Pair<Result<ResponsesRequestInput>, Result<CompactionPoint?>> {
             val head = storage.currentHead()
             val through = HistoryPosition(head.headIndex, Int.MAX_VALUE)
-            val rec = RecordingStorage(storage)
-            val slots = rec.responsesSlots(
+            val slots = storage.responsesSlots(
                 storage.modelWindowAt(head.headIndex, head.revertClock), head.revertClock, through,
                 settled, deepSeek = protocol === deepSeek, selecting = selecting,
             )
             val window = ResponsesWindow(settings, protocol, "", emptyList(), storage.agentId, head.revertClock.value)
             val pointer = pureHandoffCheckpoint(through)
-            return Triple(
-                rec.queriedPending,
+            return Pair(
                 runCatching { window.project(slots) },
                 runCatching { window.select(slots, pointer, limit = null, cause = cause, capacity = null) },
             )
@@ -217,15 +203,13 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
         fun summaryCount(point: CompactionPoint?): Int =
             (point as CompactionPoint.Pruned).items.count { it is CompactionPoint.Summary }
 
-        // Positive: first ET group, consecutive reasoning -> non-00 ET, same-generation parallel ET, and settled ET.
         run {
             val s = InMemoryKodexAgentStorage(flashSettings, AgentId(601))
             val (p0, t0) = mediaOf("call_00_ET_first")
             s.appendTestCommits(testUserMessage("u"))
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p0)))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t0)
-            val (queried, proj, sel) = eval(s, cause = HandoffCause.Soft)
-            assertTrue(queried)
+            val (proj, sel) = eval(s, cause = HandoffCause.Soft)
             assertEquals(listOf("call_00_ET_first"), callIds(proj.getOrThrow()))
             assertNull(sel.getOrThrow())
         }
@@ -234,52 +218,65 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             val (p1, t1) = mediaOf("call_00_plain")
             val (p2, t2) = mediaOf("call_02_ET_next")
             s.appendTestCommits(testUserMessage("u"))
-            s.appendTestCommits(StableReasoning(reasoning.copy(encryptedContent = null)), receipt(), Snapshot.PendingTools(listOf(p1)))
+            s.appendTestCommits(
+                StableReasoning(reasoning.copy(encryptedContent = null)), receipt(model = pro.value), Snapshot.PendingTools(listOf(p1)),
+            )
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t1)
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p2)))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t2)
-            val (_, proj, sel) = eval(s, cause = HandoffCause.Soft)
+            val (proj, sel) = eval(s, cause = HandoffCause.Soft)
             assertEquals(listOf("call_00_plain", "call_02_ET_next"), callIds(proj.getOrThrow()))
             assertNull(sel.getOrThrow())
         }
         run {
             val s = InMemoryKodexAgentStorage(flashSettings, AgentId(603))
-            val (p1, t1) = mediaOf("call_12_ET_p1")
-            val (p2, t2) = mediaOf("call_13_ET_p2")
-            s.appendTestCommits(testUserMessage("u"))
+            val user = testUserMessage("u")
+            val summary = StableReasoning(reasoning.copy(content = null, encryptedContent = null))
+            val (p0, t0) = mediaOf("summary-only", "YQ==")
+            val (p1, t1) = mediaOf("parallel-1", "Yg==")
+            val (p2, t2) = mediaOf("parallel-2", "Yw==")
+            s.appendTestCommits(user)
+            s.appendTestCommits(summary, receipt(), Snapshot.PendingTools(listOf(p0)))
+            s.appendTestCommits(Snapshot.PendingTools(emptyList()), t0)
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p1, p2)))
             s.appendTestCommits(Snapshot.PendingTools(listOf(p2)), t1)
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t2)
-            val (_, proj, sel) = eval(s, cause = HandoffCause.Soft)
-            assertEquals(listOf("call_12_ET_p1", "call_13_ET_p2"), callIds(proj.getOrThrow()))
+            val (proj, sel) = eval(s, cause = HandoffCause.Soft, selecting = false)
+            val input = proj.getOrThrow().input
+            assertEquals(7, input.size)
+            assertMediaPair(input[1], input[2], "summary-only", "summary-only.png", "YQ==")
+            assertMediaPair(input[3], input[5], "parallel-1", "parallel-1.png", "Yg==")
+            assertMediaPair(input[4], input[6], "parallel-2", "parallel-2.png", "Yw==")
             assertNull(sel.getOrThrow())
+            val retained = CompactionPoint.Pruned(listOf(user, summary, t0, t1, t2))
+            s.appendTestCommits(retained)
+            s.appendTestCommits(CompactionPoint.Repaired(listOf(retained)))
+            val (reloaded, replacement) = eval(s, cause = HandoffCause.Soft)
+            assertEquals(input, reloaded.getOrThrow().input)
+            assertNull(replacement.getOrThrow())
         }
         run {
             val s = InMemoryKodexAgentStorage(flashSettings, AgentId(604))
-            val (p, t) = mediaOf("call_00_ET_settled")
+            val (p, t) = mediaOf("settled")
             s.appendTestCommits(testUserMessage("u"))
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p)))
-            val (queriedDs, projDs, selDs) = eval(s, settled = listOf(t), cause = HandoffCause.Soft, selecting = false)
-            assertTrue(queriedDs)
-            assertEquals(listOf("call_00_ET_settled"), callIds(projDs.getOrThrow()))
+            val (projDs, selDs) = eval(s, settled = listOf(t), cause = HandoffCause.Soft, selecting = false)
+            assertEquals(listOf("settled"), callIds(projDs.getOrThrow()))
             assertNull(selDs.getOrThrow())
-            val (queriedGpt, projGpt, _) = eval(
+            val (projGpt, _) = eval(
                 s, settings = testResponsesSettings(), protocol = OpenAiResponsesProtocol.CodexApi,
                 settled = listOf(t), cause = HandoffCause.Soft, selecting = true,
             )
-            assertFalse(queriedGpt)
             assertTrue(projGpt.isSuccess)
         }
 
-        // Negative: plain empty reasoning, substring-only ET ID, missing evidence, mismatch, missing item.
-        for (badId in listOf("call_00_plain_noreas", "foo_00_ET_fake", "call_00_ab_ET_cd", "call_00_ET_")) {
+        for (source in listOf(receipt(model = null), receipt(model = pro.value), receipt(provider = "other"))) {
             val s = InMemoryKodexAgentStorage(flashSettings, AgentId(610))
-            val (p, t) = mediaOf(badId)
+            val (p, t) = mediaOf("foo_00_ET_fake")
             s.appendTestCommits(testUserMessage("u"))
-            s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p)))
+            s.appendTestCommits(source, Snapshot.PendingTools(listOf(p)))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
-            val (queried, proj, sel) = eval(s)
-            assertFalse(queried, "must not query pending for $badId")
+            val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
             val pruned = assertIs<CompactionPoint.Pruned>(sel.getOrThrow())
             assertTrue(keptIds(pruned).isEmpty())
@@ -292,7 +289,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(testUserMessage("u"))
             s.appendTestCommits(receipt())
             s.appendTestCommits(t)
-            val (_, proj, sel) = eval(s)
+            val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
             assertTrue(keptIds(sel.getOrThrow()).isEmpty())
         }
@@ -302,11 +299,11 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             val (p1, t1) = mediaOf("call_00_ET_adj")
             val (p2, t2) = mediaOf("call_01_plain_adj")
             s.appendTestCommits(testUserMessage("u"))
-            s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p1)))
+            s.appendTestCommits(receipt(model = pro.value), Snapshot.PendingTools(listOf(p1)))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t1)
-            s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p2)))
+            s.appendTestCommits(receipt(model = pro.value), Snapshot.PendingTools(listOf(p2)))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t2)
-            val (_, proj, sel) = eval(s)
+            val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
             val pruned = sel.getOrThrow()
             assertEquals(listOf("call_00_ET_adj"), keptIds(pruned))
@@ -319,7 +316,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(testUserMessage("u"))
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p.copy(arguments = ReadMediaToolArguments("other.png")))))
             s.appendTestCommits(Snapshot.PendingTools(emptyList()), t)
-            val (_, proj, sel) = eval(s)
+            val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
             assertTrue(keptIds(sel.getOrThrow()).isEmpty())
         }
@@ -331,7 +328,7 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             s.appendTestCommits(testUserMessage("u"))
             s.appendTestCommits(receipt(), Snapshot.PendingTools(listOf(p1, p2)))
             s.appendTestCommits(Snapshot.PendingTools(listOf(p2)), t1)
-            val (_, proj, sel) = eval(s)
+            val (proj, sel) = eval(s)
             assertIs<ReplayProjectionFailure>(proj.exceptionOrNull())
             assertTrue(keptIds(sel.getOrThrow()).isEmpty())
         }
@@ -341,19 +338,20 @@ val deepSeekResponsesProjectionTest by testSuite(compartment = { TestCompartment
             val pointer = pureHandoffCheckpoint(HistoryPosition(3L, Int.MAX_VALUE))
             val (p1, t1) = mediaOf("call_00_ET_g1")
             val (p2, t2) = mediaOf("call_01_ET_g2")
+            val group = ReplayToolGroup(setOf(p1.callId, p2.callId), "ds", flash.value)
             val user = ReplaySlot(testUserMessage("u"), origin = HistoryPosition(1L, 0), inbound = true)
             val crossGen = listOf(
                 user,
-                ReplaySlot(t1, origin = HistoryPosition(2L, 0), generation = 2L, expected = listOf(p1, p2)),
-                ReplaySlot(t2, origin = HistoryPosition(3L, 0), generation = null, expected = listOf(p1, p2)),
+                ReplaySlot(t1, origin = HistoryPosition(2L, 0), generation = 2L, group = group),
+                ReplaySlot(t2, origin = HistoryPosition(3L, 0), generation = null, group = group),
             )
             assertIs<ReplayProjectionFailure>(runCatching { window.project(crossGen) }.exceptionOrNull())
             assertTrue(keptIds(window.select(crossGen, pointer, null, HandoffCause.Unreadable, null)).isEmpty())
 
             val duplicate = listOf(
                 user,
-                ReplaySlot(t1, origin = HistoryPosition(2L, 0), generation = 2L, expected = listOf(p1, p2)),
-                ReplaySlot(t1, origin = HistoryPosition(3L, 0), generation = 2L, expected = listOf(p1, p2)),
+                ReplaySlot(t1, origin = HistoryPosition(2L, 0), generation = 2L, group = group),
+                ReplaySlot(t1, origin = HistoryPosition(3L, 0), generation = 2L, group = group),
             )
             assertIs<ReplayProjectionFailure>(runCatching { window.project(duplicate) }.exceptionOrNull())
             assertIs<ReplayProjectionFailure>(

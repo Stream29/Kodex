@@ -7,8 +7,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.auth.AuthRevocationScope
+import io.github.stream29.kodex.auth.monitorAuthRevocations
 import io.github.stream29.kodex.auth.ActiveAgentCliCredential
 import io.github.stream29.kodex.auth.AgentCliCredentialRegistry
 import io.github.stream29.kodex.auth.AgentCliCredentialStore
@@ -19,6 +20,7 @@ import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
+import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
@@ -26,6 +28,18 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
+
+/** One shared listener per API. A dropped Pub/Sub hint must not extend the CLI check interval. */
+public suspend fun monitorCloudCredentialRevocations(
+    bus: RedisPubSubBus,
+    namespace: String,
+    authReverifyIntervalMs: Long,
+    reverifyConnections: suspend () -> Unit,
+    reverifySubscriptions: suspend (AuthRevocationScope) -> Unit,
+): Unit = monitorAuthRevocations(
+    { notify -> listenForAuthRevocations(bus, namespace, notify) },
+    authReverifyIntervalMs.coerceAtMost(5_000L), reverifyConnections, reverifySubscriptions,
+)
 
 public suspend fun AgentCliCredentialRegistry.revokeByEnvironment(
     environmentId: EnvironmentId, generation: ConnectionGeneration? = null,
@@ -41,14 +55,13 @@ internal data class AgentCliHostAgent(
 public class CloudAgentCliHostLiveness internal constructor(
     private val readAgent: suspend (AgentId) -> AgentCliHostAgent?,
     private val activeGeneration: suspend (EnvironmentId) -> ConnectionGeneration?,
-    private val readTurnState: suspend (AgentId) -> TurnState,
     private val hasLiveBridge: suspend (AgentCliHostKey) -> Boolean,
     private val hasLiveTerminal: suspend (AgentCliHostKey) -> Boolean,
 ) : AgentCliHostLiveness {
     public constructor(
         database: PostgresDatabase,
         generation: suspend (EnvironmentId) -> ConnectionGeneration?,
-        turnStore: TurnStore?,
+        @Suppress("UNUSED_PARAMETER") turnStore: TurnStore?,
         acpBridges: AcpBridgeRegistry?,
         terminalStore: TerminalStore?,
     ) : this(
@@ -71,7 +84,6 @@ public class CloudAgentCliHostLiveness internal constructor(
             }
         },
         activeGeneration = generation,
-        readTurnState = { agentId -> turnStore?.getTurnState(agentId) ?: TurnState.NotActive },
         hasLiveBridge = { host ->
             val gen = host.connectionGeneration
             gen != null && acpBridges?.hasLiveBridge(
@@ -100,9 +112,9 @@ public class CloudAgentCliHostLiveness internal constructor(
         }
         val agent = readAgent(host.agentId) ?: return false
         if (agent.environmentId != host.environmentId.value) return false
-        // Another ACP invocation can hold a valid turn lease for this same Agent.
-        val live = if (agent.acp) hasLiveBridge(host) else readTurnState(host.agentId) is TurnState.Active
-        return live && activeGeneration(host.environmentId) == generation
+        // Generation-bound tokens are issued only by the socket's ACP launcher. Switching
+        // to another runner must not turn such a token into a generic active-Turn credential.
+        return agent.acp && hasLiveBridge(host) && activeGeneration(host.environmentId) == generation
     }
 }
 

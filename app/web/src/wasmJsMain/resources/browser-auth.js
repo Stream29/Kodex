@@ -149,7 +149,8 @@ let appAwaitingReady = false;
 let registeredMount = null;
 let appMounted = false;
 let moduleFailure = null;
-let wasmPreloaded = false;
+let staticOrigin = null;
+let embeddedModelDigest;
 let swRegistrationPromise = null;
 let swWarmPromise = null;
 let fontDonationEpoch = 0;
@@ -729,6 +730,10 @@ function startHotSpeculation(gen) {
 
 async function repairAsset(pathOrUrl) {
     invalidateHandoff();
+    // Uncontrolled theme fonts have already exhausted their verified network fallback.
+    if (staticOrigin && !isControlledByOwnScope()) {
+        return { ok: false, repaired: false, reason: "no-controlled-cache" };
+    }
     return requestAssetRepair(pathOrUrl);
 }
 
@@ -778,6 +783,105 @@ async function sha256Hex(bytes) {
     return Array.from(digest, (value) => value.toString(16).padStart(2, "0")).join("");
 }
 
+function canonicalStaticOrigin(value) {
+    if (!value) return null;
+    try {
+        const url = new URL(value);
+        const host = url.hostname;
+        const validHost = host.startsWith("[") || (host.length <= 253 && host.split(".").every(
+            label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
+        return validHost && url.protocol === "https:" && url.origin === value && url.port !== "0" ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+async function verifiedModel() {
+    if (!isProductionManifest || shellManifest.model.assets.length !== shellManifest.assetsByPath.size) return false;
+    embeddedModelDigest ??= sha256Hex(new TextEncoder().encode(JSON.stringify(shellManifest.model)));
+    return await embeddedModelDigest === docRelease;
+}
+
+function isStartupWasm(asset) {
+    return (asset?.role === "app-wasm" || asset?.role === "skiko-wasm") &&
+        asset.policy === "immutable-sw-startup" && asset.mime === "application/wasm" &&
+        asset.path === `${asset.sha256}.wasm` && asset.url === asset.path;
+}
+
+function isPageStaticObject(asset) {
+    if (!asset || !Number.isSafeInteger(asset.bytes) || asset.bytes <= 0 || !hex64Pattern.test(asset.sha256) ||
+        shellManifest.assetsByRole.get(asset.role)?.length !== 1) return false;
+    if (isStartupWasm(asset)) return true;
+    if (asset.url !== `${asset.path}?h=${asset.sha256}`) return false;
+    if (asset.mime === "text/javascript" && asset.policy === "immutable-sw-startup") {
+        return (asset.role === "app-script" && asset.path === "kodex-web.js") ||
+            (asset.role === "mermaid-engine" && asset.path === mermaidPath);
+    }
+    return asset.mime === "font/ttf" && /^composeResources\/\w[\w.]*\/font\/[\w-]+\.ttf$/.test(asset.path) &&
+        (asset.policy === "immutable-sw-startup" || asset.policy === "immutable-sw-lazy") &&
+        ["startup-font-sc", "startup-font-mono-regular", "startup-font-mono-bold",
+            "math-font", "symbols-font", "symbols-2-font", "emoji-font"].includes(asset.role);
+}
+
+async function readVerifiedBytes(response, asset, onReceivedBytes) {
+    const reader = response.body.getReader();
+    const bytes = new Uint8Array(asset.bytes);
+    let received = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (received + value.byteLength > bytes.length) throw new RangeError("Oversized static asset");
+            bytes.set(value, received);
+            received += value.byteLength;
+            onReceivedBytes?.(received);
+        }
+    } catch (error) {
+        void reader.cancel().catch(() => {});
+        throw error;
+    } finally {
+        reader.releaseLock();
+    }
+    if (received !== asset.bytes || await sha256Hex(bytes) !== asset.sha256) {
+        throw Object.assign(new Error(`Integrity check failed: ${asset.path}`), { code: "INTEGRITY" });
+    }
+    return bytes.buffer;
+}
+
+// Accept only the document's logical URL. The caller never chooses a host, key, digest or headers.
+async function fetchVerifiedAssetBytes(url, { cache = "default", signal, onReceivedBytes } = {}) {
+    const asset = [...shellManifest.assetsByPath.values()].find(item => new URL(item.url, base).href === url);
+    if (!isPageStaticObject(asset) || !await verifiedModel()) throw new Error("Invalid static asset metadata");
+    const download = async (target, timeout) => {
+        const deadline = AbortSignal.timeout?.(timeout);
+        const response = await fetch(target, {
+            mode: "cors", credentials: "omit", redirect: "error", cache, referrerPolicy: "strict-origin",
+            signal: signal && deadline && AbortSignal.any ? AbortSignal.any([signal, deadline]) : signal ?? deadline,
+        });
+        const mime = response.headers.get("Content-Type")?.split(";")[0].trim().toLowerCase();
+        if (response.status !== 200 || response.redirected || response.type === "opaque" ||
+            response.type === "opaqueredirect" || response.url !== target || !response.body ||
+            !(mime === asset.mime || (asset.mime === "text/javascript" && mime === "application/javascript") ||
+                (asset.mime === "font/ttf" && ["application/font-sfnt", "application/x-font-ttf"].includes(mime)))) {
+            void response.body?.cancel().catch(() => {});
+            throw new Error(`Unexpected ${asset.path} response (HTTP ${response.status})`);
+        }
+        const bytes = await readVerifiedBytes(response, asset, onReceivedBytes);
+        signal?.throwIfAborted();
+        return bytes;
+    };
+    const mermaid = asset.role === "mermaid-engine";
+    if (staticOrigin && !isControlledByOwnScope()) {
+        try {
+            return await download(`${staticOrigin}/web/${asset.sha256}/${asset.path}`, mermaid ? 4_000 : 30_000);
+        } catch (error) {
+            if (signal?.aborted) throw error;
+            onReceivedBytes?.(0);
+        }
+    }
+    return download(url, mermaid ? 10_000 : 60_000);
+}
+
 async function mermaidAsset() {
     if (!globalThis.crypto?.subtle?.digest) return null;
     if (assetMode === "development" && !isProductionManifest && !shellManifest.corrupted) {
@@ -789,12 +893,7 @@ async function mermaidAsset() {
     }
     if (assetMode !== "production" || !isProductionManifest) return null;
     const entry = shellManifest.assetsByPath.get(mermaidPath);
-    if (entry?.role !== "mermaid-engine" || shellManifest.assetsByRole.get(entry.role)?.length !== 1 ||
-        entry.policy !== "immutable-sw-startup" || entry.mime !== "text/javascript" ||
-        !Number.isSafeInteger(entry.bytes) || entry.bytes <= 0 || !hex64Pattern.test(entry.sha256) ||
-        entry.url !== `${mermaidPath}?h=${entry.sha256}` ||
-        shellManifest.model.assets.length !== shellManifest.assetsByPath.size ||
-        await sha256Hex(new TextEncoder().encode(JSON.stringify(shellManifest.model))) !== docRelease) return null;
+    if (!isPageStaticObject(entry) || !await verifiedModel()) return null;
     return resolveAssetMeta(mermaidPath);
 }
 
@@ -809,10 +908,12 @@ async function cachedMermaidBytes(url) {
     }
 }
 
-async function fetchMermaidBytes(url, cache) {
+async function fetchMermaidBytes(asset, cache) {
+    const { url, bytes, sha256 } = asset;
+    if (isProductionManifest) return fetchVerifiedAssetBytes(url, { cache });
     const response = await fetch(url, { ...staticFetchOptions, cache, signal: AbortSignal.timeout?.(10_000) });
     if (response.status !== 200) throw new Error(`Mermaid HTTP ${response.status}`);
-    return response.arrayBuffer();
+    return readVerifiedBytes(response, { path: mermaidPath, bytes, sha256 });
 }
 
 async function readMermaidEngine() {
@@ -825,14 +926,15 @@ async function readMermaidEngine() {
         await waitBriefly(swWarmPromise);
         buffer = await cachedMermaidBytes(url);
     }
-    buffer ??= await fetchMermaidBytes(url, "default");
+    if (!buffer) return fetchMermaidBytes(asset, "default");
     if (await valid(buffer)) return buffer;
 
     const result = await requestAssetRepair(url);
     if (result.repaired && !result.reloadDirect) {
-        buffer = await cachedMermaidBytes(url) ?? await fetchMermaidBytes(url, "default");
+        buffer = await cachedMermaidBytes(url);
+        if (!buffer) return fetchMermaidBytes(asset, "default");
     } else {
-        buffer = await fetchMermaidBytes(url, "reload");
+        return fetchMermaidBytes(asset, "reload");
     }
     if (!await valid(buffer)) throw Object.assign(new Error("Mermaid integrity check failed"), { code: "INTEGRITY" });
     return buffer;
@@ -941,6 +1043,10 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
         throw diagnostic;
     }
 
+    if (sessionProbe && response.status === 200 && !isControlledByOwnScope()) {
+        staticOrigin = !response.redirected && response.url === url.href
+            ? canonicalStaticOrigin(response.headers.get("X-Kodex-Static-Origin")) : null;
+    }
     if (response.ok && !readJson && !sessionProbe) {
         // The response has no result the caller needs, but release the body.
         void response.body?.cancel().catch(() => {});
@@ -1301,8 +1407,8 @@ function isConstrainedNetwork() {
 const startupWasms = new Map();
 for (const role of ["app-wasm", "skiko-wasm"]) {
     const asset = shellManifest.assetsByRole.get(role)?.[0];
-    if (asset && Number.isSafeInteger(asset.bytes) && asset.bytes > 0) {
-        startupWasms.set(new URL(asset.url, base).href, { bytes: asset.bytes, loaded: 0 });
+    if (isStartupWasm(asset) && isPageStaticObject(asset)) {
+        startupWasms.set(new URL(asset.url, base).href, { bytes: asset.bytes, loaded: 0, download: null });
     }
 }
 
@@ -1317,11 +1423,37 @@ function showWasmProgress() {
     bootGuard?.showDownload?.(loaded, total);
 }
 
+function startupWasmBytes(url, asset) {
+    return asset.download ??= fetchVerifiedAssetBytes(url, {
+        cache: isRecoveringEntry ? "reload" : "default",
+        onReceivedBytes: received => {
+            asset.loaded = received;
+            showWasmProgress();
+        },
+    });
+}
+
 function fetchStartupAsset(resource, options) {
-    const response = fetch(resource, options);
-    const url = typeof resource === "string" ? resource : resource?.href ?? resource?.url;
+    if (startupWasms.size !== 2 || (options?.method ?? resource?.method ?? "GET") !== "GET") {
+        return fetch(resource, options);
+    }
+    const raw = typeof resource === "string" ? resource : resource?.href ?? resource?.url;
+    let url;
+    try {
+        url = new URL(raw, base).href;
+    } catch {
+        return fetch(resource, options);
+    }
     const asset = startupWasms.get(url);
-    if (!asset || startupWasms.size !== 2 || typeof TransformStream !== "function") return response;
+    if (!asset) return fetch(resource, options);
+    if (asset.download || !isControlledByOwnScope()) {
+        // Each instantiation gets a fresh body, including Skiko's fallback after streaming compilation.
+        return startupWasmBytes(url, asset).then(bytes => new Response(bytes, {
+            headers: { "Content-Type": "application/wasm" },
+        }));
+    }
+    const response = fetch(resource, { ...options, credentials: "omit", redirect: "error" });
+    if (typeof TransformStream !== "function") return response;
     // Streaming compilation may fall back to another read. Count only the current
     // attempt for this URL and ignore any late chunks from the superseded stream.
     const attempt = { bytes: asset.bytes, loaded: 0 };
@@ -1341,18 +1473,25 @@ function fetchStartupAsset(resource, options) {
     });
 }
 
-function maybePreloadStartupWasms() {
-    if (wasmPreloaded || !isProductionManifest || hasAnyQuery || hasDeviceParam) return;
-    if (isConstrainedNetwork() || typeof document?.createElement !== "function" || !document.head?.appendChild) return;
-    wasmPreloaded = true;
-    for (const url of startupWasms.keys()) {
-        const link = document.createElement("link");
-        link.rel = "preload";
-        link.as = "fetch";
-        link.type = "application/wasm";
-        link.crossOrigin = "anonymous";
-        link.href = url;
-        document.head.appendChild(link);
+async function importAppModule() {
+    const url = new URL(app.dataset.module, base).href;
+    if (!isProductionManifest || isControlledByOwnScope()) return import(url);
+    if (startupWasms.size !== 2 || url !== resolveAssetUrl("kodex-web.js")) {
+        throw new Error("Invalid Kodex startup assets");
+    }
+    // Uncontrolled imports start after session admission. Overlap both downloads with the script.
+    if (!isConstrainedNetwork()) {
+        for (const [key, asset] of startupWasms) {
+            // The loader consumes the original promise, including any verification failure.
+            void startupWasmBytes(key, asset).catch(() => {});
+        }
+    }
+    const bytes = await fetchVerifiedAssetBytes(url, { cache: isRecoveringEntry ? "reload" : "default" });
+    const blobUrl = URL.createObjectURL(new Blob([bytes], { type: "text/javascript" }));
+    try {
+        return await import(blobUrl);
+    } finally {
+        URL.revokeObjectURL(blobUrl);
     }
 }
 
@@ -2660,7 +2799,7 @@ function onAppMountedSuccessfully() {
 }
 
 function ensureAppLoaded() {
-    appLoad ??= import(new URL(app.dataset.module, base).href).then(async (module) => {
+    appLoad ??= importAppModule().then(async (module) => {
         const entry = module?.["app-web"] ?? module?.default ?? globalThis["app-web"];
         if (entry && typeof entry.then === "function") await entry;
         if (moduleFailure) return;
@@ -2751,6 +2890,7 @@ function registerAppMount(mountFn) {
 }
 
 function reportModuleFailure(error) {
+    startupWasms.clear();
     if (!moduleFailure) moduleFailure = error ?? new Error("Kodex runtime failed to initialize.");
     if (authAdmitted) {
         surfaceModuleFailure(moduleFailure);
@@ -3017,12 +3157,7 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
             void ensureSwRegistration();
         }
     }
-    if (useExistingSession) {
-        const speculatingHot = startHotSpeculation(gen);
-        if (!speculatingHot) {
-            maybePreloadStartupWasms();
-        }
-    }
+    if (useExistingSession) startHotSpeculation(gen);
     try {
         const status = await session(true);
         if (gen !== authGeneration) return;
@@ -3256,6 +3391,7 @@ globalThis.kodexBrowserAuth = {
     acceptWorkspaceUpgrade,
     reloadForUpdateNow: manualReloadBypassingStaleShell,
     fetchStartupAsset,
+    fetchVerifiedAssetBytes,
     baseUrl: base.href.slice(0, -1),
     manifest: isProductionManifest ? Object.freeze({ release: docRelease, protocol: docProtocol, isProduction: true }) : null,
     shellCacheNames: isProductionManifest ? shellCacheNames : null,

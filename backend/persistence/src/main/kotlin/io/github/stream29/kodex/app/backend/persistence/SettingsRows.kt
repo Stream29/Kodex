@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.backend.persistence
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.app.backend.persistence.schema.migrateCloudSettingsFrontendColumn
+import io.github.stream29.kodex.app.backend.persistence.schema.requireCloudSettingsSchema
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
 import io.github.stream29.kodex.rpc.models.BackendSettings
@@ -68,10 +68,22 @@ internal class SettingsRows(
         true
     }
 
-    internal suspend fun migrateLegacyFrontendColumnIfNeeded(): Boolean =
+    /** Verifies `cloud_settings` schema without running any DDL or table locks. */
+    internal suspend fun verifySchema() {
         withContext(database.ioDispatcher) {
-            migrateCloudSettingsFrontendColumn(database)
+            requireCloudSettingsSchema(database)
         }
+    }
+
+    /**
+     * Startup gate called when opening unified settings. Legacy `frontend_json` DDL migration
+     * (`LOCK TABLE` / `ALTER TABLE`) is stripped from `serve` startup and must be executed via
+     * `ensureCloudSettingsMigration(database)` in an explicit migration job.
+     */
+    internal suspend fun migrateLegacyFrontendColumnIfNeeded(): Boolean {
+        verifySchema()
+        return false
+    }
 
     override suspend fun load(defaults: UnifiedSettings): UnifiedSettings =
         read() ?: defaults.copy(revision = 0)

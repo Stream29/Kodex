@@ -38,8 +38,8 @@ public class PostgresCredentials(
 
 /** HikariCP sizing and timeout settings for one PostgreSQL connection pool. */
 public data class PostgresPoolConfig(
-    public val poolName: String = "kodex-pg-app",
-    public val maximumPoolSize: Int = 10,
+    public val poolName: String = DefaultAppPoolName,
+    public val maximumPoolSize: Int = DefaultAppPoolMaxSize,
     public val minimumIdle: Int = maximumPoolSize,
     public val connectionTimeoutMillis: Long = 10_000L,
     public val idleTimeoutMillis: Long = 600_000L,
@@ -57,6 +57,34 @@ public data class PostgresPoolConfig(
         require(keepaliveTimeMillis >= 0L) { "keepaliveTimeMillis must be >= 0: $keepaliveTimeMillis" }
         require(leakDetectionThresholdMillis >= 0L) { "leakDetectionThresholdMillis must be >= 0: $leakDetectionThresholdMillis" }
     }
+
+    public companion object {
+        public const val DefaultAppPoolName: String = "kodex-pg-app"
+        public const val DefaultReadOnlyPoolName: String = "kodex-pg-ro"
+        public const val DefaultAppPoolMaxSize: Int = 10
+        public const val DefaultReadOnlyPoolMaxSize: Int = PostgresAgentSqlMaxConcurrentQueries
+        public const val DefaultReadOnlyPoolMinIdle: Int = 2
+
+        /** Creates an app-role Hikari pool configuration with the given [maximumPoolSize]. */
+        public fun app(
+            maximumPoolSize: Int = DefaultAppPoolMaxSize,
+            minimumIdle: Int = maximumPoolSize,
+        ): PostgresPoolConfig = PostgresPoolConfig(
+            poolName = DefaultAppPoolName,
+            maximumPoolSize = maximumPoolSize,
+            minimumIdle = minimumIdle,
+        )
+
+        /** Creates a read-only Hikari pool configuration with [minimumIdle] clamped to [maximumPoolSize]. */
+        public fun readOnly(
+            maximumPoolSize: Int = DefaultReadOnlyPoolMaxSize,
+            minimumIdle: Int = minOf(DefaultReadOnlyPoolMinIdle, maximumPoolSize),
+        ): PostgresPoolConfig = PostgresPoolConfig(
+            poolName = DefaultReadOnlyPoolName,
+            maximumPoolSize = maximumPoolSize,
+            minimumIdle = minimumIdle,
+        )
+    }
 }
 
 /**
@@ -64,6 +92,10 @@ public data class PostgresPoolConfig(
  *
  * When [sslMode] is [PostgresSslMode.VerifyCa] or [PostgresSslMode.VerifyFull] and [sslRootCert] is `null`,
  * pgjdbc is configured to trust the JVM/system default truststore (`sslrootcert=system`).
+ *
+ * Set [readOnlyPoolEnabled] to `false` (or call [withPoolSizes] with `readOnlyMaxPoolSize = 0`) for
+ * worker-only roles that do not open the dedicated read-only SQL pool; callers opening
+ * [PostgresDatabase] omit `readOnlyCredentials` when [readOnlyPoolEnabled] is `false`.
  */
 public data class PostgresConfig(
     public val host: String,
@@ -76,13 +108,18 @@ public data class PostgresConfig(
     public val applicationName: String = "kodex-backend",
     public val connectTimeoutSeconds: Int = 10,
     public val socketTimeoutSeconds: Int = 30,
-    public val appPool: PostgresPoolConfig = PostgresPoolConfig(poolName = "kodex-pg-app"),
-    public val readOnlyPool: PostgresPoolConfig = PostgresPoolConfig(
-        poolName = "kodex-pg-ro",
-        maximumPoolSize = PostgresAgentSqlMaxConcurrentQueries,
-        minimumIdle = 2,
-    ),
+    public val appPool: PostgresPoolConfig = PostgresPoolConfig.app(),
+    public val readOnlyPool: PostgresPoolConfig = PostgresPoolConfig.readOnly(),
+    public val readOnlyPoolEnabled: Boolean = true,
 ) {
+    /** Effective HikariCP maximum pool size for the primary app pool. */
+    public val appMaxPoolSize: Int
+        get() = appPool.maximumPoolSize
+
+    /** Effective HikariCP maximum pool size for the read-only pool, or `0` when disabled. */
+    public val readOnlyMaxPoolSize: Int
+        get() = if (readOnlyPoolEnabled) readOnlyPool.maximumPoolSize else 0
+
     init {
         require(host.isNotBlank()) { "PostgreSQL host must not be blank." }
         require(port in 1..65535) { "PostgreSQL port must be in 1..65535: $port" }
@@ -90,6 +127,40 @@ public data class PostgresConfig(
         require(schema.isNotBlank()) { "PostgreSQL schema name must not be blank." }
         require(connectTimeoutSeconds >= 1) { "connectTimeoutSeconds must be >= 1: $connectTimeoutSeconds" }
         require(socketTimeoutSeconds >= 0) { "socketTimeoutSeconds must be >= 0: $socketTimeoutSeconds" }
+    }
+
+    /**
+     * Returns a copy sized to [appMaxPoolSize] and [readOnlyMaxPoolSize].
+     * Passing `readOnlyMaxPoolSize = 0` disables the read-only pool ([readOnlyPoolEnabled] = `false`).
+     */
+    public fun withPoolSizes(
+        appMaxPoolSize: Int = this.appMaxPoolSize,
+        readOnlyMaxPoolSize: Int = this.readOnlyMaxPoolSize,
+    ): PostgresConfig {
+        require(appMaxPoolSize >= 1) { "appMaxPoolSize must be >= 1: $appMaxPoolSize" }
+        require(readOnlyMaxPoolSize >= 0) { "readOnlyMaxPoolSize must be >= 0: $readOnlyMaxPoolSize" }
+        val nextAppMinIdle = if (appPool.minimumIdle == appPool.maximumPoolSize) {
+            appMaxPoolSize
+        } else {
+            minOf(appPool.minimumIdle, appMaxPoolSize)
+        }
+        val nextAppPool = appPool.copy(
+            maximumPoolSize = appMaxPoolSize,
+            minimumIdle = nextAppMinIdle,
+        )
+        val nextReadOnlyPool = if (readOnlyMaxPoolSize > 0) {
+            readOnlyPool.copy(
+                maximumPoolSize = readOnlyMaxPoolSize,
+                minimumIdle = minOf(readOnlyPool.minimumIdle, readOnlyMaxPoolSize),
+            )
+        } else {
+            readOnlyPool
+        }
+        return copy(
+            appPool = nextAppPool,
+            readOnlyPool = nextReadOnlyPool,
+            readOnlyPoolEnabled = readOnlyMaxPoolSize > 0,
+        )
     }
 }
 

@@ -1391,13 +1391,19 @@ private external fun cancelAnimationFrameJs(id: Int)
 
 @JsFun("""(url, controller, expectedDecodedBytes, strictExpectedBytes, cacheReload, onReceivedBytes) => (async () => {
     const signal = controller.signal;
+    const auth = globalThis.kodexBrowserAuth;
+    const controlled = auth?.isControlledByShellSw?.() === true;
+    if (strictExpectedBytes && !controlled && auth?.manifest?.isProduction) {
+        return auth.fetchVerifiedAssetBytes(url, {
+            signal, cache: cacheReload ? "reload" : "default", onReceivedBytes
+        });
+    }
 
     // Hot cache hit fast path: read-only ArrayBuffer from our SW object cache when controlled.
     if (!cacheReload) {
         try {
-            const auth = globalThis.kodexBrowserAuth;
             const objCacheName = auth?.shellCacheNames?.objects;
-            if (objCacheName && auth?.isControlledByShellSw?.() === true && typeof globalThis.caches?.has === "function") {
+            if (objCacheName && controlled && typeof globalThis.caches?.has === "function") {
                 if (await globalThis.caches.has(objCacheName)) {
                     const objCache = await globalThis.caches.open(objCacheName);
                     const cached = await objCache.match(url);

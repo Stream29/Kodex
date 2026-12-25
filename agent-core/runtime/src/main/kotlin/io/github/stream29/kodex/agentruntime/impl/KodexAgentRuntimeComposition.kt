@@ -18,6 +18,10 @@ import io.github.stream29.kodex.agentturn.contract.TurnLease
 import io.github.stream29.kodex.agentruntime.contract.TurnExecutionObservation
 import io.github.stream29.kodex.agentruntime.contract.TurnExecutionObserver
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.AcpTurn
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirement
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirementSource
+import io.github.stream29.kodex.agentruntime.contract.RevalidatingDirectoryGuard
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.contract.TurnNotificationCallbacks
@@ -195,9 +199,10 @@ internal class TurnRunner(
         val inherited = machine.settling {
             recoveryOperation { store.getTurnState(agentId) } as? TurnState.Active
         }?.takeIf { it.leaseId == leaseId } ?: throw TurnOwnershipLost()
-        if (inherited.phase is TurnPhase.Cancelling) return@supervisorScope machine.advance(inherited)
+        val authority = AcpTurn(agentId, leaseId)
+        if (inherited.phase is TurnPhase.Cancelling) return@supervisorScope withContext(authority) { machine.advance(inherited) }
         val release = machine.release
-        val worker = async(start = CoroutineStart.LAZY) { machine.advance(inherited) }
+        val worker = async(authority, start = CoroutineStart.LAZY) { machine.advance(inherited) }
         val controlsObserver = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 machine.controls.observe()
@@ -295,7 +300,7 @@ internal class TurnRunner(
             }
             throw e
         } finally {
-            withContext(NonCancellable) {
+            withContext(NonCancellable + authority) {
                 try {
                     worker.cancelAndJoin()
                     controlsObserver.cancelAndJoin()
@@ -829,6 +834,10 @@ internal class TurnRunner(
                 origin = origin,
             )
 
+        private suspend fun captureRetirement(): AcpRetirement =
+            (executionReconfigureHooks as? AcpRetirementSource)?.captureRetirement(agentId)
+                ?: AcpRetirement { dependencies.llm.retire(agentId) }
+
         private suspend fun reconfigure(
             command: TurnControl.ReconfigureExecution,
             frontier: MainTrackFrontier,
@@ -878,7 +887,10 @@ internal class TurnRunner(
                 host.withControlSource(command.commandId, { it is KodexAgentSettings }) {
                     llm.reconfigure(
                         frontier, previous, target.settings, turnPrefix, frozenPending, settled,
-                        command.resume, command.commandId, target.revalidateCatalog,
+                        command.resume, command.commandId, {
+                            target.revalidateCatalog?.invoke()
+                            (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
+                        },
                     )
                 }
             } finally {
@@ -1130,6 +1142,7 @@ internal class TurnRunner(
                         receiptId in recoveryOperation { storage.findCommittedSourceEventIds(setOf(receiptId), frontier.revertClock) }
                     ) {
                         isolatedControls = false
+                        val retirement = captureRetirement()
                         try {
                             executionReconfigureHooks.onEnvironmentReverted(agentId)
                         } catch (cancelled: CancellationException) {
@@ -1137,7 +1150,7 @@ internal class TurnRunner(
                         } catch (failure: Exception) {
                             logger.warn(failure) { "Post-revert recovery terminal credential revocation failed for agent $agentId." }
                         }
-                        dependencies.llm.retire(agentId)
+                        retirement.retire()
                         store.publishHead(agentId, storage.currentHead())
                         store.pruneControls(agentId, command.targetEpoch)
                         release.wakeEvenIfIdle = command.resume
@@ -1347,6 +1360,7 @@ internal class TurnRunner(
                                 continue
                             }
                             is TurnControl.ReconfigureExecution -> {
+                                val retirement = (executionReconfigureHooks as? AcpRetirementSource)?.captureRetirement(agentId)
                                 val receipt = reconfigure(command, frontier) ?: continue
                                 switchReceipt = receipt
                                 isolatedControls = false
@@ -1365,7 +1379,11 @@ internal class TurnRunner(
                                     check(head.headIndex >= receipt.source.commitIndex)
                                     if (receipt.source.commitIndex >= frontier.mainTrackIndex) {
                                         disableTerminalNotificationsBestEffort(change.disable)
-                                        executionReconfigureHooks.onReconfigured(agentId, change.previous, change.applied, change.reused)
+                                        try {
+                                            executionReconfigureHooks.onReconfigured(agentId, change.previous, change.applied, change.reused)
+                                        } finally {
+                                            if (change.previous.runner is AgentRunnerSettings.Acp && !change.reused) retirement?.retire()
+                                        }
                                         if (change.previous.cwd != change.applied.cwd || !command.resume) {
                                             release.parked = true
                                             release.wakeEvenIfIdle = command.resume
@@ -1391,6 +1409,7 @@ internal class TurnRunner(
                                     storage.getSettingsAtOrNull(frontier.mainTrackIndex)
                                 } else null
                                 val previousEnvironmentId = previousSettings?.cwd?.environmentId
+                                val retirement = captureRetirement()
                                 // Storage truncates all tracks and cancels old timeouts in its revert transaction.
                                 withContext(NonCancellable) {
                                     val updated = try {
@@ -1422,7 +1441,7 @@ internal class TurnRunner(
                                     }
                                     var retirementFailure: Exception? = null
                                     try {
-                                        dependencies.llm.retire(agentId)
+                                        retirement.retire()
                                     } catch (e: Exception) {
                                         retirementFailure = e
                                         throw e
@@ -2143,6 +2162,7 @@ internal class TurnRunner(
                 val active = if (handoff) recoveryOperation {
                     storage.interruptedContinuation(frontier)
                 } else null
+                val retirement = if (active != null) captureRetirement() else null
                 val sourceEventIds = LinkedHashMap<Int, String>()
                 val commits = buildList {
                     addAll(failedTools)
@@ -2206,7 +2226,7 @@ internal class TurnRunner(
                     confirmed
                 }
                 if (recoveredIds == null) controls.ackFailureNotes(notes, receiptIds)
-                if (active != null) runCatching { dependencies.llm.retire(agentId) }
+                if (retirement != null) runCatching { retirement.retire() }
                     .onFailure {
                         if (it is CancellationException) throw it
                         logger.warn(it) { "Could not close residual provider resources for $agentId" }

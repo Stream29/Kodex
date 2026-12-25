@@ -20,6 +20,7 @@ receivers:
         max_request_body_size: 4194304
 
 processors:
+  # Sized for a 256 MiB Collector memory limit on both MacBook Compose and k3s (180 + 48 < 256 MiB).
   memory_limiter:
     check_interval: 1s
     limit_mib: 180
@@ -29,9 +30,11 @@ processors:
     traces:
       span:
         - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
+        - 'resource.attributes["service.role"] != nil and (not IsString(resource.attributes["service.role"]) or not IsMatch(resource.attributes["service.role"], "^(api|worker|all)$"))'
     metrics:
       metric:
         - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
+        - 'resource.attributes["service.role"] != nil and (not IsString(resource.attributes["service.role"]) or not IsMatch(resource.attributes["service.role"], "^(api|worker|all)$"))'
         - >-
           not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration|profiling[.](last_bucket_end|bucket_samples|bucket_weight|push_status|dropped|queue_depth)))$")
       datapoint:
@@ -51,7 +54,10 @@ processors:
     trace_statements:
       - context: resource
         statements: &resource_scrub
-          - keep_keys(attributes, ["service.name", "service.instance.id", "service.version", "deployment.environment.name"])
+          # Retain service.role ("api", "worker", "all") for split-role k3s and Prometheus service_role conversion.
+          # Default absent service.role to "all" so legacy single-process MacBook senders stay compatible.
+          - keep_keys(attributes, ["service.name", "service.instance.id", "service.version", "service.role", "deployment.environment.name"])
+          - set(attributes["service.role"], "all") where attributes["service.role"] == nil
       - context: scope
         statements: &scope_scrub
           - keep_keys(attributes, [])
@@ -91,7 +97,7 @@ processors:
 exporters:
   otlp/tempo:
     endpoint: tempo:4317
-    tls: {insecure: true} # Private, isolated Compose network only; no published Tempo OTLP.
+    tls: {insecure: true} # Private Compose network or k3s same-namespace ClusterIP Service only; no published Tempo OTLP.
     timeout: 3s
     sending_queue:
       enabled: true

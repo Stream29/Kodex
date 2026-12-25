@@ -19,6 +19,7 @@ const encodedScopeKey = encodeURIComponent(scopePath);
 const OBJECTS_CACHE = `kodex-shell-v${SHELL_SCHEMA_VERSION}-obj:${encodedScopeKey}`;
 const META_CACHE = `kodex-shell-v${SHELL_SCHEMA_VERSION}-meta:${encodedScopeKey}`;
 const CURRENT_KEY = new URL("__kodex_shell__/current", scopeHref).href;
+const STATIC_ORIGIN_KEY = new URL("__kodex_shell__/static-origin", scopeHref).href;
 const SNAPSHOT_PREFIX = new URL("__kodex_shell__/snapshot/", scopeHref).href;
 
 const snapshotMetaKey = (release) => `${SNAPSHOT_PREFIX}${release}/meta`;
@@ -323,8 +324,47 @@ async function readBoundedBytes(response, maxBytes) {
     return out;
 }
 
+function canonicalStaticOrigin(value) {
+    if (!value) return null;
+    try {
+        const url = new URL(value);
+        const host = url.hostname;
+        const validHost = host.startsWith("[") || (host.length <= 253 && host.split(".").every(
+            label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
+        return validHost && url.protocol === "https:" && url.origin === value && url.port !== "0" ? value : null;
+    } catch {
+        return null;
+    }
+}
+
+// Independent of release identity. Serialize CacheStorage mutations and ignore late, older probes.
+let staticOriginState;
+let manifestSequence = 0;
+let lastOriginSequence = 0;
+
+function readStaticOrigin() {
+    return staticOriginState ??= (async () => {
+        const response = await caches.match(STATIC_ORIGIN_KEY, { cacheName: META_CACHE });
+        return response ? canonicalStaticOrigin(await response.text()) : null;
+    })().catch(() => null);
+}
+
+function updateStaticOrigin(sequence, value) {
+    if (sequence < lastOriginSequence) return staticOriginState;
+    lastOriginSequence = sequence;
+    const origin = canonicalStaticOrigin(value);
+    staticOriginState = Promise.resolve(staticOriginState).then(async () => {
+        const meta = await caches.open(META_CACHE);
+        if (origin) await meta.put(STATIC_ORIGIN_KEY, new Response(origin));
+        else await meta.delete(STATIC_ORIGIN_KEY);
+        return origin;
+    }).catch(() => null);
+    return staticOriginState;
+}
+
 async function fetchFreshManifest() {
     if (!hasWebCrypto()) return null;
+    const sequence = ++manifestSequence;
     const manifestUrl = new URL("asset-manifest.json", scopeHref).href;
     return await withFetchTimeout(MANIFEST_FETCH_TIMEOUT_MS, async (signal) => {
         const response = await fetch(manifestUrl, {
@@ -337,9 +377,10 @@ async function fetchFreshManifest() {
             headers: { "Accept": "application/json" },
             signal,
         });
-        if (!response.ok || response.status !== 200 || response.redirected || response.type === "opaque") {
+        if (response.status !== 200 || response.redirected || response.type === "opaque" || response.url !== manifestUrl) {
             return null;
         }
+        await updateStaticOrigin(sequence, response.headers.get("X-Kodex-Static-Origin"));
         const bytes = await readBoundedBytes(response, MAX_MANIFEST_BYTES);
         const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
         return validateManifestRecord(parsed, { requireIndexSha: true });
@@ -711,28 +752,65 @@ async function runMarkAndSweepGc(extraPinnedReleases = []) {
     return serializePointerWrite(() => runGcSweepLocked(snapshot, extraPinnedReleases));
 }
 
-async function verifyResponseMatchesAsset(response, canonicalUrl, asset) {
-    if (!hasWebCrypto()) return false;
-    if (!response || !response.ok || response.status !== 200 || response.redirected) return false;
-    if (response.type === "opaque" || response.type === "opaqueredirect") return false;
-    if (response.url && response.url !== canonicalUrl) return false;
-    if (!mimeMatches(response, asset.mime)) return false;
-    const clone = response.clone();
-    const buf = await clone.arrayBuffer();
-    if (buf.byteLength !== asset.bytes) return false;
-    const actualSha = await sha256Hex(buf);
-    return actualSha === asset.sha256;
+function isStaticObject(asset) {
+    if (!isSwCacheableAsset(asset)) return false;
+    if (asset.role === "app-wasm" || asset.role === "skiko-wasm") {
+        return asset.mime === "application/wasm" && asset.path === `${asset.sha256}.wasm` && asset.url === asset.path;
+    }
+    if (asset.url !== `${asset.path}?h=${asset.sha256}`) return false;
+    if (asset.role === "app-script") return asset.path === "kodex-web.js" && asset.mime === "text/javascript";
+    if (isMermaidEngine(asset)) return true;
+    return asset.mime === "font/ttf" && /^composeResources\/\w[\w.]*\/font\/[\w-]+\.ttf$/.test(asset.path) &&
+        ["startup-font-sc", "startup-font-mono-regular", "startup-font-mono-bold",
+            "math-font", "symbols-font", "symbols-2-font", "emoji-font", "katex-font"].includes(asset.role);
 }
 
-async function putObjectNative(objCache, canonicalUrl, response, pinnedReleases, allowQuotaRetry = true) {
-    try {
-        await objCache.put(canonicalUrl, response);
-        return true;
-    } catch (error) {
-        if (allowQuotaRetry && isQuotaError(error)) {
-            await runMarkAndSweepGc(pinnedReleases);
+async function fetchVerifiedObject(canonicalUrl, asset, cacheMode, firstVisitUncontrolled = false) {
+    const origin = isStaticObject(asset) && await readStaticOrigin();
+    const download = (url, mode, cache, timeout = ASSET_FETCH_TIMEOUT_MS) => withFetchTimeout(timeout, async (signal) => {
+        const response = await fetch(url, { mode, credentials: "omit", redirect: "error", cache, signal });
+        if (response.status !== 200 || response.redirected || response.type === "opaque" ||
+            response.type === "opaqueredirect" || response.url !== url || !mimeMatches(response, asset.mime)) {
+            void response.body?.cancel().catch(() => {});
+            throw new Error("Unexpected static asset response");
         }
-        throw error;
+        const bytes = await readBoundedBytes(response, asset.bytes);
+        if (bytes.byteLength !== asset.bytes || await sha256Hex(bytes) !== asset.sha256) {
+            throw new Error("Static asset integrity verification failed");
+        }
+        return bytes;
+    });
+    if (origin) {
+        try {
+            // Leave time for the origin fallback inside the sandbox's 10-second bootstrap.
+            const timeout = isMermaidEngine(asset) ? 4_000 : ASSET_FETCH_TIMEOUT_MS;
+            return await download(`${origin}/web/${asset.sha256}/${asset.path}`, "cors", cacheMode, timeout);
+        } catch {
+            // Only this exact release's logical URL may replace the failed object.
+            return download(canonicalUrl, "same-origin", cacheMode);
+        }
+    }
+    // Mermaid is not requested by the page at startup, so it needs a real network fetch.
+    const cacheOnly = firstVisitUncontrolled && !isMermaidEngine(asset);
+    return download(canonicalUrl, "same-origin", cacheOnly ? "only-if-cached" : cacheMode);
+}
+
+function verifiedObjectResponse(asset, bytes) {
+    return new Response(bytes, { headers: {
+        "Content-Type": asset.mime,
+        "Content-Length": String(bytes.byteLength),
+        "Cache-Control": "public, max-age=31536000, immutable",
+    } });
+}
+
+async function putVerifiedObject(objCache, canonicalUrl, asset, bytes, pinnedReleases) {
+    const put = () => objCache.put(canonicalUrl, verifiedObjectResponse(asset, bytes));
+    try {
+        await put();
+    } catch (error) {
+        if (!isQuotaError(error)) throw error;
+        await runMarkAndSweepGc(pinnedReleases);
+        await put();
     }
 }
 
@@ -744,31 +822,12 @@ async function storeVerifiedFontBuffer(objCache, canonicalUrl, asset, rawBuffer,
     const actualSha = await sha256Hex(rawBuffer);
     if (actualSha !== asset.sha256) return false;
 
-    const makeResponse = () => new Response(rawBuffer.slice(0), {
-        status: 200,
-        headers: {
-            "Content-Type": "font/ttf",
-            "Content-Length": String(rawBuffer.byteLength),
-            "Cache-Control": "public, max-age=31536000, immutable",
-        },
-    });
     retainAssetWriteUrl(canonicalUrl);
     try {
-        try {
-            await objCache.put(canonicalUrl, makeResponse());
-            return true;
-        } catch (error) {
-            if (isQuotaError(error)) {
-                await runMarkAndSweepGc(pinnedReleases);
-                try {
-                    await objCache.put(canonicalUrl, makeResponse());
-                    return true;
-                } catch {
-                    return false;
-                }
-            }
-            return false;
-        }
+        await putVerifiedObject(objCache, canonicalUrl, asset, rawBuffer, pinnedReleases);
+        return true;
+    } catch {
+        return false;
     } finally {
         releaseAssetWriteUrl(canonicalUrl);
     }
@@ -830,56 +889,24 @@ async function fillSingleStartupAsset(objCache, canonicalUrl, asset, {
         if (stored) return true;
     }
 
-    // The engine alone has no corresponding page startup request to reuse on the first visit.
-    const effectiveCacheMode = firstVisitUncontrolled && !isMermaidEngine(asset) ? "only-if-cached" : cacheMode;
-    if (effectiveCacheMode !== "reload" && inFlightFetches.has(canonicalUrl)) {
+    if (cacheMode !== "reload" && inFlightFetches.has(canonicalUrl)) {
         return await inFlightFetches.get(canonicalUrl);
     }
-
-    const fetchOptions = {
-        method: "GET",
-        mode: "same-origin",
-        credentials: "omit",
-        redirect: "error",
-        cache: effectiveCacheMode,
-    };
 
     const runFetch = (async () => {
         retainAssetWriteUrl(canonicalUrl);
         try {
-            for (let attempt = 0; attempt < 2; attempt++) {
-                let response;
-                let valid = false;
-                try {
-                    const fetched = await withFetchTimeout(ASSET_FETCH_TIMEOUT_MS, async (signal) => {
-                        const resp = await fetch(canonicalUrl, { ...fetchOptions, signal });
-                        const ok = await verifyResponseMatchesAsset(resp, canonicalUrl, asset);
-                        return { resp, ok };
-                    });
-                    response = fetched.resp;
-                    valid = fetched.ok;
-                } catch {
-                    return false;
-                }
-                if (!valid) return false;
-                try {
-                    await putObjectNative(objCache, canonicalUrl, response, pinnedReleases, attempt === 0);
-                    return true;
-                } catch (error) {
-                    if (attempt === 0 && isQuotaError(error)) {
-                        // GC already ran inside putObjectNative; retry this asset at most once.
-                        continue;
-                    }
-                    return false;
-                }
-            }
+            const bytes = await fetchVerifiedObject(canonicalUrl, asset, cacheMode, firstVisitUncontrolled);
+            await putVerifiedObject(objCache, canonicalUrl, asset, bytes, pinnedReleases);
+            return true;
+        } catch {
             return false;
         } finally {
             releaseAssetWriteUrl(canonicalUrl);
         }
     })();
 
-    if (effectiveCacheMode === "default") {
+    if (cacheMode === "default" && !firstVisitUncontrolled) {
         inFlightFetches.set(canonicalUrl, runFetch);
         void runFetch.finally(() => {
             if (inFlightFetches.get(canonicalUrl) === runFetch) {
@@ -1429,18 +1456,10 @@ async function handleImmutableAssetFetch(event, request, canonicalUrl) {
         return fetch(request);
     }
 
-    const networkResp = bypassCache
-        ? await fetch(canonicalUrl, { method: "GET", mode: "same-origin", credentials: "omit", redirect: "error", cache: "reload" })
-        : await fetch(request);
-    if (!networkResp.ok || networkResp.status !== 200 || networkResp.redirected || networkResp.type === "opaque") {
-        return networkResp;
-    }
-    if (!hasWebCrypto()) {
-        return networkResp;
-    }
-
-    const valid = await verifyResponseMatchesAsset(networkResp, canonicalUrl, found.asset);
-    if (!valid) {
+    let bytes;
+    try {
+        bytes = await fetchVerifiedObject(canonicalUrl, found.asset, bypassCache ? "reload" : "default");
+    } catch {
         return new Response("Static asset integrity verification failed.", {
             status: 502,
             headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
@@ -1448,12 +1467,12 @@ async function handleImmutableAssetFetch(event, request, canonicalUrl) {
     }
 
     forceReloadUrls.delete(canonicalUrl);
-    const forPage = networkResp.clone();
+    const forPage = verifiedObjectResponse(found.asset, bytes);
     event.waitUntil((async () => {
         retainAssetWriteUrl(canonicalUrl);
         try {
             const { metaCache, objCache } = await openShellCachesForWrite();
-            await putObjectNative(objCache, canonicalUrl, networkResp, [found.release], true);
+            await putVerifiedObject(objCache, canonicalUrl, found.asset, bytes, [found.release]);
             if (isStartupSwAsset(found.asset)) {
                 const current = await readCurrentRelease(metaCache);
                 if (current !== found.release) {

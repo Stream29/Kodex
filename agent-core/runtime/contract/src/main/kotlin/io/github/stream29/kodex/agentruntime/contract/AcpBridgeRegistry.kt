@@ -3,7 +3,28 @@ package io.github.stream29.kodex.agentruntime.contract
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.flow.Flow
+
+/** Launch authority travels with Turn work, never with the longer-lived transport scope. */
+public class AcpTurn(public val agentId: AgentId, public val lease: TurnLeaseId) : AbstractCoroutineContextElement(Key) {
+    public companion object Key : CoroutineContext.Key<AcpTurn>
+}
+
+public fun interface AcpRetirement {
+    public suspend fun retire()
+}
+
+public fun interface AcpRetirementSource {
+    public suspend fun captureRetirement(agentId: AgentId): AcpRetirement
+}
+
+/** The directory admission lock alone cannot fence another API replica. */
+public interface RevalidatingDirectoryGuard : () -> Unit {
+    public suspend fun revalidate()
+}
 
 /** Rebinding any of these values selects a different bridge; option overrides do not. */
 public data class AcpBridgeKey(
@@ -21,7 +42,10 @@ public data class LiveAcpAttachment(
 )
 
 /** Owns bridge lifetimes independently of resident Agent sessions. */
-public interface AcpBridgeRegistry {
+public interface AcpBridgeRegistry : AcpRetirementSource {
+    public override suspend fun captureRetirement(agentId: AgentId): AcpRetirement =
+        AcpRetirement { closeAgent(agentId) }
+
     /** Check the exact process invocation and device generation without attaching a bridge. */
     public suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean
 

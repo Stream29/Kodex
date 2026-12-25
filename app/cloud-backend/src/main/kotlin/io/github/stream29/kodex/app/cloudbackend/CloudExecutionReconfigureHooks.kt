@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
+import io.github.stream29.kodex.agentruntime.contract.AcpRetirementSource
+import io.github.stream29.kodex.agentruntime.contract.RevalidatingDirectoryGuard
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.AcpClientBinding
@@ -15,7 +17,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.openai.ModelCatalogRowSource
 import io.github.stream29.kodex.openai.OpenAiResponsesProtocol
@@ -185,10 +186,12 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
     var handoff = false
     try {
         val generation = hub.activeGeneration(id)
+            ?: throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment is offline.")
         val crossEnvironment = target.environmentId != previous.environmentId
         val validation = EnvironmentFileSystem.validateDirectory(
             hub.channel, id.value, DirectoryQuery(target.path, if (crossEnvironment) "" else previous.path),
             requireAbsoluteOrHome = crossEnvironment,
+            expectedGeneration = generation,
         )
         if (validation is DirectoryValidationResult.Failure) {
             val reason = when (validation.reason) {
@@ -198,13 +201,17 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
             }
             throw RejectedControl(reason.name, "Directory validation failed (${validation.reason}).")
         }
-        if (currentHub() !== hub || generation == null || hub.activeGeneration(id) != generation ||
-            hub.channel.inventory.list().none { it.environmentId == id && it.status == EnvironmentStatus.Online }
-        ) {
-            throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment connection changed.")
+        val guard = object : RevalidatingDirectoryGuard {
+            override fun invoke() = lock.unlock()
+            override suspend fun revalidate() {
+                if (currentHub() !== hub || !hub.channel.isCurrentDirectoryOwner(id, generation)) {
+                    throw RejectedControl(SwitchLlmRejection.TargetUnavailable.name, "Target environment connection changed.")
+                }
+            }
         }
+        guard.revalidate()
         val resolved = target.copy(path = (validation as DirectoryValidationResult.Directory).path)
-        return (resolved to { lock.unlock() }).also { handoff = true }
+        return (resolved to guard).also { handoff = true }
     } finally {
         if (!handoff) lock.unlock()
     }
@@ -213,8 +220,8 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
 internal class CloudExecutionReconfigureHooks(
     private val terminalAuthFloor: suspend (AgentId) -> Long?,
     private val bridge: CloudEnvironmentRuntimeBridge,
-    private val acpBridges: AcpBridgeRegistry,
-) : ExecutionReconfigureHooks {
+    acpBridges: AcpBridgeRegistry,
+) : ExecutionReconfigureHooks, AcpRetirementSource by acpBridges {
     private suspend fun revokeRetiredTerminalCredentialsBestEffort(agentId: AgentId) {
         try {
             val floor = terminalAuthFloor(agentId) ?: return
@@ -234,13 +241,9 @@ internal class CloudExecutionReconfigureHooks(
         applied: KodexAgentSettings,
         continuationReused: Boolean,
     ) {
-        try {
-            if (applied.cwd.environmentId != previous.cwd.environmentId) {
-                revokeRetiredTerminalCredentialsBestEffort(agentId)
-                bridge.currentHub()?.retireAgentEnvironment(agentId, EnvironmentId(previous.cwd.environmentId))
-            }
-        } finally {
-            if (previous.runner is AgentRunnerSettings.Acp && !continuationReused) acpBridges.closeAgent(agentId)
+        if (applied.cwd.environmentId != previous.cwd.environmentId) {
+            revokeRetiredTerminalCredentialsBestEffort(agentId)
+            bridge.currentHub()?.retireAgentEnvironment(agentId, EnvironmentId(previous.cwd.environmentId))
         }
     }
 

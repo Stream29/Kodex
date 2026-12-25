@@ -47,10 +47,11 @@ internal class RuntimeStreams(
         if (acp == null) return@channelFlow heads.collect { send(it) }
         heads.map { head ->
             send(head)
-            storage.getSettingsAtOrNull(head.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId)
-        }.distinctUntilChanged().collectLatest { key ->
+            val key = storage.getSettingsAtOrNull(head.headIndex.coerceAtLeast(0))?.acpBridgeKey(agentId)
+            head.revertClock to key
+        }.distinctUntilChanged().collectLatest { (_, key) ->
             // Reassert the durable head on attachment and option changes, without creating a commit.
-            if (key != null) acp.observeConfigOptions(key).collect { send(storage.currentHead()) }
+            if (key != null) acp.observeConfigOptions(key).conflate().collect { send(storage.currentHead()) }
         }
     }
 

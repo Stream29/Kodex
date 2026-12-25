@@ -65,7 +65,8 @@ private val CloudColumns = mapOf(
     ),
 )
 
-internal val ManagedPrivateTables: Set<String> = CorePrivateTables + CloudColumns.keys
+private const val SubagentDirectory = "subagent_directory"
+internal val ManagedPrivateTables: Set<String> = CorePrivateTables + CloudColumns.keys + SubagentDirectory
 
 /**
  * Core private sequences excluded from the public `kodex agent sql` read-only model and revoked
@@ -98,7 +99,7 @@ private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
 
 private fun coreDdlForSchema(schema: String): List<String> {
     val s = quotePostgresIdentifier(schema)
-    val privateTableList = (ManagedPrivateTables + "schema_version").joinToString { "$s.${quotePostgresIdentifier(it)}" }
+    val privateTableList = (ManagedPrivateTables - SubagentDirectory + "schema_version").joinToString { "$s.${quotePostgresIdentifier(it)}" }
     return buildList {
         add("CREATE TABLE $s.schema_version (singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton), version INTEGER NOT NULL)")
         add("INSERT INTO $s.schema_version (version) VALUES ($PostgresSchemaVersion)")
@@ -308,9 +309,40 @@ private fun foldLegacyFrontendColumnInTransaction(connection: Connection, target
     return true
 }
 
-/** Initializes a fresh core schema or validates the existing layout, folding legacy `frontend_json` if present. */
-public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
+/**
+ * Explicit migration entry point for legacy `cloud_settings.frontend_json`.
+ *
+ * Runs the `LOCK TABLE cloud_settings` + fold + `ALTER TABLE DROP COLUMN` migration idempotently
+ * for standalone migration jobs; `serve` startup never calls this implicitly.
+ */
+public fun ensureCloudSettingsMigration(database: PostgresDatabase): Boolean =
     migrateCloudSettingsFrontendColumn(database)
+
+/**
+ * Validates `cloud_settings` columns without issuing writes, table locks, or DDL.
+ * Fails closed when legacy `frontend_json` has not been migrated via [ensureCloudSettingsMigration].
+ */
+public fun requireCloudSettingsSchema(database: PostgresDatabase) {
+    database.transaction {
+        val jdbc = connection.connection as Connection
+        val catalog = PostgresSchemaCatalog(jdbc, database.config.schema)
+        check(!catalog.hasColumn("cloud_settings", "frontend_json")) {
+            "Legacy column '${catalog.schema}.cloud_settings.frontend_json' still exists. " +
+                "Run explicit schema migration (ensureCloudSettingsMigration) before starting serve."
+        }
+        val expectedColumns = CloudColumns.getValue("cloud_settings")
+        catalog.requireTable("cloud_settings", *expectedColumns)
+    }
+}
+
+/** Explicit migration job entry point: initializes fresh schema or applies pending migrations (including optional owner-managed G106 index), then verifies v20. */
+public fun migrateKodexPostgresSchema(database: PostgresDatabase) {
+    ensureKodexPostgresSchema(database)
+}
+
+/** Initializes or validates v20, folds legacy `frontend_json`, and installs the optional owner-managed G106 index. */
+public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
+    ensureCloudSettingsMigration(database)
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
     }
@@ -352,6 +384,36 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
         }
     }
     requireCoreSchema(connection, catalog)
+    if (!catalog.hasRelation(SubagentDirectory)) installSubagentDirectory(connection, catalog)
+}
+
+// Keep the v20 validation gate read-only. A split-role deployment can install the
+// index as owner separately and grant SELECT only to the backend writer.
+private fun installSubagentDirectory(connection: Connection, catalog: PostgresSchemaCatalog) {
+    if (connection.autoCommit || connection.isReadOnly ||
+        connection.transactionIsolation != Connection.TRANSACTION_READ_COMMITTED
+    ) return
+    val s = quotePostgresIdentifier(catalog.schema)
+    val owner = connection.prepareStatement(
+        """
+        SELECT pg_catalog.has_schema_privilege(?::oid, 'CREATE')
+           AND pg_catalog.has_language_privilege('plpgsql', 'USAGE')
+           AND bool_and(pg_catalog.pg_has_role(c.relowner, 'USAGE'))
+        FROM pg_catalog.pg_class c WHERE c.relnamespace = ? AND c.relname IN ('agents', 'agent_commits')
+        """.trimIndent(),
+    ).use { statement ->
+        statement.setLong(1, catalog.namespaceOid)
+        statement.setLong(2, catalog.namespaceOid)
+        statement.executeQuery().use { it.next() && it.getBoolean(1) }
+    }
+    if (!owner) return
+    connection.createStatement().use { statement ->
+        statement.execute("LOCK TABLE $s.agents, $s.agent_commits IN SHARE ROW EXCLUSIVE MODE")
+        // Another starting backend may have finished the backfill while we waited.
+        if (PostgresSchemaCatalog(connection, catalog.schema).hasRelation(SubagentDirectory)) return
+        statement.execute("SET LOCAL search_path TO $s, pg_temp")
+        statement.execute(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/subagent-directory.sql")).readText())
+    }
 }
 
 private fun requireCoreSchema(connection: Connection, catalog: PostgresSchemaCatalog) = with(catalog) {
