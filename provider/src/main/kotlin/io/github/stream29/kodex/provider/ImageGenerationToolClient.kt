@@ -21,7 +21,7 @@ import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.MaxImageReferenceImages
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
-import io.github.stream29.kodex.utils.images.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
 
 public open class ImageGenerationToolException(
     message: String,

@@ -4,10 +4,9 @@ package io.github.stream29.kodex.mcp.impl
 
 import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
-import io.github.stream29.kodex.mcp.contract.McpOAuthLoginPreparer
+import io.github.stream29.kodex.mcp.backend.McpOAuthOperations
 import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.mcp.contract.McpOAuthTokenEndpointAuthMethod
-import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
@@ -58,14 +57,14 @@ import kotlin.time.Duration.Companion.seconds
  * Shared OAuth browser-login preparation and token-refresh implementation for
  * Streamable HTTP servers.
  */
-public actual class DefaultMcpOAuthClient internal constructor(
+internal class DefaultMcpOAuthClient(
     private val httpClientFactory: () -> HttpClient,
-) : McpOAuthLoginPreparer, McpOAuthTokenRefresher {
+) : McpOAuthOperations {
     internal constructor(httpClient: HttpClient) : this(httpClientFactory = { httpClient })
 
     private val httpClient: HttpClient by lazy(httpClientFactory)
     /** Discovers/registers and prepares PKCE without opening a callback listener. */
-    actual override suspend fun prepare(
+    override suspend fun prepare(
         configuration: McpServerConfiguration.StreamableHttp,
     ): PreparedMcpOAuthLogin {
         val configuredOAuth = configuration.oauth as? McpOAuthConfiguration.Uninitialized
@@ -103,13 +102,13 @@ public actual class DefaultMcpOAuthClient internal constructor(
         )
     }
 
-    public actual suspend fun exchangeAuthorizationCode(
+    override suspend fun exchangeAuthorizationCode(
         context: McpOAuthPendingContext,
         code: String,
     ): McpOAuthConfiguration.Initialized =
         exchangeMcpAuthorizationCode(httpClient, context.oauth, context.resolvedMetadata, context.verifier, code)
 
-    actual override suspend fun refresh(
+    override suspend fun refresh(
         configuration: McpOAuthConfiguration.Initialized,
     ): McpOAuthConfiguration.Initialized {
         val refreshToken = configuration.refreshToken
@@ -384,7 +383,7 @@ public actual class DefaultMcpOAuthClient internal constructor(
 }
 
 /** Creates one OAuth client whose HTTP lifetime follows this scope, lazily on first use. */
-public actual fun CoroutineScope.DefaultMcpOAuthClient(): DefaultMcpOAuthClient =
+internal fun CoroutineScope.DefaultMcpOAuthClient(): DefaultMcpOAuthClient =
     DefaultMcpOAuthClient(
         httpClientFactory = { McpStreamableHttpClient() },
     )

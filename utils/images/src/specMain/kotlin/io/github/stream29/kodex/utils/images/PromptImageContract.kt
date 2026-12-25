@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.utils.images
 
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+import io.github.stream29.kodex.utils.imageinspection.ImageInfo
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
+
 public sealed interface PromptImageMode {
     public data object ResizeToFit : PromptImageMode
     public data object Original : PromptImageMode

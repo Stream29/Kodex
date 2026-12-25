@@ -4,10 +4,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.tool.spawnterminal.terminalExitedEventId
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 
 public actual fun DynamicEventId.encode(): String = when (this) {
-    is DynamicEventId.Exited -> "terminal:${ref.value}:exited"
+    is DynamicEventId.Exited -> terminalExitedEventId(ref)
     is DynamicEventId.Resolved -> "agent:${agent.value}:ask:${revertClock.value}:${ask.value}:resolved"
     is DynamicEventId.Completed -> "agent:${agent.value}:completed"
     is DynamicEventId.Stopped -> "agent:${agent.value}:stopped:${turn.value}"

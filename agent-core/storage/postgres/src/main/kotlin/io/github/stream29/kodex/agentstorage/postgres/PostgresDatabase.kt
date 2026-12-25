@@ -80,6 +80,8 @@ public class PostgresDatabase internal constructor(
         return if (lease != null) lease.acquireConnection() else appDataSource.connection
     }
 
+    public suspend fun isReady(): Boolean = suspendTransaction { exec("SELECT 1") { it.next() } == true }
+
     /**
      * Runs [block] inside a top-level ACID PostgreSQL [JdbcTransaction] bound to [exposedDatabase],
      * mapping PostgreSQL/JDBC failures to [PostgresFailure] with secret redaction.

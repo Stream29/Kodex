@@ -18,10 +18,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexLoadFailure
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
-import io.github.stream29.kodex.cli.historyindex.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexLoadFailure
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexViewModel
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexWindow
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.*
 import kotlinx.coroutines.launch
 
 @Composable

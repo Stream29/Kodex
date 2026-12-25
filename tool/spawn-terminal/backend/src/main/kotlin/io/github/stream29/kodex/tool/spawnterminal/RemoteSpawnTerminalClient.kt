@@ -2,14 +2,14 @@ package io.github.stream29.kodex.tool.spawnterminal
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.shell.ShellRejected
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.environment.host.*
 import io.github.stream29.kodex.eventbus.contract.DynamicEventBody
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId
 import io.github.stream29.kodex.eventbus.contract.encode
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.terminal.*
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
@@ -84,7 +84,7 @@ public class RemoteSpawnTerminalClient(
             val resolvedCwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
             val resolvedLaunch = try {
                 checkNotNull(shells).lowerLaunch(resolvedEnvironmentId, arguments.shell, arguments.cmd)
-            } catch (rejected: BusinessRejected) {
+            } catch (rejected: ShellRejected) {
                 throw SpawnTerminalToolException(
                     rejected.message ?: "Shell '${arguments.shell.orEmpty()}' is not registered on '${resolvedEnvironmentId.value}'.",
                     rejected,

@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.app.backend.persistence.McpOAuthRedirectUriResolution
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.toBusinessRejected
+import io.github.stream29.kodex.provider.catalog.ProviderRejection
 import io.github.stream29.kodex.backend.http.CredentialDiagnostic
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
 import io.github.stream29.kodex.backend.http.boundDiagnostic
@@ -50,6 +52,11 @@ internal inline fun <T> oauthOutcome(call: () -> T): T = try {
         ?: original.message?.trim()?.takeIf(String::isNotEmpty)?.protectDiagnosticCredentials()?.boundDiagnostic(512)
         ?: diagnostic.message
     when (val classified = original.cause) {
+        is ProviderRejection -> {
+            if (!classified.globalMarker) throw BusinessRejected(BusinessErrorCode.INVALID_OAUTH_TARGET, message = safeMessage, cause = diagnostic)
+            val rejection = classified.toBusinessRejected()
+            throw BusinessRejected(rejection.code, rejection.effect, message = safeMessage, cause = diagnostic)
+        }
         is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect, message = safeMessage, cause = diagnostic)
         else -> throw BusinessRejected(BusinessErrorCode.INVALID_OAUTH_TARGET, message = safeMessage, cause = diagnostic)
     }

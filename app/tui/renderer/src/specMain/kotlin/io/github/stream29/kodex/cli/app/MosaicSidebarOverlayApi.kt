@@ -2,7 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.ui.BoxScope
-import io.github.stream29.kodex.cli.historyindex.*
+import io.github.stream29.kodex.app.tui.renderer.historyindex.*
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.*
 
 /** Converts existing Native row geometry without introducing a second process/index target. */
 public expect fun mosaicShellHover(request: ShellSessionInteractionRequest): SidebarShellInteraction

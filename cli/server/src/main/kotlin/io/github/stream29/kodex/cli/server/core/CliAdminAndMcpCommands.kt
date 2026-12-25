@@ -12,11 +12,11 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliContract
-import io.github.stream29.kodex.cli.contract.formatCliArg
-import io.github.stream29.kodex.cli.contract.formatMcpManagementCommand
-import io.github.stream29.kodex.cli.contract.singleLineCliSummary
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.server.contract.CliContract
+import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.formatMcpManagementCommand
+import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.openai.*
@@ -98,7 +98,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
         )
         val profile = if (args.flag("--probe")) {
             try {
-                backend.probeAcpClientConfigOptions(created.id)
+                withCliRejections { backend.probeAcpClientConfigOptions(created.id) }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: BusinessRejected) {
@@ -143,7 +143,9 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             it.toLongOrNull()?.takeIf { seconds -> seconds >= 0 } ?: cliUsage("--max-age must be non-negative integer seconds.")
         }
         val state = try {
-            if (cached) backend.getAcpClientAccountUsage(id) else backend.refreshAcpClientAccountUsage(id, maxAge)
+            withCliRejections {
+                if (cached) backend.getAcpClientAccountUsage(id) else backend.refreshAcpClientAccountUsage(id, maxAge)
+            }
         } catch (failure: BusinessRejected) {
             if (failure.code != BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
             return@command cliBusinessFailure(failure, describe = describe, fallbackDiagnostic = "ACP client profile '$id' was not found.")

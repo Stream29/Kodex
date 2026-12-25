@@ -6,11 +6,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.agent.contract.AgentTerminal
-import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.cli.components.TuiPopupAnchor
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuRequest
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminal
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
+import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
+import io.github.stream29.kodex.app.tui.renderer.historyindex.HistoryIndexInteractionRequest
+import io.github.stream29.kodex.app.tui.renderer.historyindex.HistoryIndexMenuRequest
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 
 public const val SessionSidebarCollapsedButtonColumns: Int = 3

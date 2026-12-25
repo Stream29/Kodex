@@ -14,11 +14,11 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.viewinterop.HtmlElementView
-import io.github.stream29.kodex.app.ui.BrowserFocusHost
-import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
-import io.github.stream29.kodex.app.ui.focusCanvas
-import io.github.stream29.kodex.app.ui.isUiEditorObscured
-import io.github.stream29.kodex.app.ui.nativeFocused
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.focusCanvas
+import io.github.stream29.kodex.frontend.component.widgets.ui.isUiEditorObscured
+import io.github.stream29.kodex.app.web.renderer.ui.nativeFocused
 import kotlin.io.encoding.Base64
 import kotlin.math.roundToInt
 import kotlinx.browser.document

@@ -6,12 +6,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.ImageBitmap
-import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLoadState
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
-import io.github.stream29.kodex.app.application.contract.EnvironmentHtmlBundleState
-import io.github.stream29.kodex.app.application.contract.EnvironmentPreviewState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.DocumentPreviewMode
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileKind
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLoadState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentHtmlBundleState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentPreviewState
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 
 internal class GraphicalRootOwnerKey(private val owner: Any?) {

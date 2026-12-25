@@ -3,19 +3,19 @@ import org.gradle.api.Project
 
 class SpecApiModulePlugin : Plugin<Project> {
     override fun apply(target: Project): Unit = with(target) {
+        // During the cutover, legacy project IDs still run the existing lint tasks.
+        if (path in ArchitectureRegistry.byId) pluginManager.apply(ArchitecturePlugin::class.java)
         val check = tasks.register("checkSpecApiModule")
         val report = tasks.register("reportSpecApiModule")
-        fun wire(strictSpecApi: Boolean) {
+        fun wire() {
             pluginManager.apply(SpecApiPlugin::class.java)
             check.configure {
                 dependsOn("checkTestBoundaryAnalysis")
-                if (strictSpecApi) dependsOn("checkSpecApiModuleAnalysis")
+                dependsOn("checkSpecApiModuleAnalysis", "checkForbiddenInfraImport")
             }
             report.configure { dependsOn("normalizeSpecApiModuleReport") }
         }
-        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") { wire(strictSpecApi = true) }
-        pluginManager.withPlugin("org.jetbrains.kotlin.jvm") { wire(strictSpecApi = path !in jvmReportOnlyModules) }
+        pluginManager.withPlugin("org.jetbrains.kotlin.multiplatform") { wire() }
+        pluginManager.withPlugin("org.jetbrains.kotlin.jvm") { wire() }
     }
 }
-
-private val jvmReportOnlyModules = setOf(":acp-backend", ":app-cloud-backend")

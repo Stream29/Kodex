@@ -3,12 +3,11 @@
 package io.github.stream29.kodex.terminal
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.LoweredShellLaunch
 
@@ -36,11 +35,9 @@ public interface TerminalEnvironmentPort {
         operation: EnvironmentOperation.WriteTerminal,
     ): Unit
     public suspend fun kill(environmentId: EnvironmentId, ref: EnvironmentTerminalRef, agentId: AgentId?, invocationId: String?): Unit
-    public fun failure(state: RemoteCallState): BusinessRejected
 }
 
 public interface TerminalEventPort {
     public suspend fun allocateRef(host: AgentCliHostKey?): AllocatedTerminalRef
     public suspend fun awaitExit(ref: EnvironmentTerminalRef, timeoutSeconds: Long): TerminalLifecycle
-    public suspend fun publish(event: TerminalOutboxEvent): Boolean
 }

@@ -1,9 +1,6 @@
-@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
-
 package io.github.stream29.kodex.mcp.contract
 
-import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.backend.createMcpService as createBackendService
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
 import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
@@ -75,7 +72,7 @@ public expect fun validateMcpConfigurationUpdate(
 )
 
 /** Creates an independently cancellable MCP service under this scope via contract boundary. */
-public expect fun CoroutineScope.createMcpService(
+public fun CoroutineScope.createMcpService(
     settings: StateFlow<McpSettings>,
     configurationStore: McpConfigurationStore? = null,
     tokenRefresher: McpOAuthTokenRefresher? = null,
@@ -83,20 +80,10 @@ public expect fun CoroutineScope.createMcpService(
     httpClientFactory: (() -> HttpClient)? = null,
     shellClientFactory: (() -> HostShellClient)? = null,
     coordinateRefresh: McpRefreshCoordinator? = null,
-): McpService
+): McpService = createBackendService(
+    settings, configurationStore, tokenRefresher, stdioWorkingDirectoryOverride,
+    httpClientFactory, shellClientFactory, coordinateRefresh,
+)
 
 /** Coordinates MCP OAuth browser login and logout operations against a manager and OAuth client. */
-public expect class McpLogin(
-    mcp: McpManagerImpl,
-    client: DefaultMcpOAuthClient,
-) {
-    public suspend fun prepareMcp(serverName: String, redirectUri: String): PreparedMcpOAuthLogin
-
-    public suspend fun completeMcp(
-        serverName: String,
-        context: McpOAuthPendingContext,
-        code: String,
-    ): McpOAuthConfiguration.Initialized
-
-    public suspend fun logoutMcpServer(name: String, busy: Boolean)
-}
+public typealias McpLogin = io.github.stream29.kodex.mcp.backend.McpLogin

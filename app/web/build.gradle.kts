@@ -68,14 +68,14 @@ kotlin {
             dependencies { implementation(project(":utils-local-storage")) }
         }
         commonMain.dependencies {
-            implementation(project(":app-component-application-viewmodel"))
-            implementation(project(":app-rpc"))
-            implementation(project(":app-rpc-protocol"))
+            implementation(project(":frontend-component-application-viewmodel"))
+            implementation(project(":frontend-rpc"))
+            implementation(project(":rpc-protocol"))
             implementation(project(":rpc-browser-client"))
             implementation(project(":utils-image-inspection"))
             implementation(libs.kotlincrypto.sha2)
             implementation(project(":app-web-renderer"))
-            implementation(project(":app-component-widgets"))
+            implementation(project(":frontend-component-widgets"))
             implementation(compose.runtime)
             implementation(compose.foundation)
             implementation(compose.material3)

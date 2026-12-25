@@ -163,7 +163,7 @@ internal fun Routing.installCloudHttpRoutes(
         protocolVersion = protocolVersion,
         backendInstanceId = { activeHub.channel.backendInstanceId.value },
         checkPostgresReady = {
-            database.suspendTransaction { exec("SELECT 1") { it.next() } == true }
+            database.isReady()
         },
         checkRedisReady = checkRedisReady,
         checkTurnWakeupWorkerReady = checkTurnWakeupWorkerReady,

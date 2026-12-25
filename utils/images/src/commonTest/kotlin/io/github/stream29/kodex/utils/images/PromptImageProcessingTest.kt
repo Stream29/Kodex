@@ -1,5 +1,10 @@
 package io.github.stream29.kodex.utils.images
 
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+import io.github.stream29.kodex.utils.imageinspection.ImageInfo
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.requireImageInfo
+
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals

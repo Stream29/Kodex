@@ -5,8 +5,6 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.globalRejection
 
 public fun KodexAgentSettings.acpBridgeKey(agentId: AgentId): AcpBridgeKey? =
     (runner.providerConfig as? AgentProviderConfig.Acp)?.let { AcpBridgeKey(agentId, cwd, it.clientConfigId) }
@@ -25,12 +23,6 @@ public sealed interface AcpClientBinding {
     }
     public data object Unavailable : AcpClientBinding {
         public const val message: String = "ACP client profiles are not available."
-    }
-
-    public fun configForSpawn(): AcpClientConfig? = when (this) {
-        is Valid -> config
-        is Unknown, is EnvironmentMismatch -> null
-        Unavailable -> throw globalRejection(BusinessErrorCode.UNAVAILABLE, Unavailable.message)
     }
 }
 

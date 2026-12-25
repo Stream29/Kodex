@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord

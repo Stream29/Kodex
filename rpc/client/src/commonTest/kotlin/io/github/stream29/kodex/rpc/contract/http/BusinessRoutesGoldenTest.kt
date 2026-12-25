@@ -2,7 +2,7 @@ package io.github.stream29.kodex.rpc.contract.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
 import kotlin.test.assertEquals

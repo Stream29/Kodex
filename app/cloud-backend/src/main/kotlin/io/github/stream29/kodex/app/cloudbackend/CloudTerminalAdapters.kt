@@ -4,9 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -19,8 +17,7 @@ import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
 import io.github.stream29.kodex.env.protocol.matchEnvironmentName
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.terminal.*
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -52,14 +49,13 @@ internal class HubTerminalEnvironment(private val hub: EnvironmentConnectionHub)
         operation: EnvironmentOperation.WriteTerminal,
     ) {
         val result = EnvironmentFileSystem(hub.channel, environmentId, agentId, invocationId).writeTerminal(operation)
-        if (result is RemoteExecutionResult.Failure) throw mapShellFailure(result.state, defaultError = SHELL_STDIN_CLOSED)
+        if (result is RemoteExecutionResult.Failure) throw TerminalRejected.Remote(TerminalOperation.Write, result.state)
     }
 
     override suspend fun kill(environmentId: EnvironmentId, ref: EnvironmentTerminalRef, agentId: AgentId?, invocationId: String?) {
         hub.dispatchTerminalKill(environmentId, ref, agentId, invocationId)
     }
 
-    override fun failure(state: RemoteCallState): BusinessRejected = mapShellFailure(state)
 }
 
 internal suspend fun EnvironmentConnectionHub.dispatchTerminalKill(
@@ -160,30 +156,4 @@ private fun List<EnvironmentDescriptor>.resolveEnvironmentDescriptor(
         )
     }
     return match
-}
-
-internal fun mapShellFailure(
-    state: RemoteCallState,
-    defaultError: BusinessErrorCode = UNAVAILABLE,
-): BusinessRejected {
-    val code: BusinessErrorCode = when (state) {
-        is RemoteCallState.FailedToolError -> when (state.code) {
-            SHELL_NOT_REGISTERED.name -> SHELL_NOT_REGISTERED
-            SHELL_STDIN_CLOSED.name -> SHELL_STDIN_CLOSED
-            "SHELL_STDIN_INTERRUPTED" -> UNAVAILABLE
-            else -> defaultError
-        }
-        else -> UNAVAILABLE
-    }
-    val message = when (state) {
-        is RemoteCallState.FailedToolError ->
-            state.code?.let { "[$it] " }.orEmpty() + state.message
-        is RemoteCallState.FailedDisconnectedUnknownOutcome ->
-            "Daemon disconnected after dispatch (generation ${state.generation.value}, reason=${state.reason}); " +
-                "side effects may have occurred. ${state.message}"
-        is RemoteCallState.FailedNotDispatched -> "Not dispatched (${state.reason}): ${state.message}"
-        is RemoteCallState.CancelledByBackend -> "Daemon call cancelled${state.reason?.let { ": $it" }.orEmpty()}."
-        else -> "Unexpected terminal call state: ${state::class.simpleName}."
-    }
-    return BusinessRejected(code, message = message.protectEnvironmentDiagnostic())
 }

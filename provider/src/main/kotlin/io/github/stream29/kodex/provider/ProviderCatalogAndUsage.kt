@@ -5,8 +5,8 @@ package io.github.stream29.kodex.provider
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
+import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -60,7 +60,7 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
 
     internal fun requireProviderLocked(providerId: String): StoredProvider =
         manager.loadedRecords[providerId]
-            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+            ?: throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
 
     /** @param read Projects one snapshot; usage is `null` for non-OAuth providers or when unavailable. */
     private suspend fun <T> readUsageBinding(
@@ -100,14 +100,14 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
         read: (ProviderManager.ManagedUsage) -> T,
     ): T = readUsageBinding(providerId) { record, usage ->
         if (record.protocol != ProviderProtocol.ChatGptOAuth) {
-            throw globalRejection(
-                BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE,
+            throw providerRejection(
+                ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
                 "Usage reset is only supported for ChatGPT OAuth providers.",
             )
         }
         if (usage == null) {
-            throw globalRejection(
-                BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE,
+            throw providerRejection(
+                ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
                 "Account usage store unavailable for '$providerId'.",
             )
         }
@@ -116,14 +116,14 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
 
     public suspend fun consumeUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome {
         if (creditId.isBlank()) {
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "A specific reset credit is required.")
+            throw providerRejection(ProviderRejectionReason.INVALID_REQUEST, "A specific reset credit is required.")
         }
         val (admitted, target) = readResetBinding(providerId) { it to it.targetFlow.value }
         return manager.usageResetMutex.withLock {
             val store = readResetBinding(providerId) { current ->
                 if (current !== admitted || !current.targetFlow.value.sameCodexUsageAccount(target)) {
-                    throw globalRejection(
-                        BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE,
+                    throw providerRejection(
+                        ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
                         "Account usage changed for '$providerId' while waiting for a reset.",
                     )
                 }
@@ -134,8 +134,8 @@ public class ProviderCatalogAndUsage internal constructor(private val manager: P
             } catch (failure: CodexUsageResetNotAvailableException) {
                 // The store may have closed while waiting for a refresh. Classify deletion, never retry.
                 manager.writes.withLock { requireProviderLocked(providerId) }
-                throw globalRejection(
-                    BusinessErrorCode.USAGE_RESET_NOT_AVAILABLE,
+                throw providerRejection(
+                    ProviderRejectionReason.USAGE_RESET_NOT_AVAILABLE,
                     failure.message ?: "Refresh Codex account usage before using a reset.",
                     cause = failure,
                 )

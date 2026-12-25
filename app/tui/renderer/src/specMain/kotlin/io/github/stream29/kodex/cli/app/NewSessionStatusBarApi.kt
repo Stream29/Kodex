@@ -1,11 +1,11 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
-import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
+import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.cli.settings.NewLineKey
 

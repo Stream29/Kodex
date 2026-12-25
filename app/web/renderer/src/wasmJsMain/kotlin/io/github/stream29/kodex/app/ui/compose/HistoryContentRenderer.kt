@@ -42,8 +42,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.cli.history.*
-import io.github.stream29.kodex.cli.patch.*
+import io.github.stream29.kodex.frontend.component.history.view.*
+import io.github.stream29.kodex.frontend.component.history.viewmodel.*
+import io.github.stream29.kodex.frontend.component.history.view.patch.*
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlin.math.abs
 import kotlin.math.ceil

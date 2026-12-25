@@ -3,14 +3,14 @@
 package io.github.stream29.kodex.app.web
 
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileConflictReason
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileStat
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileUnavailableException
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileWriteResult
-import io.github.stream29.kodex.app.application.contract.FileReadCondition
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileConflictReason
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileKind
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileRead
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileStat
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileUnavailableException
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileWriteResult
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FileReadCondition
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.rpc.browser.resolveBrowserBackendUrl
 import kotlinx.coroutines.CancellationException

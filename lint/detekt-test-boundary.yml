@@ -14,6 +14,8 @@ processors:
     - ProjectSLOCProcessor
 
 spec-api:
+  ForbiddenInfraImport:
+    active: false
   PublicApiOutsideSpec:
     active: false
   CrossModuleImplImport:
@@ -39,31 +41,32 @@ spec-api:
       - 'agent-schedule/postgres/'
       - 'eventbus/postgres/'
       - 'scheduler/postgres/'
-      - 'app/backend/persistence/'
+      - 'backend/persistence/'
       - 'utils/redis/'
       # Application wiring, CLI server, RPC adapter, and media host.
       - 'cli/server/'
-      - 'app/rpc/'
-      - 'app/client-agent/'
+      - 'frontend/rpc/'
+      - 'rpc/rejections/'
+      - 'app/daemon/'
       - 'agent-session/'
-      - 'tool/read-media/'
+      - 'tool/read-media/backend/'
       # Component views and widgets.
-      - 'app/component/agent/view/'
-      - 'app/component/application/view/'
-      - 'app/component/composer/view/'
-      - 'app/component/history/view/'
-      - 'app/component/history-index/view/'
-      - 'app/component/path-picker/view/'
-      - 'app/component/schedules/view/'
-      - 'app/component/session-catalog/view/'
-      - 'app/component/settings/view/'
-      - 'app/component/widgets/'
+      - 'frontend/component/agent/view/'
+      - 'frontend/component/application/view/'
+      - 'frontend/component/composer/view/'
+      - 'frontend/component/history/view/'
+      - 'frontend/component/history-index/view/'
+      - 'frontend/component/path-picker/view/'
+      - 'frontend/component/schedules/view/'
+      - 'frontend/component/session-catalog/view/'
+      - 'frontend/component/settings/view/'
+      - 'frontend/component/widgets/'
       # Zero-test ViewModels (only history/viewmodel and application/viewmodel keep pure model suites).
-      - 'app/component/composer/viewmodel/'
-      - 'app/component/history-index/viewmodel/'
-      - 'app/component/path-picker/viewmodel/'
-      - 'app/component/request-user-input/viewmodel/'
-      - 'app/component/runtime-configuration/viewmodel/'
-      - 'app/component/schedules/viewmodel/'
-      - 'app/component/session-catalog/viewmodel/'
-      - 'app/component/settings/viewmodel/'
+      - 'frontend/component/composer/viewmodel/'
+      - 'frontend/component/history-index/viewmodel/'
+      - 'frontend/component/path-picker/viewmodel/'
+      - 'frontend/component/request-user-input/viewmodel/'
+      - 'frontend/component/runtime-configuration/viewmodel/'
+      - 'frontend/component/schedules/viewmodel/'
+      - 'frontend/component/session-catalog/viewmodel/'
+      - 'frontend/component/settings/viewmodel/'

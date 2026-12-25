@@ -20,7 +20,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.browser.browserPrimaryFocusColors
 
 @Composable

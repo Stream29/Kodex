@@ -40,14 +40,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
-import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.cli.sessioncatalog.CatalogPresentation
-import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.cli.components.formatPopupTimestamp
-import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
-import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuActions
-import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuInformationLines
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.CatalogPresentation
+import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.components.formatPopupTimestamp
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionCatalogMenuOrigin
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupRow
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.sessionCatalogMenuActions
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.sessionCatalogMenuInformationLines
 import kotlinx.datetime.TimeZone
 import kotlin.math.roundToInt
 

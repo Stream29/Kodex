@@ -1,0 +1,363 @@
+@file:Suppress("EXPECT_ACTUAL_CLASSIFIERS_ARE_IN_BETA_WARNING")
+
+package io.github.stream29.kodex.cli.app
+
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentReads
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentTimelineControlRejected
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.*
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
+import io.github.stream29.kodex.app.sessioncatalog.contract.role
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModelArguments
+import io.github.stream29.kodex.app.settings.contract.*
+import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.createSessionSettingsViewModel
+import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.createSettingsViewModel
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.frontend.rpc.newsession.DefaultNewSessionViewModelFactory
+import io.github.stream29.kodex.frontend.component.application.viewmodel.newsession.NewSessionAcpClientsPort
+import io.github.stream29.kodex.cli.rpc.*
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.client.http.withFailureObserver
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.*
+
+public actual suspend fun <R> withFrontendApplication(
+    services: FrontendApplicationServices,
+    workingDirectory: String,
+    applicationWidth: Int?,
+    backendUrl: String?,
+    initialSidebarSeed: SidebarLocalSeed?,
+    initialWorkspaceSeed: WorkspaceLocalSeed?,
+    onUpgradeRequired: ((Throwable) -> Boolean)?,
+    render: suspend CoroutineScope.(KodexApplication) -> R,
+): R = assembleFrontendApplication(
+    services,
+    workingDirectory,
+    applicationWidth,
+    backendUrl,
+    initialSidebarSeed,
+    initialWorkspaceSeed,
+    onUpgradeRequired,
+    render,
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+public actual fun httpFrontendServices(
+    client: BusinessHttpClient,
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
+): FrontendApplicationServices = httpFrontendServices(client, kotlinx.coroutines.flow.emptyFlow(), environmentFiles)
+
+public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
+    isRetryableRpcRead()
+
+@OptIn(ExperimentalCoroutinesApi::class)
+public actual fun httpFrontendServices(
+    client: BusinessHttpClient,
+    onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
+    environmentFiles: ((GlobalBusiness, (BusinessCallException) -> Unit) -> EnvironmentFilesPort)?,
+): FrontendApplicationServices =
+    FrontendApplicationServices { context ->
+        context.onlineWakeups = onlineWakeups
+        val frontendScope = context.scope
+        val observer: (BusinessCallException) -> Unit = { error ->
+            when {
+                error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> context.onAuthExpired(error)
+                error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> context.reportUnhandledError(error)
+            }
+        }
+        val observedClient = client.withFailureObserver(observer)
+        val global = httpGlobalBusiness(observedClient)
+        val agent = httpAgentBusiness(observedClient)
+        val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
+            .buffer(16, BufferOverflow.DROP_OLDEST)
+            .shareIn(frontendScope, SharingStarted.Eagerly, replay = 0)
+        val domains = context.openFrontendGlobalDomains(global) { target, scope ->
+            startHttpOAuth(global, target, scope)
+        }
+        val views = openHttpSessionViews(
+            scope = frontendScope,
+            global = global,
+            agent = agent,
+            client = observedClient,
+            liveErrors = liveErrors,
+            reportUnhandledError = context.reportUnhandledError,
+            environments = domains.settings.environments,
+            providerCatalogs = domains.settings.providerCatalogs,
+            acpClients = domains.settings.acpClientsOrNull,
+            reconnectNotifications = context.rpcReconnectNotifications(),
+            catalogChanges = domains.catalogChanges,
+        )
+        context.onClose { views.close() }
+        val acpClientsPort = object : NewSessionAcpClientsPort {
+            override suspend fun listClientConfigs() = domains.settings.listAcpClientConfigs(global)
+            override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
+                global.probeAcpClientConfigOptions(clientConfigId, cwd).also { probed ->
+                    domains.settings.applyProbedAcpClient(probed)
+                }
+            override fun reportFailure(failure: Throwable) = context.reportUnhandledError(failure)
+        }
+        val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
+        FrontendApplicationBinding(
+            sessions = views,
+            sessionGroups = domains.sessionGroups,
+            summaries = views.summaries,
+            newSession = draftFactory,
+            settings = frontendSettingsFactory(
+                settings = domains.settings,
+                frontendScope = frontendScope,
+                directoryPicker = domains.directoryPicker,
+                editSettings = domains.editSettings,
+                editAccess = domains.editAccess,
+                reportUnhandledError = context.reportUnhandledError,
+            ),
+            login = domains.login,
+            directoryPicker = domains.directoryPicker,
+            newLineKey = domains.newLineKey,
+            sidebarSettings = domains.sidebarSettings,
+            recentEnvironment = domains.recentEnvironment,
+            reportFrontendError = global::reportFrontendError,
+            schedules = SchedulesCatalogPort(
+                domains.catalogChanges, global::listAllSchedules,
+                update = { id, edit -> global.updateSchedule(id, edit.trigger, edit.description, edit.message, edit.enabled) },
+                delete = { global.deleteSchedule(it) },
+            ),
+            subagents = SubagentReads(domains.catalogChanges, domains.sessionGroups.environments) { id, query ->
+                try {
+                    global.listSubagents(id, query)
+                } catch (failure: Exception) {
+                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) context.rpcReconnectNotifications().onAuthExpired(failure)
+                    throw failure
+                }
+            },
+            turnErrors = liveErrors,
+            environmentFilesPort = environmentFiles?.invoke(global, observer),
+            recentDirectories = domains.recentDirectories,
+        )
+    }
+
+private fun frontendSettingsFactory(
+    settings: RpcGlobalSettings,
+    frontendScope: CoroutineScope,
+    directoryPicker: (path: String, environmentId: String) -> DirectoryPickerViewModel,
+    editSettings: () -> GlobalSettingsViewModel,
+    editAccess: () -> AccessSettingsViewModel,
+    reportUnhandledError: (Throwable) -> Unit,
+): (root: () -> ApplicationViewModel) -> SettingsViewModelFactory = { root ->
+    SettingsViewModelFactory { arguments ->
+        val source = when (val target = arguments.target) {
+            is RpcAgentTab -> {
+                val selected = arguments.agent
+                val captured = target.current()
+                check(target.summary?.role == AgentTabRole.Root && (selected == null || target.agent.value === selected))
+                RpcSessionSettingsSource(target, captured, frontendScope, arguments.isAgentPageCurrent)
+            }
+            null -> arguments.agent?.let { selected ->
+                RpcSessionSettingsSource(
+                    selected as? RpcAgentViewModel ?: error("Unknown frontend Agent view."),
+                    frontendScope, arguments.isAgentPageCurrent,
+                )
+            } ?: UnavailableSessionSettingsDataSource
+            else -> error("Unknown frontend Session view.")
+        }
+        val targetEnvId = arguments.agent?.environmentId?.value?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: arguments.target?.let { root().summaries.value[it.agentId]?.environmentId?.trim() }
+                ?.takeIf(String::isNotEmpty)
+            ?: resolveAncestorEnvironmentId(root(), arguments.agent)
+        createSettingsViewModel(
+            arguments.initialPage,
+            editSettings(),
+            createSessionSettingsViewModel(
+                SessionSettingsDependencies(
+                    source = source,
+                    providerCatalogs = settings.providerCatalogs,
+                    acpClients = settings.acpClients,
+                    environments = settings.environments,
+                    defaultNewSessionSettings = settings.settings.projectState { it.newSession },
+                    createDirectoryPicker = { envId, path -> directoryPicker(path, envId.ifBlank { targetEnvId }) },
+                    reportUnhandledError = { error, _ -> reportUnhandledError(error) },
+                ),
+                frontendScope,
+            ),
+            RpcNewSessionSettings(settings, frontendScope),
+            editAccess(),
+            frontendScope,
+        )
+    }
+}
+
+private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: AgentViewModel?): String {
+    val nav = root.navigation.value
+    val table = root.summaries.value
+    val id = nav.tabs.firstOrNull { agent != null && it.agent.value === agent }?.agentId ?: return ""
+    fun parent(id: AgentId) = table[id]?.parentAgentId?.value ?: nav.returnLinks[id]
+    var ancestor = parent(id)
+    val visited = mutableSetOf<AgentId>()
+    var found: String? = null
+    while (ancestor != null && visited.add(ancestor) && found == null) {
+        found = table[ancestor]?.environmentId?.trim()?.takeIf(String::isNotEmpty)
+        ancestor = parent(ancestor)
+    }
+    return found.orEmpty()
+}
+
+private suspend fun <R> assembleFrontendApplication(
+    services: FrontendApplicationServices,
+    cwd: String,
+    applicationWidth: Int?,
+    backendUrl: String?,
+    initialSidebarSeed: SidebarLocalSeed?,
+    initialWorkspaceSeed: WorkspaceLocalSeed?,
+    onUpgradeRequired: ((Throwable) -> Boolean)?,
+    render: suspend CoroutineScope.(KodexApplication) -> R,
+): R = coroutineScope {
+    val owner = SupervisorJob(coroutineContext[Job])
+    val cleanupActions = mutableListOf<suspend () -> Unit>()
+    var application: ApplicationViewModel? = null
+    var failure: Throwable? = null
+    val authenticationExpired = MutableStateFlow<String?>(null)
+    val upgradeQuiesced = MutableStateFlow(false)
+    val onAuthExpired: (Throwable) -> Unit = { error ->
+        authenticationExpired.compareAndSet(null, error.diagnostic())
+    }
+    val frontendScope = CoroutineScope(coroutineContext + owner)
+    val toasts = FrontendToastHost(frontendScope)
+    val unhandledErrors = MutableSharedFlow<String?>(extraBufferCapacity = 64, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+    fun handleFailure(error: Throwable, archiveAndClose: Boolean) {
+        if (error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED)) {
+            if (upgradeQuiesced.value || onUpgradeRequired?.invoke(error) == true) {
+                upgradeQuiesced.value = true
+            } else {
+                // Fail the shared owner once, including during bootstrap. Both hosts unwind before prompting.
+                owner.completeExceptionally(error)
+            }
+        } else if (error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
+            onAuthExpired(error)
+        } else if (error !is CancellationException && authenticationExpired.value == null && !upgradeQuiesced.value && owner.isActive) {
+            ApplicationLogger.error(error) { "Application operation failed." }
+            if (error !is AgentTimelineControlRejected) {
+                val diagnostic = error.operationDiagnostic(archiveAndClose)
+                val detail = diagnostic.detail
+                val key = diagnostic.rpcKey
+                if (key == null) toasts.show(detail, FrontendToastSeverity.Error, key = "operation:$detail")
+                else toasts.showOperationError(detail, key)
+                unhandledErrors.tryEmit(detail)
+            }
+        }
+    }
+    val reportUnhandledError = object : (Throwable) -> Unit, ArchiveAndCloseFailureReporter {
+        override fun invoke(error: Throwable) = handleFailure(error, archiveAndClose = false)
+        override fun reportArchiveAndCloseFailure(error: Throwable) = handleFailure(error, archiveAndClose = true)
+    }
+    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
+        reportUnhandledError(error)
+    })
+    try {
+        val context = FrontendApplicationContext(
+            scope = supervisedScope,
+            workingDirectory = cwd,
+            applicationWidth = applicationWidth,
+            backendUrl = backendUrl,
+            initialSidebarSeed = initialSidebarSeed,
+            initialWorkspaceSeed = initialWorkspaceSeed,
+            reportUnhandledError = reportUnhandledError,
+            authenticationExpired = authenticationExpired.asStateFlow(),
+            onAuthExpired = onAuthExpired,
+            onSubscriptionFailure = { name, error ->
+                ApplicationLogger.warn(error) { "$name updates interrupted; reconnecting." }
+            },
+            onSubscriptionRecovered = {},
+            registerCleanup = { cleanupActions.add(it) },
+        ).apply {
+            this.upgradeQuiesced = upgradeQuiesced.asStateFlow()
+        }
+        val binding = services.open(context)
+        lateinit var root: ApplicationViewModel
+        root = createApplicationViewModel(
+            binding.sessions, binding.newSession, binding.settings { root }, binding.login, binding.directoryPicker,
+            NewSessionViewModelArguments(cwd, binding.recentEnvironment, backendUrl),
+            supervisedScope,
+            summaryStore = binding.summaries,
+            sessionGroups = binding.sessionGroups,
+            schedules = binding.schedules,
+            subagents = binding.subagents,
+            turnErrors = binding.turnErrors,
+            toastHost = toasts,
+            environmentFilesPort = binding.environmentFilesPort,
+            recentDirectories = binding.recentDirectories,
+            initialWorkspaceSeed = initialWorkspaceSeed,
+        )
+        application = root
+        supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                unhandledErrors.collect { message ->
+                    try {
+                        binding.reportFrontendError(message)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        when (val callFailure = failure.findBusinessCall()?.failure) {
+                            is BusinessCallFailure.Reported -> ApplicationLogger.warn {
+                                "Frontend error report rejected (${callFailure.error.code}, effect=${callFailure.error.effect}): ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.Unconfirmed -> ApplicationLogger.warn {
+                                "Frontend error report outcome unconfirmed (not replayed): ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.NotSent -> ApplicationLogger.warn {
+                                "Frontend error report not sent: ${failure.frontendDiagnostic()}"
+                            }
+                            BusinessCallFailure.Transient, null -> ApplicationLogger.warn {
+                                "Could not report the frontend error: ${failure.frontendDiagnostic()}"
+                            }
+                        }
+                    }
+                }
+            }
+            catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Throwable) { ApplicationLogger.error(error) { "Notification subscription ended." } }
+        }
+        val result = KodexApplication(
+            root,
+            binding.newLineKey,
+            binding.sidebarSettings,
+            reportUnhandledError,
+            authenticationExpired.asStateFlow(),
+            toasts,
+        )
+        render(result)
+    } catch (error: Throwable) {
+        failure = error
+        throw error
+    } finally {
+        withContext(NonCancellable) {
+            val original = failure
+            suspend fun cleanup(action: suspend () -> Unit) {
+                try { action() } catch (error: Throwable) {
+                    if (failure == null) failure = error else failure.addSuppressed(error)
+                }
+            }
+            cleanup { application?.close() }
+            cleanupActions.asReversed().forEach { cleanup(it) }
+            cleanup { owner.cancelAndJoin() }
+            cleanup { application?.shutdown() }
+            if (original == null) failure?.let { throw it }
+        }
+    }
+}
+
+private val ApplicationLogger = KotlinLogging.logger {}
+
+private fun Throwable.diagnostic(): String =
+    if (this !is BusinessCallException && cause == null && suppressedExceptions.isEmpty()) message?.takeIf(String::isNotBlank) ?: toString()
+    else frontendDiagnostic()

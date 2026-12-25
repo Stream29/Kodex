@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.contract.CliNamespace
-import io.github.stream29.kodex.cli.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.CliNamespace
+import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withTimeoutOrNull
 

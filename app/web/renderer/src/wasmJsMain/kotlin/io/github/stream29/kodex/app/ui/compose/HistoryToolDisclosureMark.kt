@@ -12,7 +12,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.unit.sp
-import io.github.stream29.kodex.cli.history.HistoryDisclosureState
+import io.github.stream29.kodex.frontend.component.history.view.HistoryDisclosureState
 
 @Composable
 internal fun HistoryToolDisclosureMark(

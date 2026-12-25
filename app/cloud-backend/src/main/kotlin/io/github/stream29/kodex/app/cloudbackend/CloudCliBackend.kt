@@ -65,8 +65,8 @@ import io.github.stream29.kodex.environment.host.EnvironmentInventory
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
-import io.github.stream29.kodex.mcp.contract.McpLogin
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.backend.McpLogin
+import io.github.stream29.kodex.mcp.backend.McpBackendManager
 import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
@@ -88,7 +88,7 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
@@ -117,7 +117,7 @@ internal class CloudCliBackend(
     private val acp: AcpClientConfigService,
     private val usage: AcpAccountUsageStore,
     private val shells: ShellCatalogService,
-    private val mcp: McpManagerImpl,
+    private val mcp: McpBackendManager,
     private val login: McpLogin,
     private val agent: AgentControlOperations,
     private val asks: AskOperations,

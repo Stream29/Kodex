@@ -19,9 +19,9 @@ import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.responsesProviderFor
 import io.github.stream29.kodex.app.settings.contract.webSearchUnavailableReason
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
 import io.github.stream29.kodex.backend.http.credentialFailure
-import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.backend.http.providerDenial
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -313,7 +313,7 @@ public class ProviderManager(
             list to stores
         }
         val entries = catalogs.associateBy { it.provider.id }
-        fun invalid(message: String): Nothing = throw globalRejection(BusinessErrorCode.INVALID_SETTINGS, message)
+        fun invalid(message: String): Nothing = throw providerRejection(ProviderRejectionReason.INVALID_SETTINGS, message)
         val imageId = settings.toolRouting.imageProviderId
         if (imageId != null && imageId != before.toolRouting.imageProviderId &&
             entries[imageId]?.provider?.capabilities?.contains(ProviderCapability.Image) != true
@@ -463,8 +463,8 @@ public class ProviderManager(
             is OpenAiOAuthTarget.CreateNew -> {
                 val explicitLabel = target.label?.trim()
                 if (explicitLabel != null && repository.findByLabel(explicitLabel) != null) {
-                    throw globalRejection(
-                        BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT,
+                    throw providerRejection(
+                        ProviderRejectionReason.CREDENTIAL_LABEL_CONFLICT,
                         "A provider named '$explicitLabel' already exists.",
                     )
                 }
@@ -472,8 +472,8 @@ public class ProviderManager(
             is OpenAiOAuthTarget.Relogin -> {
                 val existing = repository.findById(target.credentialId)
                 if (existing == null || existing.protocol != ProviderProtocol.ChatGptOAuth) {
-                    throw globalRejection(
-                        BusinessErrorCode.CREDENTIAL_NOT_FOUND,
+                    throw providerRejection(
+                        ProviderRejectionReason.CREDENTIAL_NOT_FOUND,
                         "ChatGPT OAuth provider '${target.credentialId}' does not exist.",
                     )
                 }
@@ -1190,15 +1190,15 @@ public class ProviderManager(
     private fun unwrapMutation(result: ProviderMutationResult, identifier: String): StoredProvider = when (result) {
         is ProviderMutationResult.Success -> result.record
         ProviderMutationResult.NotFound ->
-            throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$identifier' does not exist.")
+            throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider '$identifier' does not exist.")
         ProviderMutationResult.LabelConflict ->
-            throw globalRejection(BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT, "A provider with that label already exists.")
+            throw providerRejection(ProviderRejectionReason.CREDENTIAL_LABEL_CONFLICT, "A provider with that label already exists.")
         ProviderMutationResult.GenerationConflict ->
-            throw globalRejection(
-                BusinessErrorCode.PROVIDER_GENERATION_CONFLICT,
+            throw providerRejection(
+                ProviderRejectionReason.PROVIDER_GENERATION_CONFLICT,
                 "Provider '$identifier' was modified concurrently; reload and retry.",
             )
         is ProviderMutationResult.Invalid ->
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, result.message)
+            throw providerRejection(ProviderRejectionReason.INVALID_REQUEST, result.message)
     }
 }

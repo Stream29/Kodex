@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.utils.images
 
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.canPreserveSourceBytes
+import io.github.stream29.kodex.utils.imageinspection.detectImageMimeType
+
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse

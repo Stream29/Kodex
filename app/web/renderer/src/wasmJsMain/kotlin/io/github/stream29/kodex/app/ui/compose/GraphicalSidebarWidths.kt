@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
-import io.github.stream29.kodex.app.application.contract.SidebarWidthRequests
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarWidthRequests
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlin.math.roundToInt
 

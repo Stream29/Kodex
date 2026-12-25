@@ -1,14 +1,14 @@
 package io.github.stream29.kodex.app.web
 
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileKind
-import io.github.stream29.kodex.app.application.contract.EnvironmentFilePayload
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileKind
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFilePayload
 import io.github.stream29.kodex.backend.http.EnvironmentTextMaxBytes
 import io.github.stream29.kodex.env.protocol.isStrictUtf8
-import io.github.stream29.kodex.utils.images.ImageDimensions
-import io.github.stream29.kodex.utils.images.InvalidImageException
-import io.github.stream29.kodex.utils.images.detectImageInfo
-import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
-import io.github.stream29.kodex.utils.images.detectWebpDimensions
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+import io.github.stream29.kodex.utils.imageinspection.InvalidImageException
+import io.github.stream29.kodex.utils.imageinspection.detectImageInfo
+import io.github.stream29.kodex.utils.imageinspection.detectRawMediaMimeType
+import io.github.stream29.kodex.utils.imageinspection.detectWebpDimensions
 
 internal const val EnvironmentPreviewMaxBytes = 4L * 1024 * 1024
 private const val EnvironmentImageMaxSide = 4096

@@ -20,7 +20,8 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentEntry
 import io.github.stream29.kodex.rpc.models.EnvironmentEntryKind

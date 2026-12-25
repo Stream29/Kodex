@@ -28,11 +28,12 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.*
-import io.github.stream29.kodex.app.ui.BrowserEnvironmentDocumentEditor
-import io.github.stream29.kodex.app.ui.EnvironmentDocumentInput
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.contract.*
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserEnvironmentDocumentEditor
+import io.github.stream29.kodex.app.web.renderer.ui.EnvironmentDocumentInput
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.app.ui.isUiEditorObscured
+import io.github.stream29.kodex.frontend.component.widgets.ui.isUiEditorObscured
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job

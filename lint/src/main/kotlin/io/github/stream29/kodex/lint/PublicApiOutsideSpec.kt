@@ -24,7 +24,7 @@ class SpecApiRuleSetProvider : RuleSetProvider {
 
     override fun instance() = RuleSet(
         ruleSetId,
-        listOf(::PublicApiOutsideSpec, ::CrossModuleImplImport, ::ForbiddenTestBoundary),
+        listOf(::PublicApiOutsideSpec, ::CrossModuleImplImport, ::ForbiddenTestBoundary, ::ForbiddenInfraImport),
     )
 }
 

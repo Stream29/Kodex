@@ -13,24 +13,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.FrontendToastHost
-import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastHost
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as Dialog
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
-import io.github.stream29.kodex.app.ui.formatCopiedIdToast
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.formatCopiedIdToast
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.cli.app.ApplicationPopupRenderer
 import io.github.stream29.kodex.cli.app.ApplicationSessionDeleteContent
-import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
+import io.github.stream29.kodex.frontend.component.pathpicker.view.pathpicker.DirectoryPickerRenderer
 import io.github.stream29.kodex.cli.settings.OpenAiLoginContent
 import io.github.stream29.kodex.cli.settings.SettingsContent
 import io.github.stream29.kodex.cli.settings.SettingsRootRenderer
-import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
+import io.github.stream29.kodex.frontend.component.pathpicker.view.workingdirectory.WorkingDirectoryContent
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
@@ -77,7 +77,7 @@ private class ComposeApplicationPopups(
         if (!LocalGraphicalHostCapabilities.current.providerLogin) {
             ApplicationDialog("Provider sign-in unavailable", onClose) {
                 UiText("Sign in using the Native client.")
-                io.github.stream29.kodex.app.ui.UiAction("Close", onClose)
+                io.github.stream29.kodex.frontend.component.widgets.ui.UiAction("Close", onClose)
             }
             return
         }

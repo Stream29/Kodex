@@ -6,8 +6,8 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.RowScope
 import com.jakewharton.mosaic.ui.TextStyle
-import io.github.stream29.kodex.cli.components.TuiDropdownState
-import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.TuiDropdownState
+import io.github.stream29.kodex.app.tui.components.TuiTheme
 
 /** Framework-only field/trigger shared by Settings and independently rendered editors. */
 @Composable

@@ -12,13 +12,13 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
-import io.github.stream29.kodex.app.application.contract.FrontendToast
-import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
-import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.appendWrappedTerminalLine
-import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
-import io.github.stream29.kodex.cli.components.terminalDiagnosticText
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToast
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
+import io.github.stream29.kodex.app.tui.components.TuiButton
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.appendWrappedTerminalLine
+import io.github.stream29.kodex.app.tui.components.ellipsizeToTerminalWidth
+import io.github.stream29.kodex.app.tui.renderer.components.terminalDiagnosticText
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 

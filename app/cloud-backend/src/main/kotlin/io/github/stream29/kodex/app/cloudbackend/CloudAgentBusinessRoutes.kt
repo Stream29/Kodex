@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
 
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.toBusinessRejected
+import io.github.stream29.kodex.backend.http.normalizeRejection
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.InvalidHistoryBoundaryException
@@ -75,7 +77,7 @@ private fun <P, B, R> CloudBusinessRoutes.agentUnary(
 }
 
 private fun Exception.toAgentUnaryFailure(allowed: Set<BusinessErrorCode>, command: Boolean): Throwable {
-    val mapped = toAgentBusinessFailure(allowed)
+    val mapped = toAgentBusinessFailure(allowed, command)
     return if (mapped === this && command &&
         this !is CancellationException && this !is PostgresFailure && this !is BusinessRejected) {
         BusinessRejected(INTERNAL, BusinessEffect.Unknown, cause = this)
@@ -94,11 +96,11 @@ internal fun <P, B, R> CloudBusinessRoutes.agentStream(
 }
 
 /** Only typed, domain-proven facts cross the wire. Cancellation and opaque failures stay opaque. */
-internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): Throwable {
+internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>, command: Boolean = false): Throwable {
     val (code, effect) = when (this) {
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
         is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
-        is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
+        is AgentOperationRejected -> toBusinessRejected().code to BusinessEffect.NotApplied
         is AskUserUnavailable -> ASK_UNAVAILABLE to BusinessEffect.NotApplied
         is AskUserAlreadyAnswered -> ASK_ALREADY_ANSWERED to BusinessEffect.NotApplied
         is DynamicEventException -> if (this.code == DynamicEventErrorCode.GenerationExhausted) {
@@ -111,11 +113,14 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         ) to BusinessEffect.NotApplied
         is InvalidHistoryBoundaryException -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
         is AgentRunFailureReported -> AGENT_RUN_FAILURE_REPORTED to BusinessEffect.Accepted
-        else -> return this
+        else -> return normalizeRejection()
     }
     return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE || code == GENERATION_EXHAUSTED) {
         val diagnostic = if (this is AgentOperationRejected && code == INVALID_REQUEST) message else null
         BusinessRejected(code, effect, message = diagnostic, cause = this)
+    } else if (this is AgentOperationRejected) {
+        // Prevent downstream normalizeRejection() from re-exposing a route-disallowed AgentOperationRejected code.
+        BusinessRejected(INTERNAL, if (command) BusinessEffect.Unknown else null, cause = this)
     } else {
         this
     }

@@ -16,10 +16,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.app.ui.deepActiveElement
-import io.github.stream29.kodex.app.ui.focusWithoutScroll
+import io.github.stream29.kodex.app.web.renderer.ui.deepActiveElement
+import io.github.stream29.kodex.app.web.renderer.ui.focusWithoutScroll
 import io.github.stream29.kodex.cli.app.AgentStatusRenderer
 import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft

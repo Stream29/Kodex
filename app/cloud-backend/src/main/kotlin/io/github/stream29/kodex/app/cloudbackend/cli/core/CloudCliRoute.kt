@@ -14,6 +14,7 @@ import io.github.stream29.kodex.app.cloudbackend.isDisconnectedWrite
 import io.github.stream29.kodex.app.cloudbackend.observeJettyWriteFailure
 import io.github.stream29.kodex.app.cloudbackend.peerClosed
 import io.github.stream29.kodex.app.cloudbackend.trackBusinessDisconnect
+import io.github.stream29.kodex.app.cloudbackend.translateAuthRejection
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -198,7 +199,8 @@ internal fun Route.installCloudCliRoute(
                 val headers = call.request.headers
                 val context = when (identity) {
                     is CallerIdentity.AgentCli -> {
-                        if (!identity.credential.verify()) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                        val verified = translateAuthRejection { identity.credential.verify() }
+                        if (!verified) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                         CliContext(identity, request, describe = Throwable::businessDiagnostic, forLog = Throwable::forDiagnosticLog)
                     }
                     is CallerIdentity.OperatorBearer -> CliContext(

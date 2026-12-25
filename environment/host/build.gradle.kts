@@ -6,9 +6,9 @@ plugins {
 
 dependencies {
     api(project(":environment-protocol"))
-    api(project(":app-rpc-protocol"))
-    api(project(":rpc-models"))
-    api(project(":agent-core-history"))
+    api(project(":auth-contract"))
+    implementation(project(":utils-diagnostics"))
+    api(project(":agent-core-identity"))
     api(project(":utils-shell-client"))
     api(project(":utils-zlib"))
     api(libs.kotlinx.coroutines.core)

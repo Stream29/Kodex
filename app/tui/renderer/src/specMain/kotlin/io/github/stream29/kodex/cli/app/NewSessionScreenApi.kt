@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.NewSessionViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 /** OSC 52 payload for writing text to the terminal's clipboard. */

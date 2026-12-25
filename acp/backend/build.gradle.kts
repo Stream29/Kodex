@@ -5,6 +5,7 @@ plugins {
 }
 
 dependencies {
+    api(project(":agent-core-identity"))
     api(project(":acp-contract"))
     api(project(":agent-core-runtime-contract"))
     api(project(":agent-core-storage"))
@@ -12,5 +13,5 @@ dependencies {
     api(libs.kotlinx.serialization.json)
     api(project(":environment-protocol"))
     implementation(libs.kotlin.logging)
-    implementation(project(":mcp-contract"))
+    implementation(project(":utils-diagnostics"))
 }

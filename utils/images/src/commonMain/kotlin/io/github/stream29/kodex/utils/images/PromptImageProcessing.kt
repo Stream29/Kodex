@@ -1,5 +1,12 @@
 package io.github.stream29.kodex.utils.images
 
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+import io.github.stream29.kodex.utils.imageinspection.ImageInfo
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.canPreserveSourceBytes
+import io.github.stream29.kodex.utils.imageinspection.detectJpegExifOrientation
+import io.github.stream29.kodex.utils.imageinspection.requireImageInfo
+
 public actual fun ImageInfo.planPromptImage(mode: PromptImageMode): PromptImagePlan =
     when (mode) {
         PromptImageMode.Original -> planAt(dimensions)

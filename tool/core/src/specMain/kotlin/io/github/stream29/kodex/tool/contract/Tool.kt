@@ -9,13 +9,13 @@ import io.github.stream29.kodex.openai.ToolSpec
  *
  * @property environmentId Stable ID of the concrete target environment.
  * @property workingDirectory Effective working directory on that environment.
- * @property gateway Runtime gateway handle; remote tools pass their owning `EnvironmentChannel`.
+ * @property channelIdentity Remote tools pass their owning `EnvironmentChannel` for identity comparison.
  * @property platform OS platform used for cross-environment path validation, when applicable.
  */
 public data class ToolDispatchTarget(
     public val environmentId: String,
     public val workingDirectory: String,
-    public val gateway: Any,
+    public val channelIdentity: Any,
     public val platform: String? = null,
 )
 

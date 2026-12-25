@@ -2,7 +2,7 @@ plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
     id("kodex.kmp-web")
-    alias(libs.plugins.kotlin.compose)
+    id("org.jetbrains.kotlin.plugin.compose")
     alias(libs.plugins.compose.multiplatform)
 }
 
@@ -17,17 +17,17 @@ kotlin {
     }
     sourceSets {
         named("specMain").dependencies {
-            api(project(":app-component-application-viewmodel"))
-            api(project(":app-component-application-view"))
-            api(project(":app-component-history-view"))
-            api(project(":app-component-settings-view"))
+            api(project(":frontend-component-application-viewmodel"))
+            api(project(":frontend-component-application-view"))
+            api(project(":frontend-component-history-view"))
+            api(project(":frontend-component-settings-view"))
             api(compose.runtime)
         }
         wasmJsMain.dependencies {
             implementation(project(":app-web-theme"))
-            implementation(project(":app-component-path-picker-view"))
-            implementation(project(":app-component-schedules-view"))
-            implementation(project(":app-component-session-catalog-view"))
+            implementation(project(":frontend-component-path-picker-view"))
+            implementation(project(":frontend-component-schedules-view"))
+            implementation(project(":frontend-component-session-catalog-view"))
             implementation(project(":utils-external-url"))
             implementation(project(":utils-image-inspection"))
             implementation(libs.multiplatform.markdown.core)

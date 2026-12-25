@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.utils.images
 
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+
 import kotlin.math.roundToInt
 
 public actual fun ImageDimensions.fitWithinMaxDimension(maxDimension: Int): ImageDimensions {

@@ -12,7 +12,7 @@ import io.github.stream29.kodex.auth.PasskeyRejected
 import io.github.stream29.kodex.auth.PasskeyRelyingParty
 import io.github.stream29.kodex.auth.PasskeyVerifyRequest
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
-import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
+import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.ApplicationCall

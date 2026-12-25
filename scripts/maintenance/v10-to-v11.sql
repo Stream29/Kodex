@@ -75,7 +75,7 @@ BEGIN
     END LOOP;
 END $$;
 
-\ir ../../agent-core/storage/postgres/src/main/resources/cloud-v11.sql
+\ir ../../backend/persistence/src/main/resources/cloud-v11.sql
 
 -- The shared bootstrap now creates v17 shells. Restore the v11 layout before
 -- copying v10 rows; only the explicit v16-to-v17 migration discards old shells.

@@ -2,10 +2,6 @@ plugins {
     id("kodex.jvm")
 }
 
-kotlin.sourceSets.named("main") {
-    kotlin.srcDir("src/specMain/kotlin")
-}
-
 dependencies {
     api(project(":scheduler-contract"))
     api(libs.exposed.jdbc)

@@ -17,6 +17,9 @@ import io.github.stream29.kodex.auth.AuthService
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.toBusinessRejected
+import io.github.stream29.kodex.provider.catalog.ProviderRejection
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRejection
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
@@ -29,8 +32,8 @@ import io.github.stream29.kodex.environment.host.InvalidEnvironmentConnectReques
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.mcp.contract.McpOperationRejected
-import io.github.stream29.kodex.mcp.contract.McpLogin
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.backend.McpLogin
+import io.github.stream29.kodex.mcp.backend.McpBackendManager
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -64,7 +67,7 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(
     acp: AcpClientConfigService,
     usage: AcpAccountUsageStore,
     shells: ShellCatalogService,
-    mcp: McpManagerImpl,
+    mcp: McpBackendManager,
     login: McpLogin,
     oauthStore: ProviderOAuth,
     connectStore: EnvironmentInventory,
@@ -298,7 +301,7 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
 } catch (failure: SessionHasSchedules) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_SCHEDULES, cause = failure)
 } catch (failure: AgentOperationRejected) {
-    rejectBusiness(failure.code, failure.message, failure)
+    throw failure.toBusinessRejected()
 } catch (failure: IllegalArgumentException) {
     throw classifyGlobalIllegalArgument(failure)
 }
@@ -315,6 +318,12 @@ internal suspend inline fun <T> globalMarkerOutcome(call: () -> T): T = try {
 
 internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): Throwable {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
+    val marker = when (val cause = original.cause) {
+        is ProviderRejection -> cause.takeIf { it.globalMarker }?.toBusinessRejected()
+        is ScheduleRejection -> cause.toBusinessRejected()
+        else -> null
+    }
+    if (marker != null) return BusinessRejected(marker.code, marker.effect, message = failure.message, cause = failure)
     return when (val classified = original.cause) {
         is InvalidFrontendErrorHooks -> BusinessRejected(
             BusinessErrorCode.INVALID_SETTINGS,

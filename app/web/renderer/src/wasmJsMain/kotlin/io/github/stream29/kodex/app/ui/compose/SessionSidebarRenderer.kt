@@ -21,14 +21,14 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.agent.contract.AgentTerminal
-import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
-import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
-import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentTerminal
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.HistoryIndexViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputItem
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMenu
 import io.github.stream29.kodex.cli.app.*
-import io.github.stream29.kodex.cli.historyindex.*
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.*
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 

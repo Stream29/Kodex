@@ -8,16 +8,26 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.frontend.component.agent.contract.*
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.cli.agent.*
-import io.github.stream29.kodex.cli.components.*
-import io.github.stream29.kodex.cli.history.AgentHistoryView
-import io.github.stream29.kodex.cli.history.AgentHistoryViewState
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.app.tui.renderer.agent.*
+import io.github.stream29.kodex.frontend.component.agent.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.agent.*
+import io.github.stream29.kodex.app.tui.components.*
+import io.github.stream29.kodex.app.tui.renderer.components.*
+import io.github.stream29.kodex.frontend.component.widgets.components.*
+import io.github.stream29.kodex.app.tui.renderer.history.AgentHistoryView
+import io.github.stream29.kodex.app.tui.renderer.history.AgentHistoryViewState
+import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
 
 @Composable
@@ -222,7 +232,7 @@ private class MosaicAgentPageScope(
             autoFocus = autoFocus, focusRequester = composerFocusRequester,
         )
         if (providerSelectionRequired) {
-            EllipsizedText(io.github.stream29.kodex.app.session.contract.SelectProviderToSend)
+            EllipsizedText(io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SelectProviderToSend)
         }
     }
 }

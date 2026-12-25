@@ -10,9 +10,11 @@ import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
-import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
-import io.github.stream29.kodex.app.application.contract.TerminalOutputState
-import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputItem
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputState
+import io.github.stream29.kodex.app.tui.components.*
+import io.github.stream29.kodex.app.tui.renderer.components.*
+import io.github.stream29.kodex.frontend.component.widgets.components.*
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellSegments
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth

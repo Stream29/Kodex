@@ -3,19 +3,15 @@
 package io.github.stream29.kodex.terminal
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlinx.coroutines.flow.Flow
-import kotlinx.serialization.Serializable
 
 public data class TerminalRecord(
     public val summary: EnvironmentTerminalSummary,
@@ -51,9 +47,9 @@ public sealed interface TerminalReadResult {
 }
 
 public fun TerminalReadResult.requireChunk(): TerminalReadResult.Chunk = when (this) {
-    TerminalReadResult.NotFound -> rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-    TerminalReadResult.NotRetained -> rejectBusiness(BusinessErrorCode.OUTPUT_NOT_RETAINED)
-    is TerminalReadResult.OffsetOutOfRange -> rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
+    TerminalReadResult.NotFound -> throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+    TerminalReadResult.NotRetained -> throw TerminalRejected.Local(TerminalReason.OUTPUT_NOT_RETAINED)
+    is TerminalReadResult.OffsetOutOfRange -> throw TerminalRejected.Local(TerminalReason.OFFSET_OUT_OF_RANGE)
     is TerminalReadResult.Chunk -> this
 }
 
@@ -63,21 +59,6 @@ public sealed interface TerminalHttpReportResult {
     public data object Forbidden : TerminalHttpReportResult
     public data object Gone : TerminalHttpReportResult
 }
-
-@Serializable
-public data class TerminalOutboxEvent(
-    public val ref: EnvironmentTerminalRef,
-    public val dispatchTicket: String,
-    public val version: Long,
-    public val environmentId: String = "",
-    public val ownerAgentId: Int? = null,
-    public val rootAgentId: Int? = null,
-    public val notifyOnExit: Boolean = false,
-    public val name: String = "",
-    public val command: String = "",
-    public val status: StableTerminalExitedEvent.Status,
-    public val exitCode: Int? = null,
-)
 
 public enum class TerminalTicketFreezeOutcome {
     /** Absent, legacy reserved, or already frozen with the same ticket; 24h freeze tombstone is active. */

@@ -22,6 +22,14 @@ dependencies {
 
 gradlePlugin {
     plugins {
+        register("architecture") {
+            id = "kodex.architecture"
+            implementationClass = "ArchitecturePlugin"
+        }
+        register("architectureSettings") {
+            id = "kodex.architecture-settings"
+            implementationClass = "ArchitectureSettingsPlugin"
+        }
         register("specApi") {
             id = "kodex.spec-api"
             implementationClass = "SpecApiPlugin"

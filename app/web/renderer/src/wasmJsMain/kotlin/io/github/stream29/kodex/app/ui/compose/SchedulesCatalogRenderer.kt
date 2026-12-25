@@ -34,7 +34,8 @@ import io.github.stream29.kodex.app.schedules.view.ScheduleMessageInput
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.*
 
 @Composable
 internal fun ComposeSchedulesCatalog(

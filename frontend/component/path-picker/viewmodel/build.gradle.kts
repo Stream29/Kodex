@@ -1,0 +1,20 @@
+plugins {
+    id("kodex.spec-api-module")
+    id("kodex.kmp-spec-impl")
+    id("kodex.kmp-frontend")
+    id("kodex.kmp-jvm")
+}
+
+kotlin {
+    sourceSets {
+        named("specMain").dependencies {
+            api(project(":environment-protocol"))
+            api(libs.kotlinx.coroutines.core)
+            api(libs.kotlinx.io.core)
+        }
+        commonMain.dependencies {
+            implementation(project(":rpc-protocol"))
+            implementation(project(":utils-coroutines"))
+        }
+    }
+}

@@ -18,8 +18,8 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.shell.ShellRejected
+import io.github.stream29.kodex.shell.ShellRejectionReason
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.environment.host.*
 import io.github.stream29.kodex.app.backend.persistence.RedisEnvironmentTerminalStore
@@ -29,14 +29,14 @@ import io.github.stream29.kodex.eventbus.contract.encode
 import io.github.stream29.kodex.eventbus.postgres.PostgresEventLedger
 import io.github.stream29.kodex.environment.host.protectEnvironmentDiagnostic
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
 import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.terminal.TerminalTicketFreezeOutcome
-import io.github.stream29.kodex.tool.applypatch.createRemoteApplyPatchTool
+import io.github.stream29.kodex.tool.applypatch.backend.createRemoteApplyPatchTool
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.readmedia.createRemoteReadMediaTool
 import io.github.stream29.kodex.tool.spawnterminal.*
@@ -247,8 +247,8 @@ internal suspend fun readAvailableShellNames(
     }
     return try {
         repository.availableNames(parsedId)
-    } catch (rejected: BusinessRejected) {
-        if (rejected.code == BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY) {
+    } catch (rejected: ShellRejected) {
+        if (rejected.reason == ShellRejectionReason.EnvironmentMissingOrRevoked) {
             return emptyList()
         }
         throw rejected

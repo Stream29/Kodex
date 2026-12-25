@@ -1,0 +1,27 @@
+package io.github.stream29.kodex.backend.http
+
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRejection
+import io.github.stream29.kodex.agentsession.AgentOperationRejected
+import io.github.stream29.kodex.auth.AuthRejected
+import io.github.stream29.kodex.environment.host.EnvironmentRejected
+import io.github.stream29.kodex.provider.catalog.ProviderRejection
+import io.github.stream29.kodex.shell.ShellRejected
+import io.github.stream29.kodex.terminal.TerminalRejected
+
+public fun Throwable.normalizeRejection(): Throwable = if (this is Exception) normalizeRejection() else this
+
+// Legacy IllegalArgumentException markers require the entry point's disclosure policy.
+public fun Exception.normalizeRejection(): Exception {
+    val translated = when (this) {
+        is AuthRejected -> toBusinessRejected()
+        is EnvironmentRejected -> toBusinessRejected()
+        is ProviderRejection -> if (globalMarker) return this else toBusinessRejected()
+        is ShellRejected -> toBusinessRejected()
+        is TerminalRejected -> toBusinessRejected()
+        is AgentOperationRejected -> toBusinessRejected()
+        is ScheduleRejection -> toBusinessRejected()
+        else -> return this
+    }
+    if (translated.cause !== this) suppressedExceptions.forEach(translated::addSuppressed)
+    return translated
+}

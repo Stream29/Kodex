@@ -16,8 +16,8 @@ import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.resolveAgentCwdPrefix
 import io.github.stream29.kodex.eventbus.contract.DynamicEventId

@@ -16,7 +16,7 @@ import io.github.stream29.kodex.env.protocol.TerminalReportExitCodeHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportRequest
 import io.github.stream29.kodex.env.protocol.TerminalReportResponse
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.zlib.BlockCodecErrorKind
 import io.github.stream29.kodex.utils.zlib.BlockCodecException
 import io.github.stream29.kodex.utils.zlib.ZlibFormat

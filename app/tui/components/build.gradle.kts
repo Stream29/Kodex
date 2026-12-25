@@ -7,14 +7,14 @@ plugins {
 kotlin {
     sourceSets {
         specMain.dependencies {
-            api(project(":app-rpc-protocol"))
+            api(project(":rpc-protocol"))
             api(libs.mosaic.runtime)
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
         mosaicMain.dependencies {
             api(project(":utils-terminal-text"))
-            implementation(project(":app-component-widgets"))
+            implementation(project(":frontend-component-widgets"))
             implementation(libs.mosaic.animation)
         }
     }

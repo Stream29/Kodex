@@ -1,0 +1,25 @@
+plugins {
+    id("kodex.spec-api-module")
+    id("kodex.kmp-spec-impl")
+    id("kodex.kmp-frontend")
+    id("kodex.kmp-jvm")
+    id("kodex.kmp-tests")
+}
+
+kotlin {
+    sourceSets {
+        named("specMain").dependencies {
+            api(project(":agent-core-history"))
+            api(project(":agent-core-storage"))
+            api(project(":agent-core-state"))
+            api(project(":agent-session-models"))
+            api(libs.kotlinx.coroutines.core)
+        }
+        commonMain.dependencies {
+            implementation(libs.kotlin.logging)
+            implementation(project(":environment-protocol"))
+            implementation(project(":utils-coroutines"))
+            implementation(project(":utils-rpc-exception"))
+        }
+    }
+}

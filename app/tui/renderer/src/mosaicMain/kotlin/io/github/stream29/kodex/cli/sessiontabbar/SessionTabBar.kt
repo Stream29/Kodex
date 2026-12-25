@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.sessiontabbar
 
-import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.focusCursor
@@ -16,13 +16,15 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntSize
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationNavigationState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabBarContent
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
-import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.app.tui.components.*
+import io.github.stream29.kodex.app.tui.renderer.components.*
+import io.github.stream29.kodex.frontend.component.widgets.components.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 

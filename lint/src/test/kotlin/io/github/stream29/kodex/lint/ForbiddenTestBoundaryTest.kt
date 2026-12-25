@@ -22,10 +22,14 @@ class ForbiddenTestBoundaryTest {
         "app/web/",
         "app/web/renderer/",
         "app/tui/renderer/",
-        "app/rpc/",
+        "frontend/rpc/",
+        "rpc/rejections/",
+        "app/daemon/",
+        "backend/persistence/",
+        "frontend/component/agent/view/",
         "agent-session/",
         "agent-session/postgres/",
-        "tool/read-media/",
+        "tool/read-media/backend/",
         "utils/redis/",
     )
 
@@ -36,10 +40,14 @@ class ForbiddenTestBoundaryTest {
         "wasmJsTest in app/web" to "app/web/src/wasmJsTest/kotlin/sample/WebTest.kt",
         "wasmJsTest in app/web/renderer" to "app/web/renderer/src/wasmJsTest/kotlin/sample/RendererTest.kt",
         "mosaicTest in app/tui/renderer" to "app/tui/renderer/src/mosaicTest/kotlin/sample/TuiTest.kt",
-        "commonTest in app/rpc" to "app/rpc/src/commonTest/kotlin/sample/RpcTest.kt",
+        "frontend rpc" to "frontend/rpc/src/commonTest/kotlin/sample/RpcTest.kt",
+        "rejection adapter" to "rpc/rejections/src/test/kotlin/Test.kt",
+        "daemon" to "app/daemon/src/nativeTest/kotlin/Test.kt",
+        "persistence" to "backend/persistence/src/test/kotlin/Test.kt",
+        "component" to "frontend/component/agent/view/src/commonTest/kotlin/Test.kt",
         "test in agent-session" to "agent-session/src/test/kotlin/sample/SessionTest.kt",
         "test in agent-session/postgres" to "agent-session/postgres/src/test/kotlin/sample/PgTest.kt",
-        "test in tool/read-media" to "tool/read-media/src/test/kotlin/sample/ReadMediaTest.kt",
+        "media backend" to "tool/read-media/backend/src/test/kotlin/sample/ReadMediaTest.kt",
         "sqlx4kTest in utils/redis" to "utils/redis/src/sqlx4kTest/kotlin/sample/RedisTest.kt",
     ).map { (name, relativePath) ->
         dynamicTest(name) {
@@ -72,9 +80,9 @@ class ForbiddenTestBoundaryTest {
             ),
         )
         assertEquals(
-            "tool/read-media/",
+            "tool/read-media/backend/",
             ForbiddenTestBoundary.findMatchingForbiddenPrefix(
-                ForbiddenTestBoundary.normalizePath("./tool/read-media/src/test/kotlin/sample/ReadMediaTest.kt"),
+                ForbiddenTestBoundary.normalizePath("./tool/read-media/backend/src/test/kotlin/sample/ReadMediaTest.kt"),
                 prefixes,
             ),
         )
@@ -87,7 +95,7 @@ class ForbiddenTestBoundaryTest {
         )
         assertNull(
             ForbiddenTestBoundary.findMatchingForbiddenPrefix(
-                ForbiddenTestBoundary.normalizePath("/repo/app/rpc/protocol/src/commonTest/kotlin/CliWireProtocolTest.kt"),
+                ForbiddenTestBoundary.normalizePath("/repo/rpc/protocol/src/commonTest/kotlin/CliWireProtocolTest.kt"),
                 prefixes,
             ),
         )

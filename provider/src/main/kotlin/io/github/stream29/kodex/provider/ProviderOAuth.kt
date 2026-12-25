@@ -1,9 +1,9 @@
 package io.github.stream29.kodex.provider
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
 import io.github.stream29.kodex.backend.http.credentialFailure
-import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.provider.catalog.ProviderRejection
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
@@ -39,7 +39,7 @@ public class ProviderOAuth(
     public suspend fun startAttempt(target: OAuthTarget): OAuthAttemptStarted {
         val active = store
         active.ensureAdmission()
-        if (active.isBusy(target)) rejectBusiness(BusinessErrorCode.OAUTH_BUSY)
+        if (active.isBusy(target)) throw ProviderRejection(ProviderRejectionReason.OAUTH_BUSY)
         return active.start(target)
     }
 

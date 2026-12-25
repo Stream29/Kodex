@@ -7,7 +7,7 @@ dependencies {
     api(project(":mcp-backend"))
     api(project(":mcp-contract"))
     api(project(":environment-protocol"))
-    api(project(":openai-models"))
+    api(project(":mcp-result"))
     implementation(project(":utils-coroutines"))
     implementation(libs.kotlin.logging)
     implementation(libs.kotlinx.serialization.json)

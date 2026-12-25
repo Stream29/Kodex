@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.cli.contract.LocalCliCommandId
+import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
 import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level

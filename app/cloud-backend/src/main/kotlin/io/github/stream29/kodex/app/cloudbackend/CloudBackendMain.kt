@@ -22,11 +22,11 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.agentstorage.postgres.canGrantReadOnlySqlRole
-import io.github.stream29.kodex.agentstorage.postgres.ensureKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
-import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
-import io.github.stream29.kodex.agentstorage.postgres.verifyReadOnlySqlRole
+import io.github.stream29.kodex.app.backend.persistence.schema.canGrantReadOnlySqlRole
+import io.github.stream29.kodex.app.backend.persistence.schema.ensureKodexPostgresSchema
+import io.github.stream29.kodex.app.backend.persistence.schema.grantReadOnlySqlRole
+import io.github.stream29.kodex.app.backend.persistence.schema.requireKodexPostgresSchema
+import io.github.stream29.kodex.app.backend.persistence.schema.verifyReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming

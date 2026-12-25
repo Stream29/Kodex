@@ -5,7 +5,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
-import io.github.stream29.kodex.cli.history.HistoryListRenderer
+import io.github.stream29.kodex.frontend.component.history.view.HistoryListRenderer
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 
 /** Retained widget position for one exact History owner, mounted by at most one surface at a time. */

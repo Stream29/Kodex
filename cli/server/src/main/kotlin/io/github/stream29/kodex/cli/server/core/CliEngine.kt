@@ -1,25 +1,24 @@
 package io.github.stream29.kodex.cli.server.core
 
 import com.github.ajalt.clikt.core.PrintHelpMessage
-import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.auth.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.backend.http.*
-import io.github.stream29.kodex.cli.contract.CliArguments as ContractArguments
-import io.github.stream29.kodex.cli.contract.CliCommand
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliNamespace
-import io.github.stream29.kodex.cli.contract.CliParseResult
-import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
-import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
-import io.github.stream29.kodex.cli.contract.cliTree
-import io.github.stream29.kodex.cli.contract.dynamicMcpEpilog
-import io.github.stream29.kodex.cli.contract.isDynamicCandidate
-import io.github.stream29.kodex.cli.contract.mountDynamicCommands
-import io.github.stream29.kodex.cli.contract.resolveCliParse
+import io.github.stream29.kodex.cli.server.contract.CliArguments as ContractArguments
+import io.github.stream29.kodex.cli.server.contract.CliCommand
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliNamespace
+import io.github.stream29.kodex.cli.server.contract.CliParseResult
+import io.github.stream29.kodex.cli.server.contract.DynamicMcpCommand
+import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.server.contract.cliTree
+import io.github.stream29.kodex.cli.server.contract.dynamicMcpEpilog
+import io.github.stream29.kodex.cli.server.contract.isDynamicCandidate
+import io.github.stream29.kodex.cli.server.contract.mountDynamicCommands
+import io.github.stream29.kodex.cli.server.contract.resolveCliParse
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -160,13 +159,17 @@ public class CliHandlers {
         } ?: cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
 }
 
+internal inline fun <T> withCliRejections(block: () -> T): T = try {
+    block()
+} catch (failure: Exception) {
+    throw failure.normalizeRejection()
+}
+
 internal fun Exception.cliDomainBusinessErrorCodeOrNull(): BusinessErrorCode? = when (this) {
-    is BusinessRejected -> code
-    is AgentOperationRejected -> code
     is AskUserUnavailable -> BusinessErrorCode.ASK_UNAVAILABLE
     is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
     is RevertClockMismatchException -> BusinessErrorCode.REVERT_CLOCK_MISMATCH
-    is DynamicEventException -> BusinessErrorCode.valueOf(code.wireCode)
+    is DynamicEventException -> toBusinessRejected().code
     else -> null
 }
 
@@ -193,11 +196,11 @@ public class CliEngine internal constructor(
     } catch (failure: BusinessRejected) {
         cliBusinessFailure(failure, describe = context.describe)
     } catch (failure: Exception) {
-        val code = failure.cliDomainBusinessErrorCodeOrNull() ?: throw failure
-        cliBusinessFailure(
-            BusinessRejected(code, BusinessEffect.NotApplied, message = failure.message, cause = failure),
-            describe = context.describe,
-        )
+        val rejection = failure.normalizeRejection() as? BusinessRejected
+            ?: failure.cliDomainBusinessErrorCodeOrNull()?.let {
+                BusinessRejected(it, BusinessEffect.NotApplied, message = failure.message, cause = failure)
+            } ?: throw failure
+        cliBusinessFailure(rejection, describe = context.describe)
     }
 
     private suspend fun executeCommand(context: CliContext, invocation: CliInvocation.Command): CliResult {
@@ -325,8 +328,10 @@ internal fun formatCliBusinessDiagnostic(
 private fun unwrapGlobalRejectionCause(cause: Throwable): Throwable? {
     if (cause is IllegalArgumentException) {
         val original = generateSequence(cause) { it.cause as? IllegalArgumentException }.last()
-        val marker = original.cause as? GlobalOperationRejected
-        if (marker != null) {
+        val marker = original.cause
+        if (marker is GlobalOperationRejected || marker is io.github.stream29.kodex.agentschedule.contract.ScheduleRejection ||
+            (marker is io.github.stream29.kodex.provider.catalog.ProviderRejection && marker.globalMarker)
+        ) {
             return marker.cause ?: original.suppressed.firstOrNull()
         }
     }

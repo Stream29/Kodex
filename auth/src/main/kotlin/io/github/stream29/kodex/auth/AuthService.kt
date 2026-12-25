@@ -1,11 +1,9 @@
 package io.github.stream29.kodex.auth
 
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
 import io.github.stream29.kodex.backend.http.DeviceTokenTarget
 import io.github.stream29.kodex.backend.http.IpAttemptLimiter
 import io.github.stream29.kodex.backend.http.IssuedDeviceToken
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.rpc.models.AccessPasswordChangeResult
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -185,7 +183,7 @@ public class AuthService(
     public suspend fun changePassword(ip: String, current: CharArray, replacement: CharArray): AccessPasswordChangeResult {
         if (!AdminPasswordHash.isValidNewPassword(replacement)) return AccessPasswordChangeResult.InvalidNewPassword
         if (!hashPermits.tryAcquire()) {
-            rejectBusiness(BusinessErrorCode.BUSY, "Authentication service is busy. Try again shortly.")
+            throw AuthRejected(AuthReason.BUSY, "Authentication service is busy. Try again shortly.")
         }
         try {
             if (!limiter.tryAcquire(ip)) return AccessPasswordChangeResult.RateLimited

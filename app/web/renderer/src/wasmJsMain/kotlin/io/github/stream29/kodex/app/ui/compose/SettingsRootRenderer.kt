@@ -36,16 +36,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
-import io.github.stream29.kodex.app.sessionrename.SessionRenameContent
+import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenameContent
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
-import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.*
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as ComposeDialog
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
-import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
+import io.github.stream29.kodex.frontend.component.pathpicker.view.pathpicker.DirectoryPickerRenderer
+import io.github.stream29.kodex.frontend.component.settings.view.sessionrename.SessionRenamePresentation
 import io.github.stream29.kodex.cli.settings.*
-import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
+import io.github.stream29.kodex.frontend.component.pathpicker.view.workingdirectory.WorkingDirectoryContent
 import kotlinx.coroutines.launch
 
 internal typealias ComposeSettingsModalHost =

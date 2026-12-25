@@ -11,7 +11,7 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
-                api(project(":agent-core-history"))
+                api(project(":agent-core-identity"))
                 api(project(":scheduler-contract"))
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.datetime)

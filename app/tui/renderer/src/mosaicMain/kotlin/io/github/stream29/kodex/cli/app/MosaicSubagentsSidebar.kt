@@ -5,9 +5,9 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxSize
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
-import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
-import io.github.stream29.kodex.cli.components.EllipsizedText
-import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SubagentsSidebarViewModel
+import io.github.stream29.kodex.app.tui.components.EllipsizedText
+import io.github.stream29.kodex.app.tui.components.TuiTheme
 
 @Composable
 public actual fun MosaicSubagentsSidebar(

@@ -70,8 +70,9 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
-import io.github.stream29.kodex.app.ui.isDarkSurface
-import io.github.stream29.kodex.cli.history.*
+import io.github.stream29.kodex.app.web.renderer.ui.isDarkSurface
+import io.github.stream29.kodex.frontend.component.history.view.*
+import io.github.stream29.kodex.frontend.component.history.viewmodel.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.collect

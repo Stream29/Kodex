@@ -13,7 +13,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.cli.history.HistoryDisclosureState
+import io.github.stream29.kodex.frontend.component.history.view.HistoryDisclosureState
 
 internal const val HistoryGuideLineAlpha: Float = 0.55f
 

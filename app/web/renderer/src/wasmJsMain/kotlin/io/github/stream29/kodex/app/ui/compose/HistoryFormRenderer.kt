@@ -19,10 +19,10 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.cli.history.HistoryFormValueKind
-import io.github.stream29.kodex.cli.history.HistoryFormRenderer
-import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowModel
-import io.github.stream29.kodex.cli.history.RequestUserInputHistoryRowRole
+import io.github.stream29.kodex.frontend.component.history.view.HistoryFormValueKind
+import io.github.stream29.kodex.frontend.component.history.view.HistoryFormRenderer
+import io.github.stream29.kodex.frontend.component.history.view.RequestUserInputHistoryRowModel
+import io.github.stream29.kodex.frontend.component.history.view.RequestUserInputHistoryRowRole
 
 @Composable
 internal fun rememberComposeHistoryFormRenderer(): HistoryFormRenderer = ComposeHistoryFormRenderer

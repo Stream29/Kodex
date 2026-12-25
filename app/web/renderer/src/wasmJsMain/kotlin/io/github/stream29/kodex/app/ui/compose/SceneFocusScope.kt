@@ -9,7 +9,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
-import io.github.stream29.kodex.app.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserFocusHost
 
 internal val LocalSceneFocusScope = staticCompositionLocalOf<SceneFocusScope?> { null }
 

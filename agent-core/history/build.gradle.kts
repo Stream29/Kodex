@@ -14,6 +14,7 @@ kotlin {
                 api(libs.kotlinx.io.core)
                 api(libs.kotlinx.serialization.json)
                 api(project(":acp-contract"))
+                api(project(":agent-core-identity"))
                 api(project(":openai-json-codec"))
                 api(project(":openai-models"))
                 api(project(":utils-kotlinx-io-serialization"))

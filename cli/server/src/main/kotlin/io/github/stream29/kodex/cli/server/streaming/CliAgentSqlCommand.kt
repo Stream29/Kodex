@@ -9,10 +9,11 @@ import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaOutcome
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaResult
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.core.CliHandlers
 import io.github.stream29.kodex.cli.server.core.CliResult
 import io.github.stream29.kodex.cli.server.core.cliUsage
+import io.github.stream29.kodex.cli.server.core.withCliRejections
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 
@@ -30,13 +31,13 @@ public fun CliHandlers.registerCliAgentSqlCommand(
 
         try {
             if (useSchema) {
-                when (val outcome = schema()) {
+                when (val outcome = withCliRejections { schema() }) {
                     is AgentSqlSchemaOutcome.Success ->
                         CliResult.Text(AgentSqlResultJson.encodeToString(AgentSqlSchemaResult.serializer(), outcome.schema) + "\n")
                     is AgentSqlSchemaOutcome.Failure -> outcome.result.toCliResult()
                 }
             } else {
-                query(sql!!).toCliResult()
+                withCliRejections { query(sql!!) }.toCliResult()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled

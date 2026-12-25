@@ -9,7 +9,9 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.constrainHeight
 import com.jakewharton.mosaic.ui.unit.constrainWidth
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
-import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.app.tui.components.*
+import io.github.stream29.kodex.app.tui.renderer.components.*
+import io.github.stream29.kodex.frontend.component.widgets.components.*
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 
 internal class MosaicHistoryMenuPlacement(val anchor: TuiPopupAnchor, val point: IntOffset?) : ApplicationHistoryMenuPlacement

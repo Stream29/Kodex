@@ -16,18 +16,18 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.constrainHeight
 import com.jakewharton.mosaic.ui.unit.constrainWidth
-import io.github.stream29.kodex.cli.components.LeadingWithWrappingTrailingRow
-import io.github.stream29.kodex.cli.components.NoOpRowScope
-import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.TuiCheckbox
-import io.github.stream29.kodex.cli.components.TuiDropdownState
-import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
-import io.github.stream29.kodex.cli.components.TuiInteractionStyle
-import io.github.stream29.kodex.cli.components.TuiPressable
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
-import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
-import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
+import io.github.stream29.kodex.app.tui.components.LeadingWithWrappingTrailingRow
+import io.github.stream29.kodex.app.tui.components.NoOpRowScope
+import io.github.stream29.kodex.app.tui.components.TuiButton
+import io.github.stream29.kodex.app.tui.components.TuiCheckbox
+import io.github.stream29.kodex.app.tui.components.TuiDropdownState
+import io.github.stream29.kodex.app.tui.components.TuiDropdownTrigger
+import io.github.stream29.kodex.app.tui.components.TuiInteractionStyle
+import io.github.stream29.kodex.app.tui.components.TuiPressable
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.ellipsizeToTerminalWidth
+import io.github.stream29.kodex.app.tui.components.tuiInteractionTextStyle
+import io.github.stream29.kodex.app.tui.components.wrapToTerminalWidth
 
 @Composable
 public actual fun SettingsDropdownField(

@@ -18,7 +18,8 @@ import io.github.stream29.kodex.agentstorage.postgres.unarchiveAgentIfArchived
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
-import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.agentstorage.postgres.archiveActiveRoot
+import io.github.stream29.kodex.agentstorage.postgres.initializeSessionType
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
@@ -39,8 +40,6 @@ import org.jetbrains.exposed.v1.jdbc.insertReturning
 import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
-import java.time.OffsetDateTime
-import java.time.ZoneOffset
 import kotlin.time.Instant
 
 private val NextAgentIdExpr = CustomFunction(
@@ -100,7 +99,7 @@ internal object PostgresAgentRecords {
         AgentsTable.insert {
             it[agentId] = nextId
             it[parentAgentId] = null
-            it[sessionType] = PostgresSessionType.Active.wireName
+            it.initializeSessionType(parentAgentId = null)
             it[name] = sessionName
             it[cwdEnvironment] = cwd.environmentId
             it[cwdPath] = cwd.path
@@ -243,7 +242,7 @@ internal object PostgresAgentRecords {
                 AgentsTable.revertClock,
             ),
         ) {
-            it[sessionType] = PostgresSessionType.Subagent.wireName
+            it.initializeSessionType(parentAgentId)
             it[name] = agentName
             it[AgentsTable.parentAgentId] = parentAgentId.value
             it[cwdEnvironment] = cwd.environmentId
@@ -270,25 +269,7 @@ internal object PostgresAgentRecords {
             return SessionArchiveResult(SessionLifecycle.Archived(existingArchivedAt), changed = false)
         }
 
-        val normalizedNow = now.normalizeToPostgresMicros()
-        val jdbc = connection.connection as Connection
-        val storedArchivedAt = jdbc.prepareStatement(
-            "UPDATE agents SET session_type = 'Root.Archived', archived_at = ? WHERE agent_id = ? RETURNING archived_at",
-        ).use { stmt ->
-            stmt.setObject(
-                1,
-                OffsetDateTime.ofInstant(
-                    java.time.Instant.ofEpochSecond(normalizedNow.epochSeconds, normalizedNow.nanosecondsOfSecond.toLong()),
-                    ZoneOffset.UTC,
-                ),
-            )
-            stmt.setInt(2, rootAgentId.value)
-            stmt.executeQuery().use { rs ->
-                check(rs.next()) { "Missing session catalog row for root agent $rootAgentId." }
-                val ji = rs.getObject(1, OffsetDateTime::class.java).toInstant()
-                Instant.fromEpochSeconds(ji.epochSecond, ji.nano)
-            }
-        }
+        val storedArchivedAt = archiveActiveRoot(rootAgentId, now) ?: throw SchedulesPreventArchiving()
         return SessionArchiveResult(SessionLifecycle.Archived(storedArchivedAt), changed = true)
     }
 

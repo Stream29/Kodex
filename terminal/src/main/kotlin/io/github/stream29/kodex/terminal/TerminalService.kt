@@ -2,19 +2,16 @@
 
 package io.github.stream29.kodex.terminal
 
+import io.github.stream29.kodex.terminal.TerminalReason.*
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
-import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
@@ -63,9 +60,9 @@ public class TerminalService(
 
     public suspend fun spawn(host: AgentCliHostKey?, body: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult {
         if (body.command.isBlank() || body.timeoutSeconds < 0L || (body.ttlSeconds != null && body.ttlSeconds!! <= 0L)) {
-            rejectBusiness(INVALID_REQUEST)
+            throw TerminalRejected.Local(INVALID_REQUEST)
         }
-        if (body.timeoutSeconds > 0L && events == null) rejectBusiness(UNAVAILABLE, "Terminal wait requires an event ledger.")
+        if (body.timeoutSeconds > 0L && events == null) throw TerminalRejected.Local(UNAVAILABLE, "Terminal wait requires an event ledger.")
         val environmentId = environments.resolve(body.environmentName, host)
         val launch = shells.lowerLaunch(environmentId, body.shell, body.command)
         val resolvedName = body.name?.takeIf { it.isNotBlank() } ?: body.command
@@ -76,14 +73,7 @@ public class TerminalService(
         if (events != null) {
             val ticket = Uuid.generateV7().toString()
             dispatchTicket = ticket
-            val allocated = try {
-                events.allocateRef(host)
-            } catch (exhausted: DynamicEventException) {
-                if (exhausted.code == DynamicEventErrorCode.GenerationExhausted) {
-                    rejectBusiness(GENERATION_EXHAUSTED, exhausted.message, exhausted)
-                }
-                throw exhausted
-            }
+            val allocated = events.allocateRef(host)
             ref = allocated.ref
             initialSummary = terminalStore.claimDispatchTicket(
                 ref = ref,
@@ -97,7 +87,7 @@ public class TerminalService(
                 cwd = body.cwd,
                 shell = launch.displayShellName,
                 ttlSeconds = body.ttlSeconds,
-            ) ?: rejectBusiness(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
+            ) ?: throw TerminalRejected.Local(UNAVAILABLE, "Terminal dispatch ticket for ${ref.value} was frozen before dispatch.")
         } else {
             dispatchTicket = null
             val creator = host?.agentId
@@ -109,7 +99,7 @@ public class TerminalService(
                     EnvironmentTerminalRef.forAgent(creator.value, clock.updateAndGet { Math.incrementExact(it) })
                 }
             } catch (exhausted: ArithmeticException) {
-                rejectBusiness(GENERATION_EXHAUSTED, "Terminal sequence is exhausted.", exhausted)
+                throw TerminalRejected.Local(GENERATION_EXHAUSTED, "Terminal sequence is exhausted.", exhausted)
             }
             initialSummary = terminalStore.createPendingRunning(
                 ref = ref,
@@ -142,7 +132,7 @@ public class TerminalService(
                     terminalStore.rollbackSpawn(ref, environmentId, host?.agentId, dispatchTicket)
                 }
             }
-            throw environments.failure(failureState)
+            throw TerminalRejected.Remote(TerminalOperation.Spawn, failureState)
         }
         val decision = if (body.timeoutSeconds > 0L) {
             checkNotNull(events).awaitExit(ref, body.timeoutSeconds)
@@ -164,7 +154,7 @@ public class TerminalService(
         )
 
     public suspend fun details(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails =
-        terminalStore.getDetails(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        terminalStore.getDetails(ref) ?: throw TerminalRejected.Local(SHELL_NOT_REGISTERED)
 
     public suspend fun read(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
         terminalStore.readOutput(ref, offset, limit).requireChunk().slice
@@ -182,10 +172,10 @@ public class TerminalService(
         ref: EnvironmentTerminalRef,
         body: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult {
-        val record = terminalStore.getRecord(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        val record = terminalStore.getRecord(ref) ?: throw TerminalRejected.Local(SHELL_NOT_REGISTERED)
         val summary = record.summary
         if (summary.lifecycle != TerminalLifecycle.Running) {
-            rejectBusiness(
+            throw TerminalRejected.Local(
                 SHELL_STDIN_CLOSED,
                 "Terminal ${ref.value} is not running (${summary.lifecycle}).",
             )
@@ -218,7 +208,7 @@ public class TerminalService(
     }
 
     public suspend fun kill(host: AgentCliHostKey?, ref: EnvironmentTerminalRef): Unit {
-        val summary = terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        val summary = terminalStore.get(ref) ?: throw TerminalRejected.Local(SHELL_NOT_REGISTERED)
         if (summary.lifecycle != TerminalLifecycle.Running) return
         // Once the tombstone commits, finish dispatch even if the initiating HTTP call disconnects.
         withContext(NonCancellable) {

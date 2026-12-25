@@ -10,10 +10,10 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.UnderlineStyle
-import io.github.stream29.kodex.cli.components.TuiInteractionStyle
-import io.github.stream29.kodex.cli.components.TuiPressable
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
+import io.github.stream29.kodex.app.tui.components.TuiInteractionStyle
+import io.github.stream29.kodex.app.tui.components.TuiPressable
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 

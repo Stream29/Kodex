@@ -53,7 +53,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStopReason
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.eventbus.contract.AgentControlSubmission
@@ -219,11 +218,11 @@ public class AgentControlOperations(
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted {
         val caller = callerContext.currentCaller()
         if (caller != null && caller.agentId != agentId) {
-            throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
+            throw AgentOperationRejected(SessionRejectionReason.FORBIDDEN, "An Agent can record progress only for itself.")
         }
         access.record(agentId)
         val problem = progressNoteProblem(message)
-        if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
+        if (problem != null) throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, problem)
         access.checkAdmission()
         val epoch = sessions.currentRevertClock(agentId) ?: throw AgentNotFound()
         return acceptNonInteractive(agentId, TurnControl.ProgressNote(commandId, epoch, message))
@@ -238,7 +237,7 @@ public class AgentControlOperations(
                 throw RevertClockMismatchException(revertClock, head.revertClock)
             }
             if (commitIndex > head.headIndex) {
-                throw AgentOperationRejected(BusinessErrorCode.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
+                throw AgentOperationRejected(SessionRejectionReason.INVALID_HISTORY_BOUNDARY, "Position is beyond the current head.")
             }
             storage.getStateAndPendingAt(revertClock, commitIndex).toSnapshot(storage, revertClock)
         }
@@ -342,7 +341,7 @@ public class AgentControlOperations(
                     val live = runBlocking {
                         withTimeoutOrNull(2_000) { turnStore.getTurnState(agentId) }
                     } ?: throw AgentOperationRejected(
-                        BusinessErrorCode.UNAVAILABLE,
+                        SessionRejectionReason.UNAVAILABLE,
                         "Timed out verifying parked stop lease for agent $agentId.",
                     )
                     if ((live as? TurnState.Active)?.leaseId != lease.leaseId) {
@@ -461,7 +460,7 @@ public class AgentControlOperations(
     public suspend fun throwTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult {
         val caller = callerContext.currentCaller()
         if (caller == null || caller.agentId != agentId) {
-            throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, "Throw requires the calling Agent's own invocation.")
+            throw AgentOperationRejected(SessionRejectionReason.FORBIDDEN, "Throw requires the calling Agent's own invocation.")
         }
         invocations.requireLive(caller.agentId, caller.invocationId)
         return stop(agentId, expectedLeaseId, TurnStopReason.Failed(message))
@@ -532,7 +531,7 @@ public class AgentControlOperations(
             controls.admitVerifiedControl(agentId, control, ControlDeduplicationScope.Client)
         } ?: throw AgentNotFound()
     } catch (failure: InitialInputWaitTimeout) {
-        throw AgentOperationRejected(BusinessErrorCode.UNAVAILABLE, "Initial input admission is still pending.")
+        throw AgentOperationRejected(SessionRejectionReason.UNAVAILABLE, "Initial input admission is still pending.")
             .apply { initCause(failure) }
     }
 
@@ -548,11 +547,11 @@ public class AgentControlOperations(
         -> TurnControlAccepted(control.commandId)
 
         ControlAdmission.PayloadConflict -> throw AgentOperationRejected(
-            BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, "Command ID was already used with a different payload.",
+            SessionRejectionReason.CONTROL_PAYLOAD_CONFLICT, "Command ID was already used with a different payload.",
         )
 
         ControlAdmission.WindowExpired -> throw AgentOperationRejected(
-            BusinessErrorCode.UNAVAILABLE, "Control admission window expired.",
+            SessionRejectionReason.UNAVAILABLE, "Control admission window expired.",
         )
     }
 
@@ -568,8 +567,8 @@ public class AgentControlOperations(
             } catch (failure: AgentOperationRejected) {
                 throw failure
             } catch (failure: IllegalArgumentException) {
-                val code = if (failure is InvalidHistoryBoundaryException) BusinessErrorCode.INVALID_HISTORY_BOUNDARY
-                else BusinessErrorCode.INVALID_REQUEST
+                val code = if (failure is InvalidHistoryBoundaryException) SessionRejectionReason.INVALID_HISTORY_BOUNDARY
+                else SessionRejectionReason.INVALID_REQUEST
                 throw AgentOperationRejected(code, failure.message ?: "Invalid history query.").apply { initCause(failure) }
             }
         } ?: throw AgentNotFound()
@@ -577,7 +576,7 @@ public class AgentControlOperations(
 }
 
 private fun notInitialized(): Nothing =
-    throw AgentOperationRejected(BusinessErrorCode.AGENT_NOT_INITIALIZED, "Agent timeline is missing settings.")
+    throw AgentOperationRejected(SessionRejectionReason.AGENT_NOT_INITIALIZED, "Agent timeline is missing settings.")
 
 private suspend fun KodexAgentStorage.readSettings(head: TimelineHead, limit: Int): List<IndexedAgentCommit> =
     getLastCommitsIn(1L..head.headIndex, setOf(CommitType.SnapshotLlmSettings), limit, head.revertClock)

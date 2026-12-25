@@ -46,7 +46,7 @@ The release manifest lists `kodex-mermaid.js?h=<sha256>` as `mermaid-engine` wit
 - Tests below have different boundaries. Source preparation, compilation, offscreen rendering and real browser runs are separate results; none updates an installed executable.
 
 - Sensitive-response scanner unit tests: `node --test app/web/scripts/test-sensitive-response-scanner.mjs`, without a browser or backend.
-- Protocol/admission and original Native paths: `:app-rpc-protocol:linuxX64Test`, `:app-cli:linuxX64Test`.
+- Protocol/admission and original Native paths: `:rpc-protocol:linuxX64Test`, `:app-cli:linuxX64Test`.
 - Connection routing/recovery: `:rpc-browser-client:wasmJsBrowserTest`, with a headless browser only as the batch test runtime.
 - Shared pages/capability degradation: renderer test-support's raster/offscreen suite, not repeated full business-browser sessions.
 - Framework compatibility: the independent producer's `binary-probe` build exercises raster owners and their DOM listener against staged Maven binaries, including pre-mirror dispatch and layout reuse. The publication workflow requires all four strict regressions and checks official-root/fork-leaf selection.

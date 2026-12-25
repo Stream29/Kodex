@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
-import io.github.stream29.kodex.cli.history.AgentHistoryViewState
+import io.github.stream29.kodex.app.tui.renderer.history.AgentHistoryViewState
 
 /**
  * Retains only widget state for the exact History children of currently owned tabs.

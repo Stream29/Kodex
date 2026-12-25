@@ -10,9 +10,9 @@ import io.github.stream29.kodex.agentschedule.contract.parseZonedCron
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.GlobalOperationRejected
-import io.github.stream29.kodex.backend.http.globalRejection
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRejectionReason
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRejection
+import io.github.stream29.kodex.agentschedule.contract.scheduleRejection
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.scheduler.contract.Guard
@@ -62,8 +62,8 @@ public class ScheduleService(
             val created = store.write {
                 when (targetGuard.lockAndInspectCreateTarget(this, agentId)) {
                     ScheduleTargetStatus.Ready -> Unit
-                    ScheduleTargetStatus.NotFound -> throw globalRejection(
-                        BusinessErrorCode.AGENT_NOT_FOUND,
+                    ScheduleTargetStatus.NotFound -> throw scheduleRejection(
+                        ScheduleRejectionReason.AGENT_NOT_FOUND,
                         "Schedule target agent ${agentId.value} does not exist.",
                     )
                     ScheduleTargetStatus.Subagent -> throw NonRootScheduleTargetException(agentId)
@@ -102,7 +102,7 @@ public class ScheduleService(
         description = description,
         message = message,
         enabled = enabled,
-    ) ?: throw globalRejection(BusinessErrorCode.SCHEDULE_NOT_FOUND, "Schedule $scheduleId not found.")
+    ) ?: throw scheduleRejection(ScheduleRejectionReason.SCHEDULE_NOT_FOUND, "Schedule $scheduleId not found.")
 
     public suspend fun updateOrNull(
         scheduleId: Long,
@@ -324,9 +324,9 @@ private inline fun <T> mapScheduleValidationFailure(call: () -> T): T = try {
     call()
 } catch (failure: IllegalArgumentException) {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
-    if (original.cause is GlobalOperationRejected) throw original
-    throw globalRejection(
-        BusinessErrorCode.INVALID_SCHEDULE,
+    if (original.cause is ScheduleRejection) throw original
+    throw scheduleRejection(
+        ScheduleRejectionReason.INVALID_SCHEDULE,
         failure.message?.takeIf(String::isNotBlank) ?: "Invalid schedule.",
         cause = failure,
     )

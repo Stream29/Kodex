@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.auth
 
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.DeviceTokenRecord
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import kotlin.time.Instant
 
@@ -107,7 +105,7 @@ public suspend fun classifyCaller(
         }
         cli != null -> {
             if (!agentCli.isAuthorized(cli, isLiveHost)) {
-                rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+                throw AuthRejected(AuthReason.UNAUTHENTICATED)
             }
             CallerIdentity.AgentCli(
                 cli.hostKey,
@@ -123,6 +121,6 @@ public suspend fun classifyCaller(
         )
         principal.device?.isEnvironmentAgent == true -> CallerIdentity.EnvironmentAgent
         // A durable AgentCli row alone cannot establish a live execution host.
-        else -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        else -> throw AuthRejected(AuthReason.UNAUTHENTICATED)
     }
 }

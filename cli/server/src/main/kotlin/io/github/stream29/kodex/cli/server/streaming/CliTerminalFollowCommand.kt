@@ -4,7 +4,7 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.server.core.*
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.terminal.requireChunk
@@ -84,7 +84,7 @@ private fun TerminalStore.streamTerminalFollow(
     }
 }.catch { failure ->
     if (failure is CancellationException || failure !is Exception) throw failure
-    val code = (failure as? BusinessRejected)?.code ?: BusinessErrorCode.INTERNAL
+    val code = (failure.normalizeRejection() as? BusinessRejected)?.code ?: BusinessErrorCode.INTERNAL
     emit(CliStreamFrame.TerminalResult("", "${code.name}\n", 1))
 }
 

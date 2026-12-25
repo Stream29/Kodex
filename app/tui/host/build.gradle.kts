@@ -7,7 +7,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":app-component-application-viewmodel"))
+            api(project(":frontend-component-application-viewmodel"))
         }
         commonMain.dependencies {
             implementation(libs.kotlin.logging)
@@ -18,7 +18,7 @@ kotlin {
         }
         named("mosaicMain").dependencies {
             implementation(project(":app-tui"))
-            implementation(project(":app-component-settings-view"))
+            implementation(project(":frontend-component-settings-view"))
         }
     }
 }

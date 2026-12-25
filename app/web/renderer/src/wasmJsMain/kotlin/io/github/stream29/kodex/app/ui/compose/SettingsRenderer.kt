@@ -21,17 +21,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.ui.LocalInlineUiActions
-import io.github.stream29.kodex.app.ui.LocalSettingsHeadingLevel
-import io.github.stream29.kodex.app.ui.LocalSettingsInModal
-import io.github.stream29.kodex.app.ui.SettingsHeadingLevel
-import io.github.stream29.kodex.app.ui.UiAction
-import io.github.stream29.kodex.app.ui.UiActionRole
-import io.github.stream29.kodex.app.ui.UiBadgeTone
-import io.github.stream29.kodex.app.ui.UiChoiceOption
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
-import io.github.stream29.kodex.app.ui.UiTextInput
+import io.github.stream29.kodex.app.web.renderer.ui.LocalInlineUiActions
+import io.github.stream29.kodex.app.web.renderer.ui.LocalSettingsHeadingLevel
+import io.github.stream29.kodex.app.web.renderer.ui.LocalSettingsInModal
+import io.github.stream29.kodex.app.web.renderer.ui.SettingsHeadingLevel
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiBadgeTone
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiChoiceOption
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextInput
 import io.github.stream29.kodex.cli.settings.PasswordSettingsRenderer
 
 @Composable

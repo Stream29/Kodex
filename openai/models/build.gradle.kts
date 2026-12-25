@@ -11,6 +11,7 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
+                api(project(":mcp-result"))
                 api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.serialization.json)
                 api(libs.kotlinx.schema.json)

@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.mcp.contract
 
-import io.github.stream29.kodex.cli.contract.cliTopLevelNamespaces
+import io.github.stream29.kodex.cli.usage.contract.cliTopLevelNamespaces
 
 /**
  * Built-in top-level `kodex` CLI domain names reserved by the host.

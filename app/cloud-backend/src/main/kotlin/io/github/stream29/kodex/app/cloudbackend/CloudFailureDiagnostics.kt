@@ -6,23 +6,16 @@ import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.serializationDiagnostic
 import io.github.stream29.kodex.backend.http.BusinessWireException
 import kotlinx.serialization.SerializationException
-import java.sql.SQLException
+import io.github.stream29.kodex.app.backend.persistence.jdbcDiagnosticMessage
 import java.util.Collections
 import java.util.IdentityHashMap
 
-private val sqlDiagnostics = Regex("""(?im)\r?\n[ \t]*(?:Detail|Where|Statement|SQL):.*""")
 private fun Throwable.diagnosticMessage(): String? = when {
     this is BusinessWireException -> message
     this is SerializationException -> serializationDiagnostic()
-    // SQL detail/statement text can contain bound values. A wrapper's message can quote it too.
-    this is SQLException && javaClass.name.startsWith("org.jetbrains.exposed.") ->
-        "Database statement failed${sqlState?.let { " (SQLSTATE $it)" }.orEmpty()}"
-    this is SQLException -> message?.substringBefore("SQL:")?.let { sqlDiagnostics.replace(it, "") }
-    this is io.github.stream29.kodex.agentstorage.postgres.PostgresFailure ->
-        message?.substringBefore("SQL:")?.let { sqlDiagnostics.replace(it, "") }
     this is io.ktor.client.plugins.ResponseException ->
         "Upstream HTTP ${response.status.value} ${response.status.description}"
-    else -> message
+    else -> jdbcDiagnosticMessage()
 }?.protectDiagnosticCredentials()
 
 private fun Throwable.diagnosticType(): String =

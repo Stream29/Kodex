@@ -18,8 +18,8 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
-import io.github.stream29.kodex.app.ui.UiEditorOverlay
-import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorOverlay
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
 
 @Composable
 internal fun isCoveredByModalSceneOverlay(): Boolean =

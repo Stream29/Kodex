@@ -1,0 +1,59 @@
+package io.github.stream29.kodex.rpc.contract.http
+
+import io.github.stream29.kodex.backend.http.BusinessDecimal
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+
+public actual fun <P> BusinessUrl<P>.decode(path: Map<String, List<String>>, query: Map<String, List<String>>): P {
+    val fields = urlFields(this.path, path) + urlFields(this.query, query)
+    val json = if (fields.isEmpty()) "{}" else JsonObject(fields).toString()
+    return BusinessJson.decode(serializer, json)
+}
+
+private fun urlFields(
+    expected: List<BusinessUrlField>, actual: Map<String, List<String>>,
+): Map<String, JsonPrimitive> {
+    if (actual.keys != expected.map { it.name }.toSet()) invalidUrl()
+    return expected.associate { field ->
+        val raw = actual.getValue(field.name).singleOrNull() ?: invalidUrl()
+        val scalar = when (field.token) {
+            BusinessToken.Int -> JsonPrimitive(BusinessDecimal.intOrNull(raw) ?: invalidUrl())
+            BusinessToken.AgentId ->
+                JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
+            BusinessToken.AskId ->
+                JsonPrimitive(BusinessDecimal.longOrNull(raw)?.takeIf { it >= 0L }?.toString() ?: invalidUrl())
+            BusinessToken.ProviderId, BusinessToken.EnvironmentId ->
+                JsonPrimitive(raw.takeIf { it.isNotBlank() && it.length <= 128 && it.all { ch -> ch in '!'..'~' } } ?: invalidUrl())
+            BusinessToken.Long -> JsonPrimitive(BusinessDecimal.longOrNull(raw)?.toString() ?: invalidUrl())
+            BusinessToken.ULong -> JsonPrimitive(BusinessDecimal.ulongOrNull(raw)?.toString() ?: invalidUrl())
+            BusinessToken.Opaque128 -> JsonPrimitive(raw.takeIf(::isBusinessOpaqueReference) ?: invalidUrl())
+            BusinessToken.TerminalRef -> JsonPrimitive(raw.takeIf { EnvironmentTerminalRef.isValid(it) } ?: invalidUrl())
+        }
+        field.name to scalar
+    }
+}
+
+public actual fun <P> BusinessUrl<P>.encode(parameters: P): BusinessUrlValues {
+    if (path.isEmpty() && query.isEmpty()) return BusinessUrlValues(emptyMap(), emptyMap())
+    val obj = BusinessJson.decode(JsonObject.serializer(), BusinessJson.encode(serializer, parameters))
+    fun tokens(fields: List<BusinessUrlField>) = fields.associate { field ->
+        field.name to ((obj[field.name] as? JsonPrimitive)?.content ?: invalidUrl())
+    }
+    return BusinessUrlValues(tokens(path), tokens(query))
+}
+
+private fun invalidUrl(): Nothing = throw SerializationException("Invalid business route parameters")
+
+public actual fun <P, B, R> BusinessHttpRoute<P, B, R>.encodeValue(value: R): String = when (response) {
+    BusinessHttpResponse.NoContent -> error("No content for this route")
+    else -> BusinessJson.encode(responseSerializer, value)
+}
+
+public actual fun <P, B, R> BusinessHttpRoute<P, B, R>.decodeValue(bytes: ByteArray): R = when (response) {
+    BusinessHttpResponse.NoContent -> error("No content for this route")
+    else -> BusinessJson.decode(responseSerializer, bytes)
+}

@@ -1,20 +1,20 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
-import io.github.stream29.kodex.app.ui.formatCopiedIdToast
-import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.frontend.component.widgets.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.frontend.component.widgets.ui.formatCopiedIdToast
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.PendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.pendingReply
 import io.github.stream29.kodex.app.sessioncatalog.contract.role
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenus
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
-import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
+import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationDropdowns
+import io.github.stream29.kodex.app.tui.renderer.runtimeconfiguration.RuntimeConfigurationMenus
+import io.github.stream29.kodex.app.tui.renderer.historyindex.HistoryIndexInteractionRequest
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.HistoryIndexSide
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import io.github.stream29.kodex.cli.history.LocalHistorySubagentNavigation
-import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
+import io.github.stream29.kodex.frontend.component.history.view.LocalHistorySubagentNavigation
+import io.github.stream29.kodex.frontend.component.historyindex.view.historyindex.LocalHistoryIndexNavigation
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -37,25 +37,25 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
-import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
-import io.github.stream29.kodex.app.application.contract.FrontendToast
-import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
-import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationTabSelection
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToast
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabRole
-import io.github.stream29.kodex.cli.components.TuiPopupHost
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.rememberScrollState
-import io.github.stream29.kodex.cli.components.verticalScroll
-import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
-import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
+import io.github.stream29.kodex.app.tui.components.TuiPopupHost
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.TuiButton
+import io.github.stream29.kodex.app.tui.components.rememberScrollState
+import io.github.stream29.kodex.app.tui.components.verticalScroll
+import io.github.stream29.kodex.app.tui.components.wrapToTerminalWidth
+import io.github.stream29.kodex.app.tui.components.tuiColorSchemeFor
 import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesSidebar
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
-import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
-import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupsContent
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.TasksCatalogContent
+import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.rememberMosaicSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicApplicationTabBar
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -89,7 +89,7 @@ public actual fun SessionTreeCliScreen(
     toasts: List<FrontendToast>,
     dismissToast: (Long) -> Unit,
     openMcpUrl: suspend (String) -> Boolean,
-): Unit = io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+): Unit = io.github.stream29.kodex.app.tui.renderer.ui.WithMosaicComponentRenderers {
     CompositionLocalProvider(LocalAgentSummaryReader provides rememberApplicationSummaries(viewModel)) {
     val terminal = LocalTerminalState.current
     val frame = collectApplicationFrame(viewModel)

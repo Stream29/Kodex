@@ -12,13 +12,13 @@ import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewMode
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.TuiDialog
-import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
-import io.github.stream29.kodex.cli.sessionrename.SessionRenamePopup
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.TuiDialog
+import io.github.stream29.kodex.app.tui.components.tuiColorSchemeFor
+import io.github.stream29.kodex.app.tui.renderer.sessionrename.SessionRenamePopup
 import io.github.stream29.kodex.cli.settings.OpenAiLoginPopup
 import io.github.stream29.kodex.cli.settings.SettingsPopup
-import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryPopup
+import io.github.stream29.kodex.app.tui.renderer.workingdirectory.WorkingDirectoryPopup
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 
 @Composable

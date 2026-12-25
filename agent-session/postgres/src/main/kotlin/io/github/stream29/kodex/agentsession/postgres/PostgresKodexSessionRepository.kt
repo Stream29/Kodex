@@ -5,7 +5,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.eventbus.contract.CatalogRefreshBus
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.requireKodexPostgresSchema
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.closeOnFailure
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -40,7 +39,6 @@ public suspend fun CoroutineScope.PostgresKodexSessionRepository(
 ): PostgresKodexSessionRepository {
     return supervisorChildScope().closeOnFailure(CoroutineScope::cancelAndJoin) { scope ->
         withContext(dispatcher) {
-            requireKodexPostgresSchema(database)
             currentCoroutineContext().ensureActive()
             scope.coroutineContext.ensureActive()
             PostgresKodexSessionRepository(

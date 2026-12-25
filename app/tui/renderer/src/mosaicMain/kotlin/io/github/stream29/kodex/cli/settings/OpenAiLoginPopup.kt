@@ -13,10 +13,10 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
 import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
-import io.github.stream29.kodex.cli.components.TuiDialog
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.rememberScrollState
-import io.github.stream29.kodex.cli.components.verticalScroll
+import io.github.stream29.kodex.app.tui.components.TuiDialog
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.rememberScrollState
+import io.github.stream29.kodex.app.tui.components.verticalScroll
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 

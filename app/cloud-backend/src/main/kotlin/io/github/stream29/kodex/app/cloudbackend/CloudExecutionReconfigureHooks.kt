@@ -14,8 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
@@ -35,8 +33,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import kotlinx.coroutines.CancellationException
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.select
 
 private val reconfigureLogger = KotlinLogging.logger {}
 
@@ -215,18 +211,13 @@ private suspend fun CloudEnvironmentRuntimeBridge.guardDirectory(
 }
 
 internal class CloudExecutionReconfigureHooks(
-    private val database: PostgresDatabase,
+    private val terminalAuthFloor: suspend (AgentId) -> Long?,
     private val bridge: CloudEnvironmentRuntimeBridge,
     private val acpBridges: AcpBridgeRegistry,
 ) : ExecutionReconfigureHooks {
     private suspend fun revokeRetiredTerminalCredentialsBestEffort(agentId: AgentId) {
         try {
-            val floor = database.suspendTransaction {
-                AgentsTable.select(AgentsTable.terminalAuthFloor)
-                    .where { AgentsTable.agentId eq agentId.value }
-                    .singleOrNull()
-                    ?.get(AgentsTable.terminalAuthFloor)
-            } ?: return
+            val floor = terminalAuthFloor(agentId) ?: return
             bridge.currentHub()?.agentCliRegistry?.revokeAgentTerminalsUpTo(agentId, floor)
         } catch (cancelled: CancellationException) {
             throw cancelled

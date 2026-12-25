@@ -7,7 +7,7 @@ plugins {
 kotlin {
     sourceSets {
         named("specMain").dependencies {
-            api(project(":app-rpc-protocol"))
+            api(project(":rpc-protocol"))
             api(project(":rpc-client"))
         }
     }

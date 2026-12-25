@@ -41,8 +41,13 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.cli.agent.*
+import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.*
+import io.github.stream29.kodex.frontend.component.agent.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.agent.*
 
 @Composable
 internal fun rememberComposeUserInputRenderer(

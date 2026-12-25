@@ -1,10 +1,6 @@
 package io.github.stream29.kodex.environment.host
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.http.BusinessEffect
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.BusinessRejected
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -47,9 +43,9 @@ public class EnvironmentFileSystem(
             val id = try {
                 EnvironmentId(rawId)
             } catch (failure: IllegalArgumentException) {
-                rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Invalid environment ID.", cause = failure)
+                throw EnvironmentRejected.InvalidId(failure)
             }
-            if (hub == null) rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Environment is offline.")
+            if (hub == null) throw EnvironmentRejected.Offline()
             return EnvironmentFileSystem(hub, id)
         }
 
@@ -374,34 +370,11 @@ public fun isAbsolutePathForPlatform(path: String, platform: OsPlatform): Boolea
 public fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
     when (this) {
         is RemoteExecutionResult.Success -> value
-        is RemoteExecutionResult.Failure -> {
-            val code = when (val terminal = state) {
-                is RemoteCallState.FailedToolError -> when (terminal.code) {
-                    "RESULT_TYPE_MISMATCH", "FILE_TRANSFER_FAILED" -> BusinessErrorCode.INTERNAL
-                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED
-                    else -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY
-                }
-                else -> BusinessErrorCode.UNAVAILABLE
-            }
-            val effect = if (sideEffecting && state.sideEffectsPossible) BusinessEffect.Unknown else BusinessEffect.NotApplied
-            throw BusinessRejected(code, effect, message = agentFacingMessage)
-        }
+        is RemoteExecutionResult.Failure -> throw EnvironmentRejected.Value(this, sideEffecting)
     }
 
 public fun RemoteExecutionResult<FileWriteOutcome>.requireConditionalWrite(): FileWriteOutcome =
     when (this) {
         is RemoteExecutionResult.Success -> value
-        is RemoteExecutionResult.Failure -> {
-            val (code, effect) = when (val terminal = state) {
-                is RemoteCallState.FailedNotDispatched -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.NotApplied
-                is RemoteCallState.FailedToolError -> when (terminal.code) {
-                    "FILE_WRITE_PATH_REJECTED" -> BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
-                    "FILE_TRANSFER_LIMIT_EXCEEDED" -> BusinessErrorCode.REQUEST_TOO_LARGE to BusinessEffect.NotApplied
-                    "FILE_TRANSFER_TIMEOUT" -> BusinessErrorCode.DEADLINE_EXCEEDED to BusinessEffect.Unknown
-                    else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
-                }
-                else -> BusinessErrorCode.UNAVAILABLE to BusinessEffect.Unknown
-            }
-            throw BusinessRejected(code, effect, message = agentFacingMessage)
-        }
+        is RemoteExecutionResult.Failure -> throw EnvironmentRejected.ConditionalWrite(this)
     }

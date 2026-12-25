@@ -10,6 +10,7 @@ kotlin {
     sourceSets {
         named("specMain") {
             dependencies {
+                api(project(":openai-models"))
                 api(libs.kotlinx.serialization.core)
                 api(libs.kotlinx.schema.json)
             }

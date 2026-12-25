@@ -1,16 +1,14 @@
 package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.backend.http.*
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.eventbus.contract.*
-import io.github.stream29.kodex.eventbus.postgres.EventDatabase
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import kotlin.time.Duration
 import kotlinx.coroutines.*
@@ -32,14 +30,14 @@ internal fun CliContext.waitStream(
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             val rejection = when (failure) {
-                is BusinessRejected -> failure
-                is AgentOperationRejected -> BusinessRejected(failure.code, BusinessEffect.NotApplied, message = failure.message)
+                is DynamicEventException -> BusinessRejected(failure.toBusinessRejected().code)
                 is AgentNotActive -> BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
                 is BackendStopping -> BusinessRejected(BusinessErrorCode.UNAVAILABLE)
-                else -> BusinessRejected(failure.cliDomainBusinessErrorCodeOrNull() ?: run {
-                    logger.warn(forLog(failure)) { "Wait service unavailable" }
-                    BusinessErrorCode.UNAVAILABLE
-                })
+                else -> failure.normalizeRejection() as? BusinessRejected
+                    ?: BusinessRejected(failure.cliDomainBusinessErrorCodeOrNull() ?: run {
+                        logger.warn(forLog(failure)) { "Wait service unavailable" }
+                        BusinessErrorCode.UNAVAILABLE
+                    })
             }
             // Only explicit business diagnostics belong in the terminal frame.
             cliBusinessFailure(rejection, describe = { "" })
@@ -57,7 +55,7 @@ private fun EventOutcome.cliOutput(): CliResult.Text {
 }
 
 public fun CliHandlers.registerCliEventAwaitCommand(
-    database: EventDatabase,
+    isAcpRunner: suspend (AgentId) -> Boolean?,
     awaitExternal: suspend (List<DynamicEventId>, Duration?) -> EventOutcome,
     awaitManaged: suspend (AgentId, List<DynamicEventId>, Duration, String?) -> EventOutcome?,
 ): Unit {
@@ -67,7 +65,7 @@ public fun CliHandlers.registerCliEventAwaitCommand(
         if (ids.distinct().size != ids.size) cliUsage("Specify each --event ID only once.")
         val timeout = args.requireParsed<ParsedStaticArgs.EventAwait>().timeout
         val managedAgent = host?.takeIf { it.terminalId == null }?.agentId?.takeIf { agent ->
-            database.suspendTransaction { database.agentLocks.isAcpRunner(this, agent) }
+            isAcpRunner(agent)
                 ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         }
         if (managedAgent == null) {

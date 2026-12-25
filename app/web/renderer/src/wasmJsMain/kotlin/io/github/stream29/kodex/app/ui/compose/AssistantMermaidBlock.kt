@@ -25,7 +25,7 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.ui.isDarkSurface
+import io.github.stream29.kodex.app.web.renderer.ui.isDarkSurface
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 

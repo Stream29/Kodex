@@ -13,8 +13,8 @@ import com.github.ajalt.clikt.parameters.options.option
 import com.github.ajalt.clikt.parsers.CommandInvocation
 import com.github.ajalt.clikt.parsers.CommandLineParser
 import com.github.ajalt.clikt.parsers.flatten
-import io.github.stream29.kodex.cli.contract.LocalCliCommandId
-import io.github.stream29.kodex.cli.contract.LocalCliCommandId.*
+import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId
+import io.github.stream29.kodex.cli.usage.contract.LocalCliCommandId.*
 import io.github.stream29.kodex.env.protocol.DaemonAutoUpdateHandoffFlag
 
 internal class LocalCliArguments(

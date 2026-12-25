@@ -7,6 +7,11 @@ plugins {
     id("kodex.kmp-tests")
 }
 
+configurations.configureEach {
+    exclude(group = "io.ktor", module = "ktor-server-websockets")
+    exclude(group = "io.ktor", module = "ktor-server-core")
+}
+
 val releaseVersion = kodexReleaseVersion
 val generateMcpClientVersion = tasks.register<GenerateKodexVersion>("generateMcpClientVersion") {
     applicationVersion.set(releaseVersion)

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.normalizeRejection
 import io.github.stream29.kodex.backend.http.BusinessSseLimitReason
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.BusinessUtf8
@@ -736,7 +737,8 @@ internal class BusinessObservation(
         else -> BusinessOutcome.Error
     }
 
-    fun classifyBusinessFailure(failure: Exception): BusinessError {
+    fun classifyBusinessFailure(original: Exception): BusinessError {
+        val failure = original.normalizeRejection()
         val provedPreflightRejection = preserveBinaryPreflightRejection &&
             failure is BusinessRejected && failure.effect == BusinessEffect.NotApplied &&
             failure.code in setOf(

@@ -12,7 +12,7 @@ import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.invalidatedMcpOAuthServerNames
 import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.backend.McpBackendManager
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.map
 
 internal class CloudSettingsEdits(
     private val unified: PostgresUnifiedSettingsStore,
-    private val mcpManager: McpManagerImpl,
+    private val mcpManager: McpBackendManager,
     private val isAvailable: suspend (String) -> Boolean,
 ) {
     suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {

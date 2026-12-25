@@ -3,9 +3,9 @@
 package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.formatCliArg
-import io.github.stream29.kodex.cli.contract.formatMcpManagementCommand
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.formatMcpManagementCommand
 import io.github.stream29.kodex.cli.server.core.*
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.rpc.models.*
@@ -248,7 +248,7 @@ private fun streamOAuthAttempt(
         }
 
         val started = if (existingRef != null) null else try {
-            backend.startOAuthAttempt(target)
+            withCliRejections { backend.startOAuthAttempt(target) }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {
@@ -268,9 +268,10 @@ private fun streamOAuthAttempt(
 
         // Only an observer failure can release a pending attempt, never a disconnected writer.
         val terminal = try {
-            backend.observeOAuthAttempt(ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
-                ?: backend.getOAuthAttempt(ref) as? OAuthAttemptState.Terminal
-                ?: return@flow // The observer stopped, but the attempt is still resumable.
+            withCliRejections {
+                backend.observeOAuthAttempt(ref).filterIsInstance<OAuthAttemptState.Terminal>().firstOrNull()
+                    ?: backend.getOAuthAttempt(ref) as? OAuthAttemptState.Terminal
+            } ?: return@flow // The observer stopped, but the attempt is still resumable.
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (rejected: BusinessRejected) {

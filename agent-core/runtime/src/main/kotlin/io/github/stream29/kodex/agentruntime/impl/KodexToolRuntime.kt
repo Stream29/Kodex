@@ -93,7 +93,7 @@ private class WorkspaceToolPermit(
         val original = selected ?: target.also { selected = it }
         val id = original.environmentId
         requireOriginalMount()
-        if (target.gateway !== mount.channelIdentity) {
+        if (target.channelIdentity !== mount.channelIdentity) {
             throw RecoverableTurnInterruptionException("Tool gateway no longer belongs to the original mount.")
         }
         if (target != original) {

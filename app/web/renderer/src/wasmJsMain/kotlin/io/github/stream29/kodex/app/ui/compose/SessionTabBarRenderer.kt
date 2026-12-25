@@ -2,7 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
-import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource

@@ -9,6 +9,8 @@ private const val V8_HI_PREFIX: Long = 0x4b445854_00008000L
 private const val V8_LO_VARIANT_BITS: Long = Long.MIN_VALUE
 private const val V8_LO_VALUE_MASK: Long = 0x3fff_ffff_ffff_ffffL
 
+public fun terminalExitedEventId(ref: EnvironmentTerminalRef): String = "terminal:${ref.value}:exited"
+
 /** Canonical parsed `(agentId, sequence)` identity from an `AGENT:LOCAL` terminal reference. */
 public data class AgentTerminalAddress(
     public val agentId: Int,

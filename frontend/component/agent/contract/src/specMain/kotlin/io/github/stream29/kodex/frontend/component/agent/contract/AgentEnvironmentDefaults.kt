@@ -1,0 +1,33 @@
+package io.github.stream29.kodex.frontend.component.agent.contract
+
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import kotlinx.coroutines.flow.StateFlow
+
+/** Shared empty state for Agent handles whose daemon binding has not loaded yet. */
+public expect fun defaultAgentEnvironmentIdState(): StateFlow<String>
+
+/** Shared constant state flow carrying `null` when no live [EnvironmentDescriptor] is bound. */
+public expect fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?>
+
+/** Shared constant state flow carrying `null` for Agents without a staged workspace. */
+public expect fun defaultAgentPendingWorkspaceState(): StateFlow<AgentCwd?>
+
+/** Shared constant state flow carrying `null` when no latest [LlmRequestMeta] is exposed. */
+public expect fun defaultAgentLlmRequestMetaState(): StateFlow<LlmRequestMeta?>
+
+/** Shared constant state flow carrying `null` when no [ExecutionUnavailableReason] is active. */
+public expect fun defaultAgentExecutionUnavailableState(): StateFlow<ExecutionUnavailableReason?>
+
+/** Shared constant state flow carrying an empty list of [ProviderCatalogEntry]. */
+public expect fun defaultAgentProviderCatalogState(): StateFlow<List<ProviderCatalogEntry>>
+
+/** Shared constant state flow carrying an empty list of [AcpConfigOption]. */
+public expect fun defaultAgentAcpConfigOptionsState(): StateFlow<List<AcpConfigOption>>
+
+/** Shared constant state flow carrying `null` when no stoppable parked snapshot index is published. */
+internal expect fun defaultAgentPendingSnapshotIndexState(): StateFlow<Long?>

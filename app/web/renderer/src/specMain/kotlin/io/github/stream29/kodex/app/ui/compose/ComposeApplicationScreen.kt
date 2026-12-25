@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.runtime.Composable
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import kotlinx.coroutines.flow.StateFlow

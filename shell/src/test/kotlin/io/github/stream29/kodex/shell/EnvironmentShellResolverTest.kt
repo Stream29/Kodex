@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.shell
 
-import io.github.stream29.kodex.backend.http.BusinessRejected
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSpec
@@ -42,9 +40,9 @@ val environmentShellResolverTest by testSuite {
     val sql = resolver.validateUpsert(host, "sql", CreateOnly, base = "python", script = sqlScript, description = "SQL as Shell")
     val patch = resolver.validateUpsert(host, "git-apply", CreateOnly, base = "bash", script = patchScript)
     val state = host.copy(registered = listOf(sql, patch))
-    fun rejected(code: BusinessErrorCode, block: () -> Unit) {
-        val failure = assertFailsWith<BusinessRejected> { block() }
-        assertEquals(code, failure.code)
+    fun rejected(code: ShellRejectionReason, block: () -> Unit) {
+        val failure = assertFailsWith<ShellRejected> { block() }
+        assertEquals(code, failure.reason)
     }
 
     test("direct launches keep input and arguments, and the default always selects a direct shell") {
@@ -64,9 +62,9 @@ val environmentShellResolverTest by testSuite {
         )
         val empty = state.copy(autoDetected = emptyList())
         assertNull(resolver.buildCatalog(empty).defaultShell)
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) { resolver.resolveLaunch(empty, null, command) }
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) { resolver.resolveLaunch(state, "/bin/bash", command) }
-        rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.resolveLaunch(state, " ", command) }
+        rejected(ShellRejectionReason.NotRegistered) { resolver.resolveLaunch(empty, null, command) }
+        rejected(ShellRejectionReason.NotRegistered) { resolver.resolveLaunch(state, "/bin/bash", command) }
+        rejected(ShellRejectionReason.InvalidRequest) { resolver.resolveLaunch(state, " ", command) }
     }
 
     test("SQL as Shell and git-apply pass unmodified payloads only through KODEX_CMD") {
@@ -84,10 +82,10 @@ val environmentShellResolverTest by testSuite {
 
     test("registration requires an unclaimed valid name, available direct base and nonblank NUL-free script") {
         assertEquals("", patch.description)
-        rejected(BusinessErrorCode.INVALID_REQUEST) {
+        rejected(ShellRejectionReason.InvalidRequest) {
             resolver.validateUpsert(host, "missing-base", CreateOnly, base = null, script = "echo 1")
         }
-        rejected(BusinessErrorCode.INVALID_REQUEST) {
+        rejected(ShellRejectionReason.InvalidRequest) {
             resolver.validateUpsert(host, "missing-script", CreateOnly, base = "bash", script = null)
         }
         for (attempt in listOf<() -> Unit>(
@@ -103,23 +101,23 @@ val environmentShellResolverTest by testSuite {
             { resolver.validateUpsert(state, "sql", UpdateOnly, script = "x\u0000y") },
             { resolver.validateUpsert(state, "sql", UpdateOnly, description = "\u0000") },
         )) {
-            rejected(BusinessErrorCode.INVALID_REQUEST, attempt)
+            rejected(ShellRejectionReason.InvalidRequest, attempt)
         }
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
+        rejected(ShellRejectionReason.NotRegistered) {
             resolver.validateUpsert(host, "sql", UpdateOnly, base = "python", script = sqlScript, description = sql.description)
         }
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
+        rejected(ShellRejectionReason.NotRegistered) {
             resolver.validateUpsert(host, "sql", UpdateOnly, description = "partial")
         }
         val updated = resolver.validateUpsert(
             state, "sql", UpdateOnly, base = "node", script = "process.env.KODEX_CMD", description = sql.description,
         )
         assertEquals(RegisteredEnvironmentShell("sql", "node", "process.env.KODEX_CMD", sql.description), updated)
-        rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.validateDelete(state, "bash") }
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) { resolver.validateDelete(host, "sql") }
+        rejected(ShellRejectionReason.InvalidRequest) { resolver.validateDelete(state, "bash") }
+        rejected(ShellRejectionReason.NotRegistered) { resolver.validateDelete(host, "sql") }
         assertEquals("sql", resolver.validateDelete(state, "sql"))
         val afterDelete = state.copy(registered = state.registered.filterNot { it.name == "sql" })
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
+        rejected(ShellRejectionReason.NotRegistered) {
             resolver.validateUpsert(afterDelete, "sql", UpdateOnly, description = "revive?")
         }
     }
@@ -182,13 +180,13 @@ val environmentShellResolverTest by testSuite {
         val entry = resolver.buildCatalog(missing).shells.single { it.name == "sql" }
         assertEquals(EnvironmentShellSpec.Derived("python", sql.script), entry.spec)
         assertFalse(entry.available)
-        rejected(BusinessErrorCode.SHELL_NOT_REGISTERED) {
+        rejected(ShellRejectionReason.NotRegistered) {
             resolver.resolveLaunch(missing, "sql", "select 1")
         }
-        rejected(BusinessErrorCode.INVALID_REQUEST) {
+        rejected(ShellRejectionReason.InvalidRequest) {
             resolver.validateUpsert(missing, "sql", UpdateOnly, base = "python", script = sql.script, description = sql.description)
         }
-        rejected(BusinessErrorCode.INVALID_REQUEST) {
+        rejected(ShellRejectionReason.InvalidRequest) {
             resolver.validateUpsert(missing, "sql", UpdateOnly, description = "updated while base missing")
         }
         assertEquals(
@@ -210,12 +208,12 @@ val environmentShellResolverTest by testSuite {
     }
 
     test("derived command limits count UTF-8 bytes on each target OS and reject NUL") {
-        rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.resolveLaunch(state, "sql", "a\u0000b") }
+        rejected(ShellRejectionReason.InvalidRequest) { resolver.resolveLaunch(state, "sql", "a\u0000b") }
         for ((os, max) in listOf(OsPlatform.Windows to 30_000, OsPlatform.Linux to 120_000, OsPlatform.Macos to 120_000)) {
             val target = state.copy(osPlatform = os)
             val exact = "界".repeat(max / 3)
             assertEquals(exact, resolver.resolveLaunch(target, "sql", exact).extraEnv["KODEX_CMD"])
-            rejected(BusinessErrorCode.INVALID_REQUEST) { resolver.resolveLaunch(target, "sql", exact + "x") }
+            rejected(ShellRejectionReason.InvalidRequest) { resolver.resolveLaunch(target, "sql", exact + "x") }
         }
     }
 }

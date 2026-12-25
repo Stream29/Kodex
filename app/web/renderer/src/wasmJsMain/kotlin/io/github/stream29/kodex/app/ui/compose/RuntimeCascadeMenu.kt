@@ -32,7 +32,7 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeMenuEntry
+import io.github.stream29.kodex.frontend.component.agent.view.runtimeconfiguration.RuntimeMenuEntry
 
 /**
  * Render inside the trigger's Box: Popup observes that parent's window bounds.

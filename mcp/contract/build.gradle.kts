@@ -11,7 +11,8 @@ kotlin {
     sourceSets {
         named("specMain").dependencies {
             implementation(project(":cli-usage"))
-            api(project(":openai-models"))
+            api(project(":mcp-result"))
+            api(project(":utils-diagnostics"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.schema.json)
             api(libs.kotlinx.serialization.core)

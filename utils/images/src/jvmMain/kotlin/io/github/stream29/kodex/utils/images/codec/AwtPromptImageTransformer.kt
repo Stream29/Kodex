@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.utils.images.codec
 
 import io.github.stream29.kodex.utils.images.EncodedImage
-import io.github.stream29.kodex.utils.images.ImageDimensions
-import io.github.stream29.kodex.utils.images.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.ImageDimensions
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
 import io.github.stream29.kodex.utils.images.PromptImageTransformRequest
 import io.github.stream29.kodex.utils.images.PromptImageTransformer
 import kotlin.coroutines.cancellation.CancellationException

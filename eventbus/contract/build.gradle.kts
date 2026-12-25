@@ -11,6 +11,7 @@ kotlin {
     sourceSets.named("specMain").dependencies {
         api(project(":agent-core-turn"))
         api(project(":scheduler-contract"))
+        api(project(":tool-spawn-terminal-contract"))
         api(libs.kotlinx.coroutines.core)
         api(libs.kotlinx.serialization.json)
     }

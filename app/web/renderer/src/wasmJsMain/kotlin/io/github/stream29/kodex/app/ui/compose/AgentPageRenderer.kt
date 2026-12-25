@@ -22,18 +22,25 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.frontend.component.agent.contract.*
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.contract.*
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
-import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
-import io.github.stream29.kodex.app.ui.isUiEditorObscured
-import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
-import io.github.stream29.kodex.cli.agent.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorFocusHandle
+import io.github.stream29.kodex.frontend.component.widgets.ui.isUiEditorObscured
+import io.github.stream29.kodex.frontend.component.widgets.ui.rememberUiEditorFocusHandle
+import io.github.stream29.kodex.frontend.component.agent.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.view.agent.*
+import io.github.stream29.kodex.frontend.component.composer.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.historyindex.viewmodel.agent.*
+import io.github.stream29.kodex.frontend.component.requestuserinput.viewmodel.agent.*
 import io.github.stream29.kodex.cli.app.*
-import io.github.stream29.kodex.cli.history.AgentHistoryContent
+import io.github.stream29.kodex.frontend.component.history.view.AgentHistoryContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -365,7 +372,7 @@ private class ComposeAgentPageScope(
                 Column {
                     ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
                     if (inputs.providerSelectionRequired) {
-                        Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)
+                        Text(io.github.stream29.kodex.frontend.component.application.viewmodel.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },

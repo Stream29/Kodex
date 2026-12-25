@@ -31,8 +31,8 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.FrontendToast
-import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToast
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FrontendToastSeverity
 
 @Composable
 public actual fun FrontendToastOverlay(toasts: List<FrontendToast>, dismiss: (Long) -> Unit, modifier: Modifier) {

@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.utils.images.codec
 
-import io.github.stream29.kodex.utils.images.ImageMimeType
+import io.github.stream29.kodex.utils.imageinspection.ImageMimeType
 
 public class ImageCodecException(
     message: String,

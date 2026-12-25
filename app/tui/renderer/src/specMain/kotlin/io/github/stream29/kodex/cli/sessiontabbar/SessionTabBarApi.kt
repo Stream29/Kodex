@@ -3,13 +3,13 @@ package io.github.stream29.kodex.cli.sessiontabbar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarRenderer
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
-import io.github.stream29.kodex.cli.components.TuiPopupAnchor
+import io.github.stream29.kodex.app.tui.components.TuiPopupAnchor
 
 public data class MosaicSessionTabMenuPlacement(
     public val anchor: TuiPopupAnchor,

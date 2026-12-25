@@ -12,9 +12,9 @@ kotlin {
         named("specMain") {
             dependencies {
                 api(project(":acp-contract"))
-                api(project(":app-rpc-protocol"))
+                api(project(":rpc-protocol"))
                 api(project(":environment-protocol"))
-                api(project(":rpc-models"))
+                api(project(":rpc-routes"))
                 api(project(":agent-schedule-contract"))
                 api(project(":agent-core-state"))
                 api(project(":mcp-contract"))

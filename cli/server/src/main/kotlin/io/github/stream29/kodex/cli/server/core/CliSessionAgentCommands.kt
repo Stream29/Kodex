@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.cli.server.core
 
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.CreationConditions
@@ -15,14 +17,16 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
+import io.github.stream29.kodex.backend.http.normalizeRejection
+import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.cli.contract.CliAskAddress
-import io.github.stream29.kodex.cli.contract.CliCommandId
-import io.github.stream29.kodex.cli.contract.CliContract
-import io.github.stream29.kodex.cli.contract.ParsedStaticArgs
-import io.github.stream29.kodex.cli.contract.formatCliArg
-import io.github.stream29.kodex.cli.contract.parseKeyValuePair
-import io.github.stream29.kodex.cli.contract.singleLineCliSummary
+import io.github.stream29.kodex.cli.server.contract.CliAskAddress
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
+import io.github.stream29.kodex.cli.server.contract.CliContract
+import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
+import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.parseKeyValuePair
+import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.eventbus.contract.*
@@ -652,7 +656,8 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
         operationFailure("target_not_found", "The target Agent does not exist.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
     } catch (_: SessionNotFound) {
         operationFailure("target_not_found", "The target Session does not exist.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
-    } catch (rejected: AgentOperationRejected) {
+    } catch (failure: AgentOperationRejected) {
+        val rejected = failure.toBusinessRejected()
         operationFailure(
             rejected.code.name.lowercase(),
             rejected.message ?: "Operation rejected (${rejected.code.name}).",
@@ -704,7 +709,19 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
         } else {
             throw eventFailure
         }
-    } catch (business: BusinessRejected) {
+    } catch (failure: Exception) {
+        val business = failure.normalizeRejection() as? BusinessRejected ?: run {
+            if (!submittingToCreatedRoot()) throw failure
+            return@with operationFailure(
+                "internal",
+                "The Session was created, but submission could not be confirmed. Do not replay spawn.",
+                phase,
+                CliOperationOutcome.Failed,
+                agentId,
+                rootAgentId,
+                status = HttpStatusCode.InternalServerError,
+            )
+        }
         if (!submittingToCreatedRoot() &&
             (business.code == BusinessErrorCode.FORBIDDEN || business.code == BusinessErrorCode.UNAUTHENTICATED)
         ) {
@@ -718,17 +735,6 @@ internal suspend fun CliContext.executeSessionAgentEnvelope(
             agentId,
             rootAgentId,
             status = HttpStatusCode.fromValue(business.code.status),
-        )
-    } catch (failure: Exception) {
-        if (!submittingToCreatedRoot()) throw failure
-        operationFailure(
-            "internal",
-            "The Session was created, but submission could not be confirmed. Do not replay spawn.",
-            phase,
-            CliOperationOutcome.Failed,
-            agentId,
-            rootAgentId,
-            status = HttpStatusCode.InternalServerError,
         )
     }
 }

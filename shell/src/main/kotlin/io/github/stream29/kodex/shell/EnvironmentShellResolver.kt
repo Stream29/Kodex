@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.shell
 
-import io.github.stream29.kodex.backend.http.rejectBusiness
-import io.github.stream29.kodex.backend.http.BusinessErrorCode.INVALID_REQUEST
-import io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
@@ -62,7 +59,7 @@ internal object ShellRules {
     private fun validateShellName(raw: String): String = try {
         ShellName(raw).value
     } catch (failure: IllegalArgumentException) {
-        rejectBusiness(INVALID_REQUEST, "Invalid shell name '$raw': must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.", failure)
+        throw ShellRejected(ShellRejectionReason.InvalidRequest, "Invalid shell name '$raw': must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}.", failure)
     }
 
     public fun validateUpsert(
@@ -75,23 +72,23 @@ internal object ShellRules {
     ): RegisteredEnvironmentShell {
         val resolvedName = validateShellName(name)
         if (state.autoDetected.any { it.name == resolvedName }) {
-            rejectBusiness(INVALID_REQUEST, "Shell name '$resolvedName' is already used by an auto-detected shell.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell name '$resolvedName' is already used by an auto-detected shell.")
         }
         val existing = state.registered.firstOrNull { it.name == resolvedName }
         val (resolvedBase, resolvedScript, resolvedDescription) = when (mode) {
             UpsertEnvironmentShellMode.CreateOnly -> {
                 if (existing != null) {
-                    rejectBusiness(INVALID_REQUEST, "Shell '$resolvedName' already exists. Use shell update instead.")
+                    throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell '$resolvedName' already exists. Use shell update instead.")
                 }
                 Triple(
-                    base ?: rejectBusiness(INVALID_REQUEST, "Base must be an available direct shell. Run shell list."),
-                    script ?: rejectBusiness(INVALID_REQUEST, "Derived shell script must not be blank or contain NUL bytes."),
+                    base ?: throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base must be an available direct shell. Run shell list."),
+                    script ?: throw ShellRejected(ShellRejectionReason.InvalidRequest, "Derived shell script must not be blank or contain NUL bytes."),
                     description.orEmpty(),
                 )
             }
             UpsertEnvironmentShellMode.UpdateOnly -> {
                 if (existing == null) {
-                    rejectBusiness(SHELL_NOT_REGISTERED, "Registered shell '$resolvedName' was not found.")
+                    throw ShellRejected(ShellRejectionReason.NotRegistered, "Registered shell '$resolvedName' was not found.")
                 }
                 Triple(
                     base ?: existing.base,
@@ -101,13 +98,13 @@ internal object ShellRules {
             }
         }
         if (state.autoDetected.none { it.name == resolvedBase }) {
-            rejectBusiness(INVALID_REQUEST, "Base '$resolvedBase' must be an available direct shell. Run shell list.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Base '$resolvedBase' must be an available direct shell. Run shell list.")
         }
         if (resolvedScript.isBlank() || '\u0000' in resolvedScript) {
-            rejectBusiness(INVALID_REQUEST, "Derived shell script must not be blank or contain NUL bytes.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Derived shell script must not be blank or contain NUL bytes.")
         }
         if ('\u0000' in resolvedDescription) {
-            rejectBusiness(INVALID_REQUEST, "Shell description must not contain NUL bytes.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell description must not contain NUL bytes.")
         }
         return RegisteredEnvironmentShell(resolvedName, resolvedBase, resolvedScript, resolvedDescription)
     }
@@ -115,10 +112,10 @@ internal object ShellRules {
     public fun validateDelete(state: EnvironmentShellState, rawName: String): String {
         val name = validateShellName(rawName)
         if (state.autoDetected.any { it.name == name }) {
-            rejectBusiness(INVALID_REQUEST, "Auto-detected shell '$name' cannot be removed.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "Auto-detected shell '$name' cannot be removed.")
         }
         if (state.registered.none { it.name == name }) {
-            rejectBusiness(SHELL_NOT_REGISTERED, "Registered shell '$name' was not found.")
+            throw ShellRejected(ShellRejectionReason.NotRegistered, "Registered shell '$name' was not found.")
         }
         return name
     }
@@ -155,28 +152,28 @@ internal object ShellRules {
         rawCommand: String,
     ): LoweredShellLaunch {
         val name = requestedShell?.trim() ?: defaultName(state.autoDetected, state.hostDefaultShell)
-            ?: rejectBusiness(SHELL_NOT_REGISTERED, "No direct shell is available on '${state.environmentId.value}'.")
-        if (name.isEmpty()) rejectBusiness(INVALID_REQUEST, "Shell name must not be blank.")
+            ?: throw ShellRejected(ShellRejectionReason.NotRegistered, "No direct shell is available on '${state.environmentId.value}'.")
+        if (name.isEmpty()) throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell name must not be blank.")
         state.autoDetected.firstOrNull { it.name == name }?.let {
             return LoweredShellLaunch(it.name, it.directSpec(), rawCommand)
         }
         val derived = state.registered.firstOrNull { it.name == name } ?: run {
             val available = buildCatalog(state).shells.filter { it.available }.joinToString { it.name }
-            rejectBusiness(
-                SHELL_NOT_REGISTERED,
+            throw ShellRejected(
+                ShellRejectionReason.NotRegistered,
                 "Unknown shell '$name' on '${state.environmentId.value}'. Available shells: ${available.ifEmpty { "(none)" }}.",
             )
         }
         val base = state.autoDetected.firstOrNull { it.name == derived.base }
-            ?: rejectBusiness(SHELL_NOT_REGISTERED, unavailableBase(derived.base))
+            ?: throw ShellRejected(ShellRejectionReason.NotRegistered, unavailableBase(derived.base))
         if ('\u0000' in rawCommand) {
-            rejectBusiness(INVALID_REQUEST, "KODEX_CMD for derived shell '$name' cannot contain NUL bytes.")
+            throw ShellRejected(ShellRejectionReason.InvalidRequest, "KODEX_CMD for derived shell '$name' cannot contain NUL bytes.")
         }
         val limit = if (state.osPlatform == OsPlatform.Windows) 30_000 else 120_000
         val bytes = rawCommand.encodeToByteArray().size
         if (bytes > limit) {
-            rejectBusiness(
-                INVALID_REQUEST,
+            throw ShellRejected(
+                ShellRejectionReason.InvalidRequest,
                 "KODEX_CMD for derived shell '$name' is $bytes UTF-8 bytes; the limit on ${state.osPlatform} is $limit bytes.",
             )
         }
@@ -186,6 +183,6 @@ internal object ShellRules {
     private fun AutoDetectedShell.directSpec(): ResolvedShellSpec = try {
         ResolvedShellSpec(name, kind, executable, args)
     } catch (failure: IllegalArgumentException) {
-        rejectBusiness(INVALID_REQUEST, failure.message ?: "Invalid direct shell '$name'.", failure)
+        throw ShellRejected(ShellRejectionReason.InvalidRequest, failure.message ?: "Invalid direct shell '$name'.", failure)
     }
 }

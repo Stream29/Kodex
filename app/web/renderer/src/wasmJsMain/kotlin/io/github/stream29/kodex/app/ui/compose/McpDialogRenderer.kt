@@ -4,11 +4,11 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
-import io.github.stream29.kodex.app.ui.UiAction
-import io.github.stream29.kodex.app.ui.UiActions
-import io.github.stream29.kodex.app.ui.UiProse
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiAction
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiProse
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic

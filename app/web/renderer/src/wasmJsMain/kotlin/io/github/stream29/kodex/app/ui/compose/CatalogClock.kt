@@ -6,9 +6,9 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.AgentSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.visibleUpdatedAt
-import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
-import io.github.stream29.kodex.cli.sessioncatalog.CatalogAge
-import io.github.stream29.kodex.cli.sessioncatalog.catalogAge
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.CatalogAge
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogAge
 import kotlinx.browser.document
 import kotlinx.browser.window
 import kotlinx.coroutines.*

@@ -6,7 +6,7 @@ import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
-import io.github.stream29.kodex.mcp.contract.McpManager
+import io.github.stream29.kodex.mcp.backend.McpBackendManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthLoginPreparer
 import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
@@ -38,15 +38,15 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Default application-wide [McpManager] implementation. */
+/** Default application-wide [McpBackendManager] implementation. */
 @OptIn(ExperimentalAtomicApi::class)
-public actual class McpManagerImpl internal constructor(
+internal class McpManagerImpl(
     scope: CoroutineScope,
     private val store: McpConfigurationStore,
     private val service: McpService,
     private val loginPreparer: McpOAuthLoginPreparer,
     private val authorizingServers: StateFlow<Set<String>>? = null,
-) : McpManager {
+) : McpBackendManager {
     private val scope = scope.supervisorChildScope()
     // Strict lock order: slot.mutex -> commandMutex -> preparationSlotsMutex (O(1) leaf).
     private val commandMutex = Mutex()
@@ -59,7 +59,7 @@ public actual class McpManagerImpl internal constructor(
     private val closed = AtomicBoolean(false)
 
     @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
-    actual override val servers: StateFlow<List<McpManagedServerState>> =
+    override val servers: StateFlow<List<McpManagedServerState>> =
         object : StateFlow<List<McpManagedServerState>> {
             override val value: List<McpManagedServerState> get() = projectNow()
             override val replayCache: List<List<McpManagedServerState>> get() = listOf(value)
@@ -91,7 +91,7 @@ public actual class McpManagerImpl internal constructor(
         }
     }
 
-    public actual suspend fun prepareLogin(
+    override suspend fun prepareLogin(
         serverName: String,
         expectedRedirectUri: String?,
     ): PreparedMcpOAuthLogin {
@@ -215,7 +215,7 @@ public actual class McpManagerImpl internal constructor(
         }
     }
 
-    public actual suspend fun commitLogin(
+    override suspend fun commitLogin(
         serverName: String,
         context: McpOAuthPendingContext,
         initialized: McpOAuthConfiguration.Initialized,
@@ -240,7 +240,7 @@ public actual class McpManagerImpl internal constructor(
      * Keep logout independent from browser-attempt cancellation: the caller
      * explicitly cancels first when dismissing a pending authorization.
      */
-    actual override suspend fun logout(serverName: String) {
+    override suspend fun logout(serverName: String) {
         command {
             store.update { current ->
                 val latest = current[serverName]
@@ -262,7 +262,7 @@ public actual class McpManagerImpl internal constructor(
         }
     }
 
-    actual override suspend fun reconnect(serverName: String) {
+    override suspend fun reconnect(serverName: String) {
         val client = service.clients.value[serverName] ?: run {
             val reason = when (store.configurations.value[serverName]?.enabled) {
                 null -> McpOperationRejected.Reason.MissingServer
@@ -280,7 +280,7 @@ public actual class McpManagerImpl internal constructor(
      * command lock is not a replacement for file CAS or token-refresh locking.
      * No Replace intent, invalidate or reconnect is inferred from equal values.
      */
-    public actual suspend fun commitConfigurationChange(
+    override suspend fun commitConfigurationChange(
         expect: Map<String, McpServerConfiguration>,
         update: Map<String, McpServerConfiguration>,
         commit: suspend () -> Boolean,
@@ -295,7 +295,7 @@ public actual class McpManagerImpl internal constructor(
         true
     }
 
-    actual override fun close() {
+    override fun close() {
         if (!closed.compareAndSet(false, true)) return
         scope.cancel()
     }
@@ -375,7 +375,7 @@ public actual class McpManagerImpl internal constructor(
 }
 
 /** Creates an independently owned manager under this scope. */
-public actual fun CoroutineScope.McpManagerImpl(
+internal fun CoroutineScope.McpManagerImpl(
     store: McpConfigurationStore,
     service: McpService,
     loginPreparer: McpOAuthLoginPreparer,

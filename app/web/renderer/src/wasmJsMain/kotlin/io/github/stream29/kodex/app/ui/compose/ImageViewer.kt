@@ -45,7 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLocation
 import kotlinx.browser.window
 import org.w3c.dom.events.Event
 import org.w3c.dom.events.WheelEvent

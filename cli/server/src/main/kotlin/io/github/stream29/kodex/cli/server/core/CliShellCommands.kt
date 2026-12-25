@@ -3,7 +3,7 @@ package io.github.stream29.kodex.cli.server.core
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.GlobalOperationRejected
-import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.isTombstoneEnvironment
@@ -72,7 +72,7 @@ private suspend fun runShellCommand(
     phase: String,
     block: suspend () -> EnvironmentShellCatalog,
 ): CliResult = try {
-    cliJson(EnvironmentShellCatalog.serializer(), block())
+    cliJson(EnvironmentShellCatalog.serializer(), withCliRejections { block() })
 } catch (rejected: CliOperationRejected) {
     operationFailure(
         code = rejected.code,

@@ -14,10 +14,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.HtmlElementView
-import io.github.stream29.kodex.app.ui.BrowserFocusHost
-import io.github.stream29.kodex.app.ui.LocalBrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserFocusHost
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserFocusHost
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
-import io.github.stream29.kodex.app.ui.isDarkSurface
+import io.github.stream29.kodex.app.web.renderer.ui.isDarkSurface
 import kotlin.js.JsAny
 import kotlinx.coroutines.CancellationException
 import org.w3c.dom.HTMLElement

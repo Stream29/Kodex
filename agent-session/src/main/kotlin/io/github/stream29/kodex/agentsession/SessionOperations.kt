@@ -23,7 +23,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.withFreshHistoryIdenti
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.boundDiagnostic
 import io.github.stream29.kodex.backend.http.protectDiagnosticCredentials
 import io.github.stream29.kodex.backend.http.singleLineDiagnostic
@@ -239,7 +238,7 @@ public class SessionOperations(
 
     public suspend fun renameAgent(agentId: AgentId, name: String): String {
         val canonical = normalizeSingleLineAgentName(name)
-            ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
+            ?: throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, "Agent name must be non-blank single-line text.")
         checkAdmission()
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         repository.renameAgent(agentId, canonical)
@@ -251,7 +250,7 @@ public class SessionOperations(
 
     public suspend fun renameSession(agentId: AgentId, name: String): String {
         val canonical = normalizeSingleLineAgentName(name)
-            ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Session name must be non-blank single-line text.")
+            ?: throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, "Session name must be non-blank single-line text.")
         checkAdmission()
         val record = repository.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (record.parentAgentId != null) throw SessionNotFound()
@@ -533,16 +532,16 @@ public class SessionOperations(
 
     private suspend fun fork(agentId: AgentId, boundary: Long?, epoch: RevertClock?): AgentId {
         checkAdmission()
-        return mapRevertMismatch(BusinessErrorCode.CACHE_NONCE_MISMATCH) {
+        return mapRevertMismatch(SessionRejectionReason.CACHE_NONCE_MISMATCH) {
             withContext(NonCancellable) {
                 try {
                     repository.createAgentFork(agentId, boundary, epoch)?.rootAgentId ?: throw AgentNotFound()
                 } catch (failure: AgentForkRejected) {
                     val code = when (failure) {
-                        is AgentForkRejected.Running -> BusinessErrorCode.TURN_BUSY
-                        is AgentForkRejected.Boundary -> BusinessErrorCode.INVALID_HISTORY_BOUNDARY
-                        is AgentForkRejected.Uninitialized -> if (boundary == null) BusinessErrorCode.FORK_NOT_ALLOWED
-                        else BusinessErrorCode.INVALID_HISTORY_BOUNDARY
+                        is AgentForkRejected.Running -> SessionRejectionReason.TURN_BUSY
+                        is AgentForkRejected.Boundary -> SessionRejectionReason.INVALID_HISTORY_BOUNDARY
+                        is AgentForkRejected.Uninitialized -> if (boundary == null) SessionRejectionReason.FORK_NOT_ALLOWED
+                        else SessionRejectionReason.INVALID_HISTORY_BOUNDARY
                     }
                     throw AgentOperationRejected(code, checkNotNull(failure.message))
                 }

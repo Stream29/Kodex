@@ -48,7 +48,8 @@ import androidx.compose.ui.semantics.stateDescription
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.HistoryPosition
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
-import io.github.stream29.kodex.cli.history.*
+import io.github.stream29.kodex.frontend.component.history.view.*
+import io.github.stream29.kodex.frontend.component.history.viewmodel.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.first
 import androidx.compose.ui.unit.Velocity

@@ -7,7 +7,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationPopupState
 
 internal val LocalSettingsEntryFocus = staticCompositionLocalOf<SettingsEntryFocus?> { null }
 

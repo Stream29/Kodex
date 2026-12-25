@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.ui.compose
 
-import io.github.stream29.kodex.app.ui.readSummary
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitleOrFallback
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
@@ -10,18 +10,18 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
-import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileLocation
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileRead
-import io.github.stream29.kodex.app.application.contract.EnvironmentFileReader
-import io.github.stream29.kodex.app.application.contract.EnvironmentReviewPatch
-import io.github.stream29.kodex.app.application.contract.FileReadCondition
-import io.github.stream29.kodex.app.application.contract.resolveEnvironmentFileReference
+import io.github.stream29.kodex.frontend.component.agent.contract.AgentViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.ApplicationViewModel
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileLocation
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileRead
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentFileReader
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.EnvironmentReviewPatch
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.FileReadCondition
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.resolveEnvironmentFileReference
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job

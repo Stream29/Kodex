@@ -8,17 +8,17 @@ import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.SubcomposeLayout
-import io.github.stream29.kodex.app.ui.SettingsRenderer
-import io.github.stream29.kodex.app.ui.UiActionRole
-import io.github.stream29.kodex.app.ui.UiProse
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiProse
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
 import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
-import io.github.stream29.kodex.cli.components.TextInput
-import io.github.stream29.kodex.cli.components.TextInputLayout
-import io.github.stream29.kodex.cli.components.TextInputState
-import io.github.stream29.kodex.cli.components.TextInputValue
-import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.TextInput
+import io.github.stream29.kodex.app.tui.components.TextInputLayout
+import io.github.stream29.kodex.app.tui.components.TextInputState
+import io.github.stream29.kodex.app.tui.components.TextInputValue
+import io.github.stream29.kodex.app.tui.components.TuiTheme
 
 internal class MosaicAccessSettingsRenderer(override val fields: SettingsRenderer) : AccessSettingsRenderer {
     override val hasPasskeyRegistration = false

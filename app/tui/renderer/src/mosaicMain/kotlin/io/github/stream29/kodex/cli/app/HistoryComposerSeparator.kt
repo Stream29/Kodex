@@ -6,9 +6,9 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Alignment
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
+import io.github.stream29.kodex.app.tui.components.TuiButton
+import io.github.stream29.kodex.app.tui.components.TuiTheme
+import io.github.stream29.kodex.app.tui.components.ellipsizeToTerminalWidth
 
 internal class MosaicHistorySeparatorRenderer(
     private val columns: Int,

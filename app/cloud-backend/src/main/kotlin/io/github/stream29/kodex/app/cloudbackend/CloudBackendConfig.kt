@@ -4,7 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.auth.CloudTlsConfig
 import io.github.stream29.kodex.environment.host.EnvironmentHubConfig
-import io.github.stream29.kodex.utils.redis.CommandAdmissionRedisRoot
+import io.github.stream29.kodex.app.backend.persistence.CommandAdmissionRedisRoot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId

@@ -22,9 +22,9 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.displayTitle
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
-import io.github.stream29.kodex.cli.sessioncatalog.catalogWarningLabel
-import io.github.stream29.kodex.cli.sessioncatalog.foldedHints
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupRow
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogWarningLabel
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.foldedHints
 
 @Composable
 internal fun TaskGroupHeading(title: String, count: Int = 0, endControlInset: Dp = 0.dp) {

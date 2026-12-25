@@ -24,7 +24,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.cli.history.HistoryDisclosureState
+import io.github.stream29.kodex.frontend.component.history.view.HistoryDisclosureState
 import kotlin.time.Duration
 
 internal fun String.asSingleLineCollapsedPreview(): String =

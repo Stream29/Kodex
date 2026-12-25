@@ -51,10 +51,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
-import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
-import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
-import io.github.stream29.kodex.cli.sessioncatalog.catalogWarningLabel
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionCatalogMenuOrigin
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupRow
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.SessionGroupsRenderer
+import io.github.stream29.kodex.frontend.component.sessioncatalog.view.sessioncatalog.catalogWarningLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.delay
 

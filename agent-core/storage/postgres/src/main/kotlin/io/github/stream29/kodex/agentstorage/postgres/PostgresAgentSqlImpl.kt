@@ -57,6 +57,7 @@ private class SqlRejection(val code: AgentSqlError, override val message: String
 /** Both query and discovery use only the dedicated read-only pool. */
 public class PostgresAgentSql(
     private val database: PostgresDatabase,
+    managedPrivateTables: Set<String>,
     private val dispatcher: CoroutineDispatcher = database.ioDispatcher,
     private val deadlineMillis: Long = PostgresAgentSqlDeadlineMillis,
     private val maxInputBytes: Int = AgentSqlInputBytes,
@@ -65,6 +66,7 @@ public class PostgresAgentSql(
     private val maxResultRows: Int = AgentSqlResultRows,
     private val fetchSize: Int = PostgresAgentSqlFetchSize,
 ) {
+    private val privateRelations = (managedPrivateTables + "schema_version").toTypedArray()
     private val effectiveMaxCellBytes: Int = minOf(maxCellBytes, maxResultBytes)
 
     init {
@@ -75,7 +77,7 @@ public class PostgresAgentSql(
     public suspend fun schema(): AgentSqlSchemaOutcome {
         val started = TimeSource.Monotonic.markNow()
         return try {
-            AgentSqlSchemaOutcome.Success(execute(started, CatalogSql, emptySet()) { schemaFromCatalog(it) })
+            AgentSqlSchemaOutcome.Success(execute(started, CatalogSql, emptySet()) { schemaFromCatalog(it, privateRelations) })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
@@ -134,7 +136,7 @@ public class PostgresAgentSql(
                             guard.setString(1, pool.username)
                             guard.setArray(2, conn.createArrayOf("text", calls.toTypedArray()))
                             guard.setString(3, database.config.schema)
-                            guard.setArray(4, conn.createArrayOf("text", PrivateRelations))
+                            guard.setArray(4, conn.createArrayOf("text", privateRelations))
                             guard.executeQuery().use { rs ->
                                 if (!rs.next() || !rs.getBoolean(1)) denied()
                             }
@@ -325,7 +327,6 @@ private fun tooLarge(): Nothing = throw SqlRejection(AgentSqlError.VALUE_TOO_LAR
 
 // Read-only transactions still allow session settings, notifications and advisory locks. Check the
 // actual login and executable routines in this transaction; relation access remains PostgreSQL's ACL.
-private val PrivateRelations = (CorePrivateTables + "schema_version").toTypedArray()
 private const val CheckReadOnlySql = """
     SELECT current_user = session_user AND current_user = ?
        AND current_setting('default_transaction_read_only') = 'on'
@@ -439,12 +440,12 @@ private const val CatalogSql = """
     ORDER BY c.relname, a.attnum
 """
 
-private fun schemaFromCatalog(rs: ResultSet): AgentSqlSchemaResult {
+private fun schemaFromCatalog(rs: ResultSet, privateRelations: Array<String>): AgentSqlSchemaResult {
     val relations = buildList<AgentSqlRelation> {
         var more = rs.next()
         while (more) {
             val name = rs.getString(1)
-            if (name in CorePrivateTables || name == "schema_version") denied()
+            if (name in privateRelations || name.startsWith("cloud_")) denied()
             val derived = rs.getBoolean(2)
             val indices = (rs.getArray(7)?.array as? Array<*>)?.map { it.toString() }.orEmpty()
             val columns = mutableListOf<AgentSqlColumn>()

@@ -12,7 +12,7 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthTokenRefresher
 import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.mcp.contract.McpService
+import io.github.stream29.kodex.mcp.backend.ManagedMcpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.persistedAuthenticationState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
@@ -54,14 +54,14 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
 
 /**
- * Application-wide [McpService] backed by the official Kotlin MCP client.
+ * Application-wide [ManagedMcpService] backed by the official Kotlin MCP client.
  *
  * Complete settings snapshots retain unchanged client owners and replace only
  * configurations whose identity changed. Connecting and failed clients remain
  * published so callers can observe and reconnect them.
  */
 @OptIn(ExperimentalAtomicApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
-public actual class McpServiceImpl internal constructor(
+internal class McpServiceImpl(
     private val scope: CoroutineScope,
     private val settings: StateFlow<McpSettings>,
     private val configurationStore: McpConfigurationStore?,
@@ -71,8 +71,8 @@ public actual class McpServiceImpl internal constructor(
     private val ownsShellClient: Boolean = true,
     private val stdioWorkingDirectoryOverride: Path? = null,
     private val coordinateRefresh: McpRefreshCoordinator? = null,
-) : McpService, CoroutineScope by scope {
-    actual override val coroutineContext: CoroutineContext
+) : ManagedMcpService, CoroutineScope by scope {
+    override val coroutineContext: CoroutineContext
         get() = scope.coroutineContext
 
     private val transitionMutex: Mutex = Mutex()
@@ -89,9 +89,9 @@ public actual class McpServiceImpl internal constructor(
     private val closeRequested = CompletableDeferred<Unit>()
     private val shutdownDone = CompletableDeferred<Result<Unit>>()
 
-    actual override val clients: StateFlow<Map<String, McpClient>>
+    override val clients: StateFlow<Map<String, McpClient>>
         field = MutableStateFlow(emptyMap())
-    actual override val authentication: StateFlow<Map<String, McpAuthenticationState>>
+    override val authentication: StateFlow<Map<String, McpAuthenticationState>>
         field = MutableStateFlow(emptyMap())
 
     init {
@@ -117,14 +117,14 @@ public actual class McpServiceImpl internal constructor(
     }
 
     /** Seals this service and initiates asynchronous shutdown of all owners and owned resources. */
-    actual override fun close() {
+    override fun close() {
         if (closeInitiated.compareAndSet(expectedValue = false, newValue = true)) {
             closeRequested.complete(Unit)
         }
     }
 
     /** Seals this service, awaits parallel retirement of all owners, closes owned clients, and rethrows release failures. */
-    public actual suspend fun closeAndJoin() {
+    override suspend fun closeAndJoin() {
         close()
         val result = shutdownDone.await()
         scope.coroutineContext[Job]?.join()
@@ -558,7 +558,7 @@ public actual class McpServiceImpl internal constructor(
  * @throws IllegalArgumentException if the initial settings contain blank or duplicate
  * trimmed server names, before creating any resource or lifecycle child.
  */
-public actual fun CoroutineScope.McpServiceImpl(
+internal fun CoroutineScope.McpServiceImpl(
     settings: StateFlow<McpSettings>,
     configurationStore: McpConfigurationStore?,
     tokenRefresher: McpOAuthTokenRefresher?,

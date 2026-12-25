@@ -64,6 +64,7 @@ import io.github.stream29.kodex.cli.server.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.cli.server.core.createCliCoreEngine
 import io.github.stream29.kodex.app.backend.persistence.PostgresEventWaits
 import io.github.stream29.kodex.app.backend.persistence.PostgresTerminalEvents
+import io.github.stream29.kodex.app.backend.persistence.terminalAuthFloor
 import io.github.stream29.kodex.cli.server.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.cli.server.streaming.registerCliAskWaitCommands
 import io.github.stream29.kodex.cli.server.streaming.registerCliEventAwaitCommand
@@ -83,9 +84,10 @@ import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
 import io.github.stream29.kodex.mcp.cloud.remoteMcpService
-import io.github.stream29.kodex.mcp.contract.McpLogin
-import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
-import io.github.stream29.kodex.mcp.impl.McpManagerImpl
+import io.github.stream29.kodex.mcp.backend.McpLogin
+import io.github.stream29.kodex.mcp.backend.McpBackendManager
+import io.github.stream29.kodex.mcp.backend.createMcpManager
+import io.github.stream29.kodex.mcp.backend.createMcpOAuthClient
 import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
@@ -104,7 +106,7 @@ import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.redis.RedisIpAttemptLimiter
+import io.github.stream29.kodex.app.backend.persistence.RedisIpAttemptLimiter
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
@@ -167,7 +169,7 @@ internal class CloudBackendAssembly(
     private var client: ModelClient? = null
     private var providerManager: ProviderManager? = null
     private var remoteService: RemoteMcpService? = null
-    private var manager: McpManagerImpl? = null
+    private var manager: McpBackendManager? = null
     private var storage: CloudStorage? = null
     private var cliAssetService: CloudCliAssetService? = null
 
@@ -199,11 +201,11 @@ internal class CloudBackendAssembly(
         owner.launch { unified.observeRevisions() }
         owner.launch { mcpAuthorizing.observe() }
         val oauth = ProviderOAuth(providers, login)
-        val mcpOAuth = owner.DefaultMcpOAuthClient()
+        val mcpOAuth = owner.createMcpOAuthClient()
         val configurations = BackendMcpConfigurationStore(unified)
         val remote = owner.remoteMcpService(unified.settings, configurations, mcpOAuth, environmentBridge.stdio, unified.mcpRefresh)
             .also { remoteService = it }
-        val mcp = owner.McpManagerImpl(
+        val mcp = owner.createMcpManager(
             store = configurations,
             service = remote,
             loginPreparer = mcpOAuth,
@@ -242,7 +244,7 @@ internal class CloudBackendAssembly(
             admission = executionAdmission,
             clock = clock,
         )
-        val executionHooks = CloudExecutionReconfigureHooks(database, environmentBridge, acpBridges)
+        val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
         val contextSettings = unified.settings.map { ContextSnapshot(it.contextSources) }
             .stateIn(owner, SharingStarted.Eagerly, ContextSnapshot(unified.settings.value.contextSources))
         val persistence = openCloudStorage(
@@ -469,7 +471,7 @@ internal class CloudBackendAssembly(
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
                 val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
                     registerCliEventAwaitCommand(
-                        database,
+                        isAcpRunner = waits::isAcpRunner,
                         awaitExternal = waits::await,
                         awaitManaged = { agent, targets, timeout, message ->
                             waits.awaitManaged(agent, targets, timeout, message, turnStore)

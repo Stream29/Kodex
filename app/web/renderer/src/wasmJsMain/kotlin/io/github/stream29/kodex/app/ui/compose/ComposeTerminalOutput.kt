@@ -33,8 +33,8 @@ import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
-import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputItem
+import io.github.stream29.kodex.frontend.component.application.viewmodel.contract.TerminalOutputState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.app.SidebarShellOutputPlacement
 import io.github.stream29.kodex.cli.app.terminalOutputDiagnostic

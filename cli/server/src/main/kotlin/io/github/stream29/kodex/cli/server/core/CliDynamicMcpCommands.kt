@@ -3,11 +3,11 @@
 package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.cli.contract.CliCommand
-import io.github.stream29.kodex.cli.contract.CliContract
-import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
-import io.github.stream29.kodex.cli.contract.DynamicMcpTool
-import io.github.stream29.kodex.cli.contract.formatCliArg
+import io.github.stream29.kodex.cli.server.contract.CliCommand
+import io.github.stream29.kodex.cli.server.contract.CliContract
+import io.github.stream29.kodex.cli.server.contract.DynamicMcpCommand
+import io.github.stream29.kodex.cli.server.contract.DynamicMcpTool
+import io.github.stream29.kodex.cli.server.contract.formatCliArg
 import io.github.stream29.kodex.mcp.contract.McpCatalogSchemaSerializer
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState

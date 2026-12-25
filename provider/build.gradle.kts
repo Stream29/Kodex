@@ -5,8 +5,10 @@ plugins {
 }
 
 dependencies {
-    api(project(":app-rpc-protocol"))
-    api(project(":rpc-models"))
+    api(project(":auth-contract"))
+    api(project(":provider-catalog"))
+    api(project(":utils-diagnostics"))
+    api(project(":settings-contract"))
     api(project(":agent-core-history"))
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.schema.json)

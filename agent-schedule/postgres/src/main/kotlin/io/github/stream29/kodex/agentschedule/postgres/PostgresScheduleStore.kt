@@ -16,7 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
-import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
+import io.github.stream29.kodex.agentstorage.postgres.refreshScheduleSessionTypeInTx
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -415,20 +415,4 @@ private fun JdbcTransaction.lockRootForUpdateInTx(rootAgentId: AgentId): LockedS
         rootAgentId = locked.rootAgentId,
         revertClock = locked.revertClock,
     )
-}
-
-private fun JdbcTransaction.refreshScheduleSessionTypeInTx(agentId: AgentId) {
-    val jdbc = connection.connection as Connection
-    jdbc.prepareStatement(
-        """
-        UPDATE agents SET session_type = CASE
-            WHEN EXISTS (SELECT 1 FROM schedules WHERE root_agent_id = ?) THEN 'Root.Scheduled'
-            ELSE 'Root.Active' END
-        WHERE agent_id = ? AND session_type IN ('Root.Active', 'Root.Scheduled')
-        """.trimIndent(),
-    ).use { stmt ->
-        stmt.setInt(1, agentId.value)
-        stmt.setInt(2, agentId.value)
-        check(stmt.executeUpdate() == 1) { "Schedule target $agentId is not an active or scheduled session." }
-    }
 }

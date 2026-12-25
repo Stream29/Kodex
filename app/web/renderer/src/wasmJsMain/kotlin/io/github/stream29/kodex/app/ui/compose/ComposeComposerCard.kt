@@ -13,11 +13,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
-import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
-import io.github.stream29.kodex.app.ui.WithAdaptiveEditor
-import io.github.stream29.kodex.app.ui.WithUiEditorFocus
-import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
+import io.github.stream29.kodex.app.web.renderer.ui.LocalBrowserEditorSendHint
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiEditorFocusHandle
+import io.github.stream29.kodex.app.web.renderer.ui.WithAdaptiveEditor
+import io.github.stream29.kodex.frontend.component.widgets.ui.WithUiEditorFocus
+import io.github.stream29.kodex.frontend.component.widgets.ui.rememberUiEditorFocusHandle
 
 internal enum class ComposerCardVariant(
     val cornerRadius: Dp,

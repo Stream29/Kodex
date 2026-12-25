@@ -29,7 +29,7 @@ kotlin {
             implementation(project(":mcp-contract"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-await-event"))
-            implementation(project(":tool-read-media"))
+            implementation(project(":tool-read-media-contract"))
             implementation(project(":tool-request-user-input"))
             implementation(project(":tool-spawn-terminal"))
             implementation(project(":utils-coroutines"))

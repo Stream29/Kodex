@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentsession
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
@@ -18,14 +17,29 @@ public class BackendStopping private constructor(
     public fun beforeOperation(): BackendStopping = BackendStopping(true, this)
 }
 
+public enum class SessionRejectionReason {
+    AGENT_NOT_INITIALIZED,
+    ASK_ALREADY_ANSWERED,
+    ASK_UNAVAILABLE,
+    CACHE_NONCE_MISMATCH,
+    CONTROL_PAYLOAD_CONFLICT,
+    FORBIDDEN,
+    FORK_NOT_ALLOWED,
+    INVALID_HISTORY_BOUNDARY,
+    INVALID_REQUEST,
+    REVERT_CLOCK_MISMATCH,
+    TURN_BUSY,
+    UNAVAILABLE,
+}
+
 /** Domain rejection to translate at the business HTTP boundary; no write was admitted. */
 public class AgentOperationRejected(
-    public val code: BusinessErrorCode,
+    public val reason: SessionRejectionReason,
     message: String,
 ) : IllegalArgumentException(message)
 
 internal suspend inline fun <T> mapRevertMismatch(
-    code: BusinessErrorCode = BusinessErrorCode.REVERT_CLOCK_MISMATCH,
+    code: SessionRejectionReason = SessionRejectionReason.REVERT_CLOCK_MISMATCH,
     block: () -> T,
 ): T = try {
     block()

@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.schedules
 
-import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.app.ui.LocalAgentSummaryReader
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
+import io.github.stream29.kodex.frontend.component.widgets.ui.LocalAgentSummaryReader
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import androidx.compose.runtime.Composable
@@ -30,10 +30,12 @@ import io.github.stream29.kodex.app.schedules.view.ScheduleDialogHost
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.cli.components.*
-import io.github.stream29.kodex.cli.sessioncatalog.HostOverlaySlot
-import io.github.stream29.kodex.cli.sessioncatalog.MosaicCatalogOrigin
-import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
+import io.github.stream29.kodex.app.tui.components.*
+import io.github.stream29.kodex.app.tui.renderer.components.*
+import io.github.stream29.kodex.frontend.component.widgets.components.*
+import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.HostOverlaySlot
+import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.MosaicCatalogOrigin
+import io.github.stream29.kodex.app.tui.renderer.sessioncatalog.visiblePathText
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 

@@ -3,10 +3,6 @@ plugins {
     id("kodex.jvm-tests")
 }
 
-kotlin.sourceSets.named("main") {
-    kotlin.srcDir("src/specMain/kotlin")
-}
-
 extensions.configure<dev.detekt.gradle.extensions.DetektExtension> {
     config.from(layout.projectDirectory.file("spec-api.yml"))
 }

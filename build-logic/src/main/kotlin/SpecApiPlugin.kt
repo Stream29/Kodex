@@ -18,6 +18,8 @@ import org.gradle.api.file.FileSystemLocation
 import org.gradle.api.file.ConfigurableFileCollection
 import org.gradle.api.file.RegularFileProperty
 import org.gradle.api.provider.Provider
+import org.gradle.api.provider.ListProperty
+import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.InputFiles
@@ -72,6 +74,21 @@ class SpecApiPlugin : Plugin<Project> {
                 locations.map { it.asFile.relativeTo(settingsDir.asFile).invariantSeparatorsPath }.sorted()
             }
             val testSources = objects.fileCollection()
+            val production = objects.fileCollection()
+            production.from(providers.provider {
+                val sets = multiplatform?.sourceSets ?: checkNotNull(jvm).sourceSets
+                sets.filter { it.name == "main" || it.name.endsWith("Main") || it.name == "cliPackaging" }
+                    .map { it.allKotlinSources }
+            })
+            production.from(fileTree("src") { include("main/**/*.kt", "*Main/**/*.kt", "cliPackaging/**/*.kt") })
+            val productionPaths = production.elements.map { locations ->
+                locations.map { it.asFile.relativeTo(settingsDir.asFile).invariantSeparatorsPath }.sorted()
+            }
+            val caps = ArchitectureRegistry.byId[path]?.directInfra.orEmpty().map { it.name }.sorted()
+            val infraConfig = tasks.register("generateInfraConfig", GenerateInfraConfig::class.java) {
+                capabilities.set(caps)
+                output.set(layout.buildDirectory.file("architecture/infra.yml"))
+            }
             val testPaths = testSources.elements.map { locations ->
                 locations.map { it.asFile.relativeTo(settingsDir.asFile).invariantSeparatorsPath }.distinct().sorted()
             }
@@ -100,6 +117,14 @@ class SpecApiPlugin : Plugin<Project> {
                     ignoreFailures.set(name.startsWith("report"))
                 }
             }.last()
+            tasks.register("checkForbiddenInfraImport", Detekt::class.java) {
+                configureCommon("checkForbiddenInfraImport", production, "infraSourcePaths", productionPaths)
+                config.setFrom(infraConfig.flatMap { it.output })
+                disableDefaultRuleSets.set(true)
+                allRules.set(false)
+                failOnSeverity.set(FailOnSeverity.Warning)
+                ignoreFailures.set(false)
+            }
             tasks.register("checkTestBoundaryAnalysis", Detekt::class.java) {
                 configureCommon("checkTestBoundaryAnalysis", testSources, "testBoundarySourcePaths", testPaths)
                 config.setFrom(settingsDir.file("lint/detekt-test-boundary.yml"))
@@ -131,15 +156,41 @@ class SpecApiPlugin : Plugin<Project> {
                 val testSourceSets = buildList {
                     targets.forEach { target ->
                         target.compilations
-                            .filter { it.name != "main" }
+                            .filter { it.name != "main" && it.name != "cliPackaging" }
                             .forEach { compilation -> addAll(compilation.allKotlinSourceSets) }
                     }
                     if (multiplatform != null) {
                         addAll(multiplatform.sourceSets.filter { it.name == "test" || it.name.endsWith("Test") })
                     }
-                }.distinct().filter { it.name != "main" && !it.name.endsWith("Main") }
+                }.distinct().filter { it.name != "main" && it.name != "cliPackaging" && !it.name.endsWith("Main") }
                 testSourceSets.map { it.allKotlinSources }
             })
+        }
+    }
+}
+
+abstract class GenerateInfraConfig : DefaultTask() {
+    @get:Input abstract val capabilities: ListProperty<String>
+    @get:OutputFile abstract val output: RegularFileProperty
+
+    @TaskAction
+    fun generate() {
+        output.get().asFile.apply {
+            parentFile.mkdirs()
+            writeText(
+                """
+                spec-api:
+                  PublicApiOutsideSpec:
+                    active: false
+                  CrossModuleImplImport:
+                    active: false
+                  ForbiddenTestBoundary:
+                    active: false
+                  ForbiddenInfraImport:
+                    active: true
+                    directInfra: [${capabilities.get().joinToString()}]
+                """.trimIndent(),
+            )
         }
     }
 }

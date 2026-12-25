@@ -4,12 +4,12 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
-import io.github.stream29.kodex.app.ui.BrowserUiPasswordEditor
-import io.github.stream29.kodex.app.ui.SettingsRenderer
-import io.github.stream29.kodex.app.ui.TextInputCursorState
-import io.github.stream29.kodex.app.ui.UiActionRole
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.web.renderer.ui.BrowserUiPasswordEditor
+import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
+import io.github.stream29.kodex.frontend.component.widgets.ui.TextInputCursorState
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiText
+import io.github.stream29.kodex.frontend.component.widgets.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.AccessSettingsRenderer
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job

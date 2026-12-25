@@ -19,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
 import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -69,7 +68,7 @@ public class AskOperations(
                 source = null,
             )
         } catch (failure: InvalidAskUserException) {
-            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
+            throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
         }
         headBus.notifyLocalWrite(agentId, storage)
         val entry = creation.entry
@@ -121,7 +120,7 @@ public class AskOperations(
     }
 
     private fun unavailable(): Nothing =
-        throw AgentOperationRejected(BusinessErrorCode.ASK_UNAVAILABLE, "Question unavailable.")
+        throw AgentOperationRejected(SessionRejectionReason.ASK_UNAVAILABLE, "Question unavailable.")
 
     public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt> = mapRevertMismatch {
         val caller = verifiedCaller()
@@ -134,7 +133,7 @@ public class AskOperations(
             listEntries(agentId, pendingOnly = !ownHistory)
         } else {
             val parent = caller ?: throw AgentOperationRejected(
-                BusinessErrorCode.INVALID_REQUEST, "Specify a root Agent with --agent.",
+                SessionRejectionReason.INVALID_REQUEST, "Specify a root Agent with --agent.",
             )
             sessions.readPendingChildAsks(parent) ?: throw AgentNotFound()
         }
@@ -156,9 +155,9 @@ public class AskOperations(
         } catch (_: AskUserUnavailable) {
             unavailable()
         } catch (_: AskUserAlreadyAnswered) {
-            throw AgentOperationRejected(BusinessErrorCode.ASK_ALREADY_ANSWERED, "Question already answered.")
+            throw AgentOperationRejected(SessionRejectionReason.ASK_ALREADY_ANSWERED, "Question already answered.")
         } catch (failure: InvalidAskUserException) {
-            throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
+            throw AgentOperationRejected(SessionRejectionReason.INVALID_REQUEST, failure.message ?: "Invalid AskUser payload.")
         }
         headBus.notifyLocalWrite(agentId, storage)
         answered
@@ -228,5 +227,5 @@ public class AskOperations(
     private fun StoredAgent.isAnsweredBy(caller: AgentId?): Boolean = parentAgentId == caller
 
     private fun forbidden(message: String): Nothing =
-        throw AgentOperationRejected(BusinessErrorCode.FORBIDDEN, message)
+        throw AgentOperationRejected(SessionRejectionReason.FORBIDDEN, message)
 }

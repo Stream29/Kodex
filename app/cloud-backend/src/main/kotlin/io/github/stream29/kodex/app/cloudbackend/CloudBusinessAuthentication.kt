@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.auth.AgentCliHostLiveness
+import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.auth.AuthenticatedPrincipal
 import io.github.stream29.kodex.auth.BusinessCredential
 import io.github.stream29.kodex.auth.CallerIdentity
@@ -13,6 +14,7 @@ import io.github.stream29.kodex.auth.verifyBrowserSession
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.rejectBusiness
+import io.github.stream29.kodex.backend.http.toBusinessRejected
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
 import io.ktor.server.request.httpMethod
@@ -20,6 +22,12 @@ import io.ktor.server.routing.RoutingCall
 import kotlinx.coroutines.withContext
 
 internal const val BusinessCsrfHeader = BusinessProtocolHeader
+
+internal inline fun <T> translateAuthRejection(block: () -> T): T = try {
+    block()
+} catch (failure: AuthRejected) {
+    throw failure.toBusinessRejected()
+}
 
 internal enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, EnvironmentAgent, Unauthenticated }
 
@@ -70,12 +78,12 @@ internal class CloudBusinessAuthentication(
             is CallerIdentity.OperatorCookie, CallerIdentity.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
         }
 
-    suspend fun authenticateCaller(call: RoutingCall): CallerIdentity {
+    suspend fun authenticateCaller(call: RoutingCall): CallerIdentity = translateAuthRejection {
         // This is also the identity reader used by the existing auth facade. It does not fall back
         // when any Authorization header was present, including duplicate/malformed values.
         val principal = resolvePrincipal(call)
             ?: rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
-        return classifyCaller(principal, agentCli, isLiveHost, isBrowserActive, isTokenActive) { requireCookieOrigin(call) }
+        classifyCaller(principal, agentCli, isLiveHost, isBrowserActive, isTokenActive) { requireCookieOrigin(call) }
     }
 
     private fun requireCookieOrigin(call: RoutingCall) {

@@ -51,8 +51,9 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.app.ui.*
-import io.github.stream29.kodex.cli.pathpicker.*
+import io.github.stream29.kodex.app.web.renderer.ui.*
+import io.github.stream29.kodex.frontend.component.widgets.ui.*
+import io.github.stream29.kodex.frontend.component.pathpicker.view.pathpicker.*
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import kotlinx.coroutines.flow.first

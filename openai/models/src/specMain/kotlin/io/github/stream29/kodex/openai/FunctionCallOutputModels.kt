@@ -30,46 +30,25 @@ public sealed interface FunctionCallOutputBody {
 }
 
 /**
- * Mirrors MCP `CallToolResult`.
- *
- * `toFunctionCallOutputPayload` follows Rust `CallToolResult::into_function_call_output_payload`.
- *
- * @property structuredContent Nullable because MCP results may omit structured
- * content; `null` means no structured content was provided.
- * @property isError Nullable because MCP results may omit the error flag;
- * `null` means the result did not explicitly report error status.
- * @property meta Nullable because MCP results may omit metadata; `null` means
- * no metadata was provided.
+ * Converts MCP tool results into the Responses `function_call_output`
+ * payload shape used by Rust before sending tool output back to OpenAI.
  */
-@Serializable
-public data class CallToolResult(
-    public val content: List<JsonElement>,
-    public val structuredContent: JsonElement? = null,
-    public val isError: Boolean? = null,
-    @SerialName("_meta")
-    public val meta: JsonElement? = null,
-) {
-    /**
-     * Converts MCP tool results into the Responses `function_call_output`
-     * payload shape used by Rust before sending tool output back to OpenAI.
-     */
-    public fun toFunctionCallOutputPayload(json: Json): FunctionCallOutputPayload {
-        val success = isError != true
-        val structured = structuredContent
-        if (structured != null && structured !is JsonNull) {
-            return FunctionCallOutputPayload(
-                body = FunctionCallOutputBody.Text(json.encodeToString(JsonElement.serializer(), structured)),
-                success = success,
-            )
-        }
-
-        val contentItems = content.toFunctionCallOutputContentItems(json)
+public fun CallToolResult.toFunctionCallOutputPayload(json: Json): FunctionCallOutputPayload {
+    val success = isError != true
+    val structured = structuredContent
+    if (structured != null && structured !is JsonNull) {
         return FunctionCallOutputPayload(
-            body = contentItems?.let(FunctionCallOutputBody::ContentItems)
-                ?: FunctionCallOutputBody.Text(json.encodeToString(contentSerializer, content)),
+            body = FunctionCallOutputBody.Text(json.encodeToString(JsonElement.serializer(), structured)),
             success = success,
         )
     }
+
+    val contentItems = content.toFunctionCallOutputContentItems(json)
+    return FunctionCallOutputPayload(
+        body = contentItems?.let(FunctionCallOutputBody::ContentItems)
+            ?: FunctionCallOutputBody.Text(json.encodeToString(contentSerializer, content)),
+        success = success,
+    )
 }
 
 @Serializable

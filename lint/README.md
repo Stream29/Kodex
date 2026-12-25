@@ -78,11 +78,15 @@ without test sources complete cleanly as `NO-SOURCE`. The rule rejects:
 
 Composition exemptions in `detekt.yml` name an exact source path and import,
 with the reason next to the entry. `checkSpecApiModule` unconditionally depends
-on `checkTestBoundaryAnalysis` for every KMP and JVM module. The JVM modules
-`:acp-backend`, `:agent-core-execution` and `:app-cloud-backend` have existing
-non-composition main imports: their `checkSpecApiModule` task still runs
-`checkTestBoundaryAnalysis` strictly and only omits `checkSpecApiModuleAnalysis`;
-run `reportSpecApiModule` there for Spec API findings until they migrate.
+on `checkTestBoundaryAnalysis`, `checkSpecApiModuleAnalysis` and
+`checkForbiddenInfraImport` for every KMP and JVM module.
+
+`checkForbiddenInfraImport` separately scans production Kotlin, including
+`specMain`, platform sources and `cliPackaging`. Only `directInfra` grants
+source access. The PSI rule checks imports (including aliases and stars) and
+explicit qualified names, not inferred types or data flow. Only the diagnostics
+JVM `CredentialDiagnostics.kt` can inspect `SQLException` for SQL state and
+the next exception. `architectureCheck` separately verifies resolved libraries.
 
 ## Runtime and performance
 

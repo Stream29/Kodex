@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.app.ui.readSummary
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.frontend.component.widgets.ui.readSummary
+import io.github.stream29.kodex.frontend.component.session.contract.AgentTabViewModel
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
