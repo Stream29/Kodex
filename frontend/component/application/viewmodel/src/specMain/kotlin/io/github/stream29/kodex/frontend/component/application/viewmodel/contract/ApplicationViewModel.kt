@@ -102,9 +102,10 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun openSession(rootAgentId: AgentId): AgentTabViewModel
 
     /**
-     * Restores tab order only while [expected] is still the initial navigation snapshot.
-     * Returns after publishing the handles, without waiting for the foreground open or the
-     * background metadata batch. A null [selected] keeps the New Session page selected.
+     * Restores tab order only while [expected] is still the initial navigation snapshot and
+     * [openNewSession] has not committed an explicit selection. Otherwise returns normally
+     * without acquiring handles or publishing navigation. Restoration does not wait for the
+     * foreground open or background metadata batch. A null [selected] keeps New Session selected.
      */
     public suspend fun restoreTabs(
         expected: ApplicationNavigationState,
@@ -142,6 +143,8 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /**
      * Selects the existing singleton without creating a backend Session or a child.
+     * Committing this choice ends initial tab restoration eligibility for this instance,
+     * even when New Session was already selected.
      * @throws IllegalStateException if closed.
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */

@@ -176,120 +176,194 @@ function openWorker(config, { onFatal } = {}) {
     };
 }
 
+// Without the application bridge, share the original hook dispatch across clients in this module.
+let standaloneRound;
+
+function currentPageHide() {
+    return globalThis.__kodexLocalSqliteBeforePageHideFlush?.round ?? standaloneRound;
+}
+
+function beginPageHide(event) {
+    const handlers = getSharedBeforePageHideHandlers();
+    if (handlers.begin) return handlers.begin(event);
+    if (standaloneRound?.event === event) return standaloneRound;
+    const start = performance.now();
+    const hooks = [...handlers];
+    if (!standaloneRound) {
+        addEventListener('pageshow', () => { standaloneRound = undefined; }, { capture: true, once: true });
+    }
+    const pending = [];
+    const done = Promise.resolve().then(() => Promise.allSettled(pending));
+    const round = standaloneRound = { event, start, done, hasHooks: hooks.length > 0 };
+    for (const hook of hooks) pending.push(new Promise(resolve => resolve(hook())));
+    return round;
+}
+
+function remainingMillis(round) {
+    return round.start + pageHideDrainMillis - performance.now();
+}
+
 export function createSqliteClient(config) {
-    let session;
-    let closed = false;
-    let pageHideDrain = null;
-    const inFlight = new Set();
+    let slot;
+    let drain;
+    let expiredRound;
+    let closePromise;
+    const closing = new Set();
 
-    function trackExec(promise) {
-        inFlight.add(promise);
-        const cleanup = () => { inFlight.delete(promise); };
+    // Explicit close waits only for requests already accepted, never for a hook awaiting close().
+    async function closeSlot(active, immediate, round) {
+        if (round) {
+            const remaining = remainingMillis(round);
+            if (remaining > 0 && active.inFlight.size) {
+                let timer;
+                await Promise.race([
+                    Promise.allSettled([...active.inFlight]),
+                    new Promise(resolve => { timer = setTimeout(resolve, Math.ceil(remaining)); }),
+                ]);
+                clearTimeout(timer);
+            }
+            immediate = remainingMillis(round) <= 0;
+        }
+        await active.session.close(immediate);
+    }
+
+    function detach(immediate, round) {
+        if (!slot) return;
+        const active = slot;
+        slot = undefined;
+        const promise = closeSlot(active, immediate, round);
+        closing.add(promise);
+        const cleanup = () => { closing.delete(promise); };
         promise.then(cleanup, cleanup);
-        return promise;
     }
 
-    async function drainAndCloseSession(activeSession) {
-        const handlers = [...getSharedBeforePageHideHandlers()];
-        const flushPromises = [];
-        for (const handler of handlers) {
-            try {
-                const maybePromise = handler();
-                if (maybePromise && typeof maybePromise.then === 'function') {
-                    flushPromises.push(Promise.resolve(maybePromise).catch(() => {}));
-                }
-            } catch {
-                // Keep draining remaining handlers and close the SQLite session cleanly.
-            }
-        }
-        const waitForFlushAndQueries = async () => {
-            if (flushPromises.length > 0) {
-                await Promise.allSettled(flushPromises);
-            } else if (handlers.length > 0) {
-                await Promise.resolve();
-            }
-            let rounds = 0;
-            while (inFlight.size > 0 && rounds < 4) {
-                rounds++;
-                await Promise.allSettled([...inFlight]);
-            }
-        };
-
-        let timedOut = false;
-        let timer;
-        await Promise.race([
-            waitForFlushAndQueries(),
-            new Promise((resolve) => {
-                timer = setTimeout(() => {
-                    timedOut = true;
-                    resolve();
-                }, pageHideDrainMillis);
-            }),
-        ]);
-        clearTimeout(timer);
-        if (session === activeSession) {
-            session = undefined;
-        }
-        await activeSession.close(timedOut);
+    function cancelDrain() {
+        if (!drain) return;
+        clearTimeout(drain.timer);
+        drain = undefined;
     }
 
-    const pagehide = () => {
-        const activeSession = session;
-        if (!activeSession || pageHideDrain) return;
+    function pageshow() {
+        cancelDrain();
+        expiredRound = undefined;
+    }
+
+    function ownsDrain(attempt) {
+        return drain === attempt && currentPageHide() === attempt.round;
+    }
+
+    // A hook can admit a late request before our own pagehide listener runs. Only the
+    // first expiry detaches the pre-budget slot; later slots close on their last request.
+    function expire(round) {
+        if (expiredRound === round) return;
+        expiredRound = round;
+        cancelDrain();
+        detach(true);
+    }
+
+    function armDeadline(attempt) {
+        if (!ownsDrain(attempt)) return;
+        const remaining = remainingMillis(attempt.round);
+        if (remaining <= 0) expire(attempt.round);
+        else attempt.timer = setTimeout(() => armDeadline(attempt), Math.ceil(remaining));
+    }
+
+    async function waitForDrain(attempt) {
+        await attempt.round.done;
+        for (let i = 0; i < 4 && ownsDrain(attempt); i++) {
+            if (remainingMillis(attempt.round) <= 0 || !slot?.inFlight.size) break;
+            await Promise.allSettled([...slot.inFlight]);
+        }
+        if (!ownsDrain(attempt)) return;
+        if (remainingMillis(attempt.round) <= 0) return expire(attempt.round);
+        cancelDrain();
+        detach(false);
+    }
+
+    // A delayed timer must release the old slot before a post-budget exec is accepted.
+    function joinRound(round) {
+        if (drain && drain.round !== round) cancelDrain();
+        if (remainingMillis(round) <= 0) {
+            expire(round);
+            return false;
+        }
+        if (!drain) {
+            const attempt = drain = { round };
+            armDeadline(attempt);
+            if (!ownsDrain(attempt)) return false;
+            void waitForDrain(attempt);
+        }
+        return true;
+    }
+
+    function pagehide(event) {
         if (!config.flushOnPageHide) {
-            // Non-flushing databases (e.g. cache) must never invoke state flush hooks,
-            // yet must still terminate their Worker immediately to release navigator.locks.
-            session = undefined;
-            void activeSession.close(true);
+            detach(true);
             return;
         }
-        const handlers = getSharedBeforePageHideHandlers();
-        if (handlers.size === 0 && inFlight.size === 0) {
-            session = undefined;
-            void activeSession.close(true);
-            return;
+        const round = beginPageHide(event);
+        if (closePromise || currentPageHide() !== round) return;
+        if (!round.hasHooks && !slot?.inFlight.size) {
+            cancelDrain();
+            detach(true);
+        } else {
+            joinRound(round);
         }
-        const drain = drainAndCloseSession(activeSession).finally(() => {
-            if (pageHideDrain === drain) pageHideDrain = null;
-        });
-        pageHideDrain = drain;
-    };
+    }
+
+    async function closeAll() {
+        removeEventListener('pagehide', pagehide);
+        if (config.flushOnPageHide) removeEventListener('pageshow', pageshow, true);
+        // A hook can call close() before the pagehide listener has returned from beginPageHide.
+        const round = config.flushOnPageHide && currentPageHide();
+        const draining = round && expiredRound !== round && (drain?.round === round || slot?.inFlight.size);
+        cancelDrain();
+        expiredRound = undefined;
+        detach(false, draining ? round : undefined);
+        const results = await Promise.allSettled([...closing]);
+        const failure = results.find(result => result.status === 'rejected');
+        if (failure) throw failure.reason;
+    }
 
     return {
         exec(statements, transactional) {
-            if (closed) return Promise.reject(makeClientError('io', null, 'SQLite database is closed.'));
-            if (!session) {
+            if (closePromise) return Promise.reject(makeClientError('io', null, 'SQLite database is closed.'));
+            const round = config.flushOnPageHide && currentPageHide();
+            const late = round && !joinRound(round);
+            if (!slot) {
                 let dead = false;
                 let created;
                 try {
                     created = openSession(config, () => {
                         dead = true;
-                        if (session === created) session = undefined;
+                        if (slot?.session === created) slot = undefined;
                     });
                 } catch (error) {
                     return Promise.reject(beforeDispatch(error));
                 }
-                if (!dead) {
-                    session = created;
-                    addEventListener('pagehide', pagehide);
+                if (dead) return created.exec(statements, Boolean(transactional));
+                slot = { session: created, inFlight: new Set() };
+                addEventListener('pagehide', pagehide);
+                if (config.flushOnPageHide) addEventListener('pageshow', pageshow, true);
+            }
+            const active = slot;
+            const promise = active.session.exec(statements, Boolean(transactional));
+            active.inFlight.add(promise);
+            const cleanup = () => {
+                active.inFlight.delete(promise);
+                if (late && !closePromise && slot === active && !active.inFlight.size && currentPageHide() === round) {
+                    detach(true);
                 }
-                return trackExec(created.exec(statements, Boolean(transactional)));
-            }
-            return trackExec(session.exec(statements, Boolean(transactional)));
+            };
+            promise.then(cleanup, cleanup);
+            return promise;
         },
-        async close() {
-            if (closed) return;
-            closed = true;
-            removeEventListener('pagehide', pagehide);
-            const activeSession = session;
-            session = undefined;
-            if (pageHideDrain) {
-                await pageHideDrain;
-                return;
-            }
-            if (activeSession) {
-                await activeSession.close(false);
-            }
+        close() {
+            if (closePromise) return closePromise;
+            let complete;
+            closePromise = new Promise(resolve => { complete = resolve; });
+            complete(closeAll());
+            return closePromise;
         },
     };
 }

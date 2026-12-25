@@ -185,6 +185,7 @@ let handedOffToKotlin = false;
 let continueGatePending = false;
 let workspaceActive = false;
 let workspaceHooks = null;
+let expiryCover = null; // Owned through application cleanup, then until a replacement UI commits.
 let kotlinResumeHook = null;
 let signInWaiter;
 let view;
@@ -1357,7 +1358,7 @@ function maybePreloadStartupWasms() {
 
 function showUpdateBanner(message, { preserveExisting = false, saveNotice = null } = {}) {
     if (!updateBanner) return;
-    if (rendererFailure || signingOut || (veil && !veil.hidden)) return;
+    if (rendererFailure || signingOut || expiryCover || (veil && !veil.hidden)) return;
     if (preserveExisting && !updateBanner.hidden && updateBannerMessage?.textContent?.trim()) return;
     bannerSaveNotice = saveNotice;
     if (updateBannerMessage && message) updateBannerMessage.textContent = message;
@@ -1455,6 +1456,7 @@ function dispatchCommittedNavigation(lockId, navigateFn, { transferTask = null }
 
 function manualReloadBypassingStaleShell() {
     const canManualReload = () =>
+        !expiryCover &&
         !isRecoveryCardAllowed() &&
         !signingOut &&
         !pageHidden &&
@@ -1528,7 +1530,7 @@ function isAuthenticatedForPrewarm() {
 
 function updateAllowed() {
     return !hasDeviceParam && !recoveryBootPending() && !shellManifest.corrupted && !moduleFailure &&
-        !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy &&
+        !expiryCover && !rendererFailure && !pageHidden && !signingOut && !registering && !view?.busy &&
         !gateHasUnsavedInput() &&
         document.visibilityState === "visible" && (!veil || veil.hidden);
 }
@@ -1570,7 +1572,7 @@ function projectMandatoryUpdateBanner() {
 }
 
 function acceptWorkspaceUpgrade() {
-    if (!workspaceActive) return false;
+    if (!workspaceActive || expiryCover) return false;
     const newlyRequired = !workspaceUpgradeRequired;
     workspaceUpgradeRequired = true;
     try {
@@ -1588,7 +1590,7 @@ function reconcileUpdate({ conflict = false, wake = false } = {}) {
     const previous = updateCheck;
 
     // Bucket 1: High-priority terminal / overlay / sign-out states.
-    if (rendererFailure || signingOut || (veil && !veil.hidden)) {
+    if (rendererFailure || signingOut || expiryCover || (veil && !veil.hidden)) {
         hideUpdateBanner();
         if (effectiveConflict) {
             if (previous) previous.conflict ||= effectiveConflict;
@@ -1922,7 +1924,7 @@ function invalidateNavigationLock({ releaseCommittedInert = true } = {}) {
 }
 
 function isRecoveryCardAllowed() {
-    if (!rendererFailure || !recoveryCard) return false;
+    if (!rendererFailure || !recoveryCard || expiryCover) return false;
     if (veil && !veil.hidden) return false;
     if ((shell && !shell.hidden) || view) return false;
     return true;
@@ -2009,12 +2011,12 @@ function updateRecoveryCardControls() {
 }
 
 function projectRendererRecovery() {
-    if (!recoveryCard) return;
     const allowed = isRecoveryCardAllowed();
+    setAppInertForRecovery(allowed || expiryCover != null);
+    if (!recoveryCard) return;
     updateRecoveryCardControls();
     if (allowed) {
         const wasHidden = Boolean(recoveryCard.hidden);
-        setAppInertForRecovery(true);
         recoveryCard.hidden = false;
         if (wasHidden) {
             recoveryTitle?.focus?.();
@@ -2023,7 +2025,6 @@ function projectRendererRecovery() {
         if (!recoveryCard.hidden) {
             recoveryCard.hidden = true;
         }
-        setAppInertForRecovery(false);
     }
 }
 
@@ -2211,11 +2212,12 @@ function recordRendererFailure(generation, rawReason) {
     // Revoke any unadmitted session handoff & speculative fonts so late async awaits never launch a zombie workspace.
     invalidateHandoff();
     cancelSpeculativeFonts();
-    if (workspaceActive) {
+    if (workspaceActive && !expiryCover) {
         void waitForWorkspaceSaveWithCap({ intent: false });
     } else {
         recoverySaveState = "no-workspace";
     }
+    releaseExpiryCoverIfRendererFailed();
     projectRendererRecovery();
     return true;
 }
@@ -2506,21 +2508,63 @@ function showBfCacheVeil(message, { isError = false, showRetry = false, onRetry 
     projectRendererRecovery();
 }
 
-function hideBfCacheVeil() {
+function hideBfCacheVeil({ admit = true } = {}) {
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
-    if (!veil) return;
-    veil.hidden = true;
+    if (veil) veil.hidden = true;
     if (veilRetry) {
         veilRetry.hidden = true;
         veilRetry.onclick = null;
     }
     projectRendererRecovery();
-    signalAppAdmission();
+    if (admit && veil) signalAppAdmission();
+}
+
+function revokeActiveWorkspace() {
+    if (expiryCover) return;
+    expiryCover = { waitingForUi: false };
+    workspaceHooks = null;
+    activeBfCacheRecheck = null;
+    cancelBfCacheRetry?.();
+    cancelBfCacheRetry = null;
+    cancelUpdateCheck();
+    workspaceUpgradeRequired = false;
+    deferredSaveFailure = null;
+    invalidateWorkspaceSave();
+    revokeSessionUi();
+    hideUpdateBanner();
+    projectRendererRecovery();
+    showBfCacheVeil("Session expired. Sign in again.");
+}
+
+function releaseExpiryCover() {
+    if (!expiryCover || workspaceHooks) return;
+    expiryCover = null;
+    hideBfCacheVeil({ admit: false });
+}
+
+function commitNonWorkspaceUi() {
+    if (expiryCover?.waitingForUi) releaseExpiryCover();
+}
+
+function releaseExpiryCoverIfRendererFailed() {
+    // A terminal renderer cannot produce a Compose SideEffect. Either event can arrive first.
+    if (rendererFailure) commitNonWorkspaceUi();
+}
+
+function captureWorkspaceExit() {
+    const cover = expiryCover;
+    if (!cover || workspaceHooks) return null;
+    return (cancelled) => {
+        if (cover !== expiryCover || workspaceHooks) return;
+        if (cancelled) return releaseExpiryCover();
+        cover.waitingForUi = true;
+        releaseExpiryCoverIfRendererFailed();
+    };
 }
 
 function signalAppAdmission() {
-    if (appMounted && !app.hidden && !moduleFailure) {
+    if (appMounted && !app.hidden && !moduleFailure && !expiryCover) {
         globalThis.dispatchEvent?.(new Event("kodex-app-admitted"));
     }
 }
@@ -3036,70 +3080,68 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
 }
 
 function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
-    if (!workspaceActive || activeBfCacheRecheck) return activeBfCacheRecheck;
+    const hooks = workspaceHooks;
+    if (!workspaceActive || !hooks || activeBfCacheRecheck) return activeBfCacheRecheck;
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
     const gen = advanceAuthGeneration({ retainWorkspace: true });
+    const current = () => workspaceActive && workspaceHooks === hooks && gen === authGeneration;
+    const retry = (delay) => {
+        if (current()) void recheckActiveWorkspaceAfterBfCache(delay);
+    };
+    const manualRetry = () => retry(1_000);
     pendingHandoff = null;
     showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
     const run = (async () => {
         try {
             const status = await session(true);
-            if (gen !== authGeneration || !workspaceActive) return;
-            const backendChanged = activeBackendInstanceId != null && status.backendInstanceId !== activeBackendInstanceId;
-            if (!status.authenticated || backendChanged) revokeWorkspaceFrame();
-            if (status.authenticated && status.releaseState !== "proof-failed" && !status.releaseMismatch && !status.protocolMismatch) {
-                if (backendChanged) {
-                    hideBfCacheVeil();
-                    workspaceUpgradeRequired = false;
-                    deferredSaveFailure = null;
-                    cancelUpdateCheck();
-                    revokeSessionUi();
-                    workspaceHooks?.onBfCacheExpire?.("Cloud backend instance changed.");
-                    return;
+            if (!current()) return;
+            const backendChanged = status.authenticated && activeBackendInstanceId != null &&
+                status.backendInstanceId !== activeBackendInstanceId;
+            const conflict = status.releaseMismatch || status.releaseState === "proof-failed" || status.protocolMismatch;
+            const changedDiagnostic = "Cloud backend instance changed.";
+            if (!status.authenticated || (backendChanged && !conflict)) {
+                const notify = hooks.onBfCacheSession;
+                try {
+                    revokeActiveWorkspace();
+                } finally {
+                    notify?.(backendChanged ? changedDiagnostic : status.diagnostic || "Session expired.",
+                        backendChanged ? "backend-changed" : "unauthenticated");
                 }
-                hideBfCacheVeil();
-                workspaceHooks?.onBfCacheResume?.("ok");
+                return;
+            }
+            if (backendChanged) {
+                hooks.onBfCacheSession?.(changedDiagnostic, "changed-retained");
+                if (!current()) return;
+                revokeWorkspaceFrame();
+            }
+            hideBfCacheVeil();
+            if (!current()) return;
+            if (!conflict) {
+                hooks.onBfCacheResume?.("ok");
                 reconcileUpdate({ wake: true });
                 return;
             }
-            if (status.authenticated && (status.releaseMismatch || status.releaseState === "proof-failed") && !status.protocolMismatch) {
-                hideBfCacheVeil();
+            if (!status.protocolMismatch) {
                 showUpdateBanner(status.releaseDiagnostic ||
                     "A newer version of Kodex is available. Save or finish editing, then reload when ready.");
                 reconcileUpdate({ conflict: status.releaseMismatch, wake: true });
-                workspaceHooks?.onBfCacheResume?.("release-mismatch");
+                hooks.onBfCacheResume?.("release-mismatch");
                 return;
             }
-            if (status.authenticated && status.protocolMismatch) {
-                hideBfCacheVeil();
-                revokePasskeyAndSlot();
-                showUpdateBanner(status.protocolDiagnostic ||
-                    "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
-                reconcileUpdate({ conflict: true, wake: true });
-                workspaceHooks?.onBfCacheResume?.("protocol-mismatch");
-                return;
-            }
-            hideBfCacheVeil();
-            workspaceUpgradeRequired = false;
-            deferredSaveFailure = null;
-            cancelUpdateCheck();
-            revokeSessionUi();
-            workspaceHooks?.onBfCacheExpire?.(status.diagnostic || "Session expired.");
+            revokePasskeyAndSlot();
+            showUpdateBanner(status.protocolDiagnostic ||
+                "Cloud backend protocol changed. Save or finish editing, then reload when ready.");
+            reconcileUpdate({ conflict: true, wake: true });
+            hooks.onBfCacheResume?.("protocol-mismatch");
         } catch (error) {
-            if (gen !== authGeneration || !workspaceActive) return;
+            if (!current()) return;
             const text = error instanceof DisplayError ? error.message
                 : withDiagnostic("Could not reach the Kodex backend.", error).message;
             if (error instanceof TemporarySessionError) {
                 // Keep the active workspace and unsaved drafts alive across transient outages.
                 requestUpdateCheck();
-                const wake = () => {
-                    cancelBfCacheRetry?.();
-                    cancelBfCacheRetry = null;
-                    if (workspaceActive && gen === authGeneration) {
-                        void recheckActiveWorkspaceAfterBfCache(Math.min(retryDelay * 2, 15_000));
-                    }
-                };
+                const wake = () => retry(Math.min(retryDelay * 2, 15_000));
                 const timer = setTimeout(wake, retryDelay);
                 globalThis.addEventListener?.("online", wake);
                 cancelBfCacheRetry = () => {
@@ -3109,16 +3151,13 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
                 showBfCacheVeil(text, {
                     isError: true,
                     showRetry: true,
-                    onRetry: () => {
-                        cancelBfCacheRetry?.();
-                        cancelBfCacheRetry = null;
-                        void recheckActiveWorkspaceAfterBfCache(1_000);
-                    },
+                    onRetry: manualRetry,
                 });
                 return;
             }
             if (error?.httpStatus === 426) {
                 hideBfCacheVeil();
+                if (!current()) return;
                 revokePasskeyAndSlot();
                 showUpdateBanner(text);
                 reconcileUpdate({ conflict: true, wake: true });
@@ -3127,7 +3166,7 @@ function recheckActiveWorkspaceAfterBfCache(retryDelay = 1_000) {
             showBfCacheVeil(text, {
                 isError: true,
                 showRetry: true,
-                onRetry: () => void recheckActiveWorkspaceAfterBfCache(1_000),
+                onRetry: manualRetry,
             });
         } finally {
             if (activeBfCacheRecheck === run) activeBfCacheRecheck = null;
@@ -3156,7 +3195,7 @@ function handlePageHide() {
     cancelBfCacheRetry?.();
     cancelBfCacheRetry = null;
     activeBfCacheRecheck = null;
-    if (workspaceActive) {
+    if (workspaceActive && !expiryCover) {
         showBfCacheVeil("Checking Kodex session…", { isError: false, showRetry: false });
     }
 }
@@ -3167,6 +3206,7 @@ function handlePageShow(event) {
     invalidateWorkspaceSave();
     pageHidden = false;
     requestFrame();
+    if (expiryCover) return;
     if (workspaceActive) {
         void recheckActiveWorkspaceAfterBfCache(1_000);
         return;
@@ -3260,10 +3300,14 @@ globalThis.kodexBrowserAuth = {
         reconcileUpdate({ wake: true });
     },
     onSessionRevoked: () => {
-        revokeSessionUi();
+        if (workspaceActive) revokeActiveWorkspace();
+        else revokeSessionUi();
     },
+    captureWorkspaceExit,
+    commitNonWorkspaceUi,
     setWorkspaceLifecycle: (active, hooks = null) => {
         const nextActive = Boolean(active);
+        if (nextActive) commitNonWorkspaceUi();
         const wasActive = workspaceActive;
         if (nextActive !== wasActive || hooks !== workspaceHooks) {
             if (bannerSaveNotice) hideUpdateBanner();
@@ -3287,7 +3331,7 @@ globalThis.kodexBrowserAuth = {
             workspaceUpgradeRequired = false;
             deferredSaveFailure = null;
             signingOut = false;
-            hideBfCacheVeil();
+            if (!expiryCover) hideBfCacheVeil();
             if (rendererFailure) {
                 recoverySaveState = "no-workspace";
             }
@@ -3339,8 +3383,9 @@ globalThis.kodexBrowserAuth = {
             workspaceUpgradeRequired = false;
             deferredSaveFailure = null;
             signingOut = false;
-            hideBfCacheVeil();
             renderGate(null, "Checking Kodex session…", { retry: null });
+            if (expiryCover) releaseExpiryCover();
+            else hideBfCacheVeil({ admit: false });
             void probe(false, reason || "", Boolean(reason));
         }
         return signInWaiter.promise;

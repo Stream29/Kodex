@@ -215,11 +215,23 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
         if (inFlight.isNotEmpty()) missingFloor[id] = replacement.born
     }
 
-    override fun openTab(owner: Any, seed: AgentSummary) = synchronized(lock) {
+    private fun registerTabLocked(owner: Any, seed: AgentSummary) {
         tabs[owner] = seed.agentId
         val slot = slots.getOrPut(seed.agentId) { Slot(seed, ++globalSeq) }
         if (slot.missing) replaceMissing(slot)
+    }
+
+    override fun openTab(owner: Any, seed: AgentSummary) = synchronized(lock) {
+        registerTabLocked(owner, seed)
         publish()
+    }
+
+    override fun openTabs(entries: List<Pair<Any, AgentSummary>>) {
+        if (entries.isEmpty()) return
+        synchronized(lock) {
+            for ((owner, seed) in entries) registerTabLocked(owner, seed)
+            publish()
+        }
     }
 
     override fun missing(owner: Any) = synchronized(lock) {

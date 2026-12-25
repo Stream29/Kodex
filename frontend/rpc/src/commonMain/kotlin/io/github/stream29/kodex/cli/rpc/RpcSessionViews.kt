@@ -235,8 +235,8 @@ internal class RpcSessionViews private constructor(
             }
         }
     }
-    private val missingRestores = Channel<AgentTabViewModel>(Channel.UNLIMITED)
-    override val initialNotFound = missingRestores.receiveAsFlow()
+    private val missingRestores = Channel<List<AgentTabViewModel>>(Channel.UNLIMITED)
+    override val initialNotFoundBatches = missingRestores.receiveAsFlow()
     private val hasOpenTabs = MutableStateFlow(false)
     private var lastRevision: Long? = null
     private var activeScheduler: TrailingRefreshScheduler? = null
@@ -247,13 +247,15 @@ internal class RpcSessionViews private constructor(
             hasOpenTabs.collectLatest { active ->
                 if (!active) return@collectLatest
                 coroutineScope {
+                    // Only this scheduler's serial callbacks share targets. Null means unconditional.
+                    var followUp = emptyMap<RpcAgentTab, RpcAgentTab?>()
                     lateinit var scheduler: TrailingRefreshScheduler
                     scheduler = createTrailingRefreshScheduler(
                         scope = this,
                         window = 300.milliseconds,
                         initialActive = true,
                         initialDirty = false,
-                    ) { refreshTabs(scheduler) }
+                    ) { followUp = refreshTabs(scheduler, followUp) }
                     try {
                         mutex.withLock {
                             activeScheduler = scheduler
@@ -299,19 +301,40 @@ internal class RpcSessionViews private constructor(
         scheduler.requestImmediateRefresh()
     }
 
-    private suspend fun refreshTabs(scheduler: TrailingRefreshScheduler) {
-        val tabs = mutex.withLock {
-            if (activeScheduler !== scheduler || reconnectNotifications.isStopped) return
+    private class TabCandidate(val tab: RpcAgentTab) {
+        var delivered = false
+    }
+
+    private fun departedLocked(tab: RpcAgentTab): Boolean = views[tab.agentId] !== tab && !tab.wasMissing
+
+    private suspend fun refreshTabs(
+        scheduler: TrailingRefreshScheduler,
+        followUp: Map<RpcAgentTab, RpcAgentTab?>,
+    ): Map<RpcAgentTab, RpcAgentTab?> {
+        val explicit = mutableMapOf<AgentId, TabCandidate>()
+        val heldBy = mutableMapOf<RpcAgentTab, AgentId>()
+        mutex.withLock {
+            if (activeScheduler !== scheduler || reconnectNotifications.isStopped) return emptyMap()
             val forced = forceAll
             forceAll = false
             val revision = latestRevisionLocked()
-            views.values.filter {
-                refreshableLocked(it) && (forced || revision != null && it.handledRevision != revision)
+            for (tab in views.values) {
+                if (!refreshableLocked(tab)) continue
+                val parent = followUp[tab]
+                val requested = if (parent == null) tab in followUp else departedLocked(parent)
+                if (forced || requested || revision != null && tab.handledRevision != revision) {
+                    explicit[tab.agentId] = TabCandidate(tab)
+                }
+            }
+            if (explicit.isEmpty()) return emptyMap()
+            val table = summaries.summaries.value
+            for (tab in views.values) {
+                val parent = table[tab.agentId]?.parentAgentId?.value ?: continue
+                if (parent in explicit) heldBy[tab] = parent
             }
         }
-        if (tabs.isEmpty()) return
         val completed = try {
-            readTabs(tabs)
+            readTabs(explicit, heldBy)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -319,12 +342,48 @@ internal class RpcSessionViews private constructor(
             reportUnhandledError(failure)
             false
         }
-        mutex.withLock {
+        return mutex.withLock {
             updateQuery()
-            if (completed && activeScheduler === scheduler &&
-                tabs.any { views[it.agentId] !== it && !it.wasMissing } && views.values.any(::refreshableLocked)
-            ) requestImmediateLocked()
+            if (!completed || activeScheduler !== scheduler || reconnectNotifications.isStopped) return emptyMap()
+            val targets = followUpLocked(explicit, heldBy)
+            if (targets.containsValue(null)) scheduler.requestImmediateRefresh()
+            else if (targets.isNotEmpty()) scheduler.requestRefresh()
+            targets
         }
+    }
+
+    private fun followUpLocked(
+        explicit: Map<AgentId, TabCandidate>,
+        heldBy: Map<RpcAgentTab, AgentId>,
+    ): Map<RpcAgentTab, RpcAgentTab?> {
+        val revision = latestRevisionLocked()
+        val table = summaries.summaries.value
+        // Any surviving child that held the parent before it left keeps the shared slot for all siblings.
+        val retained = mutableSetOf<AgentId>()
+        for ((child, parent) in heldBy) {
+            if (views[child.agentId] === child && table[child.agentId]?.parentAgentId?.value == parent) {
+                retained += parent
+            }
+        }
+        val targets = mutableMapOf<RpcAgentTab, RpcAgentTab?>()
+        for (tab in views.values) {
+            if (!refreshableLocked(tab)) continue
+            val original = explicit[tab.agentId]?.tab
+            if (original != null && departedLocked(original)) {
+                targets[tab] = null
+                continue
+            }
+            val parentId = table[tab.agentId]?.parentAgentId?.value ?: continue
+            val parent = explicit[parentId] ?: continue
+            val behind = revision != null && parent.tab.handledRevision != revision
+            if (departedLocked(parent.tab)) {
+                if (!parent.delivered || behind || parentId !in retained) targets[tab] = null
+            } else if (behind && tab.handledRevision == revision && refreshableLocked(parent.tab)) {
+                // Normally only the parent needs the new frame. Recheck its ownership at next admission.
+                targets[tab] = parent.tab
+            }
+        }
+        return targets
     }
 
     private fun refreshableLocked(tab: RpcAgentTab): Boolean {
@@ -355,9 +414,14 @@ internal class RpcSessionViews private constructor(
         markMissingLocked(tab, reason)
     }
 
-    private fun markMissingLocked(tab: RpcAgentTab, reason: Throwable = AgentNotFound(), notify: Boolean = true) {
+    private fun markMissingLocked(
+        tab: RpcAgentTab,
+        reason: Throwable = AgentNotFound(),
+        notify: Boolean = true,
+        onInitialNotFound: (RpcAgentTab) -> Unit = { missingRestores.trySend(listOf(it)) },
+    ) {
         if (views[tab.agentId] !== tab || !tab.markMissingLocked(reason)) return
-        if (tab.closeOnInitialNotFound) missingRestores.trySend(tab)
+        if (tab.closeOnInitialNotFound) onInitialNotFound(tab)
         if (notify) updateQuery()
     }
 
@@ -368,15 +432,17 @@ internal class RpcSessionViews private constructor(
     }
 
     // A stopped round must still publish earlier missing tabs, but must not schedule a replacement read.
-    private suspend fun readTabs(tabs: List<RpcAgentTab>): Boolean {
-        val explicit = tabs.mapTo(mutableSetOf()) { it.agentId }
-        for (chunk in tabs.chunked(32)) {
+    private suspend fun readTabs(
+        explicit: Map<AgentId, TabCandidate>,
+        heldBy: MutableMap<RpcAgentTab, AgentId>,
+    ): Boolean {
+        for (chunk in explicit.values.chunked(32)) {
             val backoff = SessionRecoveryBackoff { Random.nextDouble(0.8, 1.2) }
             while (true) {
                 val (sent, attemptedRevision) = mutex.withLock {
                     currentCoroutineContext().ensureActive()
                     if (reconnectNotifications.isStopped) return false
-                    chunk.filter(::refreshableLocked) to latestRevisionLocked()
+                    chunk.mapNotNull { it.tab.takeIf(::refreshableLocked) } to latestRevisionLocked()
                 }
                 if (sent.isEmpty()) break
                 val ids = sent.map { it.agentId }
@@ -397,9 +463,21 @@ internal class RpcSessionViews private constructor(
                         val needed = found.mapNotNullTo(mutableSetOf()) { it.parentAgentId }
                         val parents = snapshot.parents.filter { it.agentId in needed && it.agentId !in explicit }
                         val accepted = read.commit((parents + found).map { it.summary() }, missing = absent)
-                        for ((tab, _) in valid) {
-                            if (attemptedRevision != null) tab.handledRevision = attemptedRevision
-                            if (tab.agentId !in accepted) markMissingLocked(tab, notify = false)
+                        val missing = mutableListOf<AgentTabViewModel>()
+                        try {
+                            for ((tab, row) in valid) {
+                                if (attemptedRevision != null) tab.handledRevision = attemptedRevision
+                                if (tab.agentId !in accepted) {
+                                    markMissingLocked(tab, notify = false) { missing.add(it) }
+                                } else if (row is TabLookup.Found) {
+                                    explicit.getValue(tab.agentId).delivered = true
+                                    val parentId = row.parentAgentId ?: continue
+                                    val parent = explicit[parentId] ?: continue
+                                    if (views[parentId] === parent.tab) heldBy[tab] = parentId
+                                }
+                            }
+                        } finally {
+                            if (missing.isNotEmpty()) missingRestores.trySend(missing)
                         }
                     }
                     break
@@ -434,17 +512,42 @@ internal class RpcSessionViews private constructor(
         return true
     }
 
-    override suspend fun acquire(
-        agentId: AgentId, activate: Boolean,
-    ): RpcAgentTab = mutex.withLock {
+    private suspend fun <T> admitTabs(action: (MutableList<RpcAgentTab>) -> T): T = mutex.withLock {
         check(!closed)
         owner.ensureActive()
-        val tab = views.getOrPut(agentId) {
-            RpcAgentTab(
-                agentId, backend, localScope, environments, providerCatalogs, acpClients,
-                reportUnhandledError, reconnectNotifications, summaries, registry = this, restored = !activate,
-                handledRevision = latestRevisionLocked(),
-            )
+        val created = mutableListOf<RpcAgentTab>()
+        try {
+            val result = action(created)
+            updateQuery()
+            result
+        } catch (failure: Throwable) {
+            try {
+                releaseAllLocked(created)
+            } catch (cleanup: Throwable) {
+                combineFailure(failure, cleanup)
+            }
+            throw failure
+        }
+    }
+
+    private fun acquireLocked(
+        agentId: AgentId, restored: Boolean, created: MutableList<RpcAgentTab>,
+    ): RpcAgentTab = views.getOrPut(agentId) {
+        RpcAgentTab(
+            agentId, backend, localScope, environments, providerCatalogs, acpClients,
+            reportUnhandledError, reconnectNotifications, summaries, registry = this, restored = restored,
+            handledRevision = latestRevisionLocked(),
+        ).also { created += it }
+    }
+
+    override suspend fun acquire(
+        agentId: AgentId, activate: Boolean,
+    ): RpcAgentTab = admitTabs { created ->
+        val tab = acquireLocked(agentId, restored = !activate, created = created)
+        if (created.isNotEmpty()) {
+            summaries.openTab(tab, AgentSummary(agentId))
+            // Parent cancellation can run the tab's completion callback before registration.
+            owner.ensureActive()
         }
         if (activate) {
             tab.retry()
@@ -452,8 +555,24 @@ internal class RpcSessionViews private constructor(
         } else if (!tab.activated && tab.isOpen) {
             requestImmediateLocked()
         }
-        updateQuery()
         tab
+    }
+
+    override suspend fun acquireRestored(agentIds: List<AgentId>): List<AgentTabViewModel> {
+        if (agentIds.isEmpty()) return emptyList()
+        val caller = currentCoroutineContext()
+        return admitTabs { created ->
+            caller.ensureActive()
+            val tabs = agentIds.distinct().map { acquireLocked(it, restored = true, created = created) }
+            val entries = created.map { it to AgentSummary(it.agentId) }
+            caller.ensureActive()
+            if (entries.isNotEmpty()) {
+                summaries.openTabs(entries)
+                owner.ensureActive()
+            }
+            if (tabs.any { !it.activated && it.isOpen }) requestImmediateLocked()
+            tabs
+        }
     }
 
     override suspend fun release(target: AgentTabViewModel) {
@@ -477,35 +596,37 @@ internal class RpcSessionViews private constructor(
 
     override suspend fun releaseAll(targets: List<AgentTabViewModel>) {
         if (targets.isEmpty()) return
-        mutex.withLock {
-            val removed = mutableListOf<RpcAgentTab>()
-            for (target in targets) {
-                val current = views[target.agentId] ?: continue
-                if (current !== target) continue
-                views.remove(target.agentId)
-                removed += current
-            }
-            if (removed.isEmpty()) return@withLock
-            var primary: Throwable? = null
-            try {
-                summaries.closeTabs(removed)
-            } catch (error: Throwable) {
-                primary = combineFailure(primary, error)
-            }
-            for (tab in removed) {
-                try {
-                    tab.close()
-                } catch (error: Throwable) {
-                    primary = combineFailure(primary, error)
-                }
-            }
-            try {
-                updateQuery()
-            } catch (error: Throwable) {
-                primary = combineFailure(primary, error)
-            }
-            primary?.let { throw it }
+        mutex.withLock { releaseAllLocked(targets) }
+    }
+
+    private fun releaseAllLocked(targets: List<AgentTabViewModel>) {
+        val removed = mutableListOf<RpcAgentTab>()
+        for (target in targets) {
+            val current = views[target.agentId] ?: continue
+            if (current !== target) continue
+            views.remove(target.agentId)
+            removed += current
         }
+        if (removed.isEmpty()) return
+        var primary: Throwable? = null
+        try {
+            summaries.closeTabs(removed)
+        } catch (error: Throwable) {
+            primary = combineFailure(primary, error)
+        }
+        for (tab in removed) {
+            try {
+                tab.close()
+            } catch (error: Throwable) {
+                primary = combineFailure(primary, error)
+            }
+        }
+        try {
+            updateQuery()
+        } catch (error: Throwable) {
+            primary = combineFailure(primary, error)
+        }
+        primary?.let { throw it }
     }
 
     override suspend fun renameAgent(agentId: AgentId, name: String) {
@@ -704,7 +825,6 @@ internal class RpcAgentTab internal constructor(
     }
 
     init {
-        store.openTab(this, AgentSummary(agentId))
         owner.invokeOnCompletion {
             var primary: Throwable? = null
             fun step(action: () -> Unit) {

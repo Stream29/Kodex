@@ -93,6 +93,8 @@ internal class ApplicationViewModelImpl(
     private val initialWorkspaceSeed: WorkspaceLocalSeed? = null,
 ) : ApplicationViewModel {
     private val commandMutex = Mutex()
+    // Selecting New Session can leave the initial navigation snapshot unchanged.
+    private var newSessionExplicitlySelected = false
     private val submissionGate = MutableStateFlow(false)
     private val parent = requireNotNull(ownerScope.coroutineContext[Job]) {
         "Application commands require a frontend owner."
@@ -188,7 +190,13 @@ internal class ApplicationViewModelImpl(
             }
         }
         commands.launch(start = CoroutineStart.UNDISPATCHED) {
-            sessions.initialNotFound.collect { if (!closed.value) closeTab(it) }
+            sessions.initialNotFoundBatches.collect { missing ->
+                if (closed.value) return@collect
+                val byId = missing.associateBy { it.agentId }
+                removeTabs(initialNotFound = true) { tabs ->
+                    tabs.partitionRemoval { tab -> byId[tab.agentId] === tab }
+                }
+            }
         }
         environmentFiles?.let { files ->
             commands.launch {
@@ -213,18 +221,20 @@ internal class ApplicationViewModelImpl(
     override suspend fun restoreTabs(
         expected: ApplicationNavigationState, agentIds: List<AgentId>, selected: AgentId?,
     ) {
-        val tabs = mutableListOf<AgentTabViewModel>()
+        var tabs: List<AgentTabViewModel> = emptyList()
         try {
             commandMutex.withLock {
                 ensureOpen()
-                if (navigation.value !== expected || expected.tabs.isNotEmpty()) return
+                if (newSessionExplicitlySelected || navigation.value !== expected || expected.tabs.isNotEmpty()) return
                 try {
-                    for (id in agentIds.distinct()) tabs += sessions.acquire(id, activate = false)
+                    tabs = sessions.acquireRestored(agentIds)
                     currentCoroutineContext().ensureActive()
                     ensureOpen()
                     val index = tabs.indexOfFirst { it.agentId == selected }
                     val selection = if (index < 0) ApplicationTabSelection.NewSession else ApplicationTabSelection.SelectedTab(index)
-                    publishNavigation(ApplicationNavigationState(tabs, selection))
+                    publishNavigation(
+                        ApplicationNavigationState(tabs, selection, origin = ApplicationNavigationOrigin.Restore),
+                    )
                 } catch (failure: Throwable) {
                     if (tabs.isNotEmpty()) {
                         withContext(NonCancellable) {
@@ -259,10 +269,13 @@ internal class ApplicationViewModelImpl(
             "Registry changed the open handle for Agent ${opened.agentId}."
         }
         val parents = if (relation == null) current.returnLinks else current.returnLinks + relation
+        val selection = ApplicationTabSelection.SelectedTab(if (index < 0) current.tabs.size else index)
+        val changed = index < 0 || selection != current.selection
         val next = current.copy(
             tabs = if (index < 0) current.tabs + opened else current.tabs,
-            selection = ApplicationTabSelection.SelectedTab(if (index < 0) current.tabs.size else index),
+            selection = selection,
             returnLinks = parents,
+            origin = if (changed) ApplicationNavigationOrigin.Command else current.origin,
         )
         publishNavigation(next)
         return mutableNavigation.value
@@ -391,8 +404,9 @@ internal class ApplicationViewModelImpl(
         val current = mutableNavigation.value
         val index = current.tabs.indexOfFirst { it === target }
         if (index < 0) return@withLock false
-        if (current.selection != ApplicationTabSelection.SelectedTab(index)) {
-            publishNavigation(current.copy(selection = ApplicationTabSelection.SelectedTab(index)))
+        val selection = ApplicationTabSelection.SelectedTab(index)
+        if (current.selection != selection) {
+            publishNavigation(current.copy(selection = selection, origin = ApplicationNavigationOrigin.Command))
         }
         true
     }
@@ -405,7 +419,12 @@ internal class ApplicationViewModelImpl(
         newSession.refreshAcpClients()
         commandMutex.withLock {
             ensureOpen()
-            publishNavigation(mutableNavigation.value.copy(selection = ApplicationTabSelection.NewSession))
+            val current = mutableNavigation.value
+            val selection = ApplicationTabSelection.NewSession
+            val next = if (current.selection == selection) current else
+                current.copy(selection = selection, origin = ApplicationNavigationOrigin.Command)
+            newSessionExplicitlySelected = true
+            publishNavigation(next)
         }
     }
 
@@ -711,7 +730,10 @@ internal class ApplicationViewModelImpl(
         return TabPartition(removed = removedList, remaining = checkNotNull(remaining))
     }
 
-    private suspend fun removeTabs(partitionTabs: (List<AgentTabViewModel>) -> TabPartition?): Boolean {
+    private suspend fun removeTabs(
+        initialNotFound: Boolean = false,
+        partitionTabs: (List<AgentTabViewModel>) -> TabPartition?,
+    ): Boolean {
         var primary: Throwable? = null
         val removed = commandMutex.withLock {
             ensureOpen()
@@ -719,7 +741,7 @@ internal class ApplicationViewModelImpl(
             val partition = partitionTabs(current.tabs)
             if (partition == null || partition.removed.isEmpty()) return false
             withContext(NonCancellable) {
-                val next = current.afterRemoval(partition.remaining)
+                val next = current.afterRemoval(partition, initialNotFound)
                 for (tab in partition.removed) {
                     newSession.detachFirstSubmit(tab.agentId)
                     closePopupTree(tab)
@@ -781,8 +803,10 @@ internal class ApplicationViewModelImpl(
     }
 
     private fun ApplicationNavigationState.afterRemoval(
-        remaining: List<AgentTabViewModel>,
+        partition: TabPartition,
+        initialNotFound: Boolean,
     ): ApplicationNavigationState {
+        val (removed, remaining) = partition
         val next = when (val selected = selection) {
             ApplicationTabSelection.NewSession -> selected
             is ApplicationTabSelection.SelectedTab -> {
@@ -790,7 +814,12 @@ internal class ApplicationViewModelImpl(
                 when {
                     remaining.isEmpty() -> ApplicationTabSelection.NewSession
                     surviving >= 0 -> ApplicationTabSelection.SelectedTab(surviving)
-                    else -> ApplicationTabSelection.SelectedTab(selected.index.coerceAtMost(remaining.lastIndex))
+                    else -> {
+                        // Sequential closes select the first surviving right neighbor, then the last left one.
+                        val removedBefore = if (initialNotFound) removed.indexOfFirst { it === selectedTab } else 0
+                        val fallback = (selected.index - removedBefore).coerceAtMost(remaining.lastIndex)
+                        ApplicationTabSelection.SelectedTab(fallback)
+                    }
                 }
             }
         }
@@ -805,7 +834,14 @@ internal class ApplicationViewModelImpl(
                 id = parent
             }
         }
-        return ApplicationNavigationState(remaining, next, links)
+        val source = if (!initialNotFound) ApplicationNavigationOrigin.Command else {
+            origin as? ApplicationNavigationOrigin.InitialNotFound ?: ApplicationNavigationOrigin.InitialNotFound(
+                agentIds = tabs.map { it.agentId },
+                selected = selectedTab?.agentId,
+                fromRestore = origin == ApplicationNavigationOrigin.Restore,
+            )
+        }
+        return ApplicationNavigationState(remaining, next, links, source)
     }
 
     private fun isCurrentPage(target: AgentPageActionTarget): Boolean =

@@ -110,9 +110,12 @@ private class ActiveWorkspaceSession(
     val barrier: BrowserLocalPersistenceBarrier,
     val exitSignal: CompletableDeferred<WorkspaceExitReason>,
     val scope: CoroutineScope,
+    private val revoke: (ActiveWorkspaceSession) -> Unit,
     private val isPublished: (ActiveWorkspaceSession) -> Boolean,
 ) {
     var signOutConfirmed = false
+    private var bfCacheExpiry: String? = null
+    val expiryDiagnostic get() = workspace.authenticationExpired.value ?: bfCacheExpiry
     private var exiting = false
     private var clearJob: Job? = null
     private val clearUi = MutableStateFlow<BrowserDataClearUi>(BrowserDataClearUi.Idle)
@@ -136,9 +139,29 @@ private class ActiveWorkspaceSession(
 
     fun acceptsCommands(): Boolean = isLive() && !signOutConfirmed && workspace.authenticationExpired.value == null
 
-    fun beginExit() {
+    fun expire(diagnostic: String) {
+        if (exiting || exitSignal.isCompleted || signOutConfirmed) return
         exiting = true
-        scope.coroutineContext.cancelChildren()
+        try {
+            revoke(this)
+        } finally {
+            exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
+        }
+    }
+
+    fun expireFromBfCache(diagnostic: String) {
+        // Unlike business expiry, this notification has no StateFlow to consult if sign-out fails.
+        if (signOutConfirmed) bfCacheExpiry = diagnostic else expire(diagnostic)
+    }
+
+    fun beginExit() {
+        try {
+            // Cancellation can beat the collector after the shared flow has already changed.
+            workspace.authenticationExpired.value?.let(::expire)
+        } finally {
+            exiting = true
+            scope.coroutineContext.cancelChildren()
+        }
     }
 
     // Only the confirmation capability rotates on focus loss. Accepted work belongs to the session.
@@ -295,7 +318,7 @@ internal interface CloudBrowserHost {
     fun reloadForUpdateNow() { window.location.reload() }
     fun onWorkspaceActive(
         active: Boolean,
-        onBfCacheExpire: ((String) -> Unit)? = null,
+        onBfCacheSession: ((String, String) -> Unit)? = null,
         onFlushPersistence: ((String, JsAny) -> Promise<JsString>)? = null,
     ) {}
     fun isRendererUnrecoverable(): Boolean = false
@@ -394,11 +417,11 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
 
     override fun onWorkspaceActive(
         active: Boolean,
-        onBfCacheExpire: ((String) -> Unit)?,
+        onBfCacheSession: ((String, String) -> Unit)?,
         onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
     ) {
-        if (active && onBfCacheExpire != null) {
-            activateBrowserWorkspaceLifecycle(onBfCacheExpire, onFlushPersistence)
+        if (active && onBfCacheSession != null) {
+            activateBrowserWorkspaceLifecycle(onBfCacheSession, onFlushPersistence)
         } else {
             deactivateBrowserWorkspaceLifecycle()
         }
@@ -463,7 +486,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
     }
 }
 
-private fun Throwable.browserDiagnostic(): String = buildString {
+internal fun Throwable.browserDiagnostic(): String = buildString {
     val visited = mutableSetOf<Throwable>()
     fun appendFailure(failure: Throwable, prefix: String) {
         if (!visited.add(failure)) return
@@ -529,6 +552,8 @@ internal fun CloudBrowserApplication(
         transientUnavailable = false
         phase = CloudAuthPhase.CheckingSession
         var workspaceFailure: String? = null
+        var finishExit: ((Boolean) -> Unit)? = null
+        var exitCancelled = false
         try {
             var status = host.fetchSession()
             var sessionGeneration = host.currentSessionGeneration()
@@ -577,7 +602,9 @@ internal fun CloudBrowserApplication(
                 signOutFailure = null
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
-                var exitReason: WorkspaceExitReason? = null
+                val exitSignal = CompletableDeferred<WorkspaceExitReason>()
+                fun exitReason() = if (exitSignal.isCompleted) exitSignal.getCompleted() else null
+                var backendChanged = false
                 val sessionBackendInstanceId = status.backendInstanceId
                 val sessionBackendScope = validBackendStorageScope(sessionBackendInstanceId)
                 workspaceFailure = try {
@@ -610,7 +637,6 @@ internal fun CloudBrowserApplication(
                             if (host.isRendererUnrecoverable()) {
                                 return@withWorkspace
                             }
-                            val exitSignal = CompletableDeferred<WorkspaceExitReason>()
                             val persistenceController = app.viewModel?.let { viewModel ->
                                 BrowserLocalPersistenceController(
                                     scope = scope,
@@ -632,26 +658,50 @@ internal fun CloudBrowserApplication(
                             barrierOwnsStore = true
                             var barrierStarted = false
                             var primaryFailure: Throwable? = null
+                            var cleanupFailure: Throwable? = null
+                            fun recordCleanupFailure(failure: Throwable) {
+                                val existing = primaryFailure ?: cleanupFailure
+                                if (existing == null) cleanupFailure = failure
+                                else if (existing !== failure) existing.addSuppressed(failure)
+                            }
+                            fun cleanup(action: () -> Unit) {
+                                try {
+                                    action()
+                                } catch (failure: Throwable) {
+                                    recordCleanupFailure(failure)
+                                }
+                            }
+                            fun unpublish(session: ActiveWorkspaceSession?) = cleanup {
+                                if (activeWorkspace === session) activeWorkspace = null
+                                if (pendingSignOutConfirmation === session) pendingSignOutConfirmation = null
+                                tokenLabel = null
+                            }
+                            fun revoke(session: ActiveWorkspaceSession) {
+                                if (currentSession !== session) return
+                                unpublish(session)
+                                cleanup(host::onSessionRevoked)
+                            }
                             try {
                                 // Start imperatively (frameless): never depend on Compose recomposition or DisposableEffect.
                                 barrier.start()
                                 barrierStarted = true
                                 retryDelay = 1_000L
-                                exitReason = coroutineScope {
-                                    val session = ActiveWorkspaceSession(app, barrier, exitSignal, this) { candidate ->
+                                coroutineScope {
+                                    val session = ActiveWorkspaceSession(app, barrier, exitSignal, this, ::revoke) { candidate ->
                                         phase == CloudAuthPhase.Authenticated && activeWorkspace === candidate
                                     }
+                                    currentSession = session
                                     try {
-                                        fun expire(diagnostic: String) {
-                                            if (!session.signOutConfirmed) {
-                                                exitSignal.complete(WorkspaceExitReason.Expired(diagnostic))
-                                            }
+                                        fun onBfCacheSession(diagnostic: String, kind: String) {
+                                            if (kind != "unauthenticated") backendChanged = true
+                                            if (kind != "changed-retained") session.expireFromBfCache(diagnostic)
                                         }
-                                        host.onWorkspaceActive(true, ::expire, barrier::flushForBrowser)
+                                        host.onWorkspaceActive(true, ::onBfCacheSession, barrier::flushForBrowser)
+                                        launch(start = CoroutineStart.UNDISPATCHED) {
+                                            app.authenticationExpired.first { it != null }?.let(session::expire)
+                                        }
                                         ensureActive()
-                                        currentSession = session
-                                        activeWorkspace = session
-                                        launch { app.authenticationExpired.first { it != null }?.let(::expire) }
+                                        if (!exitSignal.isCompleted) activeWorkspace = session
                                         exitSignal.await()
                                     } finally {
                                         // Structured exit joins even non-cancellable local sign-out before the flush budget starts.
@@ -660,21 +710,13 @@ internal fun CloudBrowserApplication(
                                 }
                             } catch (failure: Throwable) {
                                 primaryFailure = failure
+                                cleanupFailure?.let(::recordCleanupFailure)
                                 throw failure
                             } finally {
-                                var cleanupFailure: Throwable? = null
-                                fun recordCleanupFailure(failure: Throwable) {
-                                    val existing = primaryFailure ?: cleanupFailure
-                                    if (existing != null) {
-                                        if (existing !== failure) {
-                                            existing.addSuppressed(failure)
-                                        }
-                                    } else {
-                                        cleanupFailure = failure
-                                    }
-                                }
                                 val session = currentSession
-                                if (barrierStarted && exitReason == null && session?.signOutConfirmed != true) {
+                                if (barrierStarted && !backendChanged && session?.signOutConfirmed != true &&
+                                    exitReason() != WorkspaceExitReason.SignedOut
+                                ) {
                                     try {
                                         withContext(NonCancellable) {
                                             withTimeoutOrNull(1_500L) {
@@ -685,17 +727,10 @@ internal fun CloudBrowserApplication(
                                         recordCleanupFailure(failure)
                                     }
                                 }
-                                try {
-                                    if (currentSession === session) currentSession = null
-                                    host.onWorkspaceActive(false, null, null)
-                                } catch (failure: Throwable) {
-                                    recordCleanupFailure(failure)
-                                } finally {
-                                    if (currentSession === session) currentSession = null
-                                    if (activeWorkspace === session) activeWorkspace = null
-                                    if (pendingSignOutConfirmation === session) pendingSignOutConfirmation = null
-                                    tokenLabel = null
-                                }
+                                currentSession = null
+                                cleanup { host.onWorkspaceActive(false, null, null) }
+                                unpublish(session)
+                                cleanup { finishExit = captureBrowserWorkspaceExit() }
                                 try {
                                     barrier.closeAndAwait()
                                 } catch (failure: Throwable) {
@@ -735,7 +770,10 @@ internal fun CloudBrowserApplication(
                     when {
                         failure.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) -> throw failure
                         failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED) -> {
-                            exitReason = WorkspaceExitReason.Expired(failure.browserDiagnostic())
+                            if (!exitSignal.isCompleted) {
+                                host.onSessionRevoked()
+                                exitSignal.complete(WorkspaceExitReason.Expired(failure.browserDiagnostic()))
+                            }
                             null
                         }
                         else -> {
@@ -751,11 +789,11 @@ internal fun CloudBrowserApplication(
                     tokenLabel = null
                 }
 
-                if (host.isRendererUnrecoverable() && exitReason == null) {
+                if (host.isRendererUnrecoverable() && exitReason() == null) {
                     break
                 }
 
-                when (val reason = exitReason) {
+                when (val reason = exitReason()) {
                     is WorkspaceExitReason.SignedOut -> {
                         host.onSessionRevoked()
                         signingOut = false
@@ -770,7 +808,6 @@ internal fun CloudBrowserApplication(
                         continue
                     }
                     is WorkspaceExitReason.Expired -> {
-                        host.onSessionRevoked()
                         signingOut = false
                         signOutFailure = null
                         message = listOfNotNull(
@@ -805,8 +842,9 @@ internal fun CloudBrowserApplication(
                 phase = CloudAuthPhase.Unavailable
                 break
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
+        } catch (cancellation: CancellationException) {
+            exitCancelled = true
+            throw cancellation
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
             tokenLabel = null
@@ -824,6 +862,9 @@ internal fun CloudBrowserApplication(
             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
             phase = if (reload) CloudAuthPhase.ReloadRequired else CloudAuthPhase.Unavailable
+        } finally {
+            // Application and store cleanup are complete, even if the renderer cannot draw another frame.
+            finishExit?.invoke(exitCancelled || !isActive)
         }
     }
 
@@ -843,9 +884,7 @@ internal fun CloudBrowserApplication(
                 signingOut = false
                 tokenLabel = previousLabel
                 signOutFailure = failure.browserDiagnostic()
-                target.workspace.authenticationExpired.value?.let {
-                    target.exitSignal.complete(WorkspaceExitReason.Expired(it))
-                }
+                target.expiryDiagnostic?.let(target::expire)
             }
             if (failure is CancellationException) throw failure
             return
@@ -871,7 +910,7 @@ internal fun CloudBrowserApplication(
             } catch (failure: Throwable) {
                 ensureActive()
                 if (target.isLive()) {
-                    if (target.workspace.authenticationExpired.value != null) {
+                    if (target.expiryDiagnostic != null) {
                         target.exitSignal.complete(WorkspaceExitReason.SignedOut)
                     } else {
                         target.signOutConfirmed = false
@@ -912,6 +951,13 @@ internal fun CloudBrowserApplication(
 
     val composedPhase = phase
     val active = activeWorkspace.takeIf { composedPhase == CloudAuthPhase.Authenticated }
+    if (composedPhase == CloudAuthPhase.Unavailable || composedPhase == CloudAuthPhase.ReloadRequired ||
+        composedPhase == CloudAuthPhase.CheckingSession
+    ) {
+        SideEffect {
+            if (phase == composedPhase && activeWorkspace == null) commitBrowserNonWorkspaceUi()
+        }
+    }
 
     Box(
         Modifier.fillMaxSize().drawWithContent {
@@ -1121,12 +1167,20 @@ private external fun notifyBrowserSignOutAborted()
 @JsFun("() => { globalThis.kodexBrowserAuth?.onSessionRevoked?.(); }")
 private external fun revokeBrowserSessionUi()
 
+@JsFun("() => globalThis.kodexBrowserAuth?.captureWorkspaceExit?.() ?? null")
+private external fun captureBrowserWorkspaceExit(): ((Boolean) -> Unit)?
+
+@JsFun("() => { globalThis.kodexBrowserAuth?.commitNonWorkspaceUi?.(); }")
+private external fun commitBrowserNonWorkspaceUi()
+
 @JsFun("(current) => current() === true")
 private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
 
-@JsFun("""(onBfCacheExpire, onFlushPersistence) => {
+@JsFun("""(onBfCacheSession, onFlushPersistence) => {
     globalThis.kodexBrowserAuth?.setWorkspaceLifecycle?.(true, {
-        onBfCacheExpire: (diagnostic) => onBfCacheExpire(String(diagnostic ?? "Session expired.")),
+        onBfCacheSession: (diagnostic, kind) => onBfCacheSession(
+            String(diagnostic ?? "Session expired."), typeof kind === "string" ? kind : "unknown"
+        ),
         flushPersistence: typeof onFlushPersistence === "function"
             ? (intent, current) => {
                 const mappedIntent = intent === false ? "normal"
@@ -1145,7 +1199,7 @@ private external fun isCurrentWorkspaceSave(current: JsAny): Boolean
     });
 }""")
 private external fun activateBrowserWorkspaceLifecycle(
-    onBfCacheExpire: (String) -> Unit,
+    onBfCacheSession: (String, String) -> Unit,
     onFlushPersistence: ((String, JsAny) -> Promise<JsString>)?,
 )
 

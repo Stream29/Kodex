@@ -284,7 +284,10 @@ internal class BuiltInSessionCore(
                 if (notifications.upgradeQuiesced.value) break
                 if (healthy) backoff.reset()
                 if (failure.recoveryState() == null) {
-                    if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) notifications.onAuthExpired(failure)
+                    if (failure.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
+                        notifications.onAuthExpired(failure)
+                        if (initialized.isCompleted && notifications.authenticationExpired.value != null) break
+                    }
                     if (notifications.upgradeQuiesced.value) break
                     coreSyncLogger.warn(failure) { "Agent #${agentId.value} $stream observations stopped." }
                     val reason = when (failure.businessErrorCode) {
@@ -302,14 +305,17 @@ internal class BuiltInSessionCore(
                 notifications.waitForRetry(backoff.next())
             }
             stopped.cancel()
-            if (notifications.upgradeQuiesced.value) {
+            val upgrading = notifications.upgradeQuiesced.value
+            projections.update {
+                it.copy(round = null, disconnected = if (upgrading) it.disconnected else AgentCoreSyncState.Reconnecting)
+            }
+            // Keep an opened binding alive for the host's exit drain, without admitting new commands.
+            if (upgrading || (initialized.isCompleted && notifications.authenticationExpired.value != null)) {
                 opening?.cancelAndJoin()
                 opening = null
                 outage.close()
-                projections.update { it.copy(round = null) }
                 awaitCancellation()
             }
-            projections.update { it.copy(round = null, disconnected = AgentCoreSyncState.Reconnecting) }
             val expiredFailure = IllegalStateException(checkNotNull(notifications.authenticationExpired.value))
             initialized.completeExceptionally(expiredFailure)
             invalidate(expiredFailure)

@@ -815,7 +815,7 @@ internal class AcpLlmProvider(
     ) {
         private sealed interface PendingAlert {
             // Can still be ordinary text if this message continues.
-            data class InCurrentMessage(val raw: String) : PendingAlert
+            class InCurrentMessage(val message: String, val replay: StringBuilder) : PendingAlert
             // Retain the diagnostic across an output boundary, but never replay it into text.
             data class BeforeBoundary(val message: String) : PendingAlert
         }
@@ -840,8 +840,8 @@ internal class AcpLlmProvider(
         private var attemptedNativeAsk = false
         private var handoverConfirmed = false
         private val text = StringBuilder()
+        private val messagePrefix = StringBuilder()
         private var part: Part? = null
-        private var partEmittedToSink = false
         private var hasDeferredReasoningSeal = false
         private var pendingAlert: PendingAlert? = null
         private var latestUsage: AcpContextUsage? = null
@@ -1446,7 +1446,6 @@ internal class AcpLlmProvider(
             if (!flushReasoningFirst) drainNotes()
             flush(
                 finalMessage = false,
-                discardBlankMessage = part == Part.Message && text.isBlank(),
                 patchSettings = observedConfigPatch(),
                 duringNormalPhase = false,
             )
@@ -1482,22 +1481,8 @@ internal class AcpLlmProvider(
             }
             // Observe notes after tool retirement and any buffered reasoning.
             drainNotes()
-            var hasFinalText = part == Part.Message && text.isNotBlank()
-            val pending = pendingAlert
-            val segmentAlert = when {
-                !isAgy -> null
-                hasFinalText && isAgyAlertSegment(text) -> text.toString().trim().also {
-                    val wasEmitted = partEmittedToSink
-                    part = null
-                    text.clear()
-                    partEmittedToSink = false
-                    hasFinalText = false
-                    if (wasEmitted) host.discardStreamingOutput()
-                }
-                pending is PendingAlert.InCurrentMessage -> pending.raw.trim()
-                !hasFinalText && pending is PendingAlert.BeforeBoundary -> pending.message
-                else -> null
-            }
+            val segmentAlert = currentAlertAtBoundary()
+                ?: (pendingAlert as? PendingAlert.BeforeBoundary)?.message?.takeIf { part != Part.Message }
             pendingAlert = null
             val pendingObservedAskIds = if (!quarantineStarted && !cursorQuarantined && observedNativeAskIds.isNotEmpty()) {
                 val frontier = host.currentFrontier()
@@ -1516,13 +1501,17 @@ internal class AcpLlmProvider(
                     cooperativeCancelled = cooperativeCancelled,
                     allowAlertResume = allowAlertResume,
                     retiredPendingToolCount = retiredPendingToolCount,
-                    hasFinalText = hasFinalText,
+                    hasFinalText = part == Part.Message,
                     awaitingNativeAsk = awaitingNativeAsk,
                     invalidNativeAskReason = lastInvalidNativeAskReason,
                     segmentAlert = segmentAlert,
                     isTransientSegmentAlert = segmentAlert != null && isTransientAgyAlert(segmentAlert),
                 ),
             )
+            if (decision == AcpPromptTerminationDecision.Preempted) {
+                messagePrefix.clear()
+                discardMessage()
+            }
             val usage = latestUsage ?: result.usage
             val isCompleteFinal = decision is AcpPromptTerminationDecision.CompleteFinal
             val isHandover = decision is AcpPromptTerminationDecision.AwaitingNativeAsk
@@ -1541,7 +1530,6 @@ internal class AcpLlmProvider(
             drainNotes()
             flush(
                 finalMessage = isCompleteFinal,
-                discardBlankMessage = !isCompleteFinal && part == Part.Message && !hasFinalText,
                 trailing = listOfNotNull(handoverCursor, meta, retryCommit),
                 patchSettings = observedConfigPatch(),
                 duringNormalPhase = false,
@@ -1561,30 +1549,47 @@ internal class AcpLlmProvider(
 
         private suspend fun addText(next: Part, delta: String) {
             if (delta.isEmpty()) return
-            if (isAgy) {
-                val pending = pendingAlert as? PendingAlert.InCurrentMessage
-                when (next) {
-                    Part.Message -> {
-                        if (pending != null) {
-                            pendingAlert = null
-                            appendText(Part.Message, pending.raw)
-                        }
-                        if (isAgyWireAlertFrame(delta)) {
-                            pendingAlert = PendingAlert.InCurrentMessage(delta)
-                            return
-                        }
-                    }
-                    Part.Reasoning -> if (pending != null) {
-                        if (part == Part.Message && text.isNotEmpty()) {
-                            pendingAlert = null
-                            appendText(Part.Message, pending.raw)
-                        } else if (part == null) {
-                            pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
-                        }
-                    }
+            val wireAlert = next == Part.Message && isAgy && isAgyWireAlertFrame(delta)
+            val pending = pendingAlert as? PendingAlert.InCurrentMessage
+            if (next == Part.Message && (pending != null || part != Part.Message) && delta.isBlank()) {
+                (pending?.replay ?: messagePrefix).append(delta)
+                return
+            }
+            if (pending != null) {
+                if (next == Part.Message || part == Part.Message) {
+                    pendingAlert = null
+                    appendText(Part.Message, pending.replay.toString())
+                } else {
+                    pendingAlert = PendingAlert.BeforeBoundary(pending.message)
                 }
             }
-            appendText(next, delta)
+            if (wireAlert) {
+                pendingAlert = PendingAlert.InCurrentMessage(delta.trim(), StringBuilder(messagePrefix).append(delta))
+                messagePrefix.clear()
+                return
+            }
+            // Take the prefix before switching parts, or drop it even when continuing the same reasoning.
+            val chunk = if (next == Part.Message && messagePrefix.isNotEmpty()) {
+                messagePrefix.append(delta).toString()
+            } else delta
+            messagePrefix.clear()
+            appendText(next, chunk)
+        }
+
+        private fun isAlertMessage(): Boolean = isAgy && part == Part.Message && isAgyAlertSegment(text)
+
+        private suspend fun currentAlertAtBoundary(): String? {
+            if (!isAlertMessage()) return (pendingAlert as? PendingAlert.InCurrentMessage)?.message
+            val alert = text.toString().trim()
+            discardMessage()
+            return alert
+        }
+
+        private suspend fun discardMessage() {
+            if (part != Part.Message) return
+            part = null
+            text.clear()
+            host.discardStreamingOutput()
         }
 
         private fun Part.startedEvent(): AgentStreamEvent = when (this) {
@@ -1602,11 +1607,9 @@ internal class AcpLlmProvider(
                 flush(finalMessage = false, duringNormalPhase = true)
                 part = next
                 text.append(delta)
-                partEmittedToSink = true
                 sink.emit(next.startedEvent())
             } else {
                 text.append(delta)
-                partEmittedToSink = true
             }
             sink.emit(next.deltaEvent(delta)) {
                 val current = part ?: return@emit emptyList()
@@ -1618,7 +1621,6 @@ internal class AcpLlmProvider(
 
         private suspend fun flush(
             finalMessage: Boolean,
-            discardBlankMessage: Boolean = false,
             trailing: List<AgentCommit> = emptyList(),
             publishEnd: Boolean = true,
             patchSettings: SettingsPatch? = null,
@@ -1627,27 +1629,9 @@ internal class AcpLlmProvider(
             deferReasoningSeal: Boolean = false,
             sealDeferredHandover: Boolean = false,
         ) {
-            val endingPart = part
-            var discardedEmittedAlert = false
-            if (isAgy && !finalMessage) {
-                val pending = pendingAlert
-                if (part == Part.Message && isAgyAlertSegment(text)) {
-                    pendingAlert = PendingAlert.BeforeBoundary(text.toString().trim())
-                    discardedEmittedAlert = partEmittedToSink
-                    part = null
-                    text.clear()
-                    partEmittedToSink = false
-                } else if (pending is PendingAlert.InCurrentMessage) {
-                    pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
-                }
-            }
-            if (discardedEmittedAlert) {
-                host.discardStreamingOutput()
-            }
-            if (discardBlankMessage && part == Part.Message && text.isBlank()) {
-                part = null
-                text.clear()
-                partEmittedToSink = false
+            messagePrefix.clear()
+            if (!finalMessage) {
+                currentAlertAtBoundary()?.let { pendingAlert = PendingAlert.BeforeBoundary(it) }
             }
             val output = when (part) {
                 Part.Reasoning -> StableReasoning(ResponseItem.Reasoning(
@@ -1661,10 +1645,7 @@ internal class AcpLlmProvider(
                 }
                 null -> null
             }
-            val isNormalTextProgress = duringNormalPhase &&
-                !finalMessage &&
-                output is AssistantMessage &&
-                output.text.isNotBlank()
+            val isNormalTextProgress = duringNormalPhase && output is AssistantMessage.Commentary
             val progressReset = if (isNormalTextProgress &&
                 shouldEmitAcpProgressReset(initialRecoveryState.attempt, progressResetPersisted)
             ) {
@@ -1702,8 +1683,7 @@ internal class AcpLlmProvider(
             }
             part = null
             text.clear()
-            partEmittedToSink = false
-            if (endingPart != null && publishEnd && !discardedEmittedAlert) {
+            if (output != null && publishEnd) {
                 try {
                     sink.emit(AgentStreamEvent.PartEnded)
                 } catch (emitFailure: Exception) {
@@ -2000,7 +1980,15 @@ internal class AcpLlmProvider(
             }
             val status = explicitStatus ?: "pending"
             val previous = call?.pending
-            flush(finalMessage = false, duringNormalPhase = true)
+            // A known ordinary tool can advance the host frontier without ending the logical message.
+            val ordinaryUpdate = updateType == "tool_call_update" && call != null &&
+                !call.isPersistedAsk && call.invalidAskReason == null &&
+                call.payload.stringField("name")?.withoutNul() != "ask_question" && !isNativeAsk
+            if (part == Part.Reasoning || !ordinaryUpdate ||
+                pendingAlert is PendingAlert.InCurrentMessage || isAlertMessage()
+            ) {
+                flush(finalMessage = false, duringNormalPhase = true)
+            }
             if (quarantineStarted) return
             if (parsed != null) {
                 if (parsed is NativeAskParseResult.Invalid) {

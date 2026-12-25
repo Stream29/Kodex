@@ -25,6 +25,14 @@ public interface AgentSummaryStore {
     public fun openTab(owner: Any, seed: AgentSummary): Unit
 
     /**
+     * Registers each new tab owner and its seed in [entries] order, publishing once for the
+     * whole batch. Each owner retains its summary independently of catalog ownership until
+     * [closeTab] or [closeTabs], even if notification fails. Empty batches do nothing.
+     * @throws Throwable if publication fails to notify observers and no handler returns normally.
+     */
+    public fun openTabs(entries: List<Pair<Any, AgentSummary>>): Unit
+
+    /**
      * Retains the tab and metadata but makes execution facts unknown and rejects further writes
      * to this missing instance. Unknown owners and repeated reports have no effect.
      * @throws Throwable if notification fails without a normally returning handler.

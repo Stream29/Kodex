@@ -25,6 +25,7 @@ import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft
 import io.github.stream29.kodex.cli.app.forwardDraftSubmitIfEligible
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.env.protocol.formatEnvironmentDirectory
@@ -32,6 +33,9 @@ import kotlinx.browser.document
 import kotlinx.coroutines.delay
 import org.w3c.dom.HTMLTextAreaElement
 import kotlin.js.js
+
+private fun List<EnvironmentDescriptor>.hasOnlineEnvironment(): Boolean =
+    any { it.status == EnvironmentStatus.Online }
 
 @Composable
 internal fun ComposeNewSessionScreen(
@@ -54,7 +58,9 @@ internal fun ComposeNewSessionScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Text("Start a new session", style = MaterialTheme.typography.headlineMedium)
-            if (environments.none { it.status == EnvironmentStatus.Online }) {
+            val online = environments.hasOnlineEnvironment()
+            val block by viewModel.submissionBlock.collectAsState()
+            if (!online) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     val cwd = viewModel.settings.collectAsState().value.cwd
                     if (cwd != null) {
@@ -64,25 +70,30 @@ internal fun ComposeNewSessionScreen(
                     ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand)
                 }
             } else {
-                val block by viewModel.submissionBlock.collectAsState()
-                val submitting by viewModel.submitting.collectAsState()
-                val composer = viewModel.composer
-                val draft by composer.state.collectAsState()
-                val submitRevision: (Long) -> Unit = { viewModel.forwardDraftSubmitIfEligible(it, onSubmit) }
                 block?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                ComposeComposerCard(
-                    variant = ComposerCardVariant.Hero,
-                    editor = {
-                        NewSessionDraft(viewModel, newLineKey, onSubmit = submitRevision)
-                    },
-                    trailingAction = {
-                        ComposerPrimaryActionButton(
-                            label = "Send",
-                            enabled = !submitting && block == null && draft.text.isNotBlank(),
-                            onClick = { submitRevision(composer.state.value.revision) },
-                        )
-                    },
-                )
+            }
+            val submitting by viewModel.submitting.collectAsState()
+            val composer = viewModel.composer
+            val draft by composer.state.collectAsState()
+            val submitRevision: (Long) -> Unit = { revision ->
+                if (online && viewModel.environments.value.hasOnlineEnvironment()) {
+                    viewModel.forwardDraftSubmitIfEligible(revision, onSubmit)
+                }
+            }
+            ComposeComposerCard(
+                variant = ComposerCardVariant.Hero,
+                editor = {
+                    NewSessionDraft(viewModel, newLineKey, onSubmit = submitRevision)
+                },
+                trailingAction = {
+                    ComposerPrimaryActionButton(
+                        label = "Send",
+                        enabled = online && !submitting && block == null && draft.text.isNotBlank(),
+                        onClick = { submitRevision(composer.state.value.revision) },
+                    )
+                },
+            )
+            if (online) {
                 val baseStatus = rememberComposeAgentStatusRenderer(
                     heroComposer = true,
                     onOperationFailure = onOperationFailure,

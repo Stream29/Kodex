@@ -10,13 +10,32 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
  * [shutdown] ends the local registry, not the shared connection or Home scope.
  */
 public interface AgentTabRegistry {
-    /** Restored handles reported missing before their first successful activation. */
-    public val initialNotFound: kotlinx.coroutines.flow.Flow<AgentTabViewModel>
+    /**
+     * Non-empty batches for a single application consumer, without replay. Each batch contains
+     * the original restored handles confirmed missing by one result before they first became
+     * ready. Agent IDs are distinct within a batch. Independent results need not be combined.
+     */
+    public val initialNotFoundBatches: kotlinx.coroutines.flow.Flow<List<AgentTabViewModel>>
 
     /** Local admission only. An inactive acquisition restores a tab without starting a binding. */
     public suspend fun acquire(
         agentId: AgentId, activate: Boolean = true,
     ): AgentTabViewModel
+
+    /**
+     * Returns one local handle per distinct ID in [agentIds], in first-occurrence order,
+     * without activating tabs or waiting for the network. Empty input returns immediately,
+     * even after shutdown. Existing handles keep their identity and binding.
+     *
+     * The caller assumes responsibility for releasing all returned handles. On failure no
+     * handles are handed off and the registry releases only those created by this call.
+     * @throws IllegalStateException if the registry is closed for non-empty input.
+     * @throws kotlinx.coroutines.CancellationException if caller or registry cancellation is
+     * detected during admission.
+     * @throws Throwable if a summary notification failure propagates or another local
+     * admission step fails.
+     */
+    public suspend fun acquireRestored(agentIds: List<AgentId>): List<AgentTabViewModel>
 
     /** Detach this exact handle. The caller waits for shutdown outside navigation admission. */
     public suspend fun release(target: AgentTabViewModel): Unit
