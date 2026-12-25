@@ -27,7 +27,10 @@ public expect fun SessionGroupsContent(
     onCollapse: (() -> Unit)? = null,
 )
 
-/** Shared rendering and row-menu lifecycle for Sessions and Tasks. */
+/**
+ * Shared rendering and row-menu lifecycle for Sessions and Tasks.
+ * Supply [currentShowArchived] to check the source catalog's filter between recompositions.
+ */
 @Composable
 public expect fun SessionCatalogPanel(
     title: String,
@@ -51,5 +54,6 @@ public expect fun SessionCatalogPanel(
     onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit = {},
     onRetry: () -> Unit = {},
     onCollapse: (() -> Unit)? = null,
+    currentShowArchived: () -> Boolean = { showArchived },
     current: (SessionGroupRow.Entry) -> Boolean,
 )

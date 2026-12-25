@@ -32,6 +32,7 @@ public actual fun TasksCatalogContent(
         onToggleTaskEnvironment = viewModel::toggleEnvironment,
         onIdleLimit = { if (it.hiddenCount == null) viewModel.showLessIdle() else viewModel.showMoreIdle() },
         onRetry = viewModel::refresh, onCollapse = onCollapse,
+        currentShowArchived = { viewModel.state.value.showArchived },
         current = { row ->
             val currentState = viewModel.state.value
             val status = row.taskStatus

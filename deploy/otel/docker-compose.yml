@@ -79,8 +79,10 @@ services:
     volumes:
       - ./grafana/provisioning/alerting:/etc/grafana/provisioning/alerting:ro
       - ./grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
-      - ./grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
-      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+      # Select files, not directories: optional JFR provisioning must not load in Phase 1.
+      - ./grafana/provisioning/datasources/prometheus.yaml:/etc/grafana/provisioning/datasources/prometheus.yaml:ro
+      - ./grafana/provisioning/datasources/tempo.yaml:/etc/grafana/provisioning/datasources/kodex.yaml:ro
+      - ./grafana/dashboards/kodex-phase1.json:/var/lib/grafana/dashboards/kodex-phase1.json:ro
       - grafana-data:/var/lib/grafana
     networks: [telemetry]
 

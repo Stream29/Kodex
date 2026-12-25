@@ -14,6 +14,70 @@ Production uses the existing macOS Docker Desktop engine (`desktop-linux`), not 
 
 Tempo's time retention does not enforce a byte cap. Place the entire `/var/tempo` mount on a dedicated **quota-backed** directory or filesystem (see below). When the cap is reached, retention may fall short of 7 days or writes may fail; do not use an unbounded shared directory. Prometheus's size cap is not a filesystem quota: reserve additional space for its active head, WAL and compaction, and monitor the backing filesystem. Neither service ever writes telemetry to the application's databases.
 
+## Optional JFR profiling (isolated rehearsal only)
+
+JFR profiling is an opt-in overlay. The unchanged first-phase stack remains the
+five services in `docker-compose.yml` plus `docker-compose.prod.yml`; do not add
+the overlay unless the profiling budget and private certificates have been
+approved.
+
+Use the disposable project, `dc` function, private `$D`, probe trust mount and two synthetic JVMs from Phase D below. Reserve an unused loopback port, verify both image digests against the overlay and keep notifications disabled. Check the two configurations separately:
+
+```bash
+dc config --services  # five, without profile secrets
+export KODEX_PYROSCOPE_DATA_DIR="$D/pyroscope" KODEX_PYROSCOPE_SECRET_DIR="$D/profile-secrets"
+export KODEX_PYROSCOPE_PROXY_PORT=24040
+jfrdc() { dc -f docker-compose.jfr.yml "$@"; }
+jfrdc config --quiet
+jfrdc config --services  # seven
+```
+
+The overlay adds only `grafana/pyroscope:2.5.1` and `nginx:1.27-alpine`.
+Pyroscope has no published port and is reachable only from the profile network.
+NGINX publishes the profile endpoint on `127.0.0.1:${KODEX_PYROSCOPE_PROXY_PORT:-14040}`
+and is also reachable by Grafana on the telemetry network. JVM writes and the
+two read roles use separate bearer files and separate client certificates. The
+writer permits only `POST /push.v1.PusherService/Push`; Grafana permits only
+`ProfileTypes` and `SelectMergeStacktraces`; the 1901 reader permits only
+`SelectSeries` and `SelectMergeStacktraces`. TLS is required at the proxy,
+request bodies are bounded, and proxy caching, retries, tenant headers and
+request-body logging are disabled.
+
+Verify a separate hard quota on the pre-created `/data` bind source (UID 10001 writable). Compose does not enforce a host quota. Never share a volume, client CA, token or proxy across environments. Use these files outside Git; grant only the required UIDs read access to file secrets:
+
+- Proxy (101): `server.crt` with IP SAN `127.0.0.1` and DNS SAN `pyroscope-proxy`, `server.key`, `client-ca.pem` and all three token files. Use TLS 1.2+ and clientAuth certificates with the **entire** subject `CN=kodex-writer`, `CN=kodex-grafana` or `CN=kodex-1901`. Issue three independent random tokens, each 64 lowercase hex characters on one line: `writer.token`, `grafana.token`, `1901.token`. Never reuse OTLP credentials or dump the generated NGINX configuration.
+- Grafana (472): only `grafana.token`, `grafana.crt`, `grafana.key` and `server-ca.pem` for this integration. Provisioning reads these files into secure fields. The telemetry network carries HTTPS; only the private proxy-to-Pyroscope hop uses HTTP.
+- JVM and 1901 each need their own matching client chain/key, bearer and trust for `server-ca.pem`. Configure the writer's TLS identity on its HTTPS client (a private process keystore if using JSSE defaults); a bearer alone is insufficient. Verify CA and SAN without weakening global trust or changing OTLP credentials. 1901 separately reads coverage via the existing Prometheus `GET /api/v1/query_range`, not the profile proxy.
+
+The backend-side contract remains independent of this Compose overlay:
+`KODEX_JFR_PROFILING_ENABLED` defaults to false and is effective only with
+`KODEX_OTEL_ENABLED=true`; `KODEX_PYROSCOPE_PUSH_ENDPOINT` is the HTTPS base
+(`https://127.0.0.1:14040` at the default port, `https://127.0.0.1:24040` here) and the writer appends
+`/push.v1.PusherService/Push`; `KODEX_PYROSCOPE_BEARER_TOKEN` is a distinct
+secret. The default hard limits are 10 ms sampling, 512 allocation events/s,
+60 s buckets with 10 s lateness, 4 active buckets, depth 64, 2048 unique
+stacks, 1 MiB encoded profile, queue 8, one in-flight push, and 3 s connect /
+5 s request / 64 KiB response HTTP budgets. Reconcile any overrides with the proxy (1536 KiB writes, 32 KiB reads), backend and capacity limits first.
+
+`pyroscope.yaml` selects v2 filesystem storage, synchronous segment writes,
+disabled self-profiling/analytics, and a non-zero `48h` retention period. The
+profile endpoint is configured in `grafana/provisioning/datasources/kodex.yaml`
+with UID `kodex-pyroscope`. Tempo correlations extract only the four Resource
+attributes (`service.name`, deployment environment, instance UUID and version)
+and span `startTime` in milliseconds. A valid link opens
+`kodex-jfr-flamegraph` with `time.window=120000`; it never manufactures a
+Pyroscope profile ID. The dashboard has separate execution and allocation
+`queryType=profile` panels with exact equality matchers for all four labels.
+The lower panels show source sample counts, allocation weight, active push states, cumulative drops, bucket age and queue depth at scrape time. They do not fill missing data with zeros. Tempo can retain a trace for seven days even after its 48-hour profiles expire.
+
+### Acceptance, capacity and rollback
+
+1. Record the five-service baseline. In the isolated overlay recreate Grafana with its optional mounts and add only `pyroscope` and `pyroscope-proxy`. Check role and method restrictions, certificate verification, absence of bodies and tenant headers in logs/upstream metadata, and no host Pyroscope port. Use `KODEX_JFR_PROFILING_ENABLED=true` only in the isolated JVMs with the writer settings above.
+2. Run distinct execution and allocation hotspots across two JVMs, including concurrent background work and a restart. From **Explore → Kodex Tempo**, open a slow server span and follow **JFR | Same JVM around span start**. Verify all four labels, including the selected row's UUID, and start ±60 s by bucket start, not the full long span. Missing, conflicting or unknown identities must not broaden queries. Compare `jfr_exec:samples:count:events:count` counts and `jfr_alloc:space:bytes:events:count` estimated bytes with source buckets and 1901 readback. Allow settlement and scrape delay; check the following two minutes as well. Missing, sparse, stale or inconsistent evidence is not success. For a lost receipt, read back once visible; never replay a push.
+3. Before comparing baseline, sampling and concurrent push/query loads, set numeric limits for throughput, p95, SSE first frame, CPU, RSS, GC, I/O, network and loss. Use the smaller remaining host/engine budget after reserves. Add 1.25 CPUs, 1152 MiB and up to 60 MiB rotated logs for both containers, plus N JVMs' sampling/queue costs, extra metrics, TSDB and query peaks. For N JVMs the encoded ceiling is `2 × N × 1 MiB/min` before framing. Size the hard quota from **measured peak on-disk growth/s × (172800 s + cleanup lag)** plus compaction copies, DLQ, metastore, Raft/WAL and safety reserve. Separately bound local JFR repository permissions, age, size and quota, including open chunks, concurrent recordings and crash residue.
+4. Stop new writes at the agreed high-water mark. Rehearse saturation and restart only on disposable storage. Require eviction, free-space recovery and readable indexes before resuming new buckets; retain historical gaps. Missing measurements, leakage or exceeded limits block rollout.
+5. Roll back by disabling only `KODEX_JFR_PROFILING_ENABLED` and restarting the identified test JVMs with OTel unchanged. Stop and remove only `pyroscope-proxy` and `pyroscope` with `jfrdc`; recreate Grafana using `dc` without the overlay. Check removal of the correlation, dashboard and prunable source, revoke profile credentials, and confirm no new writes or leaked resources. Verify traces, metrics, readiness, requests, SSE, log triage and watermarks. Retain redacted evidence and release only this run's fixtures; do not delete shared data or other recordings.
+
 ## Phase D: isolated Docker Desktop rehearsal
 
 Use Engine **28 or later** and Compose v2+. Before starting, check the capacity gate below, the coordinator's build checks and the candidate JAR digest. Work in a clean Bash shell (no production credentials, JVM options, proxy settings or `.env`). Set `D` to a new private absolute directory outside Git, `JAVA_HOME` to the isolated JDK and `JAR` to the absolute path of the candidate with embedded web assets. Supply these isolated fixtures first:

@@ -460,7 +460,7 @@ internal class CloudBackendAssembly(
                 )
                 val cliBackend = CloudCliBackend(
                     admission, sessions, persistence.scheduleService, providers, unified, edits, acpClientConfigService,
-                    acpUsage, shellCatalog, mcp, mcpLogin, agent, asks, repository, remote, api,
+                    acpUsage, shellCatalog, mcp, mcpLogin, agent, asks, sessionStore, remote, api,
                     turnStore, terminalOperations, environmentConnectStore, oauth,
                     resolvedBackendUrl::get, activeHub.clock,
                     environmentBridge, executionAdmission,

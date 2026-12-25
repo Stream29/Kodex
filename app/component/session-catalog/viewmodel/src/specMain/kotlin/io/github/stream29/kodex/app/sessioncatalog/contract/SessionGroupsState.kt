@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.app.session.contract.AgentTabRole
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.flow.SharedFlow
@@ -49,6 +51,20 @@ public data class SessionCatalogRow(
     public val environmentId: String,
     public val lifecycleKind: SessionLifecycleKind?,
 )
+
+/**
+ * Returns the target archived flag for a known root: `true` to archive an active root,
+ * `false` to unarchive an archived root when [showArchived] is enabled, or `null` for no action.
+ */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun AgentSummary?.catalogArchiveTarget(showArchived: Boolean): Boolean? {
+    if (this == null || role != AgentTabRole.Root) return null
+    return when (lifecycle?.value) {
+        SessionLifecycle.Active -> true
+        is SessionLifecycle.Archived -> if (showArchived) false else null
+        SessionLifecycle.Scheduled, null -> null
+    }
+}
 
 public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)
 

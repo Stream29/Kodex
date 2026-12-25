@@ -122,8 +122,13 @@ internal class ApplicationViewModelImpl(
         }
 
         override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
+            currentCoroutineContext().ensureActive()
             ensureOpen()
-            if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
+            val accepted = commands.async(start = CoroutineStart.UNDISPATCHED) {
+                currentCoroutineContext().ensureActive()
+                if (archived) sessions.archiveSession(rootAgentId) else sessions.unarchiveSession(rootAgentId)
+            }
+            awaitAccepted(accepted)
         }
 
         override suspend fun requestDelete(rootAgentId: AgentId) { openDelete(rootAgentId, null) }
@@ -478,18 +483,7 @@ internal class ApplicationViewModelImpl(
             navigation.value.tabs.firstOrNull { it === persisted }
         }
         accepted.invokeOnCompletion { submissionGate.value = false }
-        try {
-            return accepted.await()
-        } catch (cancelled: CancellationException) {
-            if (!currentCoroutineContext().isActive) {
-                // async failures otherwise disappear once the only waiter unmounts.
-                // Only the abandoned path installs a reporter: a live waiter receives
-                // the original exception through its existing operation-failure path.
-                // This observer is also owned/cancelled/joined by Application.
-                commands.launch { accepted.await() }
-            }
-            throw cancelled
-        }
+        return awaitAccepted(accepted)
     }
 
     override suspend fun openSettings(
@@ -672,6 +666,21 @@ internal class ApplicationViewModelImpl(
 
     override fun close() {
         closeOwnedResources()
+    }
+
+    private suspend fun <T> awaitAccepted(accepted: Deferred<T>): T {
+        try {
+            return accepted.await()
+        } catch (cancelled: CancellationException) {
+            if (!currentCoroutineContext().isActive) {
+                // async failures otherwise disappear once the only waiter unmounts.
+                // Only the abandoned path installs a reporter: a live waiter receives
+                // the original exception through its existing operation-failure path.
+                // This observer is also owned/cancelled/joined by Application.
+                commands.launch { accepted.await() }
+            }
+            throw cancelled
+        }
     }
 
     private data class TabPartition(

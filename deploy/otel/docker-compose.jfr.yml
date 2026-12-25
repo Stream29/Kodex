@@ -1,0 +1,102 @@
+# Opt in only after docker-compose.yml and docker-compose.prod.yml.
+x-profile-service: &profile-service
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  read_only: true
+  logging:
+    driver: local
+    options: {max-size: "10m", max-file: "3"}
+
+services:
+  pyroscope:
+    <<: *profile-service
+    image: grafana/pyroscope:2.5.1@sha256:ffa320ec820b7d0b3c4f043d50c322172a7efad3c66a2eb3e2b3d18b9f58ecbd
+    user: "10001:10001"
+    working_dir: /
+    command: [-config.file=/etc/pyroscope/config.yaml]
+    cpus: "1.00"
+    mem_limit: 1g
+    stop_grace_period: 45s
+    networks: [profiles]
+    volumes:
+      - ./pyroscope.yaml:/etc/pyroscope/config.yaml:ro
+      - type: bind
+        source: ${KODEX_PYROSCOPE_DATA_DIR:?Provide a dedicated quota-backed Pyroscope directory}
+        target: /data
+        bind:
+          create_host_path: false
+    # Mask unused image VOLUMEs instead of allocating unbounded anonymous volumes.
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001,mode=0700
+      - /data-compactor:ro,size=4k
+      - /data-metastore:ro,size=4k
+
+  pyroscope-proxy:
+    <<: *profile-service
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    user: "101:101"
+    cpus: "0.25"
+    mem_limit: 128m
+    depends_on: [pyroscope]
+    networks: [telemetry, profiles]
+    ports:
+      - "127.0.0.1:${KODEX_PYROSCOPE_PROXY_PORT:-14040}:14040"
+    volumes:
+      - ./nginx-pyroscope.conf:/etc/nginx/nginx.conf:ro
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=8m,uid=101,gid=101,mode=0700
+    secrets: [profile_server_cert, profile_server_key, profile_client_ca, profile_writer, profile_grafana, profile_1901]
+    # Only accept literal hex tokens. Generate case-sensitive patterns on tmpfs,
+    # never in Compose substitution, image metadata or nginx argv.
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        umask 077
+        for role in writer grafana 1901; do
+          token=$$(cat "/run/secrets/profile_$$role")
+          case "$$token" in *[!0-9a-f]*) exit 1;; esac
+          [ "$${#token}" -eq 64 ]
+          case "$$role" in
+            writer) writer=$$token;;
+            grafana) [ "$$token" != "$$writer" ]; grafana=$$token;;
+            1901) [ "$$token" != "$$writer" ]; [ "$$token" != "$$grafana" ];;
+          esac
+          printf '"~^CN=kodex-%s:Bearer %s$$" %s;\n' "$$role" "$$token" "$$role"
+        done > /tmp/roles.conf
+        exec nginx -g 'daemon off;'
+
+  grafana:
+    # Merge by container path: replace only Tempo and add the JFR dashboard.
+    volumes:
+      - ./grafana/provisioning/datasources/kodex.yaml:/etc/grafana/provisioning/datasources/kodex.yaml:ro
+      - ./grafana/dashboards/kodex-jfr-flamegraph.json:/var/lib/grafana/dashboards/kodex-jfr-flamegraph.json:ro
+    # Keep optional bind mount placeholders out of the persistent Grafana volume.
+    tmpfs:
+      - /var/lib/grafana/dashboards:rw,noexec,nosuid,nodev,size=1m
+    secrets: [profile_grafana, profile_grafana_cert, profile_grafana_key, profile_server_ca]
+
+networks:
+  profiles:
+    driver: bridge
+    internal: true
+
+secrets:
+  profile_server_cert:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR:?Provide a private per-environment directory}/server.crt
+  profile_server_key:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/server.key
+  profile_server_ca:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/server-ca.pem
+  profile_client_ca:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/client-ca.pem
+  profile_writer:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/writer.token
+  profile_grafana:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/grafana.token
+  profile_1901:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/1901.token
+  profile_grafana_cert:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/grafana.crt
+  profile_grafana_key:
+    file: ${KODEX_PYROSCOPE_SECRET_DIR}/grafana.key

@@ -33,7 +33,18 @@ processors:
       metric:
         - 'resource.attributes["service.name"] != "kodex-cloud-backend"'
         - >-
-          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration))$")
+          not IsMatch(name, "^(kodex[.](provider[.]attempt[.]duration|provider[.]attempts|model[.]calls|turns|telemetry[.]dropped|http[.]server[.]requests|http[.]server[.]completions|agents[.]running|agents[.]observed_at|telemetry[.]heartbeat|sse[.]handshake_to_first_business_frame|sse[.]connection[.]duration|turn[.]enqueue[.]wait|turn[.]execution[.]duration|profiling[.](last_bucket_end|bucket_samples|bucket_weight|push_status|dropped|queue_depth)))$")
+      datapoint:
+        - >-
+          IsMatch(metric.name, "^kodex[.]profiling[.](bucket_samples|push_status)$") and
+          (not IsString(attributes["profile_type"]) or not IsMatch(attributes["profile_type"], "^(exec|alloc)$"))
+        - 'metric.name == "kodex.profiling.bucket_weight" and attributes["profile_type"] != "alloc"'
+        - >-
+          metric.name == "kodex.profiling.push_status" and
+          (not IsString(attributes["status"]) or not IsMatch(attributes["status"], "^(confirmed|rejected|unknown|unsent)$"))
+        - >-
+          metric.name == "kodex.profiling.dropped" and
+          (not IsString(attributes["reason"]) or not IsMatch(attributes["reason"], "^(late|overflow|queue_full|truncated|no_stack|data_loss|disallowed_frame|encode_limit|shutdown)$"))
   # Fail closed on transformation errors; never forward raw data via a debug/log exporter.
   transform/allowlist:
     error_mode: propagate
@@ -67,7 +78,11 @@ processors:
         statements: *scope_scrub
       - context: datapoint
         statements:
-          - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal", "request_class"])
+          - keep_keys(attributes, ["provider", "model", "operation", "outcome", "stage", "http.status_code", "error.code", "route", "method", "status_code", "termination_reason", "signal", "request_class"]) where not IsMatch(metric.name, "^kodex[.]profiling[.]")
+          - keep_keys(attributes, []) where IsMatch(metric.name, "^kodex[.]profiling[.](last_bucket_end|queue_depth)$")
+          - keep_keys(attributes, ["profile_type"]) where IsMatch(metric.name, "^kodex[.]profiling[.](bucket_samples|bucket_weight)$")
+          - keep_keys(attributes, ["profile_type", "status"]) where metric.name == "kodex.profiling.push_status"
+          - keep_keys(attributes, ["reason"]) where metric.name == "kodex.profiling.dropped"
   batch:
     timeout: 1s
     send_batch_size: 256

@@ -1,0 +1,192 @@
+{
+  "uid": "kodex-jfr-flamegraph",
+  "title": "Kodex | JFR flamegraphs",
+  "description": "JFR process samples in the selected two-minute window. These are same-window JVM samples, not request attribution; missing data is not zero.",
+  "schemaVersion": 41,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "time": {"from": "now-2m", "to": "now"},
+  "timepicker": {"refresh_intervals": [], "time_options": []},
+  "templating": {
+    "list": [
+      {
+        "name": "service_name",
+        "type": "textbox",
+        "label": "Service",
+        "hide": 0,
+        "current": {"text": "unset", "value": "unset"},
+        "query": "unset"
+      },
+      {
+        "name": "deployment_environment_name",
+        "type": "textbox",
+        "label": "Environment",
+        "hide": 0,
+        "current": {"text": "unset", "value": "unset"},
+        "query": "unset"
+      },
+      {
+        "name": "service_instance_id",
+        "type": "textbox",
+        "label": "JVM instance",
+        "hide": 0,
+        "current": {"text": "unset", "value": "unset"},
+        "query": "unset"
+      },
+      {
+        "name": "service_version",
+        "type": "textbox",
+        "label": "Version",
+        "hide": 0,
+        "current": {"text": "unset", "value": "unset"},
+        "query": "unset"
+      }
+    ]
+  },
+  "annotations": {"list": []},
+  "panels": [
+    {
+      "id": 7,
+      "type": "text",
+      "title": "Same-window JVM samples, not request attribution",
+      "gridPos": {"x": 0, "y": 0, "w": 24, "h": 4},
+      "options": {
+        "mode": "markdown",
+        "content": "Tempo opens **span start ± 1 minute**, selected by UTC bucket start. Includes concurrent and background work, not necessarily the full span. **Missing is not zero.** Health points are shown at scrape time: allow 60 s + 10 s grace, export and scrape delay. Check the next two minutes for settlement; gaps or sparse samples limit interpretation."
+      }
+    },
+    {
+      "id": 1,
+      "title": "Execution samples (count, not CPU time)",
+      "description": "jfr_exec:samples:count:events:count. Each value is an execution event sample count, not CPU time. No data is deliberately not rendered as zero.",
+      "type": "flamegraph",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 12},
+      "datasource": {"type": "grafana-pyroscope-datasource", "uid": "kodex-pyroscope"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "profile",
+          "profileTypeId": "jfr_exec:samples:count:events:count",
+          "labelSelector": "{service_name=${service_name:doublequote},deployment_environment_name=${deployment_environment_name:doublequote},service_instance_id=${service_instance_id:doublequote},service_version=${service_version:doublequote}}",
+          "maxNodes": 2048,
+          "groupBy": []
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Allocation (estimated bytes, not live size)",
+      "description": "jfr_alloc:space:bytes:events:count. Values are sampled allocation weights in bytes, not live or retained size. No data is deliberately not rendered as zero.",
+      "type": "flamegraph",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 12},
+      "datasource": {"type": "grafana-pyroscope-datasource", "uid": "kodex-pyroscope"},
+      "fieldConfig": {"defaults": {}, "overrides": []},
+      "options": {},
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "profile",
+          "profileTypeId": "jfr_alloc:space:bytes:events:count",
+          "labelSelector": "{service_name=${service_name:doublequote},deployment_environment_name=${deployment_environment_name:doublequote},service_instance_id=${service_instance_id:doublequote},service_version=${service_version:doublequote}}",
+          "maxNodes": 2048,
+          "groupBy": []
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Coverage | Latest settled bucket",
+      "description": "Samples and estimated allocation weight at each scrape. Values repeat until the next settlement. Check age before using them.",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 16, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {
+        "defaults": {
+          "custom": {"drawStyle": "points", "spanNulls": false},
+          "unit": "short"
+        },
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "B"}, "properties": [{"id": "unit", "value": "bytes"}, {"id": "custom.axisPlacement", "value": "right"}]}
+        ]
+      },
+      "options": {"legend": {"displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kodex_profiling_bucket_samples{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"}",
+          "legendFormat": "samples {{profile_type}}"
+        },
+        {
+          "refId": "B",
+          "expr": "kodex_profiling_bucket_weight_bytes{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"}",
+          "legendFormat": "allocation bytes {{profile_type}}"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "Loss | Cumulative drops by reason",
+      "description": "Counts since JVM start. Check changes, not just the last value. No DataLoss signal does not prove full coverage.",
+      "gridPos": {"x": 12, "y": 16, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"custom": {"drawStyle": "points", "spanNulls": false}}, "overrides": []},
+      "options": {},
+      "targets": [
+        {
+          "refId": "C",
+          "expr": "kodex_profiling_dropped_total{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"}",
+          "legendFormat": "dropped {{reason}}"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Push status | Active states only",
+      "description": "Unknown means the receipt is missing. Read back the original bucket; never replay it.",
+      "gridPos": {"x": 0, "y": 24, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {"defaults": {"custom": {"drawStyle": "points", "spanNulls": false}}, "overrides": []},
+      "options": {"legend": {"displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "refId": "D",
+          "expr": "kodex_profiling_push_status{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"} > 0",
+          "legendFormat": "push {{profile_type}}/{{status}}"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Coverage | Bucket age and queue depth",
+      "description": "Age = query time minus last settled bucket end. A growing age, negative age, or a missing point requires investigation even if the Collector still exposes cached values.",
+      "gridPos": {"x": 12, "y": 24, "w": 12, "h": 8},
+      "datasource": {"type": "prometheus", "uid": "kodex-prometheus"},
+      "fieldConfig": {
+        "defaults": {"custom": {"drawStyle": "points", "spanNulls": false}},
+        "overrides": [
+          {"matcher": {"id": "byFrameRefID", "options": "E"}, "properties": [{"id": "unit", "value": "s"}]},
+          {"matcher": {"id": "byFrameRefID", "options": "F"}, "properties": [{"id": "custom.axisPlacement", "value": "right"}]}
+        ]
+      },
+      "options": {},
+      "targets": [
+        {
+          "refId": "E",
+          "expr": "time() - (kodex_profiling_last_bucket_end_seconds{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"} > 0)",
+          "legendFormat": "age of last settled bucket"
+        },
+        {
+          "refId": "F",
+          "expr": "kodex_profiling_queue_depth{service_name=\"${service_name}\",deployment_environment_name=\"${deployment_environment_name}\",service_instance_id=\"${service_instance_id}\",service_version=\"${service_version}\"}",
+          "legendFormat": "queue depth"
+        }
+      ]
+    }
+  ]
+}

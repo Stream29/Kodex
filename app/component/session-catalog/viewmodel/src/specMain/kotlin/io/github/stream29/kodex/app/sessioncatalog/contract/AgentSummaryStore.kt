@@ -62,8 +62,15 @@ public interface AgentSummaryStore {
  * Valid from registration until close. Closed tickets ignore confirmations and accept no rows.
  * Confirm a successful command once on its original ticket. Confirmations require a present,
  * non-missing summary and cannot cross explicit absence or root deletion. Ordinary eviction
- * followed by reload is allowed. Only the confirmed field advances, in confirmation order,
- * protecting it from reads started before confirmation.
+ * followed by reload is allowed. A supplied name or lifecycle (including explicit null)
+ * is ordered independently by read start. Equal values count as observations; omissions do not.
+ * A confirmation fences older reads of its field even across ordinary eviction. A conflicting
+ * observation delivered since command start wins provisionally: success is not a server version.
+ *
+ * Both factories return null when no follow-up is needed. Otherwise hand off the returned
+ * [SummaryRepair] before closing this ticket, read the target once and close the repair on
+ * every exit. Overlapping observations or another in-flight ticket can require this read.
+ * If notification throws, the store releases any repair it could not return.
  */
 public interface SummaryRead : AutoCloseable {
     public val startSeq: Long
@@ -75,16 +82,33 @@ public interface SummaryRead : AutoCloseable {
     public fun commit(rows: List<AgentSummary>, catalog: Any? = null, missing: Set<AgentId> = emptySet(), retained: Set<AgentId> = emptySet()): Set<AgentId>
 
     /**
-     * Confirms the name sent by a successful rename.
+     * Confirms the name sent by a successful rename. Pass the summary's [rootAtStart] after
+     * taking this ticket and before sending, or null if unknown. Conflicting roots invalidate
+     * the receipt. If ownership remains unknown only the follow-up read can supply a name.
      * @throws Throwable if notification fails without a normally returning handler.
      */
-    public fun rename(id: AgentId, name: String): Unit
+    public fun rename(id: AgentId, name: String, rootAtStart: AgentId?): SummaryRepair?
 
     /**
      * Confirms the returned lifecycle for the matching root even if the command changed nothing.
      * @throws Throwable if notification fails without a normally returning handler.
      */
-    public fun lifecycle(id: AgentId, lifecycle: SessionLifecycle): Unit
+    public fun lifecycle(id: AgentId, lifecycle: SessionLifecycle): SummaryRepair?
+}
+
+/** One-shot read for the original target and field only. Never creates a row or another repair. */
+public interface SummaryRepair : AutoCloseable {
+    /**
+     * Consumes this ticket before publication. Only a malformed first result returns false:
+     * the target and known roots must match, only roots have no parent, no agent is its own
+     * parent, and lifecycle requires a root with a supplied lifecycle. True does not imply
+     * publication: stale, closed and already consumed tickets have no effect.
+     * @throws Throwable if notification fails without a normally returning handler.
+     */
+    public fun accept(found: TabLookup.Found): Boolean
+
+    /** Releases an unused ticket, including on cancellation, NotFound or read failure. Idempotent. */
+    public override fun close(): Unit
 }
 
 public fun SubagentSummary.summary(lifecycle: SessionLifecycle? = null): AgentSummary = AgentSummary(

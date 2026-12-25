@@ -41,6 +41,7 @@ public actual fun SessionGroupsContent(
         onToggleEnvironment = { viewModel.toggleEnvironment(it, focused.value) },
         onLimit = { if (it.hiddenCount == null) viewModel.showLess(it.key) else viewModel.showMore(it.key) },
         onRetry = viewModel::refresh, onCollapse = onCollapse,
+        currentShowArchived = { viewModel.state.value.showArchived },
         current = { row -> viewModel.state.value.let {
             it.isEnvironmentExpanded(row.environmentId, focused.value) && it.isDirectoryExpanded(row.key, focused.value) &&
                 it.visibleEntries(row.key).any { entry -> entry.agentId == row.agentId }
@@ -75,11 +76,13 @@ public actual fun SessionCatalogPanel(
     onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit,
     onRetry: () -> Unit,
     onCollapse: (() -> Unit)?,
+    currentShowArchived: () -> Boolean,
     current: (SessionGroupRow.Entry) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
     val latestFailure = rememberUpdatedState(onFailure)
     val latestCopy by rememberUpdatedState(onCopyId)
+    val latestShowArchived by rememberUpdatedState(currentShowArchived)
     val isCurrent by rememberUpdatedState(current)
     var menu by remember { mutableStateOf<SessionGroupMenu?>(null) }
     fun runCommand(command: suspend () -> Unit) {
@@ -106,14 +109,18 @@ public actual fun SessionCatalogPanel(
         LaunchedEffect(captured, valid) { if (!valid) dismiss() }
         if (row != null && valid) {
             val reader = LocalAgentSummaryReader.current
-            fun admit(): Boolean {
+            val archiveTarget = reader.readSummary(row.agentId).catalogArchiveTarget(showArchived)
+            fun admit(accept: () -> Boolean = { true }): Boolean {
                 if (menu !== captured) return false
-                val eligible = captured.origin.isPlaced && isCurrent(row)
-                return dismiss() && eligible
+                if (!captured.origin.isPlaced || !isCurrent(row)) {
+                    dismiss()
+                    return false
+                }
+                return accept() && dismiss()
             }
-            fun consume(command: suspend (AgentId) -> Unit) {
-                if (!admit()) return
-                runCommand { if (isCurrent(row)) command(row.agentId) }
+            fun consume(command: suspend (AgentId) -> Unit, accept: () -> Boolean = { true }) {
+                if (!admit(accept)) return
+                runCommand { if (isCurrent(row) && accept()) command(row.agentId) }
             }
             fun copyId() {
                 if (!scope.isActive) return
@@ -129,8 +136,14 @@ public actual fun SessionCatalogPanel(
                 onDelete = onDelete?.let { action -> { if (reader.canDelete(row.agentId)) consume(action) } },
                 deleteEnabled = reader.canDelete(row.agentId),
                 onCopyId = onCopyId?.let { ::copyId },
-                onSetArchived = onSetArchived?.let { action ->
-                    { id, archived -> if (id == row.agentId) consume { action(it, archived) } }
+                onSetArchived = onSetArchived?.takeIf { archiveTarget != null }?.let { action ->
+                    { id, archived ->
+                        if (id == row.agentId && archived == archiveTarget) {
+                            consume(command = { action(it, archived) }) {
+                                reader.readSummary(id).catalogArchiveTarget(latestShowArchived()) == archived
+                            }
+                        }
+                    }
                 },
             )
         }

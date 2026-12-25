@@ -54,6 +54,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
@@ -499,6 +500,19 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry =
         projections.getEntry(rootAgentId)
+
+    public suspend fun readRootLifecycle(rootAgentId: AgentId): SessionLifecycle = dbTransaction {
+        val row = AgentsTable
+            .select(AgentsTable.sessionType, AgentsTable.archivedAt)
+            .where { AgentsTable.agentId eq rootAgentId.value }
+            .singleOrNull()
+        requireNotNull(row) { "Session $rootAgentId does not exist." }
+        val type = PostgresSessionType.fromWireName(row[AgentsTable.sessionType])
+        require(type != PostgresSessionType.Subagent) {
+            "Agent $rootAgentId is a child agent, not a root Session."
+        }
+        type.rootLifecycle(row[AgentsTable.archivedAt])
+    }
 
     public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
         projections.runningAgents(agentIds)

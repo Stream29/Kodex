@@ -235,8 +235,11 @@ public interface EnvironmentPreviewViewModel {
     /** Changes only the layout of a rendered, bundled HTML document. */
     public fun toggleExpanded()
 
-    /** Sends exactly the displayed HTML target. Duplicate clicks while awaiting a result are ignored. */
-    public fun openHtmlLocally()
+    /**
+     * Asks the environment to open the on-disk file at [location] without waiting for a preview
+     * or changing the draft. Ignores stale addresses and duplicate clicks while opening.
+     */
+    public fun openFileLocally(location: EnvironmentFileLocation)
 
     /** Rereads the slot's current location with its current root without reactivating the pane or replaying device open. */
     public fun retryFile()

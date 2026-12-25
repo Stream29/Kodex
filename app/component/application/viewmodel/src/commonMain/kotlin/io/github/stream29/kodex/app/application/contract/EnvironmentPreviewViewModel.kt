@@ -302,11 +302,10 @@ internal class EnvironmentPreviewViewModelImpl(
         }
     }
 
-    override fun openHtmlLocally() {
+    override fun openFileLocally(location: EnvironmentFileLocation) {
         if (!acceptsInteraction()) return
         val file = currentFile() ?: return
-        if (file.loadedPayload?.kind != EnvironmentFileKind.Html || file.openLocalState == EnvironmentOpenLocalState.Opening) return
-        val location = file.location
+        if (file.location != location || file.openLocalState == EnvironmentOpenLocalState.Opening) return
         val request = generation
         mutableState.value = file.copy(openLocalState = EnvironmentOpenLocalState.Opening)
         localOpenJob = scope.launch(start = CoroutineStart.LAZY) {
@@ -473,8 +472,7 @@ internal class EnvironmentPreviewViewModelImpl(
 
     private fun readFile(location: EnvironmentFileLocation, htmlBundleRoot: String?) {
         val request = replaceContent()
-        val initial = EnvironmentPreviewState.File(location, htmlBundleRoot)
-        mutableState.value = initial
+        mutableState.value = EnvironmentPreviewState.File(location, htmlBundleRoot)
         loadJob = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
                 EnvironmentFileLoadState.Loaded(port.readFile(location))
@@ -490,10 +488,10 @@ internal class EnvironmentPreviewViewModelImpl(
                 mutableState.value = current.copy(loadState = loaded)
                 return@launch
             }
-            val updated = installPayload(
-                if (payload.kind == EnvironmentFileKind.Html) current else initial,
-                payload, payload.textAdmission(),
-            )
+            val file = if (payload.kind != EnvironmentFileKind.Html && current.htmlBundleRoot != htmlBundleRoot) {
+                current.copy(htmlBundleRoot = htmlBundleRoot)
+            } else current
+            val updated = installPayload(file, payload, payload.textAdmission())
             mutableState.value = updated
             bundleIfNeeded(updated, payload, request)
         }

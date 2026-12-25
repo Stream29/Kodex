@@ -12,7 +12,7 @@ import io.github.stream29.kodex.agentsession.AskOperations
 import io.github.stream29.kodex.agentsession.CreationConditions
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
+import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentsession.readAgentCommits
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -121,7 +121,7 @@ internal class CloudCliBackend(
     private val login: McpLogin,
     private val agent: AgentControlOperations,
     private val asks: AskOperations,
-    private val repository: KodexSessionRepository,
+    private val repository: PostgresKodexSessionRepository,
     private val remote: RemoteMcpService,
     private val client: OpenAiClient,
     private val turnStore: TurnStore,
@@ -238,7 +238,7 @@ internal class CloudCliBackend(
         val core = agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core
         val status = agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
-        val lifecycle = if (isRoot) repository.getEntry(agentId).lifecycle else null
+        val lifecycle = if (isRoot) repository.readRootLifecycle(agentId) else null
         val position = core.state.value.durablePosition
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(

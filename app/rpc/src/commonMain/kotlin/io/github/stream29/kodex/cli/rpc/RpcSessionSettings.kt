@@ -146,12 +146,11 @@ internal class RpcSessionSettingsSource private constructor(
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
         val performRename = renameAgent ?: return false
         if (!isCurrent()) return false
-        val trimmed = sessionName.trim()
-        require(trimmed.isNotBlank())
+        require(sessionName.isNotBlank())
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return false
         if (expected.revision != expectedRevision) return false
         checkOwner()
-        binding.renameAgent { performRename(trimmed) }
+        binding.renameAgent { performRename(sessionName) }
         true
     }
 

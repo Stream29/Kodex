@@ -41,6 +41,7 @@ import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.Query
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.Connection
@@ -182,23 +183,22 @@ internal class PostgresSessionProjections(
     suspend fun runningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
         turnStore.listActiveAgents(agentIds)
 
-    suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? {
-        val result = database.suspendTransaction(dispatcher) {
-            requireOpen()
-            archiveRootSession(rootAgentId, clock.now())
-        }
-        if (result?.changed == true) publish()
-        return result
-    }
+    suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? =
+        updateArchiveState { archiveRootSession(rootAgentId, clock.now()) }
 
-    suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? {
-        val result = database.suspendTransaction(dispatcher) {
+    suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? =
+        updateArchiveState { unarchiveRootSession(rootAgentId) }
+
+    private suspend fun updateArchiveState(
+        block: JdbcTransaction.() -> SessionArchiveResult?,
+    ): SessionArchiveResult? = database.suspendTransactionWithAfterCommit(
+        dispatcher = dispatcher,
+        block = {
             requireOpen()
-            unarchiveRootSession(rootAgentId)
-        }
-        if (result?.changed == true) publish()
-        return result
-    }
+            block()
+        },
+        afterCommit = { if (it?.changed == true) publish() },
+    )
 
     private fun toEntry(row: PostgresSessionCatalogRow, position: AgentState, runningAgents: Set<AgentId>): KodexSessionEntry =
         object : KodexSessionEntry {

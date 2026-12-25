@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -33,7 +32,7 @@ internal abstract class CatalogActions(
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
     private var slot: ObservedQuerySlot<*, *>? = null
-    protected abstract fun contains(id: AgentId): Boolean
+    protected abstract fun contains(id: AgentId, accept: (showArchived: Boolean) -> Boolean = { true }): Boolean
     protected val store = actions.store
 
     init { owner.invokeOnCompletion { store.releaseCatalog(this) } }
@@ -66,10 +65,10 @@ internal abstract class CatalogActions(
     override suspend fun open(rootAgentId: AgentId) = owned { if (contains(rootAgentId)) actions.open(rootAgentId) }
     override suspend fun rename(rootAgentId: AgentId) = owned { if (contains(rootAgentId)) actions.rename(rootAgentId) }
     suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = owned {
-        val lifecycle = store.summaries.value[rootAgentId]?.lifecycle?.value
-        if (contains(rootAgentId) && (if (archived) lifecycle == SessionLifecycle.Active else lifecycle?.isArchived == true)) {
-            actions.setArchived(rootAgentId, archived)
+        val accepted = contains(rootAgentId) { showArchived ->
+            store.summaries.value[rootAgentId].catalogArchiveTarget(showArchived) == archived
         }
+        if (accepted) actions.setArchived(rootAgentId, archived)
     }
     override suspend fun requestDelete(rootAgentId: AgentId) = owned {
         if (contains(rootAgentId) && store.summaries.value[rootAgentId].isIdleForDeletion) actions.requestDelete(rootAgentId)
@@ -165,10 +164,10 @@ private class GroupedCatalog(
         }
         actions.requestNewSession(target, cwd)
     }
-    override fun contains(id: AgentId): Boolean {
+    override fun contains(id: AgentId, accept: (showArchived: Boolean) -> Boolean): Boolean {
         val snapshot = state.value
         return snapshot.visibleGroups.orEmpty().asSequence().flatMap { snapshot.visibleEntries(it.key) }
-            .any { it.agentId == id }
+            .any { it.agentId == id } && accept(snapshot.showArchived)
     }
 
     override suspend fun observeGroups(focus: Flow<SessionGroupFocus?>, onFailure: (Throwable) -> Unit) {
@@ -291,11 +290,11 @@ internal class TasksCatalog(
             current.copy(manualEnvironmentExpansion = folds.manualEnvironmentExpansion)
         }
     }
-    override fun contains(id: AgentId): Boolean {
+    override fun contains(id: AgentId, accept: (showArchived: Boolean) -> Boolean): Boolean {
         val current = state.value
         return current.groups.orEmpty().any { group ->
             group.rows.any { it.agentId == id && current.isEnvironmentExpanded(TaskEnvironmentKey(group.status, it.environmentId)) }
-        }
+        } && accept(current.showArchived)
     }
     internal fun removeRoot(id: AgentId) = model.update { current ->
         val groups = current.groups ?: return@update current

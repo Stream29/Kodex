@@ -130,6 +130,9 @@ internal fun ApplicationCall.completeHttpRequest() {
 internal class CloudTelemetry private constructor(
     private val sdk: OpenTelemetrySdk,
     val diagnostics: CloudTelemetryDiagnostics,
+    resource: Resource,
+    profilingEnabled: Boolean,
+    otlpToken: String?,
 ) : AutoCloseable {
     val openTelemetry: OpenTelemetry get() = sdk
     val tracer: Tracer = sdk.getTracer(SCOPE)
@@ -178,6 +181,14 @@ internal class CloudTelemetry private constructor(
         for (requestClass in HttpRequestClass.entries) {
             httpCompletions.add(0L, requestClass.attributes, Context.root())
         }
+    }
+
+    private val profiling = if (!profilingEnabled) null else try {
+        CloudJfrProfiling.start(meter, resource, otlpToken)
+    } catch (_: Throwable) {
+        // Configuration exceptions can contain secrets or full URIs. Keep ordinary telemetry live.
+        telemetryLogger.warn { "JFR profiling unavailable; continuing without profiles" }
+        null
     }
 
     fun recordHttpCompletion(requestClass: HttpRequestClass) {
@@ -266,11 +277,13 @@ internal class CloudTelemetry private constructor(
     }
 
     override fun close() {
+        runCleanupIsolated { profiling?.close() }
         clear(this)
         // Flush traces and local diagnostics while the meter can still record failures. Never wait indefinitely at shutdown.
         runCleanupIsolated { sdk.sdkTracerProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
         runCleanupIsolated { diagnostics.close() }
         runCleanupIsolated { sdk.sdkMeterProvider.shutdown().join(SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS) }
+        runCleanupIsolated { profiling?.closeCallback() }
         runCleanupIsolated { activeAgentsCallback.close() }
         runCleanupIsolated { heartbeatGauge.close() }
     }
@@ -307,6 +320,7 @@ internal class CloudTelemetry private constructor(
             }
         }
 
+        @Synchronized
         fun create(
             enabled: Boolean,
             endpoint: String?,
@@ -317,6 +331,7 @@ internal class CloudTelemetry private constructor(
             rootSampleRatio: Double = 1.0,
             spanQueueSize: Int = 2048,
             metricInterval: Duration = Duration.ofSeconds(10),
+            profilingEnabled: Boolean = false,
         ): CloudTelemetry? {
             if (!enabled) return null
             require(rootSampleRatio.isFinite() && rootSampleRatio in 0.0..1.0) {
@@ -407,8 +422,8 @@ internal class CloudTelemetry private constructor(
                 val diagnostics = CloudTelemetryDiagnostics(diagnosticDirectory, dropped)
                 diagnosticsCleanup = { diagnostics.close() }
 
-                val instance = CloudTelemetry(sdk, diagnostics)
-                check(current.compareAndSet(null, instance)) { "Cloud telemetry is already active in this process." }
+                val instance = CloudTelemetry(sdk, diagnostics, resource, profilingEnabled, bearerToken)
+                current.set(instance)
                 return instance
             } catch (failure: Throwable) {
                 runCleanupWithSuppressed(failure, traceCleanup)

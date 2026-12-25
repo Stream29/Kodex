@@ -1,0 +1,41 @@
+# Single binary. "embedded-grafana" is a separate target, not part of "all".
+target: all
+architecture_storage: v2
+multitenancy_enabled: false
+self_profiling:
+  disable_push: true
+  mutex_profile_fraction: 0
+  block_profile_rate: 0
+analytics:
+  reporting_enabled: false
+server:
+  http_listen_port: 4040
+  http_listen_conn_limit: 32
+  http_server_read_timeout: 5s
+  http_server_write_timeout: 10s
+  log_level: warn
+storage:
+  backend: filesystem
+  filesystem:
+    dir: /data/v2/shared
+metastore:
+  data_dir: /data/v2/metastore/data
+  raft:
+    dir: /data/v2/metastore/raft
+compaction_worker:
+  temp_dir: /data/v2
+segment_writer:
+  segment_duration: 500ms
+  metadata_dlq_enabled: true
+limits:
+  write_path: segment-writer
+  async_ingest: false
+  enable_query_backend: true
+  retention_period: 48h
+  max_query_lookback: 48h
+  max_query_length: 3h
+  max_query_parallelism: 4
+  max_flamegraph_nodes_default: 2048
+  max_flamegraph_nodes_max: 4096
+  max_profile_stacktrace_samples: 2048
+  push_max_concurrency: 1

@@ -119,28 +119,43 @@ public class PostgresDatabase internal constructor(
     override suspend fun <T> suspendTransaction(
         dispatcher: CoroutineDispatcher,
         block: JdbcTransaction.() -> T,
+    ): T = suspendTransactionWithAfterCommit(dispatcher, block) {}
+
+    /**
+     * Runs [block] in a top-level transaction, then calls [afterCommit] on [dispatcher] before
+     * returning to the caller. Exposed 1.6.1 commits and finishes connection cleanup before
+     * [inTopLevelTransaction] returns normally. The current [Job] may already be cancelled.
+     *
+     * [afterCommit] runs outside the transaction and JDBC error handling. Its exceptions propagate
+     * without database error mapping, rollback or retry.
+     */
+    public suspend fun <T> suspendTransactionWithAfterCommit(
+        dispatcher: CoroutineDispatcher,
+        block: JdbcTransaction.() -> T,
+        afterCommit: suspend (T) -> Unit,
     ): T {
         currentCoroutineContext().ensureActive()
         return withContext(dispatcher) {
             val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job])
-            try {
+            val result = try {
                 inTopLevelTransaction(db = exposedDatabase) {
                     val tx = this
                     tx.putUserData(txCancelKey, lease)
-                    val result: T
-                    try {
-                        result = block()
+                    val value = try {
+                        block()
                     } catch (error: Throwable) {
                         throw lease.finishWithFailure(error)
                     } finally {
                         tx.removeUserData(txCancelKey)
                     }
                     lease.sealForCommit()
-                    result
+                    value
                 }
             } catch (error: Throwable) {
                 rethrowMappedJdbcFailure(error, secrets)
             }
+            afterCommit(result)
+            result
         }
     }
 

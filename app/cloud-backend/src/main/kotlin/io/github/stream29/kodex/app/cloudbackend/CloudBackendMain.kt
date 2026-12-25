@@ -433,6 +433,7 @@ internal open class ServeCommand(
         val telemetryEnabled = System.getenv("KODEX_OTEL_ENABLED").equals("true", ignoreCase = true)
         val telemetry = if (telemetryEnabled) CloudTelemetry.create(
             enabled = true,
+            profilingEnabled = System.getenv("KODEX_JFR_PROFILING_ENABLED").equals("true", ignoreCase = true),
             endpoint = System.getenv("KODEX_OTEL_EXPORTER_OTLP_ENDPOINT"),
             bearerToken = System.getenv("KODEX_OTEL_EXPORTER_OTLP_BEARER_TOKEN"),
             version = CloudBackendBuildInfo.version,

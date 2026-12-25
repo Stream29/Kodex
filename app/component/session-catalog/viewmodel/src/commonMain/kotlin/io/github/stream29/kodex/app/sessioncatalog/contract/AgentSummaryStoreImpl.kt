@@ -8,6 +8,7 @@ import kotlinx.atomicfu.locks.synchronized
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.reflect.KMutableProperty1
 
 public actual fun createAgentSummaryStore(): AgentSummaryStore = MemorySummaries()
 
@@ -18,8 +19,8 @@ private class Slot(var base: AgentSummary, val born: Long) {
     var coreBatchSeq = born
     var extraBatchSeq = born
     var updatedAtSeq = born
-    var nameFloor = born
-    var lifecycleFloor = born
+    var nameOrder = SummaryOrder(born)
+    var lifecycleOrder = SummaryOrder(born)
     var runningFloor = born
     var incarnation: Any? = null
     var overlay: AgentSummary? = null
@@ -41,16 +42,18 @@ private class Slot(var base: AgentSummary, val born: Long) {
         return true
     }
 
-    fun merge(row: AgentSummary, seq: Long) {
+    fun merge(row: AgentSummary, seq: Long, now: Long) {
         val core = seq >= coreBatchSeq
         val extra = seq >= extraBatchSeq
         val activity = row.updatedAt.takeIf { seq >= updatedAtSeq }
+        val name = nameOrder.read(row.name, seq, now)
+        val lifecycle = lifecycleOrder.read(row.lifecycle, seq, now)
         val old = base
         base = old.copy(
             rootAgentId = row.rootAgentId.takeIf { core || old.rootAgentId == null } ?: old.rootAgentId,
             parentAgentId = row.parentAgentId.takeIf { core || old.parentAgentId == null } ?: old.parentAgentId,
-            name = row.name.takeIf { seq >= nameFloor && (core || old.name == null) } ?: old.name,
-            lifecycle = row.lifecycle.takeIf { seq >= lifecycleFloor && (core || old.lifecycle == null) } ?: old.lifecycle,
+            name = name?.value ?: old.name,
+            lifecycle = lifecycle?.value ?: old.lifecycle,
             running = row.running.takeIf { seq >= runningFloor && (core || old.running == null) } ?: old.running,
             cwd = row.cwd.takeIf { core || old.cwd == null } ?: old.cwd,
             environmentId = row.environmentId.takeIf { core || old.environmentId == null } ?: old.environmentId,
@@ -65,6 +68,8 @@ private class Slot(var base: AgentSummary, val born: Long) {
             online = row.online.takeIf { extra || old.online == null } ?: old.online,
         )
         if (core) coreBatchSeq = seq
+        if (name != null) nameOrder = name.order
+        if (lifecycle != null) lifecycleOrder = lifecycle.order
         if (activity != null) updatedAtSeq = seq
         if (extra && (row.runnerKind != null || row.updatedAt != null || row.createdAt != null || row.clientConfigId != null)) {
             extraBatchSeq = seq
@@ -85,6 +90,55 @@ private class Slot(var base: AgentSummary, val born: Long) {
     }
 }
 
+// Eviction can replace the snapshot but must never extend the confirmation's lifetime.
+private class Protection<T : Any>(
+    val cutoff: Long,
+    val root: AgentId,
+    var snapshot: SummaryObservation<Known<T>>,
+)
+
+private class Protections {
+    var name: Protection<String>? = null
+    var lifecycle: Protection<SessionLifecycle>? = null
+
+    fun expireBefore(oldest: Long): Boolean {
+        if (name?.let { it.cutoff < oldest } == true) name = null
+        if (lifecycle?.let { it.cutoff < oldest } == true) lifecycle = null
+        return name == null && lifecycle == null
+    }
+}
+
+// Keep the field's type across base, temporary protection and single-field G121 delivery.
+private class Field<T : Any>(
+    val value: (AgentSummary) -> Known<T>?,
+    val order: KMutableProperty1<Slot, SummaryOrder>,
+    val protection: KMutableProperty1<Protections, Protection<T>?>,
+    val replace: (AgentSummary, Known<T>) -> AgentSummary,
+    val extract: (TabLookup.Found) -> Known<T>?,
+) {
+    fun write(slot: Slot, observation: SummaryObservation<Known<T>>) {
+        slot.base = replace(slot.base, observation.value)
+        order.set(slot, observation.order)
+    }
+
+    fun save(slot: Slot, protections: Protections) {
+        val item = protection.get(protections) ?: return
+        val supplied = value(slot.base) ?: return
+        val current = order.get(slot)
+        if (current.floor >= item.snapshot.order.floor) item.snapshot = SummaryObservation(supplied, current)
+    }
+}
+
+private val Name = Field(
+    AgentSummary::name, Slot::nameOrder, Protections::name,
+    { base, name -> base.copy(name = name) }, { Known(it.name) },
+)
+private val Lifecycle = Field(
+    AgentSummary::lifecycle, Slot::lifecycleOrder, Protections::lifecycle,
+    { base, lifecycle -> base.copy(lifecycle = lifecycle) },
+    { if (it.rootAgentId == it.agentId && it.lifecycle != null) Known(it.lifecycle) else null },
+)
+
 internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Unit)? = null) : AgentSummaryStore {
     private val lock = SynchronizedObject()
     private var globalSeq = 0L
@@ -92,6 +146,7 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
     private val tabs = mutableMapOf<Any, AgentId>()
     private val catalogs = mutableMapOf<Any, Set<AgentId>>()
     private val inFlight = mutableSetOf<Long>()
+    private val protections = mutableMapOf<AgentId, Protections>()
     private val deletedRoots = mutableMapOf<AgentId, Long>()
     // Outlives eviction: an older catalog read must not recreate a missing ID before reopen.
     private val missingFloor = mutableMapOf<AgentId, Long>()
@@ -142,7 +197,12 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
         }
         slots.entries.removeAll { (id, slot) ->
             if (id in retained) return@removeAll false
-            if (slot.missing && inFlight.isNotEmpty()) missingFloor[id] = ++globalSeq
+            if (slot.missing) {
+                if (inFlight.isNotEmpty()) missingFloor[id] = ++globalSeq
+            } else protections[id]?.let {
+                Name.save(slot, it)
+                Lifecycle.save(slot, it)
+            }
             true
         }
         publish(slots.mapValues { it.value.effective() })
@@ -165,7 +225,10 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
     override fun missing(owner: Any) = synchronized(lock) {
         val id = tabs[owner] ?: return@synchronized
         val slot = slots[id] ?: return@synchronized
-        if (slot.markMissing()) publishSlot(slot)
+        if (slot.markMissing()) {
+            protections.remove(id)
+            publishSlot(slot)
+        }
     }
 
     private fun detachTabLocked(owner: Any): Boolean {
@@ -230,6 +293,7 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
     override fun deleteRoot(id: AgentId): Set<AgentId> = synchronized(lock) {
         if (inFlight.isNotEmpty()) deletedRoots[id] = ++globalSeq
         val removed = slots.filter { (key, slot) -> key == id || slot.base.rootAgentId == id }.keys
+        protections.entries.removeAll { (key, fields) -> key == id || key in removed || fields.name?.root == id }
         val owners = catalogs.keys.toList()
         owners.forEach { catalogs[it] = catalogs.getValue(it) - removed }
         removed.forEach { slots.getValue(it).markMissing() }
@@ -257,27 +321,107 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
         ReadTicket(seq)
     }
 
+    private fun revoked(id: AgentId, root: AgentId?, start: Long): Boolean =
+        start < (missingFloor[id] ?: 0L) || start < (deletedRoots[id] ?: 0L) ||
+            (root != null && start < (deletedRoots[root] ?: 0L))
+
+    private fun cleanLocked() {
+        val oldest = inFlight.minOrNull() ?: Long.MAX_VALUE
+        deletedRoots.keys.removeAll { deletedRoots.getValue(it) <= oldest }
+        missingFloor.keys.removeAll { missingFloor.getValue(it) <= oldest }
+        // A repair itself has start == cutoff and can outlive every earlier ticket.
+        protections.entries.removeAll { it.value.expireBefore(oldest) }
+    }
+
+    private fun closeLocked(seq: Long) {
+        if (inFlight.remove(seq)) cleanLocked()
+    }
+
+    private inner class RepairTicket<T : Any>(
+        val seq: Long, val id: AgentId, val root: AgentId?, val field: Field<T>,
+    ) : SummaryRepair {
+        init { inFlight.add(seq) }
+
+        override fun accept(found: TabLookup.Found): Boolean = synchronized(lock) {
+            if (!inFlight.remove(seq)) return@synchronized true
+            try {
+                deliver(found)
+            } finally {
+                cleanLocked()
+            }
+        }
+
+        private fun deliver(found: TabLookup.Found): Boolean {
+            val slot = slots[id]
+            val actual = found.rootAgentId
+            val current = slot?.base?.rootAgentId
+            val saved = protections[id]?.let(field.protection::get)
+            if (found.agentId != id || (actual == id) != (found.parentAgentId == null) ||
+                found.parentAgentId == id || (root != null && root != actual) ||
+                (current != null && current != actual) || (saved != null && saved.root != actual)
+            ) return false
+            val supplied = field.extract(found) ?: return false
+            if (slot?.missing == true || revoked(id, actual, seq)) return true
+            if (root == null) {
+                // No identity at send or confirmation: only a real read into the original generation.
+                if (slot == null || slot.born > seq) return true
+            } else if (saved?.cutoff != seq) return true
+
+            val order = if (slot != null && (root == null || field.value(slot.base) != null)) {
+                field.order.get(slot)
+            } else checkNotNull(saved).snapshot.order
+            val observation = order.read(supplied, seq, globalSeq) ?: return true
+            if (root != null) checkNotNull(saved).snapshot = observation
+            if (slot != null && slot.born <= seq) {
+                field.write(slot, observation)
+                publishSlot(slot)
+            }
+            return true
+        }
+
+        override fun close() = synchronized(lock) { closeLocked(seq) }
+    }
+
     internal inner class ReadTicket(override val startSeq: Long) : SummaryRead {
         private fun deleted(root: AgentId): Boolean = startSeq < (deletedRoots[root] ?: 0L)
 
-        private fun confirm(id: AgentId, update: (Slot) -> Unit) = synchronized(lock) {
-            if (startSeq !in inFlight || startSeq < (missingFloor[id] ?: 0L)) return@synchronized
-            val slot = slots[id] ?: return@synchronized
-            // Ordinary eviction and reload do not invalidate a successful command.
-            if (slot.missing || deleted(slot.base.rootAgentId ?: id)) return@synchronized
-            update(slot)
-            publishSlot(slot)
+        private fun <T : Any> confirm(
+            id: AgentId, rootAtStart: AgentId?, field: Field<T>, receipt: Known<T>,
+        ): SummaryRepair? = synchronized(lock) {
+            val slot = slots[id] ?: return@synchronized null
+            val saved = protections[id]?.let(field.protection::get)
+            val current = slot.base.rootAgentId
+            val root = rootAtStart ?: current ?: saved?.root
+            if ((current != null && current != root) || (saved != null && saved.root != root)) return@synchronized null
+            if (startSeq !in inFlight || slot.missing || revoked(id, root, startSeq)) return@synchronized null
+            // A child may have lost its root on eviction. Never infer ownership from its ID.
+            if (root == null) return@synchronized RepairTicket(++globalSeq, id, null, field)
+
+            val visible = field.value(slot.base)
+            val fallback = if (visible == null) saved?.snapshot else null
+            val order = fallback?.order ?: field.order.get(slot)
+            val result = order.confirm(visible ?: fallback?.value, receipt, startSeq, inFlight.size > 1, ++globalSeq)
+            val cutoff = result.observation.order.floor
+            if (fallback != null && result.conflict) {
+                // Fence reads of the new seed without exposing a value belonging to the old slot.
+                field.order.set(slot, result.observation.order)
+            } else field.write(slot, result.observation)
+            field.protection.set(protections.getOrPut(id, ::Protections), Protection(cutoff, root, result.observation))
+            val repair = if (result.repair) RepairTicket(cutoff, id, root, field) else null
+            try {
+                publishSlot(slot)
+                repair
+            } catch (failure: Throwable) {
+                if (repair != null) closeLocked(cutoff)
+                throw failure
+            }
         }
 
-        override fun rename(id: AgentId, name: String) = confirm(id) { slot ->
-            slot.base = slot.base.copy(name = Known(name))
-            slot.nameFloor = ++globalSeq
-        }
+        override fun rename(id: AgentId, name: String, rootAtStart: AgentId?): SummaryRepair? =
+            confirm(id, rootAtStart, Name, Known(name))
 
-        override fun lifecycle(id: AgentId, lifecycle: SessionLifecycle) = confirm(id) { slot ->
-            slot.base = slot.base.copy(lifecycle = Known(lifecycle))
-            slot.lifecycleFloor = ++globalSeq
-        }
+        override fun lifecycle(id: AgentId, lifecycle: SessionLifecycle): SummaryRepair? =
+            confirm(id, id, Lifecycle, Known(lifecycle))
 
         override fun commit(
             rows: List<AgentSummary>, catalog: Any?, missing: Set<AgentId>, retained: Set<AgentId>,
@@ -292,9 +436,16 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
             for (row in rows) {
                 val id = row.agentId
                 if (id in missing || startSeq < (missingFloor[id] ?: 0L) || deleted(row.rootAgentId ?: id)) continue
-                val slot = slots.getOrPut(id) { Slot(AgentSummary(id), 0L) }
+                val slot = slots.getOrPut(id) {
+                    val restored = Slot(AgentSummary(id), 0L)
+                    protections[id]?.let { fields ->
+                        fields.name?.let { Name.write(restored, it.snapshot) }
+                        fields.lifecycle?.let { Lifecycle.write(restored, it.snapshot) }
+                    }
+                    restored
+                }
                 if (slot.missing || startSeq < slot.born) continue
-                slot.merge(row, startSeq)
+                slot.merge(row, startSeq, globalSeq)
                 accepted += id
             }
             if (catalog != null) {
@@ -320,12 +471,6 @@ internal class MemorySummaries(private val onObserverFailure: ((Throwable) -> Un
             TasksPublication.Published
         }
 
-        override fun close() = synchronized(lock) {
-            inFlight.remove(startSeq)
-            val oldest = inFlight.minOrNull() ?: Long.MAX_VALUE
-            deletedRoots.keys.removeAll { deletedRoots.getValue(it) <= oldest }
-            missingFloor.keys.removeAll { missingFloor.getValue(it) <= oldest }
-            Unit
-        }
+        override fun close() = synchronized(lock) { closeLocked(startSeq) }
     }
 }

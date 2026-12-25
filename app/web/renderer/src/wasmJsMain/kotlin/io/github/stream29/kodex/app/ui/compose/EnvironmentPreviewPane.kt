@@ -93,94 +93,107 @@ internal fun EnvironmentPreviewPane(
             Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp).heightIn(min = 38.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.titleSmall,
-            )
-            if (review != null && patch != null) {
-                EnvironmentReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
-            }
-            if (session != null && input != null && identity != null) {
-                CompactTextButton(
-                    onClick = save@{
-                        val draft = input.textForSave() ?: return@save
-                        val current = currentEdit() ?: return@save
-                        if (current.isDirty || draft != current.draftText) {
-                            viewModel.saveText(identity, draft)
-                            if (currentEdit()?.saveState is EnvironmentSaveState.Saving) input.lock()
-                        }
-                    },
-                    // The button must admit a same-frame DOM change even before the dirty flag renders.
-                    modifier = Modifier.semantics { contentDescription = "Save document" },
-                    enabled = !readOnly && !obscured && !input.composing &&
-                        !conflict && saveState !is EnvironmentSaveState.OutcomeUnknown,
-                    contentPadding = PaddingValues(horizontal = 5.dp),
+            if (file == null) {
+                Text(
+                    title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                if (review != null && patch != null) {
+                    EnvironmentReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
+                }
+            } else {
+                FlowRow(
+                    Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.End,
+                    itemVerticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(if (saving) "Saving…" else "Save", style = MaterialTheme.typography.labelSmall)
-                }
-                CompactTextButton(
-                    {
-                        if (!input.composing && currentEdit() != null) {
-                            input.textForSave()?.let(::updateDraft)
-                            viewModel.exitEdit()
+                    Text(
+                        title, Modifier.weight(1f).widthIn(min = 48.dp), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    if (session != null && input != null && identity != null) {
+                        CompactTextButton(
+                            onClick = save@{
+                                val draft = input.textForSave() ?: return@save
+                                val current = currentEdit() ?: return@save
+                                if (current.isDirty || draft != current.draftText) {
+                                    viewModel.saveText(identity, draft)
+                                    if (currentEdit()?.saveState is EnvironmentSaveState.Saving) input.lock()
+                                }
+                            },
+                            // The button must admit a same-frame DOM change even before the dirty flag renders.
+                            modifier = Modifier.semantics { contentDescription = "Save document" },
+                            enabled = !readOnly && !obscured && !input.composing &&
+                                !conflict && saveState !is EnvironmentSaveState.OutcomeUnknown,
+                            contentPadding = PaddingValues(horizontal = 5.dp),
+                        ) {
+                            Text(if (saving) "Saving…" else "Save", style = MaterialTheme.typography.labelSmall)
                         }
-                    },
-                    enabled = !readOnly && !obscured && !input.composing,
-                    contentPadding = PaddingValues(horizontal = 5.dp),
-                ) {
-                    Icon(ToolWindowIcon.Close.vector, "Exit editing", Modifier.size(16.dp))
-                }
-            } else if (file?.canEdit == true) {
-                CompactTextButton({
-                    viewModel.beginEdit()
-                    focusDocumentOnEdit = currentEdit() != null
-                }, contentPadding = PaddingValues(horizontal = 5.dp)) {
-                    Text("Edit", style = MaterialTheme.typography.labelSmall)
-                }
-            }
-            if (file?.switchableDocumentPayload != null) {
-                EnvironmentModeControl(file.documentMode, viewModel::setMode)
-            }
-            if (file != null && canEnlarge) {
-                val focus = remember(file.location) { FocusRequester() }
-                val shouldFocus = focusExpansionButton && !isUiEditorObscured()
-                LaunchedEffect(focus, shouldFocus) {
-                    if (shouldFocus) {
-                        withFrameNanos { }
-                        if (focus.requestFocus()) onExpansionButtonFocused()
+                        CompactTextButton(
+                            {
+                                if (!input.composing && currentEdit() != null) {
+                                    input.textForSave()?.let(::updateDraft)
+                                    viewModel.exitEdit()
+                                }
+                            },
+                            enabled = !readOnly && !obscured && !input.composing,
+                            contentPadding = PaddingValues(horizontal = 5.dp),
+                        ) {
+                            Icon(ToolWindowIcon.Close.vector, "Exit editing", Modifier.size(16.dp))
+                        }
+                    } else if (file.canEdit) {
+                        CompactTextButton({
+                            viewModel.beginEdit()
+                            focusDocumentOnEdit = currentEdit() != null
+                        }, contentPadding = PaddingValues(horizontal = 5.dp)) {
+                            Text("Edit", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if (file.switchableDocumentPayload != null) {
+                        EnvironmentModeControl(file.documentMode, viewModel::setMode)
+                    }
+                    if (canEnlarge) {
+                        val focus = remember(file.location) { FocusRequester() }
+                        val shouldFocus = focusExpansionButton && !isUiEditorObscured()
+                        LaunchedEffect(focus, shouldFocus) {
+                            if (shouldFocus) {
+                                withFrameNanos { }
+                                if (focus.requestFocus()) onExpansionButtonFocused()
+                            }
+                        }
+                        ToolWindowIconButton(
+                            if (file.expandedInApp) "Restore preview to sidebar" else "Enlarge preview",
+                            if (file.expandedInApp) ToolWindowIcon.Restore else ToolWindowIcon.Enlarge,
+                            onToggleExpanded, modifier = Modifier.focusRequester(focus), size = 26.dp,
+                        )
+                    }
+                    if (session == null && decodedImageBitmap != null && onEnlargeImageFile != null) {
+                        val imageFocus = remember(file.location) { FocusRequester() }
+                        ToolWindowIconButton(
+                            "Enlarge preview",
+                            ToolWindowIcon.Enlarge,
+                            { onEnlargeImageFile(decodedImageBitmap, title, imageFocus) },
+                            modifier = Modifier.focusRequester(imageFocus),
+                            size = 26.dp,
+                        )
+                    }
+                    key(file.location) {
+                        val label = device?.let { "Open at $it" } ?: "Open on device"
+                        CompactTextButton(
+                            { viewModel.openFileLocally(file.location) },
+                            modifier = Modifier.widthIn(max = 112.dp).semantics { contentDescription = label },
+                            enabled = !readOnly && !obscured && file.openLocalState != EnvironmentOpenLocalState.Opening,
+                            contentPadding = PaddingValues(horizontal = 4.dp),
+                        ) {
+                            Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    if (session == null) {
+                        ToolWindowIconButton(
+                            "Refresh file", ToolWindowIcon.Refresh, viewModel::retryFile, size = 26.dp,
+                        )
                     }
                 }
-                ToolWindowIconButton(
-                    if (file.expandedInApp) "Restore preview to sidebar" else "Enlarge preview",
-                    if (file.expandedInApp) ToolWindowIcon.Restore else ToolWindowIcon.Enlarge,
-                    onToggleExpanded, modifier = Modifier.focusRequester(focus), size = 26.dp,
-                )
-            }
-            if (session == null && file != null && decodedImageBitmap != null && onEnlargeImageFile != null) {
-                val imageFocus = remember(file.location) { FocusRequester() }
-                ToolWindowIconButton(
-                    "Enlarge preview",
-                    ToolWindowIcon.Enlarge,
-                    { onEnlargeImageFile(decodedImageBitmap, title, imageFocus) },
-                    modifier = Modifier.focusRequester(imageFocus),
-                    size = 26.dp,
-                )
-            }
-            if (file != null && html) {
-                val label = device?.let { "Open at $it" } ?: "Open on device"
-                CompactTextButton(
-                    viewModel::openHtmlLocally,
-                    modifier = Modifier.widthIn(max = 112.dp).semantics { contentDescription = label },
-                    enabled = file.openLocalState != EnvironmentOpenLocalState.Opening,
-                    contentPadding = PaddingValues(horizontal = 4.dp),
-                ) {
-                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
-                }
-            }
-            if (file != null && session == null) {
-                ToolWindowIconButton(
-                    "Refresh file", ToolWindowIcon.Refresh, viewModel::retryFile, size = 26.dp,
-                )
             }
             if (location != null || review != null) {
                 ToolWindowIconButton(
@@ -193,29 +206,30 @@ internal fun EnvironmentPreviewPane(
             )
         }
         HorizontalDivider()
-        if (file != null && html) {
-                val result = file.openLocalState
-                val message = when (result) {
-                    EnvironmentOpenLocalState.Idle -> null
-                    EnvironmentOpenLocalState.Opening -> "Opening…"
-                    is EnvironmentOpenLocalState.Finished -> result.result.message
-                        ?: if (result.result.started) "Device launcher accepted the request."
-                        else "Could not confirm whether the device opened the file. Check the device before retrying."
-                    is EnvironmentOpenLocalState.Failed -> result.message
-                }
-                if (message != null) {
-                    Text(
-                        message, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = when (result) {
-                            is EnvironmentOpenLocalState.Failed -> MaterialTheme.colorScheme.error
-                            is EnvironmentOpenLocalState.Finished -> if (!result.result.started) MaterialTheme.colorScheme.error
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-            if (bundle != null && file.documentMode == DocumentPreviewMode.Render && bundle.warnings.isNotEmpty()) {
+        if (file != null) {
+            val result = file.openLocalState
+            val message = when (result) {
+                EnvironmentOpenLocalState.Idle -> null
+                EnvironmentOpenLocalState.Opening -> "Opening…"
+                is EnvironmentOpenLocalState.Finished -> result.result.message
+                    ?: if (result.result.started) "Device launcher accepted the request."
+                    else "Could not confirm whether the device opened the file. Check the device before retrying."
+                is EnvironmentOpenLocalState.Failed -> result.message
+            }
+            if (message != null) {
+                Text(
+                    message, Modifier.fillMaxWidth().heightIn(max = 84.dp).verticalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when (result) {
+                        is EnvironmentOpenLocalState.Failed -> MaterialTheme.colorScheme.error
+                        is EnvironmentOpenLocalState.Finished -> if (!result.result.started) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            if (html && bundle != null && file.documentMode == DocumentPreviewMode.Render && bundle.warnings.isNotEmpty()) {
                 EnvironmentPaneMessage(
                     "${bundle.warnings.size} HTML resource or reference warnings. See Preview details.",
                 )

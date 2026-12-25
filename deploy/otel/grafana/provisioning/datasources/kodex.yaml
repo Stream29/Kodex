@@ -1,23 +1,50 @@
 apiVersion: 1
+# On rollback Tempo is still provisioned; only the optional source disappears.
+prune: true
 datasources:
-  - name: Kodex Prometheus
-    uid: kodex-prometheus
-    type: prometheus
-    access: proxy
-    url: http://prometheus:9090
-    isDefault: true
-    editable: false
-    jsonData:
-      httpMethod: POST
-      prometheusType: Prometheus
-      prometheusVersion: 3.5.3
-      timeInterval: 15s
-      exemplarTraceIdDestinations:
-        - name: trace_id
-          datasourceUid: kodex-tempo
   - name: Kodex Tempo
     uid: kodex-tempo
     type: tempo
     access: proxy
     url: http://tempo:3200
     editable: false
+    correlations:
+      - type: external
+        label: JFR | Same JVM around span start
+        description: Process samples within one minute either side of this span's start, not per-request work.
+        config:
+          field: traceID
+          target:
+            url: '/d/kodex-jfr-flamegraph/kodex-jfr?time=$${jfrStartMs}&time.window=120000&var-service_name=$${jfrService:percentencode}&var-deployment_environment_name=$${jfrEnv:percentencode}&var-service_instance_id=$${jfrInstance:percentencode}&var-service_version=$${jfrVersion:percentencode}'
+          # Grafana 12.3.6: Go emits value,key; the OTLP transformer emits
+          # key,value. Match each pair within one object, in either order.
+          # The four required keys and exact array length rule out duplicates.
+          transformations:
+            - type: regex
+              field: serviceName
+              expression: '^(kodex-cloud-backend)$$'
+              mapValue: jfrService
+            - type: regex
+              field: serviceTags
+              expression: '^\[(?=.*\{(?=[^{}]*"key":"service\.name")[^{}]*"value":"kodex-cloud-backend")(?=.*\{(?=[^{}]*"key":"deployment\.environment\.name")[^{}]*"value":"(?<jfrEnv>production|isolated)")(?=.*\{(?=[^{}]*"key":"service\.instance\.id")[^{}]*"value":"(?<jfrInstance>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})")(?=.*\{(?=[^{}]*"key":"service\.version")[^{}]*"value":"(?<jfrVersion>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?)")\{[^{}]+\}(?:,\{[^{}]+\}){3}\]$$'
+            - type: regex
+              field: startTime
+              expression: '^([1-9][0-9]{12})(?:\.[0-9]+)?$$'
+              mapValue: jfrStartMs
+  - name: Kodex Pyroscope
+    uid: kodex-pyroscope
+    type: grafana-pyroscope-datasource
+    access: proxy
+    url: https://pyroscope-proxy:14040
+    editable: false
+    jsonData:
+      httpHeaderName1: Authorization
+      tlsAuth: true
+      tlsAuthWithCACert: true
+      tlsSkipVerify: false
+      timeout: "10"
+    secureJsonData:
+      httpHeaderValue1: 'Bearer $__file{/run/secrets/profile_grafana}'
+      tlsCACert: '$__file{/run/secrets/profile_server_ca}'
+      tlsClientCert: '$__file{/run/secrets/profile_grafana_cert}'
+      tlsClientKey: '$__file{/run/secrets/profile_grafana_key}'
