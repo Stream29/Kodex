@@ -7,6 +7,11 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.globalRejection
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.TenantRole
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.contract.McpOAuthPendingContext
 import io.github.stream29.kodex.mcp.contract.loginIdentity
@@ -14,6 +19,7 @@ import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
 import io.github.stream29.kodex.openai.OpenAiDeviceCodePoll
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.provider.OAuthAttemptStore
+import io.github.stream29.kodex.provider.OAuthWriteBinding
 import io.github.stream29.kodex.provider.ProviderOAuth
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptDeviceCodeWait
@@ -68,6 +74,12 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 public const val CloudMcpOAuthCallbackPath: String = "/oauth/mcp/callback"
 private const val interactive = "attempt_id NOT LIKE 'refresh:%'"
 private const val live = "$interactive AND status IN ('PENDING','EXCHANGING') AND expires_at > clock_timestamp()"
+internal const val oauthOwnerSql: String = "owner_kind=? AND tenant_id=? AND user_id IS NOT DISTINCT FROM ?"
+internal val ResourceOwner.oauthArgs: Array<String?> get() = arrayOf(dbKind, dbTenantId, dbUserId)
+// v21 only had personal attempts; their migrated user_id is the original initiator.
+private const val initiator = "COALESCE(context_json::jsonb->>'initiator', user_id)"
+private const val ownAttempt = "$oauthOwnerSql AND $initiator=?"
+private const val clearedContext = "jsonb_build_object('initiator', COALESCE(a.context_json::jsonb->>'initiator', a.user_id))::text"
 private const val MaxPgSafeEpochSeconds: Long = 253_402_300_799L
 private const val MinPgSafeEpochSeconds: Long = -62_135_596_800L
 private val retention = OAuthAttemptTerminalRetention.inWholeSeconds
@@ -198,7 +210,7 @@ private data class DevicePollClaim(
     val nextPollAt: OffsetDateTime,
 )
 
-private inline fun <T> JdbcTransaction.statement(sql: String, vararg args: Any?, block: (PreparedStatement) -> T): T =
+internal inline fun <T> JdbcTransaction.statement(sql: String, vararg args: Any?, block: (PreparedStatement) -> T): T =
     (connection.connection as Connection).prepareStatement(sql).use { stmt ->
         args.forEachIndexed { i, value ->
             if (value is SqlArray) stmt.setArray(i + 1, value) else stmt.setObject(i + 1, value)
@@ -206,8 +218,14 @@ private inline fun <T> JdbcTransaction.statement(sql: String, vararg args: Any?,
         block(stmt)
     }
 
+internal fun JdbcTransaction.oauthBusy(owner: ResourceOwner, target: OAuthTarget): Boolean = statement(
+    "SELECT 1 FROM cloud_oauth_attempts WHERE $oauthOwnerSql AND $live AND target_json=?",
+    *owner.oauthArgs, Json.encodeToString(target),
+) { it.executeQuery().use { rows -> rows.next() } }
+
 internal fun JdbcTransaction.cancelLiveInteractiveAttempts(
     targets: Collection<OAuthTarget>,
+    owner: ResourceOwner,
 ): List<AttemptRef> {
     if (targets.isEmpty()) return emptyList()
     val encodedTargets = targets.map { Json.encodeToString(it) }.distinct().sorted().toTypedArray()
@@ -218,16 +236,16 @@ internal fun JdbcTransaction.cancelLiveInteractiveAttempts(
         statement(
             """WITH locked AS (
                    SELECT attempt_id, expires_at FROM cloud_oauth_attempts
-                   WHERE $live AND target_json = ANY(?)
+                   WHERE $oauthOwnerSql AND $live AND target_json = ANY(?)
                    ORDER BY attempt_id FOR UPDATE
                )
                UPDATE cloud_oauth_attempts AS a
-               SET status = 'CANCELLED', result_json = ?, context_json = '{}', state = NULL,
+               SET status = 'CANCELLED', result_json = ?, context_json = $clearedContext, state = NULL,
                    next_poll_at = NULL, updated_at = clock_timestamp(), expires_at = clock_timestamp()
                FROM locked
                WHERE a.attempt_id = locked.attempt_id AND locked.expires_at > clock_timestamp()
                RETURNING a.attempt_id""",
-            targetArray,
+            *owner.oauthArgs, targetArray,
             cancelledJson,
         ) { stmt ->
             stmt.executeQuery().use { rows ->
@@ -242,17 +260,18 @@ internal fun JdbcTransaction.cancelLiveInteractiveAttempts(
 }
 
 private fun JdbcTransaction.finish(
+    caller: UserContext, owner: ResourceOwner,
     ref: AttemptRef, from: String, status: String, result: OAuthAttemptState.Terminal,
 ): OAuthTarget? = statement(
     """WITH locked AS (
            SELECT attempt_id, expires_at FROM cloud_oauth_attempts
-           WHERE attempt_id=? AND $interactive AND status IN ($from) FOR UPDATE
+           WHERE $ownAttempt AND attempt_id=? AND $interactive AND status IN ($from) FOR UPDATE
        )
-       UPDATE cloud_oauth_attempts AS a SET status=?, result_json=?, context_json='{}', state=NULL,
+       UPDATE cloud_oauth_attempts AS a SET status=?, result_json=?, context_json=$clearedContext, state=NULL,
        next_poll_at=NULL, updated_at=clock_timestamp(), expires_at=clock_timestamp()
        FROM locked WHERE a.attempt_id=locked.attempt_id AND locked.expires_at > clock_timestamp()
        RETURNING a.target_json""",
-    ref.value, status, Json.encodeToString<OAuthAttemptState>(result),
+    *owner.oauthArgs, caller.userId.value, ref.value, status, Json.encodeToString<OAuthAttemptState>(result),
 ) { stmt ->
     stmt.executeQuery().use { rows ->
         if (rows.next()) Json.decodeFromString<OAuthTarget>(rows.getString(1)) else null
@@ -260,15 +279,23 @@ private fun JdbcTransaction.finish(
 }
 
 /** Invoked by the successful credential write, before that same transaction commits. */
-internal class OAuthCommit(private val ref: AttemptRef, val mcp: Boolean) : AbstractCoroutineContextElement(Key) {
+internal class OAuthCommit(
+    val caller: UserContext,
+    val owner: ResourceOwner,
+    val target: OAuthTarget,
+    private val ref: AttemptRef,
+) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<OAuthCommit>
+    val binding = OAuthWriteBinding(caller, owner, target)
+    val mcp: Boolean get() = target is OAuthTarget.Mcp
 
     var writeAttempted = false
         private set
 
     fun complete(tx: JdbcTransaction) {
         writeAttempted = true
-        check(tx.finish(ref, "'EXCHANGING'", "COMMITTED", OAuthAttemptState.Committed) != null) {
+        tx.requireResourceWrite(caller, owner)
+        check(tx.finish(caller, owner, ref, "'EXCHANGING'", "COMMITTED", OAuthAttemptState.Committed) == target) {
             "Authorization is no longer current."
         }
     }
@@ -285,18 +312,18 @@ public class PostgresMcpAuthorizingObserver private constructor(
     initial: Snapshot,
 ) {
     private data class Snapshot(
-        val serverNames: Set<String>,
+        val serverIds: Set<String>,
         val nextExpiryDelayMs: Long?,
     )
 
     private val channel = mcpOAuthLiveChannel(namespace)
     private val refreshMutex = Mutex()
     private val wake = Channel<Unit>(Channel.CONFLATED)
-    private val mutableActiveServers = MutableStateFlow(initial.serverNames)
+    private val mutableActiveServers = MutableStateFlow(initial.serverIds)
 
     public val activeServers: StateFlow<Set<String>> = mutableActiveServers.asStateFlow()
 
-    public suspend fun refresh(): Set<String> = refreshSnapshot().serverNames
+    public suspend fun refresh(): Set<String> = refreshSnapshot().serverIds
 
     public suspend fun notifyChanged() {
         withContext(NonCancellable) {
@@ -360,7 +387,7 @@ public class PostgresMcpAuthorizingObserver private constructor(
 
     private suspend fun refreshSnapshot(): Snapshot = refreshMutex.withLock {
         val snapshot = readLiveMcpSnapshot(database)
-        mutableActiveServers.value = snapshot.serverNames
+        mutableActiveServers.value = snapshot.serverIds
         snapshot
     }
 
@@ -379,21 +406,22 @@ public class PostgresMcpAuthorizingObserver private constructor(
 
         private suspend fun readLiveMcpSnapshot(database: PostgresDatabase): Snapshot = database.suspendTransaction {
             statement(
-                "SELECT target_json, EXTRACT(EPOCH FROM (expires_at - clock_timestamp())) FROM cloud_oauth_attempts WHERE $live",
+                """SELECT m.server_id, EXTRACT(EPOCH FROM (a.expires_at - clock_timestamp()))
+                   FROM cloud_oauth_attempts a JOIN cloud_mcp_servers m
+                     ON m.tenant_id=a.tenant_id AND m.owner_kind=a.owner_kind
+                    AND m.user_id IS NOT DISTINCT FROM a.user_id AND m.name=a.target_json::jsonb->>'serverName'
+                   WHERE $live AND a.target_json::jsonb->>'type'='mcp'""",
             ) { stmt ->
                 stmt.executeQuery().use { rows ->
-                    val names = linkedSetOf<String>()
+                    val ids = linkedSetOf<String>()
                     var minRemainingMs: Long? = null
                     while (rows.next()) {
-                        val target = Json.decodeFromString<OAuthTarget>(rows.getString(1))
-                        if (target is OAuthTarget.Mcp) {
-                            names += target.serverName
-                            val remainingSec = rows.getDouble(2)
-                            val delayMs = ceil(remainingSec * 1000.0).toLong().coerceAtLeast(50L)
-                            minRemainingMs = minRemainingMs?.let { minOf(it, delayMs) } ?: delayMs
-                        }
+                        ids += rows.getString(1)
+                        val remainingSec = rows.getDouble(2)
+                        val delayMs = ceil(remainingSec * 1000.0).toLong().coerceAtLeast(50L)
+                        minRemainingMs = minRemainingMs?.let { minOf(it, delayMs) } ?: delayMs
                     }
-                    Snapshot(names.toSet(), minRemainingMs)
+                    Snapshot(ids.toSet(), minRemainingMs)
                 }
             }
         }
@@ -408,7 +436,7 @@ public class PostgresOAuthAttemptStore(
     private val redis: SharedRedisClient,
     private val namespace: String,
     private val checkAdmission: () -> Unit,
-    private val onMcpLiveChanged: suspend () -> Unit = {},
+    private val onMcpLiveChanged: suspend () -> Unit = { publishMcpOAuthLiveChanged(redis, namespace) },
 ) : OAuthAttemptStore, AutoCloseable {
     private val stopped = Job()
 
@@ -423,15 +451,18 @@ public class PostgresOAuthAttemptStore(
         publishOAuthAttemptChanged(redis, namespace, listOf(ref))
     }
 
-    override suspend fun isBusy(target: OAuthTarget): Boolean = database.suspendTransaction {
-        statement("SELECT 1 FROM cloud_oauth_attempts WHERE $live AND target_json=?", Json.encodeToString(target)) {
-            it.executeQuery().use { rows -> rows.next() }
-        }
+    override suspend fun isBusy(caller: UserContext, owner: ResourceOwner, target: OAuthTarget): Boolean = database.suspendTransaction {
+        requireResourceWrite(caller, owner)
+        oauthBusy(owner, target)
     }
 
     override fun ensureAdmission(): Unit = checkAdmission()
 
-    override suspend fun start(target: OAuthTarget): OAuthAttemptStarted {
+    override suspend fun start(caller: UserContext, owner: ResourceOwner, target: OAuthTarget): OAuthAttemptStarted {
+        val serverId = database.suspendTransaction {
+            requireResourceWrite(caller, owner)
+            if (target is OAuthTarget.Mcp) requireMcpServer(owner, target.serverName).serverId else null
+        }
         val ref = AttemptRef(Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(16).also(random::nextBytes)))
         val targetJson = Json.encodeToString(target)
         val challenge: OAuthChallenge
@@ -441,7 +472,7 @@ public class PostgresOAuthAttemptStore(
         var preparedMcpContext: McpOAuthPendingContext? = null
         when (target) {
             is OAuthTarget.OpenAi -> {
-                val device = oauth.prepareOpenAiDeviceCode(target)
+                val device = oauth.prepareOpenAiDeviceCode(caller, owner, target)
                 challenge = OAuthChallenge.DeviceCode(device.verificationUrl, device.userCode)
                 context = Json.encodeToString(device)
                 state = null
@@ -455,7 +486,8 @@ public class PostgresOAuthAttemptStore(
                     is McpOAuthRedirectUriResolution.Invalid ->
                         rejectBusiness(BusinessErrorCode.INVALID_OAUTH_TARGET, resolved.reason)
                 }
-                val login = mcpLogin.prepareMcp(target.serverName, redirect)
+                val access = McpWrite(caller, owner, checkNotNull(serverId), target.serverName)
+                val login = withContext(access) { mcpLogin.prepareMcp(access.serverId, redirect) }
                 val url = Url(login.authorizationUrl)
                 require(login.authorizationUrl.encodeToByteArray().size <= 16_384)
                 require(url.parameters.getAll("state") == listOf(login.state) && login.state.isNotBlank())
@@ -470,11 +502,12 @@ public class PostgresOAuthAttemptStore(
         }
         val wait = if (state == null) OAuthAttemptDeviceCodeWait else OAuthAttemptPrepareAndWait
         database.suspendTransaction {
-            // Fixed lock order across tables: {cloud_providers, cloud_settings} -> advisory lock -> cloud_oauth_attempts.
+            // Membership -> resource -> admission lock -> attempt. Never hold a lock across network I/O.
+            requireResourceWrite(caller, owner)
             when (target) {
                 is OAuthTarget.OpenAi -> {
                     val relogin = target.target as? OpenAiOAuthTarget.Relogin
-                    if (relogin != null && !lockChatGptOAuthProvider(relogin.credentialId)) {
+                    if (relogin != null && !lockChatGptOAuthProvider(relogin.credentialId, owner)) {
                         throw globalRejection(
                             BusinessErrorCode.CREDENTIAL_NOT_FOUND,
                             "ChatGPT OAuth provider '${relogin.credentialId}' does not exist.",
@@ -483,9 +516,10 @@ public class PostgresOAuthAttemptStore(
                 }
                 is OAuthTarget.Mcp -> {
                     val pending = checkNotNull(preparedMcpContext)
-                    val server = lockMcpServer(target.serverName)
+                    val row = requireMcpServer(owner, target.serverName)
+                    val server = row.http
                     require(
-                        server != null &&
+                        row.serverId == serverId && server != null &&
                             server.url == pending.serverUrl &&
                             server.oauth?.loginIdentity() == pending.oauth.loginIdentity(),
                     ) {
@@ -494,11 +528,14 @@ public class PostgresOAuthAttemptStore(
                 }
             }
             // Serialize admission only, never network I/O or the user's wait.
-            statement("SELECT pg_advisory_xact_lock(hashtext('cloud_oauth_attempts'), 0)") { it.execute() }
-            statement("DELETE FROM cloud_oauth_attempts WHERE $interactive AND expires_at <= clock_timestamp() - interval '$retention seconds'") {
+            statement("SELECT pg_advisory_xact_lock(hashtext('cloud_oauth_attempts'), hashtext(?))", Json.encodeToString(owner)) { it.execute() }
+            statement(
+                "DELETE FROM cloud_oauth_attempts WHERE $oauthOwnerSql AND $interactive AND expires_at <= clock_timestamp() - interval '$retention seconds'",
+                *owner.oauthArgs,
+            ) {
                 it.executeUpdate()
             }
-            statement("SELECT count(*), bool_or(target_json=?) FROM cloud_oauth_attempts WHERE $live", targetJson) {
+            statement("SELECT count(*), bool_or(target_json=?) FROM cloud_oauth_attempts WHERE $oauthOwnerSql AND $live", targetJson, *owner.oauthArgs) {
                 it.executeQuery().use { rows ->
                     rows.next()
                     if (rows.getInt(1) >= OAuthAttemptMaxActive || rows.getBoolean(2)) {
@@ -508,10 +545,11 @@ public class PostgresOAuthAttemptStore(
             }
             statement(
                 """INSERT INTO cloud_oauth_attempts
-                   (attempt_id, state, target_json, context_json, status, next_poll_at, expires_at, updated_at)
-                   VALUES (?, ?, ?, ?, 'PENDING', clock_timestamp() + ?::bigint * interval '1 second',
+                   (owner_kind, tenant_id, user_id, attempt_id, state, target_json, context_json, status, next_poll_at, expires_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, (?::jsonb || jsonb_build_object('initiator', ?::text))::text,
+                           'PENDING', clock_timestamp() + ?::bigint * interval '1 second',
                            clock_timestamp() + interval '${wait.inWholeSeconds} seconds', clock_timestamp())""",
-                ref.value, state, targetJson, context, pollSeconds,
+                *owner.oauthArgs, ref.value, state, targetJson, context, caller.userId.value, pollSeconds,
             ) { it.executeUpdate() }
         }
         if (target is OAuthTarget.Mcp) {
@@ -520,11 +558,14 @@ public class PostgresOAuthAttemptStore(
         return OAuthAttemptStarted(ref, challenge)
     }
 
-    override suspend fun read(ref: AttemptRef, expectedTarget: OAuthTarget?): OAuthAttemptState = database.suspendTransaction {
+    override suspend fun read(
+        caller: UserContext, owner: ResourceOwner, ref: AttemptRef, expectedTarget: OAuthTarget?,
+    ): OAuthAttemptState = database.suspendTransaction {
+        requireResourceWrite(caller, owner)
         statement(
             """SELECT target_json, status, result_json, expires_at <= now()
-               FROM cloud_oauth_attempts WHERE attempt_id=? AND $interactive
-               AND expires_at > now() - interval '$retention seconds'""", ref.value,
+               FROM cloud_oauth_attempts WHERE $ownAttempt AND attempt_id=? AND $interactive
+               AND expires_at > now() - interval '$retention seconds'""", *owner.oauthArgs, caller.userId.value, ref.value,
         ) { stmt ->
             stmt.executeQuery().use { rows ->
                 if (!rows.next()) rejectBusiness(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
@@ -552,10 +593,11 @@ public class PostgresOAuthAttemptStore(
         state
     }
 
-    override suspend fun cancel(ref: AttemptRef, pendingOnly: Boolean) {
+    override suspend fun cancel(caller: UserContext, owner: ResourceOwner, ref: AttemptRef, pendingOnly: Boolean) {
         val from = if (pendingOnly) "'PENDING'" else "'PENDING','EXCHANGING'"
         val cancelledTarget = database.suspendTransaction {
-            finish(ref, from, "CANCELLED", OAuthAttemptState.Cancelled)
+            requireResourceWrite(caller, owner)
+            finish(caller, owner, ref, from, "CANCELLED", OAuthAttemptState.Cancelled)
         }
         if (cancelledTarget != null) {
             changed(ref)
@@ -569,29 +611,48 @@ public class PostgresOAuthAttemptStore(
         val state = query["state"]?.singleOrNull()?.takeIf(String::isNotBlank) ?: return false
         if (("code" in query) == ("error" in query)) return false
         val value = (query["code"] ?: query["error"])?.singleOrNull()?.takeIf(String::isNotBlank) ?: return false
-        return exchange("state", state) { target, context ->
+        // A browser callback has no caller session. Resolve both principals only from the unique state.
+        val (caller, owner) = database.suspendTransaction {
+            statement(
+                """SELECT a.owner_kind, a.tenant_id, a.user_id, u.user_id, u.tenant_role
+                   FROM cloud_oauth_attempts a JOIN users u ON u.tenant_id=a.tenant_id
+                     AND u.user_id=COALESCE(a.context_json::jsonb->>'initiator', a.user_id)
+                   WHERE a.state=? AND $interactive AND a.status='PENDING' AND a.expires_at > clock_timestamp()
+                     AND u.deleting_at IS NULL AND (a.owner_kind='user' OR u.tenant_role='owner')""", state,
+            ) { stmt ->
+                stmt.executeQuery().use { rows ->
+                    if (!rows.next()) return@suspendTransaction null
+                    val role = if (rows.getString(5) == "owner") TenantRole.Owner else TenantRole.Member
+                    UserContext(UserId(rows.getString(4)), TenantId(rows.getString(2)), role) to
+                        resourceOwner(rows.getString(1), rows.getString(2), rows.getString(3))
+                }
+            }
+        } ?: return false
+        return exchange(caller, owner, "state", state) { target, context ->
             if ("error" in query) return@exchange OAuthAttemptFailureReason.ProviderDenied
             val pending = Json.decodeFromString<McpOAuthPendingContext>(context)
-            val initialized = mcpLogin.completeMcp((target as OAuthTarget.Mcp).serverName, pending, value)
-            val commit = checkNotNull(currentCoroutineContext()[OAuthCommit])
-            if (!commit.writeAttempted) database.suspendTransaction {
-                val server = lockMcpServer(target.serverName)
-                check(server != null && server.url == pending.serverUrl && server.oauth == initialized)
-                commit.complete(this)
+            val name = (target as OAuthTarget.Mcp).serverName
+            val access = database.suspendTransaction {
+                requireResourceWrite(caller, owner)
+                McpWrite(caller, owner, requireMcpServer(owner, name).serverId, name)
             }
+            withContext(access) { mcpLogin.completeMcp(access.serverId, pending, value) }
             null
         }
     }
 
     private suspend fun exchange(
+        caller: UserContext, owner: ResourceOwner,
         key: String, value: String, complete: suspend (OAuthTarget, String) -> OAuthAttemptFailureReason?,
     ): Boolean {
         val (ref, target, context) = database.suspendTransaction {
+            requireResourceWrite(caller, owner)
             statement(
                 """UPDATE cloud_oauth_attempts SET status='EXCHANGING', updated_at=clock_timestamp(), next_poll_at=NULL,
                    expires_at=clock_timestamp() + interval '${OAuthAttemptProcessing.inWholeSeconds} seconds'
-                   WHERE $key=? AND $interactive AND status='PENDING' AND expires_at > clock_timestamp()
-                   RETURNING attempt_id, target_json, context_json""", value,
+                   WHERE $ownAttempt AND $key=? AND $interactive AND status='PENDING' AND expires_at > clock_timestamp()
+                   RETURNING attempt_id, target_json, (context_json::jsonb - 'initiator')::text""",
+                *owner.oauthArgs, caller.userId.value, value,
             ) { stmt ->
                 stmt.executeQuery().use { rows ->
                     if (rows.next()) Triple(AttemptRef(rows.getString(1)), Json.decodeFromString<OAuthTarget>(rows.getString(2)), rows.getString(3))
@@ -602,27 +663,29 @@ public class PostgresOAuthAttemptStore(
         withContext(NonCancellable) {
             // Notify on PENDING -> EXCHANGING so observers tighten their expiry deadline to 120s.
             if (target is OAuthTarget.Mcp) onMcpLiveChanged()
-            val commit = OAuthCommit(ref, target is OAuthTarget.Mcp)
+            val commit = OAuthCommit(caller, owner, target, ref)
             val failure = try {
                 withTimeoutOrNull(OAuthAttemptProcessing.inWholeMilliseconds) {
-                    withContext(commit) { complete(target, context) }
+                    val reason = withContext(commit) { complete(target, context) }
+                    check(reason != null || commit.writeAttempted) { "OAuth credential transaction did not settle the attempt." }
+                    reason
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
                 if (commit.writeAttempted) OAuthAttemptFailureReason.PersistenceFailed else OAuthAttemptFailureReason.ExchangeFailed
             }
-            if (failure != null) fail(ref, "'EXCHANGING'", failure)
+            if (failure != null) database.suspendTransaction {
+                finish(caller, owner, ref, "'EXCHANGING'", "FAILED", OAuthAttemptState.Failed(failure))
+            }
             changed(ref)
             if (target is OAuthTarget.Mcp) onMcpLiveChanged()
         }
         return true
     }
 
-    private suspend fun fail(ref: AttemptRef, from: String, reason: OAuthAttemptFailureReason): Boolean =
-        database.suspendTransaction { finish(ref, from, "FAILED", OAuthAttemptState.Failed(reason)) != null }
-
     private suspend fun deferPendingPollRound(
+        caller: UserContext, owner: ResourceOwner,
         ref: AttemptRef,
         claim: DevicePollClaim,
         retryAfter: OpenAiDeviceCodePoll.TransientFailure.RetryAfter?,
@@ -669,7 +732,7 @@ public class PostgresOAuthAttemptStore(
                            )
                        )
                    FROM ts
-                   WHERE attempt_id = ?
+                   WHERE $ownAttempt AND attempt_id = ?
                      AND $interactive
                      AND state IS NULL
                      AND status = 'PENDING'
@@ -683,23 +746,28 @@ public class PostgresOAuthAttemptStore(
                 } else {
                     stmt.setNull(2, Types.TIMESTAMP_WITH_TIMEZONE)
                 }
-                stmt.setString(3, ref.value)
-                stmt.setObject(4, claim.updatedAt, Types.TIMESTAMP_WITH_TIMEZONE)
-                stmt.setObject(5, claim.nextPollAt, Types.TIMESTAMP_WITH_TIMEZONE)
+                stmt.setString(3, owner.dbKind)
+                stmt.setString(4, owner.dbTenantId)
+                stmt.setString(5, owner.dbUserId)
+                stmt.setString(6, caller.userId.value)
+                stmt.setString(7, ref.value)
+                stmt.setObject(8, claim.updatedAt, Types.TIMESTAMP_WITH_TIMEZONE)
+                stmt.setObject(9, claim.nextPollAt, Types.TIMESTAMP_WITH_TIMEZONE)
                 stmt.executeUpdate()
             }
         }
     }
 
     private suspend fun failPendingPollRound(
+        caller: UserContext, owner: ResourceOwner,
         ref: AttemptRef,
         claim: DevicePollClaim,
         reason: OAuthAttemptFailureReason,
     ): Boolean = database.suspendTransaction {
-        (connection.connection as Connection).prepareStatement(
+        statement(
             """WITH locked AS (
                    SELECT attempt_id, expires_at FROM cloud_oauth_attempts
-                   WHERE attempt_id = ?
+                   WHERE $ownAttempt AND attempt_id = ?
                      AND $interactive
                      AND state IS NULL
                      AND status = 'PENDING'
@@ -710,7 +778,7 @@ public class PostgresOAuthAttemptStore(
                UPDATE cloud_oauth_attempts AS a
                SET status = 'FAILED',
                    result_json = ?,
-                   context_json = '{}',
+                   context_json = $clearedContext,
                    state = NULL,
                    next_poll_at = NULL,
                    updated_at = clock_timestamp(),
@@ -718,31 +786,30 @@ public class PostgresOAuthAttemptStore(
                FROM locked
                WHERE a.attempt_id = locked.attempt_id
                  AND locked.expires_at > clock_timestamp()""",
-        ).use { stmt ->
-            stmt.setString(1, ref.value)
-            stmt.setObject(2, claim.updatedAt, Types.TIMESTAMP_WITH_TIMEZONE)
-            stmt.setObject(3, claim.nextPollAt, Types.TIMESTAMP_WITH_TIMEZONE)
-            stmt.setString(4, Json.encodeToString<OAuthAttemptState>(OAuthAttemptState.Failed(reason)))
+            *owner.oauthArgs, caller.userId.value, ref.value, claim.updatedAt, claim.nextPollAt,
+            Json.encodeToString<OAuthAttemptState>(OAuthAttemptState.Failed(reason)),
+        ) { stmt ->
             stmt.executeUpdate() == 1
         }
     }
 
-    private suspend fun poll(ref: AttemptRef) {
+    private suspend fun poll(caller: UserContext, owner: ResourceOwner, ref: AttemptRef) {
         val claim = database.suspendTransaction {
+            requireResourceWrite(caller, owner)
             statement(
                 """WITH ts AS (SELECT clock_timestamp() AS now_ts)
                    UPDATE cloud_oauth_attempts
                    SET updated_at = ts.now_ts,
                        next_poll_at = ts.now_ts + (context_json::jsonb->>'intervalSeconds')::bigint * interval '1 second'
                    FROM ts
-                   WHERE attempt_id = ?
+                   WHERE $ownAttempt AND attempt_id = ?
                      AND $interactive
                      AND state IS NULL
                      AND status = 'PENDING'
                      AND expires_at > ts.now_ts
                      AND next_poll_at <= ts.now_ts
-                   RETURNING context_json, updated_at, next_poll_at""",
-                ref.value,
+                   RETURNING (context_json::jsonb - 'initiator')::text, updated_at, next_poll_at""",
+                *owner.oauthArgs, caller.userId.value, ref.value,
             ) { stmt ->
                 stmt.executeQuery().use { rows ->
                     if (rows.next()) {
@@ -759,20 +826,20 @@ public class PostgresOAuthAttemptStore(
         } ?: return
         when (val result = oauth.pollOpenAiDeviceCode(claim.challenge)) {
             is OpenAiResult.Failure ->
-                if (failPendingPollRound(ref, claim, OAuthAttemptFailureReason.ProviderDenied)) changed(ref)
+                if (failPendingPollRound(caller, owner, ref, claim, OAuthAttemptFailureReason.ProviderDenied)) changed(ref)
             is OpenAiResult.Success -> when (val poll = result.value) {
                 OpenAiDeviceCodePoll.Pending -> Unit
                 is OpenAiDeviceCodePoll.TransientFailure ->
-                    deferPendingPollRound(ref, claim, poll.retryAfter)
-                is OpenAiDeviceCodePoll.Authorized -> exchange("attempt_id", ref.value) { target, _ ->
-                    oauth.completeOpenAiDeviceCode(target as OAuthTarget.OpenAi, claim.challenge, poll.authorization)
+                    deferPendingPollRound(caller, owner, ref, claim, poll.retryAfter)
+                is OpenAiDeviceCodePoll.Authorized -> exchange(caller, owner, "attempt_id", ref.value) { target, _ ->
+                    oauth.completeOpenAiDeviceCode(caller, owner, target as OAuthTarget.OpenAi, claim.challenge, poll.authorization)
                     null
                 }
             }
         }
     }
 
-    override fun observe(ref: AttemptRef): Flow<OAuthAttemptState> = flow {
+    override fun observe(caller: UserContext, owner: ResourceOwner, ref: AttemptRef): Flow<OAuthAttemptState> = flow {
         coroutineScope {
             val wake = Channel<Unit>(Channel.CONFLATED)
             val subscription = launch {
@@ -795,8 +862,8 @@ public class PostgresOAuthAttemptStore(
                     // Read after SUBSCRIBE, or on the device-code poll deadline if Redis is down.
                     withTimeoutOrNull(1000L) { wake.receive() }
                     if (!stopped.isActive) break
-                    if (previous == OAuthAttemptState.WaitingForCallback) poll(ref)
-                    val current = read(ref)
+                    if (previous == OAuthAttemptState.WaitingForCallback) poll(caller, owner, ref)
+                    val current = read(caller, owner, ref)
                     if (current != previous) emit(current)
                     if (current is OAuthAttemptState.Terminal) break
                     previous = current

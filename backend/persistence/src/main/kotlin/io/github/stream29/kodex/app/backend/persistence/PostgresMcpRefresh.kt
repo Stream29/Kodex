@@ -1,11 +1,9 @@
 package io.github.stream29.kodex.app.backend.persistence
 
+import io.github.stream29.kodex.mcp.cloud.McpServerRef
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration.Initialized
 import io.github.stream29.kodex.mcp.contract.McpRefreshCoordinator
-import io.github.stream29.kodex.mcp.contract.McpServerConfiguration.StreamableHttp
-import io.github.stream29.kodex.rpc.models.BackendSettings
 import java.security.MessageDigest
-import java.sql.Connection
 import java.util.HexFormat
 import java.util.UUID
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -15,17 +13,16 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 private const val RefreshLeaseDuration: String = "2 minutes"
 private const val RefreshRetentionDays: String = "36500 days"
 private const val RefreshCommittedRetention: String = "5 minutes"
 private const val RefreshFailedRetention: String = "5 seconds"
 
-private val refreshSettingsJson = Json { encodeDefaults = true }
-
 /** A claim is consumed in the transaction that replaces the old credentials. */
 internal class RefreshClaim(
+    val server: McpServerRef,
     private val id: String,
     private val claimContextJson: String,
 ) : AbstractCoroutineContextElement(Key) {
@@ -33,60 +30,26 @@ internal class RefreshClaim(
 
     var persisted = false
 
-    fun finish(jdbc: Connection, committed: Boolean): Boolean =
-        if (committed) finishCommitted(jdbc) else finishFailed(jdbc)
+    fun finishCommitted(tx: JdbcTransaction): Boolean = finish(tx, "COMMITTED", RefreshCommittedRetention)
+    fun finishFailed(tx: JdbcTransaction): Boolean = finish(tx, "FAILED", RefreshFailedRetention)
+    fun finishUnknown(tx: JdbcTransaction): Boolean = finish(tx, "UNKNOWN", RefreshRetentionDays)
 
-    fun finishCommitted(jdbc: Connection): Boolean = jdbc.prepareStatement(
+    private fun finish(tx: JdbcTransaction, status: String, retention: String): Boolean = tx.statement(
         """WITH locked AS (
                SELECT attempt_id, expires_at, next_poll_at FROM cloud_oauth_attempts
-               WHERE attempt_id = ? AND status = 'EXCHANGING' AND context_json = ? FOR UPDATE
+               WHERE $oauthOwnerSql AND attempt_id = ? AND status = 'EXCHANGING' AND context_json = ? FOR UPDATE
            )
            UPDATE cloud_oauth_attempts AS a
-           SET status = 'COMMITTED', next_poll_at = NULL, updated_at = clock_timestamp(),
-               expires_at = clock_timestamp() + interval '$RefreshCommittedRetention'
+           SET status = ?, next_poll_at = NULL, updated_at = clock_timestamp(),
+               expires_at = clock_timestamp() + ?::interval
            FROM locked
            WHERE a.attempt_id = locked.attempt_id
-             AND COALESCE(locked.next_poll_at, locked.expires_at) > clock_timestamp()""",
-    ).use {
-        it.setString(1, id)
-        it.setString(2, claimContextJson)
-        it.executeUpdate() == 1
-    }
-
-    fun finishFailed(jdbc: Connection): Boolean = jdbc.prepareStatement(
-        """WITH locked AS (
-               SELECT attempt_id FROM cloud_oauth_attempts
-               WHERE attempt_id = ? AND status = 'EXCHANGING' AND context_json = ? FOR UPDATE
-           )
-           UPDATE cloud_oauth_attempts AS a
-           SET status = 'FAILED', next_poll_at = NULL, updated_at = clock_timestamp(),
-               expires_at = clock_timestamp() + interval '$RefreshFailedRetention'
-           FROM locked
-           WHERE a.attempt_id = locked.attempt_id""",
-    ).use {
-        it.setString(1, id)
-        it.setString(2, claimContextJson)
-        it.executeUpdate() == 1
-    }
-
-    fun finishUnknown(jdbc: Connection): Boolean = jdbc.prepareStatement(
-        """WITH locked AS (
-               SELECT attempt_id FROM cloud_oauth_attempts
-               WHERE attempt_id = ? AND status = 'EXCHANGING' AND context_json = ? FOR UPDATE
-           )
-           UPDATE cloud_oauth_attempts AS a
-           SET status = 'UNKNOWN', next_poll_at = NULL, updated_at = clock_timestamp(),
-               expires_at = clock_timestamp() + interval '$RefreshRetentionDays'
-           FROM locked
-           WHERE a.attempt_id = locked.attempt_id""",
-    ).use {
-        it.setString(1, id)
-        it.setString(2, claimContextJson)
-        it.executeUpdate() == 1
-    }
+             AND (? <> 'COMMITTED' OR COALESCE(locked.next_poll_at, locked.expires_at) > clock_timestamp())""",
+        *server.owner.oauthArgs, id, claimContextJson, status, retention, status,
+    ) { it.executeUpdate() == 1 }
 }
 
-public class PostgresMcpRefresh internal constructor(private val settings: SettingsRows) : McpRefreshCoordinator {
+public class PostgresMcpRefresh internal constructor(private val settings: PostgresMcpServerStore) : McpRefreshCoordinator {
     private sealed interface ReconciledOutcome {
         data class Reuse(val credentials: Initialized) : ReconciledOutcome
         data object LoggedOutOrDeleted : ReconciledOutcome
@@ -110,17 +73,18 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
         old: Initialized,
         exchangeAndSave: suspend () -> Initialized?,
     ): Initialized? {
-        val id = refreshId(name, old)
-        val preCheck = credential(name)
+        val server = settings.runtimeRef(name) ?: return null
+        val id = refreshId(server.serverId, old, server)
+        val preCheck = credential(server)
         if (preCheck != old) return preCheck
 
         val channel = "${settings.channel}:$id"
-        val claim = claim(id) ?: return awaitResult(name, old, id, channel)
+        val claim = claim(server, old, id) ?: return awaitResult(server, old, id, channel)
         var enteredExchange = false
         var settled = false
         try {
             // A late request can carry a credential whose previous claim has already aged out.
-            val latest = credential(name)
+            val latest = credential(server)
             val result = if (latest != old) {
                 latest
             } else {
@@ -131,7 +95,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
                 settled = true
                 return result
             }
-            return when (val outcome = reconcileUnpersisted(name, old, claim, enteredExchange)) {
+            return when (val outcome = reconcileUnpersisted(old, claim, enteredExchange)) {
                 is ReconciledOutcome.Reuse -> {
                     settled = true
                     outcome.credentials
@@ -156,7 +120,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
         } catch (failure: Throwable) {
             if (settled) throw failure
             val outcome = try {
-                reconcileUnpersisted(name, old, claim, enteredExchange)
+                reconcileUnpersisted(old, claim, enteredExchange)
             } catch (reconcileCancelled: CancellationException) {
                 throw reconcileCancelled
             } catch (reconcileFailure: Throwable) {
@@ -172,7 +136,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
         } finally {
             withContext(NonCancellable) {
                 if (!claim.persisted && !settled) {
-                    runCatching { reconcileUnpersisted(name, old, claim, enteredExchange) }
+                    runCatching { reconcileUnpersisted(old, claim, enteredExchange) }
                 }
                 settings.signal(channel, "changed")
             }
@@ -180,71 +144,69 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
     }
 
     private suspend fun reconcileUnpersisted(
-        name: String,
         old: Initialized,
         claim: RefreshClaim,
         enteredExchange: Boolean,
     ): ReconciledOutcome = settings.database.suspendTransaction {
-        val jdbc = connection.connection as Connection
-        // Fixed lock order across tables: cloud_settings -> cloud_oauth_attempts.
-        val persisted = lockMcpServer(name)?.oauth as? Initialized
+        val persisted = mcpById(claim.server.owner, claim.server.serverId, lock = true)?.http?.oauth as? Initialized
         when {
             persisted == null -> {
-                claim.finishFailed(jdbc)
+                claim.finishFailed(this)
                 ReconciledOutcome.LoggedOutOrDeleted
             }
             persisted != old -> {
-                claim.finishCommitted(jdbc)
+                claim.finishCommitted(this)
                 ReconciledOutcome.Reuse(persisted)
             }
             else -> {
-                if (enteredExchange) claim.finishUnknown(jdbc) else claim.finishFailed(jdbc)
+                if (enteredExchange) claim.finishUnknown(this) else claim.finishFailed(this)
                 ReconciledOutcome.StillOld
             }
         }
     }
 
-    private suspend fun credential(name: String): Initialized? =
-        (settings.read()?.backend?.mcpServers?.get(name) as? StreamableHttp)?.oauth as? Initialized
+    private suspend fun credential(server: McpServerRef): Initialized? = settings.database.suspendTransaction {
+        mcpById(server.owner, server.serverId)?.http?.oauth as? Initialized
+    }
 
-    private suspend fun claim(id: String): RefreshClaim? {
+    private suspend fun claim(server: McpServerRef, old: Initialized, id: String): RefreshClaim? {
         val claimContextJson = """{"claim":"${UUID.randomUUID()}"}"""
         return settings.database.suspendTransaction {
-            val jdbc = connection.connection as Connection
-            jdbc.createStatement().use {
-                it.executeUpdate(
-                    """DELETE FROM cloud_oauth_attempts
-                       WHERE attempt_id LIKE 'refresh:%'
-                         AND attempt_id NOT LIKE 'refresh:provider:%'
-                         AND expires_at <= clock_timestamp()""",
-                )
-            }
-            jdbc.prepareStatement(
-                """INSERT INTO cloud_oauth_attempts(attempt_id, target_json, context_json, status, next_poll_at, expires_at, updated_at)
-                   VALUES (?, '{}', ?, 'EXCHANGING',
+            val current = mcpById(server.owner, server.serverId, lock = true)
+            if (current?.http?.oauth != old) return@suspendTransaction null
+            statement(
+                """DELETE FROM cloud_oauth_attempts WHERE $oauthOwnerSql AND attempt_id LIKE 'refresh:%'
+                     AND attempt_id NOT LIKE 'refresh:provider:%' AND expires_at <= clock_timestamp()""",
+                *server.owner.oauthArgs,
+            ) { it.executeUpdate() }
+            // Offline v21 migration assigned ownership but retained the old name-based claim IDs.
+            statement(
+                "UPDATE cloud_oauth_attempts SET attempt_id=? WHERE $oauthOwnerSql AND attempt_id=?",
+                id, *server.owner.oauthArgs, refreshId(server.name, old),
+            ) { it.executeUpdate() }
+            statement(
+                """INSERT INTO cloud_oauth_attempts(owner_kind,tenant_id,user_id,attempt_id, target_json, context_json, status, next_poll_at, expires_at, updated_at)
+                   VALUES (?, ?, ?, ?, '{}', ?, 'EXCHANGING',
                            clock_timestamp() + interval '$RefreshLeaseDuration',
                            clock_timestamp() + interval '$RefreshRetentionDays',
                            clock_timestamp())
                    ON CONFLICT (attempt_id) DO NOTHING RETURNING attempt_id""",
-            ).use { statement ->
-                statement.setString(1, id)
-                statement.setString(2, claimContextJson)
-                statement.executeQuery().use { if (it.next()) RefreshClaim(id, claimContextJson) else null }
+                *server.owner.oauthArgs, id, claimContextJson,
+            ) { statement ->
+                statement.executeQuery().use { if (it.next()) RefreshClaim(server, id, claimContextJson) else null }
             }
         }
     }
 
-    private suspend fun readWaitSnapshot(name: String, id: String): WaitSnapshot =
+    private suspend fun readWaitSnapshot(server: McpServerRef, id: String): WaitSnapshot =
         settings.database.suspendTransaction {
-            val jdbc = connection.connection as Connection
-            val row = jdbc.prepareStatement(
+            val row = statement(
                 """SELECT status, context_json,
                           expires_at <= clock_timestamp(),
                           COALESCE(next_poll_at, expires_at) <= clock_timestamp()
                    FROM cloud_oauth_attempts
-                   WHERE attempt_id = ?""",
-            ).use { statement ->
-                statement.setString(1, id)
+                   WHERE $oauthOwnerSql AND attempt_id = ?""", *server.owner.oauthArgs, id,
+            ) { statement ->
                 statement.executeQuery().use { rs ->
                     if (rs.next()) {
                         RefreshRowSnapshot(
@@ -258,35 +220,25 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
                     }
                 }
             }
-            val latest = jdbc.prepareStatement(
-                "SELECT backend_json FROM cloud_settings WHERE singleton_key = 1",
-            ).use { statement ->
-                statement.executeQuery().use { rs ->
-                    if (!rs.next()) null
-                    else (refreshSettingsJson.decodeFromString<BackendSettings>(rs.getString(1))
-                        .mcpServers[name] as? StreamableHttp)?.oauth as? Initialized
-                }
-            }
+            val latest = mcpById(server.owner, server.serverId)?.http?.oauth as? Initialized
             WaitSnapshot(row, latest)
         }
 
     private suspend fun settleExpiredLease(
-        name: String,
+        server: McpServerRef,
         old: Initialized,
         id: String,
         expectedContextJson: String,
         channel: String,
     ): Initialized? {
         val (persisted, transitioned) = settings.database.suspendTransaction {
-            val jdbc = connection.connection as Connection
-            // Fixed lock order across tables: cloud_settings -> cloud_oauth_attempts.
-            val current = lockMcpServer(name)?.oauth as? Initialized
+            val current = mcpById(server.owner, server.serverId, lock = true)?.http?.oauth as? Initialized
             if (current != old) return@suspendTransaction current to false
-            val updated = jdbc.prepareStatement(
+            val updated = statement(
                 """WITH locked AS (
                        SELECT attempt_id, expires_at, next_poll_at
                        FROM cloud_oauth_attempts
-                       WHERE attempt_id = ? AND status = 'EXCHANGING' AND context_json = ?
+                       WHERE $oauthOwnerSql AND attempt_id = ? AND status = 'EXCHANGING' AND context_json = ?
                        FOR UPDATE
                    )
                    UPDATE cloud_oauth_attempts AS a
@@ -295,9 +247,8 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
                    FROM locked
                    WHERE a.attempt_id = locked.attempt_id
                      AND COALESCE(locked.next_poll_at, locked.expires_at) <= clock_timestamp()""",
-            ).use { statement ->
-                statement.setString(1, id)
-                statement.setString(2, expectedContextJson)
+                *server.owner.oauthArgs, id, expectedContextJson,
+            ) { statement ->
                 statement.executeUpdate() == 1
             }
             current to updated
@@ -310,7 +261,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
     }
 
     private suspend fun awaitResult(
-        name: String,
+        server: McpServerRef,
         old: Initialized,
         id: String,
         channel: String,
@@ -318,7 +269,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
         var observedClaim: String? = null
 
         suspend fun evaluate(): Pair<Boolean, Initialized?> {
-            val snapshot = readWaitSnapshot(name, id)
+            val snapshot = readWaitSnapshot(server, id)
             if (snapshot.latest != old) return false to snapshot.latest
             val row = snapshot.row
             if (row == null || row.expired) {
@@ -331,7 +282,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
             return when (row.status) {
                 "EXCHANGING" -> {
                     if (row.leaseExpired) {
-                        false to settleExpiredLease(name, old, id, row.contextJson, channel)
+                        false to settleExpiredLease(server, old, id, row.contextJson, channel)
                     } else {
                         if (observedClaim == null) observedClaim = row.contextJson
                         true to null
@@ -346,8 +297,7 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
 
         val initial = evaluate()
         if (!initial.first) return initial.second
-        val bus = checkNotNull(settings.bus) { "MCP refresh requires shared notifications." }
-        return bus.withSubscription(channel, capacity = 1) { events ->
+        return settings.bus.withSubscription(channel, capacity = 1) { events ->
             // Re-read after SUBSCRIBE so a commit or failure between initial read and registration cannot be lost.
             var state = evaluate()
             while (state.first) {
@@ -359,9 +309,10 @@ public class PostgresMcpRefresh internal constructor(private val settings: Setti
     }
 }
 
-private fun refreshId(name: String, old: Initialized): String {
+private fun refreshId(name: String, old: Initialized, server: McpServerRef? = null): String {
     val digest = MessageDigest.getInstance("SHA-256")
-    for (field in listOf(name, old.resolvedTokenEndpoint, checkNotNull(old.client.clientId),
+    val scope = server?.owner?.oauthArgs?.map { it.orEmpty() }.orEmpty()
+    for (field in scope + listOf(name, old.resolvedTokenEndpoint, checkNotNull(old.client.clientId),
         old.accessToken.value, checkNotNull(old.refreshToken).value)) {
         val bytes = field.encodeToByteArray()
         digest.update("${bytes.size}:".encodeToByteArray())

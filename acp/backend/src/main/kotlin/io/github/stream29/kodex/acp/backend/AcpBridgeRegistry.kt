@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuationWithIndex
+import io.github.stream29.kodex.identity.UserContext
 import java.security.MessageDigest
 import java.util.HexFormat
 import kotlinx.coroutines.flow.Flow
@@ -78,6 +79,7 @@ public suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey
 public class AcpBridgeQueries(
     private val directory: AcpBridgeDirectory,
     private val configService: AcpClientConfigService,
+    private val ownerForAgent: suspend (AgentId) -> UserContext?,
     private val storageForAgent: suspend (AgentId) -> KodexAgentStorage,
 ) : AcpBridgeRegistry {
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean =
@@ -87,18 +89,22 @@ public class AcpBridgeQueries(
         agentId: AgentId, invocationId: String, envId: String, generation: Long,
     ): LiveAcpAttachment? = directory.currentLiveAttachment(agentId, invocationId, envId, generation)
 
-    override fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>> = flow {
+    override fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>> = flow<List<AcpConfigOption>> {
         val storage = storageForAgent(key.agentId)
         directory.observeProjection(key.agentId, key.cwd.environmentId).collect { projection ->
-            val launch = configService.getClientConfig(key.clientConfigId)
+            val launch = ownerForAgent(key.agentId)?.let { configService.bindClientConfig(it, key.clientConfigId) }
                 ?.takeIf { it.environmentId == key.cwd.environmentId }?.launchKey()
+            if (launch == null) {
+                emit(emptyList())
+                return@collect
+            }
             val binding = storage.readBindingForObservation(key)
             val live = projection?.takeIf {
                 it.clientConfigId == key.clientConfigId && it.cwd == key.cwd.path &&
-                    it.launchHash == launch?.projectionHash() && it.externalSessionId == binding?.cursor?.externalSessionId
+                    it.launchHash == launch.projectionHash() && it.externalSessionId == binding?.cursor?.externalSessionId
             }
             val options = live?.options ?: binding?.runner?.lastKnownConfigOptions.orEmpty()
-            emit(filterVisibleAcpConfigOptions(options, launch != null && isAgyCommand(launch.command)))
+            emit(filterVisibleAcpConfigOptions(options, isAgyCommand(launch.command)))
         }
     }.distinctUntilChanged()
 

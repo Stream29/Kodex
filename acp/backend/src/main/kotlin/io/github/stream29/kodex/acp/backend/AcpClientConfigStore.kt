@@ -2,6 +2,8 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
 
 public class AcpClientConfigConflict(
     message: String,
@@ -21,13 +23,16 @@ public fun acpEnvironmentChangeConflict(configId: String): AcpClientConfigConfli
         "Changing the environment of ACP client '$configId' requires creating a new ACP client configuration.",
     )
 
-/** Persistent catalog of registered ACP client executables and their cached options. */
+/** Backend-only launch data. Public views must go through [AcpClientConfigService]. */
 public interface AcpClientConfigStore {
-    public suspend fun listClientConfigs(): List<AcpClientConfig>
+    public suspend fun listClientConfigs(caller: UserContext): List<AcpClientConfig>
 
-    public suspend fun getClientConfig(id: String): AcpClientConfig?
+    /** Only visible registrations still bound to a compatible, non-revoked environment. */
+    public suspend fun bindClientConfig(caller: UserContext, id: String): AcpClientConfig?
 
     public suspend fun upsertClientConfig(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String?,
         name: String,
         environmentId: String,
@@ -36,10 +41,11 @@ public interface AcpClientConfigStore {
         defaults: Map<String, String>,
     ): AcpClientConfig
 
-    public suspend fun deleteClientConfig(id: String): Boolean
+    public suspend fun deleteClientConfig(caller: UserContext, owner: ResourceOwner, id: String): Boolean
 
     /** Updates cached config options only if the launch identity is still unchanged. */
     public suspend fun cacheClientConfigOptions(
+        caller: UserContext,
         observed: AcpClientConfig,
         options: List<AcpConfigOption>,
     ): AcpClientConfig?

@@ -86,7 +86,7 @@ public sealed interface RemoteExecutionResult<out T> {
 
         /** Diagnostics must never perform a second owner lookup after a possibly effective call. */
         public fun workspaceToolMessage(channel: EnvironmentChannel): String {
-            val name = channel.inventory.environmentsFlow.value
+            val name = channel.inventory.runtimeEnvironments.value
                 .firstOrNull { it.environmentId == environmentId }
                 ?.displayName?.trim()?.takeIf(String::isNotEmpty)
                 ?.protectEnvironmentDiagnostic()?.singleLineDiagnostic()

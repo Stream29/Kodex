@@ -111,7 +111,7 @@ public class EnvironmentFileSystem(
         requireAbsoluteOrHome: Boolean = false,
         expectedGeneration: ConnectionGeneration? = null,
     ): DirectoryValidationResult {
-        val descriptor = hub.inventory.get(environmentId)
+        val descriptor = hub.inventory.runtimeEnvironment(environmentId)
         descriptor.directoryAvailabilityFailure()?.let { return DirectoryValidationResult.Failure(it) }
         val targetPath = resolveRemoteQueryPath(query, checkNotNull(descriptor).osPlatform, requireAbsoluteOrHome)
             ?: return DirectoryValidationResult.Failure(

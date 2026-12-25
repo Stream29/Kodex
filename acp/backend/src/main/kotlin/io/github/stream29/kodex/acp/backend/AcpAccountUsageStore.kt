@@ -18,6 +18,8 @@ import io.github.stream29.kodex.acp.contract.canRefresh
 import io.github.stream29.kodex.acp.contract.classifyAcpUsageEligibility
 import io.github.stream29.kodex.acp.contract.isStaticallyUnsupported
 import io.github.stream29.kodex.acp.contract.snapshotOrNull
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canWriteBy
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -49,7 +51,7 @@ public interface AcpClientConfigUsageCoordinator {
 /** Lazily allocated usage projections, owned by the backend rather than any request. */
 public class AcpAccountUsageStore(
     owner: CoroutineScope,
-    private val getClientConfig: suspend (String) -> AcpClientConfig?,
+    private val bindClientConfig: suspend (UserContext, String) -> AcpClientConfig?,
     private val environments: AcpEnvironmentUsagePort,
     private val clock: Clock = Clock.System,
 ) : AcpClientConfigUsageCoordinator {
@@ -76,31 +78,31 @@ public class AcpAccountUsageStore(
         }
     }
 
-    public suspend fun getUsage(clientId: String): AcpAccountUsageState {
-        val (state, probe) = withSlot(clientId) { slot ->
+    public suspend fun getUsage(caller: UserContext, clientId: String): AcpAccountUsageState {
+        val (state, probe) = withSlot(caller, clientId) { slot ->
             slot.reconcileAvailability() to slot.inFlight
         }
-        return if (probe == null) state else awaitProbe(clientId, probe)
+        return if (probe == null) state else awaitProbe(caller, clientId, probe)
     }
 
-    public suspend fun refreshUsage(clientId: String, maxAge: Duration?): AcpAccountUsageState {
+    public suspend fun refreshUsage(caller: UserContext, clientId: String, maxAge: Duration?): AcpAccountUsageState {
         require(maxAge == null || maxAge >= Duration.ZERO) { "maxAge must be non-negative." }
-        val (state, probe) = withSlot(clientId) { slot ->
+        val (state, probe) = withSlot(caller, clientId) { slot ->
             val current = slot.reconcileAvailability()
-            val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe() else null
+            val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe(caller) else null
             current to inFlight
         }
-        return if (probe == null) state else awaitProbe(clientId, probe)
+        return if (probe == null) state else awaitProbe(caller, clientId, probe)
     }
 
-    private suspend fun awaitProbe(clientId: String, probe: Probe): AcpAccountUsageState {
+    private suspend fun awaitProbe(caller: UserContext, clientId: String, probe: Probe): AcpAccountUsageState {
         probe.job.start()
         return try {
             probe.result.await()
         } catch (retired: SlotRetiredCancellationException) {
             currentCoroutineContext().ensureActive()
             when (retired.reason) {
-                SlotRetirementReason.Replaced -> getUsage(clientId)
+                SlotRetirementReason.Replaced -> getUsage(caller, clientId)
                 SlotRetirementReason.Deleted -> throw AcpClientNotFoundException(clientId)
                 SlotRetirementReason.Closed -> throw IllegalStateException(StoreClosedMessage)
             }
@@ -142,13 +144,14 @@ public class AcpAccountUsageStore(
     }
 
     private suspend fun <T> withSlot(
+        caller: UserContext,
         clientId: String,
         action: (Slot) -> T,
     ): T = catalog.withLock {
         check(lifetime.isActive) { StoreClosedMessage }
-        val client = getClientConfig(clientId)
+        val client = bindClientConfig(caller, clientId)?.takeIf { it.owner?.canWriteBy(caller) == true }
+            ?: throw AcpClientNotFoundException(clientId)
         val existing = evictIfStaleLocked(clientId, client)
-        if (client == null) throw AcpClientNotFoundException(clientId)
         val slot = existing ?: Slot(client, initialSettledState(client)).also { slots[clientId] = it }
         synchronized(slot) { action(slot) }
     }
@@ -161,7 +164,7 @@ public class AcpAccountUsageStore(
                 existing.retire(SlotRetirementReason.Deleted)
                 null
             }
-            existing.launchKey != current.launchKey() -> {
+            existing.client.owner != current.owner || existing.launchKey != current.launchKey() -> {
                 slots.remove(clientId)
                 existing.retire(SlotRetirementReason.Replaced)
                 null
@@ -186,7 +189,7 @@ public class AcpAccountUsageStore(
         return projectState(online)
     }
 
-    private fun Slot.startProbe(): Probe {
+    private fun Slot.startProbe(caller: UserContext): Probe {
         val previous = settled.snapshotOrNull()
         val result = CompletableDeferred<AcpAccountUsageState>()
         val slot = this
@@ -205,7 +208,7 @@ public class AcpAccountUsageStore(
                 }
                 if (!activeBeforeRead) return@withLock
                 val latest = try {
-                    getClientConfig(slot.client.id)
+                    bindClientConfig(caller, slot.client.id)?.takeIf { it.owner?.canWriteBy(caller) == true }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {

@@ -8,6 +8,11 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.CwdEnvironmentMatch
 import io.github.stream29.kodex.env.protocol.matchEnvironment
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.isDownwardClosedReference
+import io.github.stream29.kodex.identity.isVisibleTo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -31,14 +36,29 @@ public data class AcpEnvironmentDescriptor(
     public val environmentId: String,
     public val displayName: String,
     public val online: Boolean,
+    public val owner: ResourceOwner,
     public val generation: Long? = null,
 )
+
+internal fun ResourceOwner.canBindEnvironment(environment: ResourceOwner): Boolean =
+    environment != ResourceOwner.Platform && isDownwardClosedReference(environment)
+
+internal fun AcpClientConfig.forCaller(caller: UserContext): AcpClientConfig? {
+    val resource = owner ?: return null
+    if (resource == ResourceOwner.Platform || !resource.isVisibleTo(caller)) return null
+    return if (resource.canWriteBy(caller)) this else copy(
+        readOnly = true, command = "", args = emptyList(), defaults = emptyMap(), cachedConfigOptions = emptyList(),
+    )
+}
 
 /** Live environment lookup and transport factory. */
 public interface AcpEnvironmentBridgeProvider {
     public fun listAcpEnvironments(): List<AcpEnvironmentDescriptor>
-    public fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? =
-        when (val match = listAcpEnvironments().matchEnvironment(name, { it.environmentId }) { it.displayName }) {
+    public fun visibleEnvironments(caller: UserContext): List<AcpEnvironmentDescriptor> =
+        listAcpEnvironments().filter { it.owner != ResourceOwner.Platform && it.owner.isVisibleTo(caller) }
+
+    public fun resolveEnvironmentByName(caller: UserContext, name: String): AcpEnvironmentDescriptor? =
+        when (val match = visibleEnvironments(caller).matchEnvironment(name, { it.environmentId }) { it.displayName }) {
             is CwdEnvironmentMatch.Unique -> match.environment
             else -> null
         }
@@ -95,18 +115,27 @@ public class AcpClientConfigService(
         catalogNonce.update { it + 1L }
     }
 
-    public fun listEnvironments(): List<AcpEnvironmentSummary> =
-        envProvider.listAcpEnvironments().map { AcpEnvironmentSummary(it.displayName, it.online) }
+    public fun listEnvironments(caller: UserContext): List<AcpEnvironmentSummary> =
+        envProvider.visibleEnvironments(caller).map { AcpEnvironmentSummary(it.displayName, it.online) }
 
-    public suspend fun listClientConfigs(): List<AcpClientConfig> {
-        val environments = envProvider.listAcpEnvironments().associateBy { it.environmentId }
-        return store.listClientConfigs().map { it.withEnvironment(environments[it.environmentId]) }
+    public suspend fun listClientConfigs(caller: UserContext): List<AcpClientConfig> {
+        val environments = envProvider.visibleEnvironments(caller).associateBy { it.environmentId }
+        return store.listClientConfigs(caller).mapNotNull { config ->
+            config.withEnvironment(environments[config.environmentId]).forCaller(caller)
+        }
     }
 
-    /** Looks up the registration independently of daemon availability. */
-    public suspend fun getClientConfig(id: String): AcpClientConfig? = store.getClientConfig(id)
+    /** Internal launch path. Pass the executing agent's owner, not the user submitting the turn. */
+    public suspend fun bindClientConfig(caller: UserContext, id: String): AcpClientConfig? =
+        store.bindClientConfig(caller, id)
+
+    public suspend fun getClientConfig(caller: UserContext, id: String): AcpClientConfig? =
+        bindClientConfig(caller, id)?.let { it.withEnvironment(envProvider.resolveEnvironmentById(it.environmentId)) }
+            ?.forCaller(caller)
 
     public suspend fun upsertClientConfig(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String?,
         name: String,
         environmentId: String,
@@ -114,24 +143,17 @@ public class AcpClientConfigService(
         args: List<String>,
         defaults: Map<String, String>,
     ): AcpClientConfig {
+        require(owner.canWriteBy(caller)) { "Cannot edit this ACP client." }
         require(name.isNotBlank() && command.isNotBlank()) { "ACP client name and command must not be blank." }
         require('\u0000' !in command && args.none { '\u0000' in it }) { "ACP command and args must not contain NUL." }
-        val env = envProvider.resolveEnvironmentById(environmentId)
-        if (env == null) {
-            val existingId = id?.takeIf(String::isNotBlank)
-            if (existingId != null) {
-                val existing = store.getClientConfig(existingId)
-                if (existing != null && existing.environmentId != environmentId) {
-                    throw acpEnvironmentChangeConflict(existingId)
-                }
-            }
-            throw IllegalArgumentException("Unknown environment '$environmentId'.")
+        val env = requireNotNull(envProvider.resolveEnvironmentById(environmentId)?.takeIf { owner.canBindEnvironment(it.owner) }) {
+            "Unknown environment '$environmentId'."
         }
         currentCoroutineContext().ensureActive()
         var wrote = false
         val saved = try {
             val write: suspend () -> AcpClientConfig = {
-                store.upsertClientConfig(id, name.trim(), environmentId, command, args, defaults)
+                store.upsertClientConfig(caller, owner, id, name.trim(), environmentId, command, args, defaults)
                     .also { wrote = true }
             }
             if (usageCoordinator != null) {
@@ -145,12 +167,13 @@ public class AcpClientConfigService(
         return saved.withEnvironment(env)
     }
 
-    public suspend fun deleteClientConfig(id: String): Boolean {
+    public suspend fun deleteClientConfig(caller: UserContext, owner: ResourceOwner, id: String): Boolean {
+        require(owner.canWriteBy(caller)) { "Cannot delete this ACP client." }
         currentCoroutineContext().ensureActive()
         var deleted = false
         return try {
             val delete: suspend () -> Boolean = {
-                store.deleteClientConfig(id).also { deleted = it }
+                store.deleteClientConfig(caller, owner, id).also { deleted = it }
             }
             if (usageCoordinator != null) {
                 usageCoordinator.deleteAndEvict(id, delete)
@@ -165,38 +188,44 @@ public class AcpClientConfigService(
         }
     }
 
-    public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig {
+    public suspend fun probeClientConfigOptions(caller: UserContext, id: String, cwd: String? = null): AcpClientConfig {
         require(cwd == null || cwd.isNotBlank()) { "ACP probe cwd must not be blank." }
-        val config = requireNotNull(getClientConfig(id)) { "ACP client profile '$id' was not found." }
-        check(envProvider.resolveEnvironmentById(config.environmentId)?.online == true) {
+        val config = requireNotNull(bindClientConfig(caller, id)?.takeIf { it.owner?.canWriteBy(caller) == true }) {
+            "ACP client profile '$id' was not found."
+        }
+        check(config.withEnvironment(envProvider.resolveEnvironmentById(config.environmentId)).online) {
             "ACP client environment is offline."
         }
         val isAgy = isAgyCommand(config.command)
         val rawOptions = probe(scope, envProvider, config, cwd)
         val options = filterVisibleAcpConfigOptions(rawOptions, isAgy)
-        val cached = store.cacheClientConfigOptions(config, options)
+        val cached = store.cacheClientConfigOptions(caller, config, options)
             ?: error("ACP client launch settings changed during probing.")
         notifyCatalogChanged()
         return cached.withEnvironment(envProvider.resolveEnvironmentById(cached.environmentId))
     }
 
     public suspend fun cacheClientConfigOptions(
+        caller: UserContext,
         observed: AcpClientConfig,
         options: List<AcpConfigOption>,
     ): AcpClientConfig? {
+        if (observed.owner?.canWriteBy(caller) != true) return null
         val isAgy = isAgyCommand(observed.command)
         val visible = filterVisibleAcpConfigOptions(options, isAgy)
-        val updated = store.cacheClientConfigOptions(observed, visible)
+        val updated = store.cacheClientConfigOptions(caller, observed, visible)
         if (updated != null) notifyCatalogChanged()
         return updated
     }
 
-    private fun AcpClientConfig.withEnvironment(env: AcpEnvironmentDescriptor?): AcpClientConfig =
-        copy(
+    private fun AcpClientConfig.withEnvironment(candidate: AcpEnvironmentDescriptor?): AcpClientConfig {
+        val env = candidate?.takeIf { it.environmentId == environmentId && owner?.canBindEnvironment(it.owner) == true }
+        return copy(
             environmentName = env?.displayName.orEmpty(),
             online = env?.online == true,
             cachedConfigOptions = filterVisibleAcpConfigOptions(cachedConfigOptions, isAgyCommand(command)),
         )
+    }
 }
 
 public fun isAgyCommand(command: String): Boolean = io.github.stream29.kodex.acp.contract.isAgyCommand(command)

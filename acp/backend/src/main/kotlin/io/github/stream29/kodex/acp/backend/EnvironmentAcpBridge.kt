@@ -12,6 +12,7 @@ import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.identity.ResourceOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
@@ -36,10 +37,14 @@ public interface AcpEnvironmentMount {
     public fun backendUrl(): String
 }
 
-internal fun EnvironmentDescriptor.acpDescriptor(): AcpEnvironmentDescriptor = AcpEnvironmentDescriptor(
-    environmentId.value, displayName, status == EnvironmentStatus.Online && connectionGeneration != null,
-    connectionGeneration?.value,
-)
+internal fun EnvironmentDescriptor.acpDescriptor(): AcpEnvironmentDescriptor? {
+    val resource = owner ?: return null
+    if (resource == ResourceOwner.Platform || status == EnvironmentStatus.Revoked) return null
+    return AcpEnvironmentDescriptor(
+        environmentId.value, displayName, status == EnvironmentStatus.Online && connectionGeneration != null,
+        resource, connectionGeneration?.value,
+    )
+}
 
 public class HubAcpEnvironmentBridgeProvider(
     private val currentMount: () -> AcpEnvironmentMount?,
@@ -49,10 +54,10 @@ public class HubAcpEnvironmentBridgeProvider(
     // The synchronous provider contract projects the hub's MGET-backed snapshot. Launch and
     // authentication always fence against Redis itself, even when this view is catching up.
     public override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> =
-        currentMount()?.environments.orEmpty().map { it.acpDescriptor() }
+        currentMount()?.environments.orEmpty().mapNotNull { it.acpDescriptor() }
 
     public override fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> =
-        environments.map { descriptors -> descriptors.map { it.acpDescriptor() } }.distinctUntilChanged()
+        environments.map { descriptors -> descriptors.mapNotNull { it.acpDescriptor() } }.distinctUntilChanged()
 
     public override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? =
         currentMount()?.environments?.firstOrNull { it.environmentId.value == environmentId }?.acpDescriptor()

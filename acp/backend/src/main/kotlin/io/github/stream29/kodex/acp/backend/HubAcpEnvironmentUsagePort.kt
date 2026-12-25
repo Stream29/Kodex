@@ -19,7 +19,7 @@ public class HubAcpEnvironmentUsagePort(
     private val currentProbe: () -> AcpUsageProbePort?,
 ) : AcpEnvironmentUsagePort {
     public override fun observeEnvironments(): Flow<List<AcpEnvironmentDescriptor>> =
-        environments.map { descriptors -> descriptors.map { it.acpDescriptor() } }
+        environments.map { descriptors -> descriptors.mapNotNull { it.acpDescriptor() } }
 
     public override fun isOnline(environmentId: String): Boolean = currentMount()?.environments?.any {
         it.environmentId.value == environmentId && it.connectionGeneration != null

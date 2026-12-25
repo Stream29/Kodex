@@ -15,6 +15,10 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.eventbus.postgres.normalizeToPostgresMicros
+import io.github.stream29.kodex.eventbus.postgres.instantWithTimeZone
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.eventbus.postgres.pgClockTimestamp
 import io.github.stream29.kodex.eventbus.postgres.pgNotifyChannel
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -33,6 +37,7 @@ import io.github.stream29.kodex.provider.ProviderMutationResult
 import io.github.stream29.kodex.provider.ProviderStore
 import io.github.stream29.kodex.provider.StoredProvider
 import io.github.stream29.kodex.provider.oauthCredentialFingerprint
+import io.github.stream29.kodex.provider.providerOwner
 import io.github.stream29.kodex.provider.subscriptionRefreshAt
 import io.github.stream29.kodex.provider.validatePatch
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -40,6 +45,7 @@ import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import java.security.MessageDigest
 import java.sql.Connection
+import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.sql.Types
 import java.time.OffsetDateTime
@@ -71,12 +77,15 @@ import kotlinx.serialization.builtins.SetSerializer
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
+import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.or
 import org.jetbrains.exposed.v1.core.plus
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.insertReturning
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.updateReturning
 import org.postgresql.PGConnection
@@ -90,11 +99,61 @@ private val CapabilitySetSerializer = SetSerializer(ProviderCapability.serialize
 private val ExtraModelIdListSerializer = ListSerializer(OpenAiModelId.serializer())
 private val ModelOverrideRuleListSerializer = ListSerializer(ProviderModelOverrideRule.serializer())
 
-internal fun JdbcTransaction.lockChatGptOAuthProvider(id: String): Boolean =
+private object OwnedProvidersTable : Table("cloud_providers") {
+    val id = text("id")
+    val ownerKind = text("owner_kind")
+    val tenantId = text("tenant_id").nullable()
+    val userId = text("user_id").nullable()
+    val label = text("label")
+    val protocol = text("protocol")
+    val capabilitiesJson = text("capabilities_json")
+    val compactionStrategyJson = text("compaction_strategy_json")
+    val baseUrl = text("base_url").nullable()
+    val apiKey = text("api_key").nullable()
+    val geminiStore = bool("gemini_store").nullable()
+    val imageModel = text("image_model").nullable()
+    val extraModelsJson = text("extra_models_json").default("[]")
+    val modelOverridesJson = text("model_overrides_json").default("[]")
+    val accountId = text("account_id").nullable()
+    val email = text("email").nullable()
+    val subscriptionPlan = text("subscription_plan").nullable()
+    val accessToken = text("access_token").nullable()
+    val refreshToken = text("refresh_token").nullable()
+    val idToken = text("id_token").nullable()
+    val expiresAt = instantWithTimeZone("expires_at").nullable()
+    val lastRefreshAt = instantWithTimeZone("last_refresh_at").nullable()
+    val health = text("health").default("active")
+    val lastError = text("last_error").nullable()
+    val generation = long("generation").default(0L)
+    val createdAt = instantWithTimeZone("created_at")
+    val updatedAt = instantWithTimeZone("updated_at")
+    override val primaryKey = PrimaryKey(id)
+
+    fun owned(id: String, owner: ResourceOwner) = (this.id eq id) and (ownerKind eq owner.dbKind) and
+        (tenantId eq owner.dbTenantId) and (userId eq owner.dbUserId)
+}
+
+private fun UpdateBuilder<*>.setOwner(owner: ResourceOwner) {
+    this[OwnedProvidersTable.ownerKind] = owner.dbKind
+    this[OwnedProvidersTable.tenantId] = owner.dbTenantId
+    this[OwnedProvidersTable.userId] = owner.dbUserId
+}
+
+private const val ProviderOwnerSql = "owner_kind = ? AND tenant_id = ? AND user_id IS NOT DISTINCT FROM ?"
+
+private fun PreparedStatement.bindOwner(start: Int, owner: ResourceOwner) {
+    check(owner != ResourceOwner.Platform)
+    setString(start, owner.dbKind)
+    setString(start + 1, owner.dbTenantId)
+    setString(start + 2, owner.dbUserId)
+}
+
+internal fun JdbcTransaction.lockChatGptOAuthProvider(id: String, owner: ResourceOwner): Boolean =
     (connection.connection as Connection).prepareStatement(
-        "SELECT protocol FROM cloud_providers WHERE id = ? FOR SHARE",
+        "SELECT protocol FROM cloud_providers WHERE id = ? AND $ProviderOwnerSql FOR SHARE",
     ).use { statement ->
         statement.setString(1, id)
+        statement.bindOwner(2, owner)
         statement.executeQuery().use { rows ->
             rows.next() && rows.getString(1) == ProviderProtocol.ChatGptOAuth.dbValue
         }
@@ -129,11 +188,21 @@ private data class ProviderRefreshContext(
     val failureCount: Int = 0,
 )
 
+@Serializable
 private data class ProviderRefreshRow(
     val status: String,
-    val context: ProviderRefreshContext?,
+    val context: ProviderRefreshContext,
     val nextPollAt: Instant?,
+    val diagnostic: String? = null,
 )
+
+// v22 has no platform attempt owner. Keep the durable lease and diagnostic together on the
+// locked provider row: an abandoned single-shot exchange must not be replayed after a crash.
+private const val PlatformRefreshPrefix = "kodex-refresh-v1:"
+
+private fun String?.platformState(): ProviderRefreshRow? = if (this != null && startsWith(PlatformRefreshPrefix)) {
+    ProviderJson.decodeFromString(ProviderRefreshRow.serializer(), removePrefix(PlatformRefreshPrefix))
+} else null
 
 public class PostgresProviderStore(
     private val database: PostgresDatabase,
@@ -274,21 +343,63 @@ public class PostgresProviderStore(
     private suspend fun <T> providerTransaction(operation: String, block: JdbcTransaction.() -> T): T =
         credentialOperation(operation) { database.suspendTransaction(block) }
 
-    override suspend fun listAll(): List<StoredProvider> = providerTransaction("Listing stored providers") {
-        CloudProvidersTable.selectAll()
-            .orderBy(CloudProvidersTable.createdAt to SortOrder.ASC, CloudProvidersTable.id to SortOrder.ASC)
+    override suspend fun listForMaintenance(): List<StoredProvider> = providerTransaction("Listing stored providers") {
+        OwnedProvidersTable.selectAll()
+            .orderBy(OwnedProvidersTable.createdAt to SortOrder.ASC, OwnedProvidersTable.id to SortOrder.ASC)
             .map { it.toStoredProvider() }
     }
 
-    override suspend fun findById(id: String): StoredProvider? = providerTransaction("Looking up stored provider ID") {
-        CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq id }.singleOrNull()?.toStoredProvider()
+    override suspend fun labelTaken(caller: UserContext, label: String): Boolean = providerTransaction("Checking provider label") {
+        with(OwnedProvidersTable) {
+            select(id).where {
+                (this@with.label eq label) and ((tenantId eq caller.tenantId.value) or (ownerKind eq "platform"))
+            }.any()
+        }
     }
 
-    override suspend fun findByLabel(label: String): StoredProvider? = providerTransaction("Looking up stored provider label") {
-        CloudProvidersTable.selectAll().where { CloudProvidersTable.label eq label }.singleOrNull()?.toStoredProvider()
+    override suspend fun isCurrent(
+        caller: UserContext, owner: ResourceOwner, id: String, generation: Long,
+    ): Boolean = owner.isVisibleTo(caller) && providerTransaction("Checking provider binding") {
+        (connection.connection as Connection).prepareStatement(
+            """SELECT 1 FROM cloud_providers WHERE id = ? AND generation = ? AND owner_kind = ?
+               AND tenant_id IS NOT DISTINCT FROM ? AND user_id IS NOT DISTINCT FROM ?
+               AND EXISTS (SELECT 1 FROM users WHERE user_id = ? AND tenant_id = ? AND deleting_at IS NULL)""",
+        ).use { stmt ->
+            stmt.setString(1, id)
+            stmt.setLong(2, generation)
+            stmt.setString(3, owner.dbKind)
+            stmt.setString(4, owner.dbTenantId)
+            stmt.setString(5, owner.dbUserId)
+            stmt.setString(6, caller.userId.value)
+            stmt.setString(7, caller.tenantId.value)
+            stmt.executeQuery().use { it.next() }
+        }
+    }
+
+    override suspend fun requireWritableProvider(
+        caller: UserContext, owner: ResourceOwner, id: String, generation: Long,
+    ): Unit = providerTransaction("Authorizing provider operation") {
+        requireResourceWrite(caller, owner)
+        require(OwnedProvidersTable.select(OwnedProvidersTable.id).where {
+            OwnedProvidersTable.owned(id, owner) and (OwnedProvidersTable.generation eq generation)
+        }.forUpdate().any()) { "Provider changed or unavailable." }
+    }
+
+    // A v22 cross-scope label conflict is raised by a BEFORE trigger, not handled by ON CONFLICT.
+    private suspend fun mutate(
+        operation: String, caller: UserContext, owner: ResourceOwner, block: JdbcTransaction.() -> ProviderMutationResult,
+    ): ProviderMutationResult = try {
+        providerTransaction(operation) {
+            requireResourceWrite(caller, owner)
+            block()
+        }
+    } catch (failure: PostgresFailure) {
+        if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure
     }
 
     override suspend fun createOAuth(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String,
         label: String,
         payload: CredentialWritePayload,
@@ -298,11 +409,15 @@ public class PostgresProviderStore(
         if (id.isBlank() || trimmed.isBlank()) {
             return ProviderMutationResult.Invalid("id and label must not be blank.")
         }
-        val oauthCommit = currentCoroutineContext()[OAuthCommit]?.takeIf { !it.mcp }
-        return providerTransaction("Creating OAuth provider") {
-            val inserted = CloudProvidersTable.insertReturning(ignoreErrors = true) {
-                it[CloudProvidersTable.id] = id
-                it[CloudProvidersTable.label] = trimmed
+        val oauthCommit = currentCoroutineContext()[OAuthCommit]
+        if (oauthCommit != null) {
+            check(oauthCommit.binding.permits(caller, owner, OAuthTarget.OpenAi(OpenAiOAuthTarget.CreateNew(trimmed))))
+        }
+        return mutate("Creating OAuth provider", caller, owner) {
+            val inserted = OwnedProvidersTable.insertReturning(ignoreErrors = true) {
+                it.setOwner(owner)
+                it[OwnedProvidersTable.id] = id
+                it[OwnedProvidersTable.label] = trimmed
                 it[protocol] = ProviderProtocol.ChatGptOAuth.dbValue
                 it[capabilitiesJson] = ProviderJson.encodeToString(
                     CapabilitySetSerializer,
@@ -315,8 +430,8 @@ public class PostgresProviderStore(
                 it.setOAuthCredentials(payload)
                 it[createdAt] = now
                 it[updatedAt] = now
-            }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
-            deleteProviderRefreshState(id)
+            }.singleOrNull()?.toStoredProvider() ?: return@mutate ProviderMutationResult.LabelConflict
+            deleteProviderRefreshState(id, owner)
             oauthCommit?.complete(this)
             notifyProvidersChanged()
             ProviderMutationResult.Success(inserted)
@@ -324,22 +439,28 @@ public class PostgresProviderStore(
     }
 
     override suspend fun commitOAuthRelogin(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String,
         payload: CredentialWritePayload,
         now: Instant,
     ): StoredProvider? {
-        val oauthCommit = currentCoroutineContext()[OAuthCommit]?.takeIf { !it.mcp }
+        val oauthCommit = currentCoroutineContext()[OAuthCommit]
+        if (oauthCommit != null) {
+            check(oauthCommit.binding.permits(caller, owner, OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(id))))
+        }
         return providerTransaction("Committing OAuth provider relogin") {
-            val updated = CloudProvidersTable.updateReturning(where = {
-                (CloudProvidersTable.id eq id) and
-                    (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
+            requireResourceWrite(caller, owner)
+            val updated = OwnedProvidersTable.updateReturning(where = {
+                OwnedProvidersTable.owned(id, owner) and
+                    (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue)
             }) {
                 it.setOAuthCredentials(payload)
                 it[generation] = generation + 1L
                 it[updatedAt] = now
             }.singleOrNull()?.toStoredProvider()
             if (updated != null) {
-                deleteProviderRefreshState(id)
+                deleteProviderRefreshState(id, owner)
                 oauthCommit?.complete(this)
                 notifyProvidersChanged()
             }
@@ -352,19 +473,18 @@ public class PostgresProviderStore(
         now: Instant,
     ): OAuthRefreshClaimResult = providerTransaction("Claiming OAuth provider refresh") {
         // Lock order across all dual-table transactions: cloud_providers -> cloud_oauth_attempts.
-        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq id }
+        val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq id }
             .forUpdate().singleOrNull()?.toStoredProvider()
         val tokens = current?.tokens
         val fingerprint = current?.oauthCredentialFingerprint()
         if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth || tokens == null || fingerprint == null) {
-            deleteProviderRefreshState(id)
             return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
         }
 
         val txNow = pgClockTimestamp()
-        var existing = readProviderRefreshState(id, forUpdate = true)
-        if (existing != null && existing.context?.credentialFingerprint != fingerprint) {
-            deleteProviderRefreshState(id)
+        var existing = readProviderRefreshState(current, forUpdate = true)
+        if (existing != null && existing.context.credentialFingerprint != fingerprint) {
+            deleteProviderRefreshState(id, current.owner)
             existing = null
         }
 
@@ -377,7 +497,7 @@ public class PostgresProviderStore(
 
         var previousFailureCount = 0
         if (existing != null) {
-            val ctx = checkNotNull(existing.context)
+            val ctx = existing.context
             when (existing.status) {
                 RefreshStatusTerminalInvalid, RefreshStatusOutcomeUnknown -> {
                     return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = false)
@@ -396,11 +516,12 @@ public class PostgresProviderStore(
                     }
                     // Lease expired with identical credentials: upstream rotation outcome is unknown.
                     upsertProviderRefreshState(
-                        providerId = id,
+                        current = current,
                         status = RefreshStatusOutcomeUnknown,
                         context = ctx,
                         nextPollAt = null,
                         txNow = txNow,
+                        diagnostic = OAuthRefreshLeaseExpiredDiagnostic,
                     )
                     val didUpdateProvider = markProviderRefreshFailedIfChanged(
                         current = current,
@@ -410,9 +531,7 @@ public class PostgresProviderStore(
                     if (didUpdateProvider) notifyProvidersChanged()
                     return@providerTransaction OAuthRefreshClaimResult.Skip(providerUpdated = didUpdateProvider)
                 }
-                else -> {
-                    deleteProviderRefreshState(id)
-                }
+                else -> error("Unknown provider refresh state.")
             }
         }
 
@@ -423,7 +542,7 @@ public class PostgresProviderStore(
             failureCount = previousFailureCount,
         )
         upsertProviderRefreshState(
-            providerId = id,
+            current = current,
             status = RefreshStatusExchanging,
             context = context,
             nextPollAt = txNow + ProviderRefreshLeaseDuration,
@@ -447,33 +566,32 @@ public class PostgresProviderStore(
         now: Instant,
     ): OAuthRefreshWriteResult = providerTransaction("Committing OAuth provider refresh") {
         // Lock order: cloud_providers -> cloud_oauth_attempts.
-        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq claim.providerId }
+        val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq claim.providerId }
             .forUpdate().singleOrNull()?.toStoredProvider()
         if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth) {
-            deleteProviderRefreshState(claim.providerId)
             return@providerTransaction OAuthRefreshWriteResult.NotFound
         }
         val currentFingerprint = current.oauthCredentialFingerprint()
-        val coord = readProviderRefreshState(claim.providerId, forUpdate = true)
+        val coord = readProviderRefreshState(current, forUpdate = true)
         if (currentFingerprint != claim.credentialFingerprint ||
             coord == null ||
             coord.status != RefreshStatusExchanging ||
-            coord.context?.claimToken != claim.claimToken ||
+            coord.context.claimToken != claim.claimToken ||
             coord.context.credentialFingerprint != claim.credentialFingerprint
         ) {
             return@providerTransaction OAuthRefreshWriteResult.Superseded
         }
-        val updated = CloudProvidersTable.updateReturning(where = {
-            (CloudProvidersTable.id eq current.id) and
-                (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
-                (CloudProvidersTable.generation eq current.generation)
+        val updated = OwnedProvidersTable.updateReturning(where = {
+            (OwnedProvidersTable.id eq current.id) and
+                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
+                (OwnedProvidersTable.generation eq current.generation)
         }) {
             it.setOAuthCredentials(payload)
             it[generation] = current.generation + 1L
             it[updatedAt] = now
         }.singleOrNull()?.toStoredProvider()
             ?: return@providerTransaction OAuthRefreshWriteResult.Superseded
-        deleteProviderRefreshState(claim.providerId)
+        if (current.owner != ResourceOwner.Platform) deleteProviderRefreshState(claim.providerId, current.owner)
         notifyProvidersChanged()
         OAuthRefreshWriteResult.Updated(updated)
     }
@@ -485,18 +603,17 @@ public class PostgresProviderStore(
         failedAt: Instant,
     ): OAuthRefreshWriteResult = providerTransaction("Recording OAuth provider refresh failure") {
         // Lock order: cloud_providers -> cloud_oauth_attempts.
-        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq claim.providerId }
+        val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq claim.providerId }
             .forUpdate().singleOrNull()?.toStoredProvider()
         if (current == null || current.protocol != ProviderProtocol.ChatGptOAuth) {
-            deleteProviderRefreshState(claim.providerId)
             return@providerTransaction OAuthRefreshWriteResult.NotFound
         }
         val currentFingerprint = current.oauthCredentialFingerprint()
-        val coord = readProviderRefreshState(claim.providerId, forUpdate = true)
+        val coord = readProviderRefreshState(current, forUpdate = true)
         if (currentFingerprint != claim.credentialFingerprint ||
             coord == null ||
             coord.status != RefreshStatusExchanging ||
-            coord.context?.claimToken != claim.claimToken ||
+            coord.context.claimToken != claim.claimToken ||
             coord.context.credentialFingerprint != claim.credentialFingerprint
         ) {
             return@providerTransaction OAuthRefreshWriteResult.Superseded
@@ -521,8 +638,9 @@ public class PostgresProviderStore(
             )
         }
         upsertProviderRefreshState(
-            providerId = claim.providerId,
+            current = current,
             status = nextStatus,
+            diagnostic = error,
             context = ProviderRefreshContext(
                 claimToken = claim.claimToken,
                 credentialFingerprint = claim.credentialFingerprint,
@@ -549,10 +667,10 @@ public class PostgresProviderStore(
         id: String,
         claimToken: String,
     ): OAuthRefreshInspection = providerTransaction("Inspecting OAuth provider refresh state") {
-        val current = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq id }
-            .singleOrNull()?.toStoredProvider()
+        val current = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.id eq id }
+            .forUpdate().singleOrNull()?.toStoredProvider()
             ?: return@providerTransaction OAuthRefreshInspection.NotFound
-        val coord = readProviderRefreshState(id, forUpdate = false)
+        val coord = readProviderRefreshState(current, forUpdate = false)
         val status = when (coord?.status) {
             RefreshStatusExchanging -> OAuthRefreshCoordinationStatus.Exchanging
             RefreshStatusBackoff -> OAuthRefreshCoordinationStatus.Backoff
@@ -569,6 +687,7 @@ public class PostgresProviderStore(
     }
 
     override suspend fun upsertApiKey(
+        caller: UserContext,
         request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult {
@@ -577,7 +696,9 @@ public class PostgresProviderStore(
         val imageModel = request.imageModel?.trim()?.takeIf(String::isNotBlank)
         if (existingId != null) {
             return updateConfiguration(
+                caller,
                 UpdateProviderRequest(
+                    scope = request.scope,
                     id = existingId,
                     expectedGeneration = requireNotNull(request.expectedGeneration),
                     label = request.label,
@@ -596,8 +717,10 @@ public class PostgresProviderStore(
         }
         val key = request.apiKey?.trim()?.takeIf(String::isNotBlank)
             ?: return ProviderMutationResult.Invalid("API key is required on creation.")
-        return providerTransaction("Creating API provider") {
-            val inserted = CloudProvidersTable.insertReturning(ignoreErrors = true) {
+        val owner = caller.providerOwner(request.scope)
+        return mutate("Creating API provider", caller, owner) {
+            val inserted = OwnedProvidersTable.insertReturning(ignoreErrors = true) {
+                it.setOwner(owner)
                 it[id] = Uuid.random().toString()
                 it[protocol] = request.protocol.dbValue
                 it.setConfiguration(
@@ -609,24 +732,27 @@ public class PostgresProviderStore(
                 }
                 it[createdAt] = now
                 it[updatedAt] = now
-            }.singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.LabelConflict
+            }.singleOrNull()?.toStoredProvider() ?: return@mutate ProviderMutationResult.LabelConflict
             notifyProvidersChanged()
             ProviderMutationResult.Success(inserted)
         }
     }
 
     override suspend fun updateProvider(
+        caller: UserContext,
         request: UpdateProviderRequest,
         now: Instant,
-    ): ProviderMutationResult = updateConfiguration(request, now, requiredProtocol = null)
+    ): ProviderMutationResult = updateConfiguration(caller, request, now, requiredProtocol = null)
 
     private suspend fun updateConfiguration(
+        caller: UserContext,
         request: UpdateProviderRequest,
         now: Instant,
         requiredProtocol: ProviderProtocol?,
-    ): ProviderMutationResult = try {
-        providerTransaction("Updating stored provider") {
-            val existing = CloudProvidersTable.selectAll().where { CloudProvidersTable.id eq request.id }
+    ): ProviderMutationResult {
+        val owner = caller.providerOwner(request.scope)
+        return mutate("Updating stored provider", caller, owner) providerTransaction@{
+            val existing = OwnedProvidersTable.selectAll().where { OwnedProvidersTable.owned(request.id, owner) }
                 .forUpdate().singleOrNull()?.toStoredProvider() ?: return@providerTransaction ProviderMutationResult.NotFound
             if (requiredProtocol != null && existing.protocol != requiredProtocol) {
                 return@providerTransaction ProviderMutationResult.Invalid("Provider protocol cannot be changed.")
@@ -654,8 +780,8 @@ public class PostgresProviderStore(
                 null -> existing.imageModel
                 else -> patch.value?.trim()?.takeIf(String::isNotBlank)
             }
-            val updated = CloudProvidersTable.updateReturning(where = {
-                (CloudProvidersTable.id eq existing.id) and (CloudProvidersTable.generation eq request.expectedGeneration)
+            val updated = OwnedProvidersTable.updateReturning(where = {
+                OwnedProvidersTable.owned(existing.id, owner) and (OwnedProvidersTable.generation eq request.expectedGeneration)
             }) {
                 it.setConfiguration(
                     request.label?.trim() ?: existing.label, request.baseUrl?.trim() ?: existing.baseUrl,
@@ -669,27 +795,28 @@ public class PostgresProviderStore(
             notifyProvidersChanged()
             ProviderMutationResult.Success(updated)
         }
-    } catch (failure: PostgresFailure) {
-        if (failure.kind == PostgresErrorKind.UniqueViolation) ProviderMutationResult.LabelConflict else throw failure
     }
 
-    override suspend fun delete(id: String): Boolean {
+    override suspend fun delete(caller: UserContext, owner: ResourceOwner, id: String): Boolean {
         val (deleted, cancelledRefs) = providerTransaction("Deleting stored provider") {
+            requireResourceWrite(caller, owner)
             val jdbc = connection.connection as Connection
             val deletedProtocol = jdbc.prepareStatement(
-                "DELETE FROM cloud_providers WHERE id = ? RETURNING protocol",
+                "DELETE FROM cloud_providers WHERE id = ? AND $ProviderOwnerSql RETURNING protocol",
             ).use { statement ->
                 statement.setString(1, id)
+                statement.bindOwner(2, owner)
                 statement.executeQuery().use { rows ->
                     if (rows.next()) rows.getString(1) else null
                 }
             }
-            deleteProviderRefreshState(id)
             if (deletedProtocol == null) {
                 return@providerTransaction false to emptyList()
             }
+            if (owner is ResourceOwner.Tenant) clearTenantProviderRoutes(owner, id)
             val cancelled = if (deletedProtocol == ProviderProtocol.ChatGptOAuth.dbValue) {
-                cancelLiveInteractiveAttempts(listOf(OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(id))))
+                deleteProviderRefreshState(id, owner)
+                cancelLiveInteractiveAttempts(listOf(OAuthTarget.OpenAi(OpenAiOAuthTarget.Relogin(id))), owner)
             } else {
                 emptyList()
             }
@@ -710,37 +837,38 @@ public class PostgresProviderStore(
         if (current.health == ProviderHealth.RefreshFailed && current.lastError == error) {
             return null
         }
-        return CloudProvidersTable.updateReturning(where = {
-            (CloudProvidersTable.id eq current.id) and
-                (CloudProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
-                (CloudProvidersTable.generation eq current.generation)
+        return OwnedProvidersTable.updateReturning(where = {
+            (OwnedProvidersTable.id eq current.id) and
+                (OwnedProvidersTable.protocol eq ProviderProtocol.ChatGptOAuth.dbValue) and
+                (OwnedProvidersTable.generation eq current.generation)
         }) {
-            it[CloudProvidersTable.health] = ProviderHealth.RefreshFailed.dbValue
-            it[CloudProvidersTable.lastError] = error
+            it[OwnedProvidersTable.health] = ProviderHealth.RefreshFailed.dbValue
+            if (current.owner != ResourceOwner.Platform) it[OwnedProvidersTable.lastError] = error
             it[generation] = current.generation + 1L
             it[updatedAt] = failedAt
         }.singleOrNull()?.toStoredProvider()
     }
 
     private fun JdbcTransaction.readProviderRefreshState(
-        providerId: String,
+        current: StoredProvider,
         forUpdate: Boolean,
     ): ProviderRefreshRow? {
-        val jdbc = connection.connection as Connection
-        val sql = if (forUpdate) {
-            "SELECT status, context_json, next_poll_at FROM cloud_oauth_attempts WHERE attempt_id = ? FOR UPDATE"
-        } else {
-            "SELECT status, context_json, next_poll_at FROM cloud_oauth_attempts WHERE attempt_id = ?"
+        if (current.owner == ResourceOwner.Platform) {
+            return OwnedProvidersTable.select(OwnedProvidersTable.lastError).where {
+                OwnedProvidersTable.owned(current.id, current.owner)
+            }.single()[OwnedProvidersTable.lastError].platformState()
         }
+        val jdbc = connection.connection as Connection
+        val sql = "SELECT status, context_json, next_poll_at FROM cloud_oauth_attempts " +
+            "WHERE attempt_id = ? AND $ProviderOwnerSql" + if (forUpdate) " FOR UPDATE" else ""
         return jdbc.prepareStatement(sql).use { stmt ->
-            stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.setString(1, providerRefreshAttemptId(current.id))
+            stmt.bindOwner(2, current.owner)
             stmt.executeQuery().use { rs ->
                 if (!rs.next()) return null
                 val status = rs.getString(1)
                 val contextJson = rs.getString(2)
-                val context = runCatching {
-                    ProviderJson.decodeFromString(ProviderRefreshContext.serializer(), contextJson)
-                }.getOrNull()
+                val context = ProviderJson.decodeFromString(ProviderRefreshContext.serializer(), contextJson)
                 val nextPollAt = rs.getObject(3, OffsetDateTime::class.java)
                     ?.toInstant()
                     ?.toKotlinInstant()
@@ -751,18 +879,25 @@ public class PostgresProviderStore(
     }
 
     private fun JdbcTransaction.upsertProviderRefreshState(
-        providerId: String,
+        current: StoredProvider,
         status: String,
         context: ProviderRefreshContext,
         nextPollAt: Instant?,
         txNow: Instant,
+        diagnostic: String? = current.lastError,
     ) {
+        if (current.owner == ResourceOwner.Platform) {
+            val state = ProviderRefreshRow(status, context, nextPollAt, diagnostic)
+            writePlatformState(current.id, PlatformRefreshPrefix + ProviderJson.encodeToString(ProviderRefreshRow.serializer(), state))
+            return
+        }
         val jdbc = connection.connection as Connection
         val retentionUntil = txNow + ProviderRefreshRetentionDays.days
         jdbc.prepareStatement(
             """INSERT INTO cloud_oauth_attempts
-               (attempt_id, state, target_json, context_json, status, result_json, next_poll_at, expires_at, updated_at)
-               VALUES (?, NULL, '{}', ?, ?, NULL, ?, ?, ?)
+               (attempt_id, state, target_json, context_json, status, result_json, next_poll_at, expires_at, updated_at,
+                owner_kind, tenant_id, user_id)
+               VALUES (?, NULL, '{}', ?, ?, NULL, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (attempt_id) DO UPDATE SET
                    state = NULL,
                    target_json = '{}',
@@ -771,9 +906,12 @@ public class PostgresProviderStore(
                    result_json = NULL,
                    next_poll_at = EXCLUDED.next_poll_at,
                    expires_at = EXCLUDED.expires_at,
-                   updated_at = EXCLUDED.updated_at""",
+                   updated_at = EXCLUDED.updated_at
+               WHERE cloud_oauth_attempts.owner_kind = EXCLUDED.owner_kind
+                 AND cloud_oauth_attempts.tenant_id = EXCLUDED.tenant_id
+                 AND cloud_oauth_attempts.user_id IS NOT DISTINCT FROM EXCLUDED.user_id""",
         ).use { stmt ->
-            stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.setString(1, providerRefreshAttemptId(current.id))
             stmt.setString(2, ProviderJson.encodeToString(ProviderRefreshContext.serializer(), context))
             stmt.setString(3, status)
             if (nextPollAt != null) {
@@ -783,14 +921,27 @@ public class PostgresProviderStore(
             }
             stmt.setObject(5, retentionUntil.toUtcOffsetDateTime(), Types.TIMESTAMP_WITH_TIMEZONE)
             stmt.setObject(6, txNow.toUtcOffsetDateTime(), Types.TIMESTAMP_WITH_TIMEZONE)
-            stmt.executeUpdate()
+            stmt.bindOwner(7, current.owner)
+            check(stmt.executeUpdate() == 1) { "Provider refresh owner changed." }
         }
     }
 
-    private fun JdbcTransaction.deleteProviderRefreshState(providerId: String) {
+    private fun JdbcTransaction.writePlatformState(providerId: String, value: String?) {
+        (connection.connection as Connection).prepareStatement(
+            "UPDATE cloud_providers SET last_error = ? WHERE id = ? AND owner_kind = 'platform' AND protocol = 'chatgpt_oauth'",
+        ).use { stmt ->
+            stmt.setString(1, value)
+            stmt.setString(2, providerId)
+            check(stmt.executeUpdate() == 1)
+        }
+    }
+
+    private fun JdbcTransaction.deleteProviderRefreshState(providerId: String, owner: ResourceOwner) {
+        if (owner == ResourceOwner.Platform) return writePlatformState(providerId, null)
         val jdbc = connection.connection as Connection
-        jdbc.prepareStatement("DELETE FROM cloud_oauth_attempts WHERE attempt_id = ?").use { stmt ->
+        jdbc.prepareStatement("DELETE FROM cloud_oauth_attempts WHERE attempt_id = ? AND $ProviderOwnerSql").use { stmt ->
             stmt.setString(1, providerRefreshAttemptId(providerId))
+            stmt.bindOwner(2, owner)
             stmt.executeUpdate()
         }
     }
@@ -807,16 +958,16 @@ private fun Instant.toUtcOffsetDateTime(): OffsetDateTime {
 }
 
 private fun UpdateBuilder<*>.setOAuthCredentials(payload: CredentialWritePayload) {
-    this[CloudProvidersTable.accountId] = payload.accountId
-    this[CloudProvidersTable.email] = payload.email
-    this[CloudProvidersTable.subscriptionPlan] = payload.planType?.rawValue
-    this[CloudProvidersTable.accessToken] = payload.tokens.accessToken
-    this[CloudProvidersTable.refreshToken] = payload.tokens.refreshToken
-    this[CloudProvidersTable.idToken] = payload.tokens.idToken
-    this[CloudProvidersTable.expiresAt] = payload.expiresAt
-    this[CloudProvidersTable.lastRefreshAt] = payload.lastRefreshAt
-    this[CloudProvidersTable.health] = ProviderHealth.Active.dbValue
-    this[CloudProvidersTable.lastError] = null
+    this[OwnedProvidersTable.accountId] = payload.accountId
+    this[OwnedProvidersTable.email] = payload.email
+    this[OwnedProvidersTable.subscriptionPlan] = payload.planType?.rawValue
+    this[OwnedProvidersTable.accessToken] = payload.tokens.accessToken
+    this[OwnedProvidersTable.refreshToken] = payload.tokens.refreshToken
+    this[OwnedProvidersTable.idToken] = payload.tokens.idToken
+    this[OwnedProvidersTable.expiresAt] = payload.expiresAt
+    this[OwnedProvidersTable.lastRefreshAt] = payload.lastRefreshAt
+    this[OwnedProvidersTable.health] = ProviderHealth.Active.dbValue
+    this[OwnedProvidersTable.lastError] = null
 }
 
 private fun UpdateBuilder<*>.setConfiguration(
@@ -829,57 +980,60 @@ private fun UpdateBuilder<*>.setConfiguration(
     extraModelIds: List<OpenAiModelId>,
     modelOverrides: List<ProviderModelOverrideRule>,
 ) {
-    this[CloudProvidersTable.label] = label
-    this[CloudProvidersTable.baseUrl] = baseUrl
-    this[CloudProvidersTable.apiKey] = apiKey
-    this[CloudProvidersTable.capabilitiesJson] = ProviderJson.encodeToString(CapabilitySetSerializer, capabilities)
-    this[CloudProvidersTable.compactionStrategyJson] =
+    this[OwnedProvidersTable.label] = label
+    this[OwnedProvidersTable.baseUrl] = baseUrl
+    this[OwnedProvidersTable.apiKey] = apiKey
+    this[OwnedProvidersTable.capabilitiesJson] = ProviderJson.encodeToString(CapabilitySetSerializer, capabilities)
+    this[OwnedProvidersTable.compactionStrategyJson] =
         ProviderJson.encodeToString(ProviderCompactionStrategy.serializer(), compactionStrategy)
-    this[CloudProvidersTable.imageModel] = imageModel
-    this[CloudProvidersTable.extraModelsJson] = ProviderJson.encodeToString(ExtraModelIdListSerializer, extraModelIds)
-    this[CloudProvidersTable.modelOverridesJson] = ProviderJson.encodeToString(ModelOverrideRuleListSerializer, modelOverrides)
+    this[OwnedProvidersTable.imageModel] = imageModel
+    this[OwnedProvidersTable.extraModelsJson] = ProviderJson.encodeToString(ExtraModelIdListSerializer, extraModelIds)
+    this[OwnedProvidersTable.modelOverridesJson] = ProviderJson.encodeToString(ModelOverrideRuleListSerializer, modelOverrides)
 }
 
 private fun ResultRow.toStoredProvider(): StoredProvider {
-    val protocol = protocolsByName.getValue(this[CloudProvidersTable.protocol])
-    val health = healthByName.getValue(this[CloudProvidersTable.health])
-    val access = this[CloudProvidersTable.accessToken]
-    val refresh = this[CloudProvidersTable.refreshToken]
+    val protocol = protocolsByName.getValue(this[OwnedProvidersTable.protocol])
+    val health = healthByName.getValue(this[OwnedProvidersTable.health])
+    val access = this[OwnedProvidersTable.accessToken]
+    val refresh = this[OwnedProvidersTable.refreshToken]
     val tokens = if (protocol == ProviderProtocol.ChatGptOAuth && access != null && refresh != null) {
         OpenAiSubscriptionTokens(
-            idToken = this[CloudProvidersTable.idToken].orEmpty(),
+            idToken = this[OwnedProvidersTable.idToken].orEmpty(),
             accessToken = access,
             refreshToken = refresh,
-            accountId = this[CloudProvidersTable.accountId],
+            accountId = this[OwnedProvidersTable.accountId],
         )
     } else null
 
+    val owner = resourceOwner(this[OwnedProvidersTable.ownerKind], this[OwnedProvidersTable.tenantId], this[OwnedProvidersTable.userId])
+    val error = this[OwnedProvidersTable.lastError]
     return StoredProvider(
-        id = this[CloudProvidersTable.id],
-        label = this[CloudProvidersTable.label],
+        owner = owner,
+        id = this[OwnedProvidersTable.id],
+        label = this[OwnedProvidersTable.label],
         protocol = protocol,
-        capabilities = ProviderJson.decodeFromString(CapabilitySetSerializer, this[CloudProvidersTable.capabilitiesJson]),
+        capabilities = ProviderJson.decodeFromString(CapabilitySetSerializer, this[OwnedProvidersTable.capabilitiesJson]),
         compactionStrategy = ProviderJson.decodeFromString(
             ProviderCompactionStrategy.serializer(),
-            this[CloudProvidersTable.compactionStrategyJson],
+            this[OwnedProvidersTable.compactionStrategyJson],
         ),
-        baseUrl = this[CloudProvidersTable.baseUrl],
-        apiKey = this[CloudProvidersTable.apiKey],
-        geminiStore = this[CloudProvidersTable.geminiStore],
-        imageModel = this[CloudProvidersTable.imageModel],
-        extraModelIds = ProviderJson.decodeFromString(ExtraModelIdListSerializer, this[CloudProvidersTable.extraModelsJson]),
-        modelOverrides = ProviderJson.decodeFromString(ModelOverrideRuleListSerializer, this[CloudProvidersTable.modelOverridesJson]),
-        accountId = this[CloudProvidersTable.accountId],
-        email = this[CloudProvidersTable.email],
-        planType = this[CloudProvidersTable.subscriptionPlan]?.let(OpenAiSubscriptionPlan::fromRawValue),
+        baseUrl = this[OwnedProvidersTable.baseUrl],
+        apiKey = this[OwnedProvidersTable.apiKey],
+        geminiStore = this[OwnedProvidersTable.geminiStore],
+        imageModel = this[OwnedProvidersTable.imageModel],
+        extraModelIds = ProviderJson.decodeFromString(ExtraModelIdListSerializer, this[OwnedProvidersTable.extraModelsJson]),
+        modelOverrides = ProviderJson.decodeFromString(ModelOverrideRuleListSerializer, this[OwnedProvidersTable.modelOverridesJson]),
+        accountId = this[OwnedProvidersTable.accountId],
+        email = this[OwnedProvidersTable.email],
+        planType = this[OwnedProvidersTable.subscriptionPlan]?.let(OpenAiSubscriptionPlan::fromRawValue),
         tokens = tokens,
-        expiresAt = this[CloudProvidersTable.expiresAt],
-        lastRefreshAt = this[CloudProvidersTable.lastRefreshAt],
+        expiresAt = this[OwnedProvidersTable.expiresAt],
+        lastRefreshAt = this[OwnedProvidersTable.lastRefreshAt],
         health = health,
-        lastError = this[CloudProvidersTable.lastError],
-        generation = this[CloudProvidersTable.generation],
-        createdAt = this[CloudProvidersTable.createdAt],
-        updatedAt = this[CloudProvidersTable.updatedAt],
+        lastError = if (owner == ResourceOwner.Platform) error.platformState()?.diagnostic else error,
+        generation = this[OwnedProvidersTable.generation],
+        createdAt = this[OwnedProvidersTable.createdAt],
+        updatedAt = this[OwnedProvidersTable.updatedAt],
     )
 }
 

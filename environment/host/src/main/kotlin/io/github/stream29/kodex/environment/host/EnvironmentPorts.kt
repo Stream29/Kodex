@@ -10,6 +10,8 @@ import io.github.stream29.kodex.env.protocol.DefaultEnvironmentHeartbeatInterval
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -40,6 +42,7 @@ public data class EnvironmentHubConfig(
 @Serializable
 public data class PersistedEnvironmentRecord(
     @SerialName("environment_id") public val environmentId: EnvironmentId,
+    public val owner: ResourceOwner,
     @SerialName("display_name") public val displayName: String,
     @SerialName("os_platform") public val osPlatform: OsPlatform,
     public val hostname: String,
@@ -50,9 +53,10 @@ public data class PersistedEnvironmentRecord(
 
 public interface EnvironmentStore {
     public val ioDispatcher: CoroutineDispatcher
+    /** Infrastructure snapshot for daemon inventory reconciliation, not a user catalog. */
     public fun listEnvironments(): List<PersistedEnvironmentRecord>
     public fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
-    /** Register metadata, detected shells and a fresh generation atomically, or return null if revoked. */
+    /** Update only an enrolled environment. Missing and revoked registrations both fail closed. */
     public fun registerHandshake(
         environmentId: EnvironmentId,
         displayName: String,
@@ -63,9 +67,10 @@ public interface EnvironmentStore {
     ): ConnectionGeneration?
     public fun isCurrentGeneration(environmentId: EnvironmentId, generation: ConnectionGeneration): Boolean
     public fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant, generation: ConnectionGeneration): Boolean
-    public fun getEnvironment(environmentId: EnvironmentId): PersistedEnvironmentRecord?
+    /** Runtime binding checks the live registration rather than trusting a cached inventory. */
+    public fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): PersistedEnvironmentRecord?
     /** Returns true if a non-revoked row matched, even for the same name. Errors propagate. */
-    public fun renameEnvironment(environmentId: EnvironmentId, displayName: String): Boolean
+    public fun renameEnvironment(caller: UserContext, environmentId: EnvironmentId, displayName: String): Boolean
 }
 
 /** One live daemon connection `(environmentId, tokenId)` pair to reverify in batch. */
@@ -83,9 +88,16 @@ public interface EnvironmentAuthPort {
     public suspend fun issueDeviceTokens(environmentId: EnvironmentId, displayName: String): Pair<String, String>
 }
 
+/** Recheck the issuer and create the owned environment before issuing its tokens in the same transaction. */
+public fun interface EnvironmentEnrollmentIssuer {
+    public suspend fun issueDeviceTokens(
+        caller: UserContext, owner: ResourceOwner, environmentId: EnvironmentId, displayName: String,
+    ): Pair<String, String>
+}
+
 /** Atomically revoke the node and its device tokens under the same admission lock as Hello. */
 public fun interface OnEnvironmentRevoked {
-    public fun revoke(environmentId: EnvironmentId): Pair<Boolean, List<String>>
+    public fun revoke(caller: UserContext, environmentId: EnvironmentId): Pair<Boolean, List<String>>
 }
 
 public interface EnvironmentEnvInjector {

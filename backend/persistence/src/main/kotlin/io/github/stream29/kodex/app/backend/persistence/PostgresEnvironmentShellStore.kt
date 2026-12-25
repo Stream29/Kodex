@@ -7,18 +7,26 @@ import io.github.stream29.kodex.shell.ShellRejected
 import io.github.stream29.kodex.shell.ShellRejectionReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.shell.*
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import java.sql.Connection
 import kotlin.time.Clock
-import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.core.neq
+import org.jetbrains.exposed.v1.core.JoinType
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 
@@ -38,25 +46,39 @@ private val AutoDetectedShellListSerializer = ListSerializer(AutoDetectedShell.s
  */
 public class PostgresEnvironmentShellStore(
     private val database: PostgresDatabase,
+    private val caller: UserContext,
     private val clock: Clock = Clock.System,
 ) : EnvironmentShellStore {
-    override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = withContext(database.ioDispatcher) {
-        database.transaction { loadState(environmentId, forUpdate = false) }
+    override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
+        loadState(environmentId, forUpdate = false, forLaunch = false)
+    }
+
+    /** Reject unauthorized refreshes before dispatch, then recheck when persisting the result. */
+    public fun catalog(probe: ShellProbePort): ShellCatalogService = ShellCatalogService(this) { id ->
+        database.suspendTransaction { writableEnvironment(caller, id) ?: unavailable(id) }
+        probe.probe(id)
+    }
+
+    /** A launch needs the actual script. Do not expose the unredacted store to catalog callers. */
+    public fun runtimeResolver(): EnvironmentShellResolver {
+        val store = object : EnvironmentShellStore by this@PostgresEnvironmentShellStore {
+            override suspend fun read(environmentId: EnvironmentId): EnvironmentShellState = database.suspendTransaction {
+                loadState(environmentId, forUpdate = false, forLaunch = true)
+            }
+        }
+        return EnvironmentShellResolver(store)
     }
 
     override suspend fun update(
         environmentId: EnvironmentId,
         transform: (EnvironmentShellState) -> EnvironmentShellState,
-    ): EnvironmentShellState = withContext(database.ioDispatcher) { updateBlocking(environmentId, transform) }
-
-    private fun updateBlocking(
-        id: EnvironmentId,
-        transform: (EnvironmentShellState) -> EnvironmentShellState,
-    ): EnvironmentShellState = database.transaction {
-        val before = loadState(id, forUpdate = true)
+    ): EnvironmentShellState = database.suspendTransaction {
+        val id = environmentId
+        val before = loadState(id, forUpdate = true, forLaunch = false)
         val after = transform(before)
+        require(after.environmentId == id)
         if (before.autoDetected != after.autoDetected || before.hostDefaultShell != after.hostDefaultShell) {
-            CloudEnvironmentsTable.update({ CloudEnvironmentsTable.environmentId eq id.value }) {
+            OwnedEnvironments.update({ OwnedEnvironments.environmentId eq id.value }) {
                 it[autoDetectedShellsJson] = encodeAutoDetectedShells(after.autoDetected)
                 it[hostDefaultShell] = after.hostDefaultShell
             }
@@ -64,6 +86,8 @@ public class PostgresEnvironmentShellStore(
         if (before.registered !== after.registered) {
             val old = before.registered.associateBy { it.name }
             val current = after.registered.associateBy { it.name }
+            require(current.size == after.registered.size)
+            requireUnusedNames(id, current.keys - old.keys)
             for (removed in old.keys - current.keys) {
                 val deleted = CloudEnvironmentShellsTable.deleteWhere {
                     (CloudEnvironmentShellsTable.environmentId eq id.value) and (CloudEnvironmentShellsTable.name eq removed)
@@ -76,7 +100,7 @@ public class PostgresEnvironmentShellStore(
                 if (previous === shell) continue
                 if (previous == null) {
                     CloudEnvironmentShellsTable.insert {
-                        it[environmentId] = id.value
+                        it[CloudEnvironmentShellsTable.environmentId] = id.value
                         it[name] = shell.name
                         it[baseShell] = shell.base
                         it[script] = shell.script
@@ -100,6 +124,24 @@ public class PostgresEnvironmentShellStore(
         after
     }
 
+    /** v22 stores registered names under the environment PK. Serialize adds across this tenant's environments. */
+    private fun JdbcTransaction.requireUnusedNames(id: EnvironmentId, added: Set<String>) {
+        if (added.isEmpty()) return
+        (connection.connection as Connection).prepareStatement(
+            "SELECT pg_advisory_xact_lock('cloud_environment_shells'::regclass::int, hashtext(?))",
+        ).use { ps ->
+            ps.setString(1, caller.tenantId.value)
+            ps.execute()
+        }
+        val shells = CloudEnvironmentShellsTable
+        val env = OwnedEnvironments
+        val conflict = shells.join(env, JoinType.INNER, shells.environmentId, env.environmentId).select(shells.name).where {
+            (env.tenantId eq caller.tenantId.value) and env.revokedAt.isNull() and
+                (env.environmentId neq id.value) and (shells.name inList added)
+        }.limit(1).any()
+        if (conflict) throw ShellRejected(ShellRejectionReason.InvalidRequest, "Shell name is already in use.")
+    }
+
     private fun missingShell(name: String, id: EnvironmentId): Nothing = throw ShellRejected(
         ShellRejectionReason.NotRegistered,
         "Registered shell '$name' was not found on environment '${id.value}'.",
@@ -108,20 +150,24 @@ public class PostgresEnvironmentShellStore(
     private fun JdbcTransaction.loadState(
         environmentId: EnvironmentId,
         forUpdate: Boolean,
+        forLaunch: Boolean,
     ): EnvironmentShellState {
-        val envQuery = CloudEnvironmentsTable
-            .selectAll()
-            .where { CloudEnvironmentsTable.environmentId eq environmentId.value }
-            .limit(1)
-        val envRow = (if (forUpdate) envQuery.forUpdate() else envQuery).singleOrNull()
-        if (envRow == null || envRow[CloudEnvironmentsTable.revokedAt] != null) {
-            throw ShellRejected(
-                ShellRejectionReason.EnvironmentMissingOrRevoked,
-                "Environment '${environmentId.value}' does not exist or has been revoked.",
-            )
-        }
-        return envRow.shellState(environmentId, parseShellOsPlatform(envRow[CloudEnvironmentsTable.osPlatform]))
+        val env = OwnedEnvironments
+        val row = if (forUpdate) writableEnvironment(caller, environmentId) else env.selectAll().where {
+            (env.environmentId eq environmentId.value) and env.revokedAt.isNull() and (env.tenantId eq caller.tenantId.value)
+        }.singleOrNull()
+        if (row == null || !row.environmentOwner().isVisibleTo(caller)) unavailable(environmentId)
+        val state = row.shellState(environmentId, parseShellOsPlatform(row[env.osPlatform]))
+        return if (forLaunch || row.environmentOwner().canWriteBy(caller)) state else state.copy(
+            autoDetected = state.autoDetected.map { it.copy(executable = "", args = emptyList()) },
+            registered = state.registered.map { it.copy(script = "", description = "") },
+        )
     }
+
+    private fun unavailable(id: EnvironmentId): Nothing = throw ShellRejected(
+        ShellRejectionReason.EnvironmentMissingOrRevoked,
+        "Environment '${id.value}' is unavailable.",
+    )
 
     private fun parseShellOsPlatform(raw: String): OsPlatform =
         OsPlatform.entries.firstOrNull { it.name.equals(raw.trim(), ignoreCase = true) }
@@ -134,7 +180,7 @@ internal fun encodeAutoDetectedShells(shells: List<AutoDetectedShell>): String =
 /** Read the child rows in the transaction that selected the parent environment. */
 internal fun ResultRow.shellState(environmentId: EnvironmentId, osPlatform: OsPlatform): EnvironmentShellState {
     val autoDetected = try {
-        ShellCatalogJson.decodeFromString(AutoDetectedShellListSerializer, this[CloudEnvironmentsTable.autoDetectedShellsJson])
+        ShellCatalogJson.decodeFromString(AutoDetectedShellListSerializer, this[OwnedEnvironments.autoDetectedShellsJson])
     } catch (failure: Exception) {
         throw ShellRejected(
             ShellRejectionReason.CatalogDecodeFailed,
@@ -147,7 +193,7 @@ internal fun ResultRow.shellState(environmentId: EnvironmentId, osPlatform: OsPl
         environmentId = environmentId,
         osPlatform = osPlatform,
         autoDetected = autoDetected,
-        hostDefaultShell = this[CloudEnvironmentsTable.hostDefaultShell]?.trim()?.takeIf(String::isNotEmpty),
+        hostDefaultShell = this[OwnedEnvironments.hostDefaultShell]?.trim()?.takeIf(String::isNotEmpty),
         registered = CloudEnvironmentShellsTable.selectAll()
             .where { CloudEnvironmentShellsTable.environmentId eq environmentId.value }
             .map { row ->

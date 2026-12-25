@@ -5,7 +5,6 @@ package io.github.stream29.kodex.provider
 import io.github.stream29.kodex.agentstate.contract.GeminiExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -13,7 +12,6 @@ import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
-import io.github.stream29.kodex.app.settings.contract.llmProviderFor
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
 import io.github.stream29.kodex.app.settings.contract.remoteModels
 import io.github.stream29.kodex.app.settings.contract.resolveModel
@@ -23,17 +21,20 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.rpc.models.BoundSetting
+import io.github.stream29.kodex.rpc.models.SettingChoice
+import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 
-/** No preferred LLM for ACP or automatic Responses selection. */
-private val BackendSettings.preferredLlmProviderId: String?
-    get() = when (val config = newSession.providerConfig) {
-        is AgentProviderSelection.Responses -> config.providerId
-        is AgentProviderConfig.Gemini -> config.providerId
-        is AgentProviderConfig.Acp -> null
+private val <T> BoundSetting<T>.resolved: T? get() = (this as? BoundSetting.Resolved)?.value
+
+internal val BoundSharedResources.responsesDefault: SharedRunnerDefault.Responses?
+    get() = (defaultRunner.resolved as? SharedRunnerDefault.Responses)?.takeUnless {
+        it.reasoningEffort == SettingChoice.Unset || it.serviceTier == SettingChoice.Unset
     }
 
 /** Creation catalog paired with its process-local store identity for post-suspend revalidation. */
@@ -42,17 +43,34 @@ public data class CreationCatalogResolution(
     public val store: OpenAiModelCatalogStore,
 )
 
-public class ProviderExecutionResolver internal constructor(private val manager: ProviderManager) {
+public class ProviderExecutionResolver internal constructor(
+    private val manager: ProviderManager,
+    private val caller: UserContext,
+) {
+    private fun visibleLocked(id: String): StoredProvider? =
+        manager.loadedRecords[id]?.takeIf { it.owner.isVisibleTo(caller) }
+
+    // Notifications can trail a committed deletion or rotation. Never hold the cache mutex over JDBC.
+    private suspend fun <T> withCurrentProvider(id: String, resolve: (StoredProvider) -> T?): T? {
+        val record = manager.writes.withLock { visibleLocked(id) } ?: return null
+        if (!manager.repository.isCurrent(caller, record.owner, id, record.generation)) return null
+        return manager.writes.withLock {
+            if (visibleLocked(id) != record) null else resolve(record)
+        }
+    }
+
+    private suspend fun defaultRunner(): SharedRunnerDefault.Responses? = manager.bindSettings(caller).responsesDefault
+
     /** Resolves only the bound ID, pairing the current record, live store, and latest atomic snapshot. */
-    public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = manager.writes.withLock {
-        llmTargetLocked(providerId)
+    public suspend fun resolveLlmExecutionTarget(providerId: String): ProviderExecutionTarget? = withCurrentProvider(providerId) {
+        llmTargetLocked(it)
     }
 
     private fun llmTargetLocked(
-        providerId: String,
+        record: StoredProvider,
         expectedStore: OpenAiModelCatalogStore? = null,
     ): ProviderExecutionTarget? {
-        val record = manager.loadedRecords[providerId] ?: return null
+        val providerId = record.id
         val target = record.toLlmExecutionTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
             ?: return null
         val (store, snapshot) = manager.catalogManager.currentStoreAndSnapshot(providerId) ?: return null
@@ -68,24 +86,24 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             awaitInitial = if (initialPending) {
                 suspend {
                     manager.catalogManager.awaitInitial(providerId, store)
-                    manager.writes.withLock {
+                    withCurrentProvider(providerId) {
                         manager.publishCatalogsLocked()
-                        llmTargetLocked(providerId, store)
+                        llmTargetLocked(it, store)
                     }
                 }
             } else null,
         )
     }
 
-    public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = manager.writes.withLock {
-        geminiTargetLocked(providerId)
+    public suspend fun resolveGeminiExecutionTarget(providerId: String): GeminiExecutionTarget? = withCurrentProvider(providerId) {
+        geminiTargetLocked(it)
     }
 
     private fun geminiTargetLocked(
-        providerId: String,
+        record: StoredProvider,
         expectedStore: OpenAiModelCatalogStore? = null,
     ): GeminiExecutionTarget? {
-        val record = manager.loadedRecords[providerId] ?: return null
+        val providerId = record.id
         if (record.protocol != ProviderProtocol.GeminiInteractions) return null
         if (ProviderCapability.Llm !in record.capabilities) return null
         val apiKey = record.apiKey?.takeIf(String::isNotBlank) ?: return null
@@ -107,78 +125,72 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             awaitInitial = if (initialPending) {
                 suspend {
                     manager.catalogManager.awaitInitial(providerId, catalog)
-                    manager.writes.withLock {
+                    withCurrentProvider(providerId) {
                         manager.publishCatalogsLocked()
-                        geminiTargetLocked(providerId, catalog)
+                        geminiTargetLocked(it, catalog)
                     }
                 }
             } else null,
         )
     }
 
-    public suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? = manager.writes.withLock {
-        creationCatalogResolutionLocked(providerId, responsesOnly = providerId == null)?.entry
-    }
+    public suspend fun resolveCreationCatalog(providerId: String?): ProviderCatalogEntry? =
+        resolveCreationCatalogWithStore(providerId)?.entry
 
     public suspend fun resolveCreationCatalogWithStore(
         providerId: String?,
         responsesOnly: Boolean = providerId == null,
-    ): CreationCatalogResolution? = manager.writes.withLock {
-        creationCatalogResolutionLocked(providerId, responsesOnly = responsesOnly)
+    ): CreationCatalogResolution? {
+        val id = providerId ?: defaultRunner()?.providerId ?: return null
+        return manager.writes.withLock { creationCatalogResolutionLocked(id, responsesOnly) }
     }
 
     public suspend fun revalidateCreationCatalog(
         providerId: String,
         expectedStore: OpenAiModelCatalogStore,
     ): ProviderCatalogEntry? = manager.writes.withLock {
-        val record = manager.loadedRecords[providerId] ?: return@withLock null
+        val record = visibleLocked(providerId) ?: return@withLock null
         if (!manager.isRecordLlmUsable(record)) return@withLock null
         val snapshot = manager.catalogManager.currentSnapshot(providerId, expectedStore) ?: return@withLock null
-        manager.catalogEntry(record, snapshot, hasLiveStore = true)
+        manager.catalogEntry(record, snapshot, hasLiveStore = true).forCaller(caller)
     }
 
     private fun creationCatalogResolutionLocked(
-        providerId: String?,
+        providerId: String,
         responsesOnly: Boolean = false,
     ): CreationCatalogResolution? {
-        fun StoredProvider.isUsable(): Boolean =
-            (!responsesOnly || protocol != ProviderProtocol.GeminiInteractions) && manager.isRecordLlmUsable(this)
-        val record = (if (providerId != null) manager.loadedRecords[providerId]?.takeIf { it.isUsable() }
-            else manager.loadedRecords.values.firstOrNull { it.isUsable() }) ?: return null
+        val record = visibleLocked(providerId) ?: return null
+        if (responsesOnly && record.protocol == ProviderProtocol.GeminiInteractions) return null
+        if (!manager.isRecordLlmUsable(record)) return null
         val (store, snapshot) = manager.catalogManager.currentStoreAndSnapshot(record.id) ?: return null
-        val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true)
+        val entry = manager.catalogEntry(record, snapshot, hasLiveStore = true).forCaller(caller) ?: return null
         return CreationCatalogResolution(entry = entry, store = store)
     }
 
     public suspend fun resolveResponses(
         previous: AgentProviderConfig.Responses?,
         patch: ExecutionConfigurationIntent.RunnerPatch.ResponsesPatch,
-    ): AgentProviderConfig.Responses? = manager.writes.withLock {
-        val old = previous?.toSelection()
-            ?: manager.settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
-        val entry = creationCatalogResolutionLocked(patch.providerId ?: old?.providerId, responsesOnly = true)?.entry
-            ?: return@withLock null
-        val effectiveOld = if (previous == null && patch.providerId == null && old?.providerId == null) {
-            old?.copy(providerId = entry.provider.id)
-        } else {
-            old
+    ): AgentProviderConfig.Responses? {
+        val defaults = if (previous == null && patch.providerId == null) defaultRunner() else null
+        val id = patch.providerId ?: previous?.providerId ?: defaults?.providerId ?: return null
+        val inherited = defaults?.takeIf { patch.model == null || patch.model == it.model }
+        return manager.writes.withLock {
+            val entry = creationCatalogResolutionLocked(id, responsesOnly = true)?.entry ?: return@withLock null
+            entry.chooseResponses(
+                old = previous?.toSelection(),
+                model = patch.model ?: previous?.takeIf { it.providerId == id }?.model ?: inherited?.model,
+                reasoningEffort = patch.reasoningEffort ?: inherited?.reasoningEffort?.selectedValue,
+                serviceTier = patch.serviceTier ?: inherited?.serviceTier?.selectedValue,
+            )?.bind(id)
         }
-        entry.chooseResponses(
-            old = effectiveOld,
-            model = patch.model ?: previous?.takeIf { it.providerId == entry.provider.id }?.model,
-            reasoningEffort = patch.reasoningEffort,
-            serviceTier = patch.serviceTier,
-        )?.bind(entry.provider.id)
     }
 
     public suspend fun resolveGemini(config: AgentProviderConfig.Gemini): AgentProviderConfig.Gemini? = manager.writes.withLock {
         creationCatalogResolutionLocked(config.providerId)?.entry?.chooseGemini(config.model, config.reasoningEffort)
     }
 
-    public suspend fun resolveDefaultExecutionLlmProviderId(): String? = manager.writes.withLock {
-        val preferred = (manager.settingsStore.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses)?.providerId
-        creationCatalogResolutionLocked(preferred, responsesOnly = true)?.entry?.provider?.id
-    }
+    public suspend fun resolveDefaultExecutionLlmProviderId(): String? =
+        resolveCreationCatalog(null)?.provider?.id
 
     public suspend fun resolveWebSearchClient(onIncompatible: (String) -> Nothing): WebSearchTarget? {
         val context = currentCoroutineContext()
@@ -187,7 +199,7 @@ public class ProviderExecutionResolver internal constructor(private val manager:
             onIncompatible("No search request was sent. Web Search provider '$id': $reason")
         }
         fun targetLocked(id: String): Pair<StoredProvider, ProviderTarget> {
-            val record = manager.loadedRecords[id] ?: reject(id, "Provider no longer exists.")
+            val record = visibleLocked(id) ?: reject(id, "Provider unavailable.")
             if (ProviderCapability.WebSearch !in record.capabilities ||
                 ProviderCapability.WebSearch !in record.protocol.maxCapabilities()
             ) reject(id, "Web search is disabled or unsupported.")
@@ -195,18 +207,18 @@ public class ProviderExecutionResolver internal constructor(private val manager:
                 ?: reject(id, "Provider credentials are unavailable.")
             return record to target
         }
-        val (id, store) = manager.writes.withLock {
+        val id = manager.bindSettings(caller).webSearchProvider.resolved ?: return null
+        val store = withCurrentProvider(id) {
             context.ensureActive()
-            val routed = manager.settingsStore.settings.value.toolRouting.webSearchProviderId ?: return null
-            targetLocked(routed)
-            routed to (manager.catalogManager.storeOrNull(routed) ?: reject(routed, "No active model catalog."))
-        }
+            targetLocked(id)
+            manager.catalogManager.storeOrNull(id) ?: reject(id, "No active model catalog.")
+        } ?: return null
         val current = manager.catalogManager.awaitForSearch(id, store)
-        return manager.writes.withLock {
+        if (!current || manager.bindSettings(caller).webSearchProvider.resolved != id) {
+            reject(id, "The route, connection or catalog refresh changed while waiting.")
+        }
+        return withCurrentProvider(id) {
             manager.publishCatalogsLocked()
-            if (!current || manager.settingsStore.settings.value.toolRouting.webSearchProviderId != id) {
-                reject(id, "The route, connection or catalog refresh changed while waiting.")
-            }
             val (record, target) = targetLocked(id)
             val snapshot = manager.catalogManager.currentSnapshot(id, store)
                 ?: reject(id, "The model catalog was replaced or retired.")
@@ -217,25 +229,26 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         }
     }
 
-    public suspend fun resolveImageClient(): Pair<ProviderTarget, String?>? = manager.writes.withLock {
-        val id = manager.settingsStore.settings.value.toolRouting.imageProviderId ?: return@withLock null
-        val record = manager.loadedRecords[id] ?: return@withLock null
-        if (ProviderCapability.Image !in record.capabilities) return@withLock null
-        val target = record.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) ?: return@withLock null
-        target to record.imageModel
+    public suspend fun resolveImageClient(): Pair<ProviderTarget, String?>? {
+        val id = manager.bindSettings(caller).imageProvider.resolved ?: return null
+        val record = withCurrentProvider(id) { it } ?: return null
+        if (ProviderCapability.Image !in record.capabilities) return null
+        val target = record.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) ?: return null
+        return target to record.imageModel
     }
 
-    public suspend fun resolveSessionTitleTarget(): SessionTitleTarget? = manager.writes.withLock {
-        val title = manager.settingsStore.settings.value.sessionTitle
-        val id = title.providerId ?: return@withLock null
-        val resolved = creationCatalogResolutionLocked(id, responsesOnly = true) ?: return@withLock null
+    public suspend fun resolveSessionTitleTarget(): SessionTitleTarget? {
+        val title = manager.bindSettings(caller).sessionTitle.resolved ?: return null
+        if (title.reasoningEffort == SettingChoice.Unset) return null
+        val (resolved, record) = withCurrentProvider(title.providerId) { record ->
+            creationCatalogResolutionLocked(title.providerId, responsesOnly = true)?.let { it to record }
+        } ?: return null
         val selection = resolved.entry.chooseResponses(
-            model = title.model, reasoningEffort = title.reasoningEffort, forTitle = true,
-        ) ?: return@withLock null
-        val rowSource = resolved.entry.exactCatalogRow(selection.model)?.source ?: return@withLock null
-        val target = manager.loadedRecords[id]?.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl)
-            ?: return@withLock null
-        SessionTitleTarget(
+            model = title.model, reasoningEffort = title.reasoningEffort.selectedValue, forTitle = true,
+        ) ?: return null
+        val rowSource = resolved.entry.exactCatalogRow(selection.model)?.source ?: return null
+        val target = record.toProviderTarget(manager.defaultChatGptBaseUrl, manager.defaultChatGptAccountBaseUrl) ?: return null
+        return SessionTitleTarget(
             target = target,
             selection = selection,
             catalogIdentity = resolved.store,
@@ -243,15 +256,9 @@ public class ProviderExecutionResolver internal constructor(private val manager:
         )
     }
 
-    /** @param providerId Exact provider ID, or null to select the preferred or first LLM provider. */
+    /** A synchronous display lookup cannot choose another provider for a missing binding. */
     public fun resolveModel(providerId: String?, model: OpenAiModelId): ModelInfo {
-        val catalogs = manager.providerCatalogs.value
-        if (providerId != null) {
-            return catalogs.firstOrNull { it.provider.id == providerId }?.resolveModel(model)
-                ?: ModelInfo(model, model.value)
-        }
-        val preferred = manager.settingsStore.settings.value.preferredLlmProviderId
-        val entry = preferred?.let(catalogs::llmProviderFor) ?: catalogs.llmProviderFor(null)
-        return entry?.resolveModel(model) ?: ModelInfo(model, model.value)
+        val entry = manager.providerCatalogs.value.firstOrNull { it.provider.id == providerId }
+        return entry?.forCaller(caller)?.resolveModel(model) ?: ModelInfo(model, model.value)
     }
 }

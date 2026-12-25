@@ -14,6 +14,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentEnrollmentRedeemResponse
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import java.util.UUID
@@ -24,6 +28,9 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -35,6 +42,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable
 public data class StoredEnvironmentEnrollment(
+    public val caller: UserContext,
+    public val owner: ResourceOwner,
     public val displayName: String? = null,
     public val foreground: Boolean = false,
     public val backendUrl: String,
@@ -76,10 +85,15 @@ public class EnvironmentInventory internal constructor(
 
     private val inventoryLock = Mutex()
     private val _environments = MutableStateFlow(store.listEnvironments().map { it.descriptor() })
-    public val environmentsFlow: StateFlow<List<EnvironmentDescriptor>> = _environments.asStateFlow()
+    /** Internal mount for backend runtimes. User-facing streams must use [observe]. */
+    public val runtimeEnvironments: StateFlow<List<EnvironmentDescriptor>> = _environments.asStateFlow()
+
+    public fun observe(caller: UserContext): Flow<List<EnvironmentDescriptor>> = runtimeEnvironments
+        .map { inventory -> inventory.mapNotNull { it.forCaller(caller) } }.distinctUntilChanged()
 
     private fun PersistedEnvironmentRecord.descriptor() = EnvironmentDescriptor(
         environmentId = environmentId,
+        owner = owner,
         displayName = displayName,
         osPlatform = osPlatform,
         hostname = hostname,
@@ -89,9 +103,18 @@ public class EnvironmentInventory internal constructor(
     )
 
     /** Hot path: inventory changes are observed separately. Only leases are volatile per read. */
-    public suspend fun list(): List<EnvironmentDescriptor> = projectOwners(_environments.value)
+    public suspend fun list(caller: UserContext): List<EnvironmentDescriptor> =
+        projectOwners(_environments.value.mapNotNull { it.forCaller(caller) })
 
-    public suspend fun get(environmentId: EnvironmentId): EnvironmentDescriptor? {
+    public suspend fun get(caller: UserContext, environmentId: EnvironmentId): EnvironmentDescriptor? =
+        runtimeEnvironment(environmentId)?.forCaller(caller)
+
+    public suspend fun bindEnvironment(caller: UserContext, environmentId: EnvironmentId): EnvironmentDescriptor? {
+        val record = withContext(store.ioDispatcher) { store.bindEnvironment(caller, environmentId) } ?: return null
+        return record.descriptor().forCaller(caller)?.withOwner(owners.current(environmentId))
+    }
+
+    internal suspend fun runtimeEnvironment(environmentId: EnvironmentId): EnvironmentDescriptor? {
         val descriptor = _environments.value.firstOrNull { it.environmentId == environmentId } ?: return null
         if (descriptor.status == EnvironmentStatus.Revoked) return descriptor
         return descriptor.withOwner(owners.current(environmentId))
@@ -114,7 +137,7 @@ public class EnvironmentInventory internal constructor(
         )
     }
 
-    public suspend fun refreshEnvironments(): List<EnvironmentDescriptor> = inventoryLock.withLock {
+    internal suspend fun refreshEnvironments(): List<EnvironmentDescriptor> = inventoryLock.withLock {
         val inventory = withContext(store.ioDispatcher) { store.listEnvironments() }.map { it.descriptor() }
         val projected = projectOwners(inventory)
         _environments.update { previous ->
@@ -150,12 +173,13 @@ public class EnvironmentInventory internal constructor(
         }
     }
 
-    public suspend fun revoke(environmentId: EnvironmentId): Boolean {
+    public suspend fun revoke(caller: UserContext, environmentId: EnvironmentId): Boolean {
         val (revokedInDb, revokedIds) = channel.admissionLockFor(environmentId).withLock {
             withContext(store.ioDispatcher) {
-                channel.onRevoked.revoke(environmentId)
+                channel.onRevoked.revoke(caller, environmentId)
             }
         }
+        if (!revokedInDb) return false
         val active = channel.liveSession(environmentId)
         if (active != null) channel.detachSession(active, DisconnectReason.EnvironmentRevoked)
         if (revokedIds.isNotEmpty()) {
@@ -167,19 +191,19 @@ public class EnvironmentInventory internal constructor(
         owners.signal(owners.takeover(environmentId))
         owners.signal(owners.changes)
         refreshEnvironments()
-        return revokedInDb || active != null
+        return true
     }
 
-    public suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
+    public suspend fun rename(caller: UserContext, environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor? {
         val name = requireNotNull(normalizeOptionalEnvironmentDisplayName(displayName))
         return channel.admissionLockFor(environmentId).withLock {
             val matched = withContext(store.ioDispatcher) {
-                store.renameEnvironment(environmentId, name)
+                store.renameEnvironment(caller, environmentId, name)
             }
             if (!matched) return@withLock null
             owners.signal(owners.changes)
             refreshEnvironments()
-                .firstOrNull { it.environmentId == environmentId }
+                .firstOrNull { it.environmentId == environmentId }?.forCaller(caller)
         }
     }
 
@@ -198,9 +222,12 @@ public class EnvironmentInventory internal constructor(
     }
 
     public suspend fun createConnectCommand(
+        caller: UserContext,
+        owner: ResourceOwner,
         backendBaseUrl: String,
         request: EnvironmentConnectRequest,
     ): EnvironmentConnectCommand {
+        require(owner.canWriteBy(caller)) { "Cannot enroll an environment for this owner." }
         val cleanName = try {
             normalizeOptionalEnvironmentDisplayName(request.displayName)
         } catch (invalid: IllegalArgumentException) {
@@ -212,6 +239,8 @@ public class EnvironmentInventory internal constructor(
         val token = "kdex_enr_${newEnrollmentToken()}"
         val expiresAt = clock.now() + ttl
         val stored = StoredEnvironmentEnrollment(
+            caller = caller,
+            owner = owner,
             displayName = cleanName,
             foreground = request.foreground,
             backendUrl = cleanBaseUrl,
@@ -249,6 +278,7 @@ public class EnvironmentInventory internal constructor(
     public suspend fun redeem(
         clientIp: String,
         request: EnvironmentEnrollmentRedeemRequest,
+        issuer: EnvironmentEnrollmentIssuer,
     ): RedeemEnrollmentResult {
         if (!rateLimiter.tryAcquire(clientIp)) return RedeemEnrollmentResult.RateLimited
 
@@ -269,7 +299,7 @@ public class EnvironmentInventory internal constructor(
             ?: candidateTargetName
             ?: "env-${envId.value.take(8)}"
 
-        val (agentIssued, clientIssued) = auth.issueDeviceTokens(envId, displayName)
+        val (agentIssued, clientIssued) = issuer.issueDeviceTokens(stored.caller, stored.owner, envId, displayName)
         return RedeemEnrollmentResult.Redeemed(
             EnvironmentEnrollmentRedeemResponse(
                 environmentId = envId,
@@ -280,4 +310,10 @@ public class EnvironmentInventory internal constructor(
             ),
         )
     }
+}
+
+internal fun EnvironmentDescriptor.forCaller(caller: UserContext): EnvironmentDescriptor? {
+    val resource = owner ?: return null
+    if (resource == ResourceOwner.Platform || !resource.isVisibleTo(caller)) return null
+    return if (resource.canWriteBy(caller)) this else copy(hostname = "", readOnly = true)
 }

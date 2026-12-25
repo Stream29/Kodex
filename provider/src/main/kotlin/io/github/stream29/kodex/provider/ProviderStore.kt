@@ -12,6 +12,13 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertApiKeyProviderRequest
 import io.github.stream29.kodex.app.settings.contract.validateConfiguration
+import io.github.stream29.kodex.identity.ResourceOwner
+import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.canWriteBy
+import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.provider.catalog.ProviderRejectionReason
+import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
@@ -27,6 +34,7 @@ import kotlinx.coroutines.flow.emptyFlow
 
 /** Complete persisted cloud provider record, including backend-private tokens / API keys. */
 public data class StoredProvider(
+    public val owner: ResourceOwner,
     public val id: String,
     public val label: String,
     public val protocol: ProviderProtocol,
@@ -52,8 +60,8 @@ public data class StoredProvider(
 ) {
     override fun toString(): String = "StoredProvider(id=$id, protocol=$protocol, generation=$generation)"
 
-    /** Forgetting functor projection dropping all raw tokens and plaintext API keys. */
-    public fun toSummary(): ProviderSummary = ProviderSummary(
+    internal fun summary(): ProviderSummary = ProviderSummary(
+        owner = owner,
         id = id,
         label = label,
         protocol = protocol,
@@ -138,6 +146,31 @@ public data class StoredProvider(
             lastRefresh = lastRefreshAt ?: createdAt,
         )
     }
+}
+
+public fun UserContext.providerOwner(scope: ResourceScope?): ResourceOwner = when (scope) {
+    ResourceScope.Tenant -> ResourceOwner.Tenant(tenantId)
+    ResourceScope.User, null -> ResourceOwner.User(userId, tenantId)
+}
+
+internal fun ResourceOwner.requireProviderWriter(caller: UserContext) {
+    if (!canWriteBy(caller)) throw providerRejection(ProviderRejectionReason.CREDENTIAL_NOT_FOUND, "Provider unavailable.")
+}
+
+internal fun ResourceOwner.canReadUsage(caller: UserContext): Boolean =
+    this != ResourceOwner.Platform && isVisibleTo(caller)
+
+/** Both list and catalog projections use this boundary. Never send even key fragments to a reader. */
+internal fun ProviderSummary.forCaller(caller: UserContext): ProviderSummary? {
+    val owner = owner?.takeIf { it.isVisibleTo(caller) } ?: return null
+    if (owner.canWriteBy(caller)) return this
+    val platform = owner == ResourceOwner.Platform
+    return copy(
+        readOnly = true, baseUrl = null, apiKeyMasked = null, accountId = null, email = null, planType = null,
+        lastError = null, lastRefreshAt = null, generation = 0,
+        health = if (platform) ProviderHealth.Active else health,
+        updatedAt = if (platform) Instant.fromEpochSeconds(0) else updatedAt,
+    )
 }
 
 private fun Instant.normalizeMicrosHalfUp(): Instant {
@@ -279,11 +312,15 @@ public interface ProviderStore {
     public val changes: Flow<Unit>
         get() = emptyFlow()
 
-    public suspend fun listAll(): List<StoredProvider>
-    public suspend fun findById(id: String): StoredProvider?
-    public suspend fun findByLabel(label: String): StoredProvider?
+    /** Backend cache and refresh sweeps only; client reads must go through ProviderManager. */
+    public suspend fun listForMaintenance(): List<StoredProvider>
+    public suspend fun labelTaken(caller: UserContext, label: String): Boolean
+    public suspend fun isCurrent(caller: UserContext, owner: ResourceOwner, id: String, generation: Long): Boolean
+    public suspend fun requireWritableProvider(caller: UserContext, owner: ResourceOwner, id: String, generation: Long)
 
     public suspend fun createOAuth(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String = Uuid.random().toString(),
         label: String,
         payload: CredentialWritePayload,
@@ -291,6 +328,8 @@ public interface ProviderStore {
     ): ProviderMutationResult
 
     public suspend fun commitOAuthRelogin(
+        caller: UserContext,
+        owner: ResourceOwner,
         id: String,
         payload: CredentialWritePayload,
         now: Instant,
@@ -320,16 +359,18 @@ public interface ProviderStore {
     ): OAuthRefreshInspection
 
     public suspend fun upsertApiKey(
+        caller: UserContext,
         request: UpsertApiKeyProviderRequest,
         now: Instant,
     ): ProviderMutationResult
 
     public suspend fun updateProvider(
+        caller: UserContext,
         request: UpdateProviderRequest,
         now: Instant,
     ): ProviderMutationResult
 
-    public suspend fun delete(id: String): Boolean
+    public suspend fun delete(caller: UserContext, owner: ResourceOwner, id: String): Boolean
 }
 
 /** Shared post-merge validation for both persistence engines. */
