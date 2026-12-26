@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -20,22 +21,43 @@ private val system = evalSharedSettings(emptyPatch, emptyPatch)
 private val switches = mapOf(true to "Enabled", false to "Disabled")
 private val keys = mapOf(NewLineKey.ShiftEnter to "Shift+Enter", NewLineKey.Enter to "Enter")
 
+internal data class SharedPreferenceHostRow(
+    val id: String,
+    val displayName: String,
+    val owner: ResourceOwner,
+)
+
+internal data class SharedPreferenceProjectionInput(
+    val user: SharedPreferencesLayer,
+    val tenant: SharedPreferencesLayer,
+    val hosts: List<SharedPreferenceHostRow>,
+    val providerCatalogs: List<ProviderCatalogEntry>,
+    val acpClients: List<AcpClientConfig>,
+)
+
 // A CAS receipt and an SSE snapshot may arrive in either order, independently for each layer.
-internal fun SharedPreferencesDependencies.project(
+internal fun SharedPreferencesDependencies.projectionInput(
     state: SharedPreferencesState,
     snapshot: SharedSettingsSnapshot,
-): SharedPreferencesState {
-    if (state.closed) return state
+): SharedPreferenceProjectionInput {
     fun latest(incoming: SharedPreferencesLayer) = state.pages[incoming.scope]?.layer
         ?.takeIf { it.revision > incoming.revision } ?: incoming
     val user = latest(SharedPreferencesLayer(SettingsScope.User, snapshot.userRevision, snapshot.userPatch,
         snapshot.userCustomContextDirs, snapshot.rejectedTenantContextDirs))
     val tenant = latest(SharedPreferencesLayer(SettingsScope.Tenant, snapshot.tenantRevision, snapshot.tenantPatch,
         snapshot.tenantContextDirs))
-    return state.copy(pages = mapOf(user.scope to page(user, tenant), tenant.scope to page(tenant, null)))
+    val hosts = environments.value.mapNotNull { env ->
+        val owner = env.owner ?: return@mapNotNull null
+        if (owner == ResourceOwner.Platform || env.status == EnvironmentStatus.Revoked) return@mapNotNull null
+        SharedPreferenceHostRow(env.environmentId.value, env.displayName, owner)
+    }
+    return SharedPreferenceProjectionInput(user, tenant, hosts, providerCatalogs.value, acpClients.value)
 }
 
-private fun SharedPreferencesDependencies.page(
+internal fun SharedPreferenceProjectionInput.buildPages(): Map<SettingsScope, SharedPreferencesPage> =
+    mapOf(user.scope to page(user, tenant), tenant.scope to page(tenant, null))
+
+private fun SharedPreferenceProjectionInput.page(
     layer: SharedPreferencesLayer,
     tenant: SharedPreferencesLayer?,
 ): SharedPreferencesPage {
@@ -44,15 +66,13 @@ private fun SharedPreferencesDependencies.page(
     val parent = tenant?.patch ?: emptyPatch
     // The RPC pool is already caller-visible. Tenant defaults must additionally exclude private resources.
     fun visible(owner: ResourceOwner?): Boolean = owner != null && (personal || owner !is ResourceOwner.User)
-    val hosts = environments.value.filter {
-        visible(it.owner) && it.owner != ResourceOwner.Platform && it.status != EnvironmentStatus.Revoked
-    }.associateBy { it.environmentId.value }
-    val clients = acpClients.value.filter { client ->
-        val host = hosts[client.environmentId]?.owner ?: return@filter false
+    val hostsById = hosts.filter { personal || it.owner !is ResourceOwner.User }.associateBy { it.id }
+    val clients = acpClients.filter { client ->
+        val host = hostsById[client.environmentId]?.owner ?: return@filter false
         val owner = client.owner ?: return@filter false
         visible(owner) && owner.isDownwardClosedReference(host)
     }
-    val catalogs = providerCatalogs.value.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
+    val catalogs = providerCatalogs.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
     fun providers(capability: ProviderCapability) = catalogs.map { it.provider }
         .filter { capability in it.capabilities }.associate { it.id to it.label }
     val runner = (patch.defaultRunner as? SettingChoice.Set)?.value
@@ -95,7 +115,7 @@ private fun SharedPreferencesDependencies.page(
             copy(newLineKey = it)
         })
         add(patch.field("defaultEnvironment", "Default environment", patch.defaultEnvironment,
-            hosts.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment) {
+            hostsById.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment) {
             copy(defaultEnvironment = it)
         })
         add(patch.field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner) {

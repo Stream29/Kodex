@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.settings.contract
 
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
+import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.normalizeContextPath
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -13,11 +14,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlin.concurrent.Volatile
 
 public actual fun createSharedPreferencesViewModel(
     dependencies: SharedPreferencesDependencies,
     ownerScope: CoroutineScope,
 ): SharedPreferencesViewModel = DefaultSharedPreferencesViewModel(dependencies, ownerScope)
+
+private class CachedProjection(
+    val input: SharedPreferenceProjectionInput,
+    val pages: Map<SettingsScope, SharedPreferencesPage>,
+)
 
 private class DefaultSharedPreferencesViewModel(
     private val dependencies: SharedPreferencesDependencies,
@@ -25,16 +32,40 @@ private class DefaultSharedPreferencesViewModel(
 ) : SharedPreferencesViewModel {
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
-    private val mutable = MutableStateFlow(dependencies.project(SharedPreferencesState(), dependencies.snapshots.value))
+    @Volatile
+    private var cachedProjection: CachedProjection? = null
+    private val mutable = MutableStateFlow(project(SharedPreferencesState(), dependencies.snapshots.value))
     override val state: StateFlow<SharedPreferencesState> = mutable.asStateFlow()
 
     init {
-        owner.invokeOnCompletion { mutable.value = SharedPreferencesState(closed = true) }
+        owner.invokeOnCompletion {
+            mutable.value = SharedPreferencesState(closed = true)
+            cachedProjection = null
+        }
         scope.launch {
             combine(dependencies.snapshots, dependencies.providerCatalogs, dependencies.environments,
                 dependencies.acpClients) { snapshot, _, _, _ -> snapshot }
-                .collect { snapshot -> mutable.update { dependencies.project(it, snapshot) } }
+                .collect { snapshot -> mutable.update { project(it, snapshot) } }
         }
+    }
+
+    private fun project(
+        state: SharedPreferencesState,
+        snapshot: SharedSettingsSnapshot,
+    ): SharedPreferencesState {
+        if (state.closed) return state
+        val input = dependencies.projectionInput(state, snapshot)
+        val cached = cachedProjection
+        val matched = cached?.takeIf { it.input == input }
+        val pages = matched?.pages ?: input.buildPages()
+        val sameReference = pages === state.pages
+        val samePages = sameReference || pages == state.pages
+        val resolvedPages = if (samePages) state.pages else pages
+        if (matched == null || matched.pages !== resolvedPages) {
+            cachedProjection = CachedProjection(input, resolvedPages)
+            if (!owner.isActive) cachedProjection = null
+        }
+        return if (samePages) state else state.copy(pages = resolvedPages)
     }
 
     override fun select(page: SharedPreferencesPage, fieldKey: String, optionKey: String) {
@@ -117,7 +148,7 @@ private class DefaultSharedPreferencesViewModel(
                 val latest = receipt ?: dependencies.read()
                 ensureActive()
                 mutable.update { state ->
-                    if (state.closed) state else dependencies.project(state, latest).copy(
+                    if (state.closed) state else project(state, latest).copy(
                         drafts = if (clearDraft && receipt != null) state.drafts - change.scope else state.drafts,
                         error = if (conflict) "Settings changed. Review the latest values and try again." else null,
                     )
@@ -136,5 +167,6 @@ private class DefaultSharedPreferencesViewModel(
     override fun close() {
         mutable.value = SharedPreferencesState(closed = true)
         owner.cancel()
+        cachedProjection = null
     }
 }
