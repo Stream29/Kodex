@@ -367,10 +367,11 @@ internal class TurnRunner(
                         val frontier = recoveryOperation { storage.currentMainTrackFrontier() }
                         if (inherited.turnClock == frontier.turnClock) {
                             settleCancellation(owner(frontier), inherited, cancellation.reason, handoff = true)
+                            release.boundTurnClock = frontier.turnClock
                         }
                     }
                     store.releaseAndWake(agentId, leaseId, stopSettled = true)
-                    closePgTurnBestEffort(inherited.turnClock, leaseId)
+                    closePgTurnBestEffort(release.boundTurnClock, leaseId)
                 }
                 onLeaseAcquired()
                 return
@@ -540,6 +541,7 @@ internal class TurnRunner(
                 val live = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
                 if (live?.leaseId != leaseId || live.turnClock != proposed) throw TurnOwnershipLost()
             }
+            release.boundTurnClock = frontier.turnClock
             val withBoundary = boundClock.copy(
                 workBoundary = TurnWorkBoundary(
                     revertClock = frontier.revertClock,
@@ -554,7 +556,6 @@ internal class TurnRunner(
             if (preBeginHead != null && beginHead != preBeginHead) {
                 republishRecoveredHead()
             }
-            release.boundTurnClock = frontier.turnClock
             release.boundInitialFrontier = frontier
             onLeaseAcquired()
             recoveryOperation { controls.refresh() }
@@ -581,10 +582,20 @@ internal class TurnRunner(
                 val retain = failure is InvalidTerminalHistory ||
                     cancelling == null && failure is RecoverableTurnInterruptionException
                 if (retain && cancelling == null && (!recoverInterruptedTurns || failure is InvalidTerminalHistory)) {
+                    if (live.turnClock != null && release.boundTurnClock == null) {
+                        try {
+                            val clock = storage.currentMainTrackFrontier().turnClock
+                            if (clock == live.turnClock) release.boundTurnClock = clock
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (readFailure: Exception) {
+                            logger.warn(readFailure) { "Could not confirm issued clock for agent $agentId lease $leaseId." }
+                        }
+                    }
                     stopRenewal()
                     store.releaseAndWake(agentId, leaseId)
                     release.released = true
-                    closePgTurnBestEffort(live.turnClock, leaseId)
+                    closePgTurnBestEffort(release.boundTurnClock, leaseId)
                 } else if (!retain && !(cancelling == null && recoverInterruptedTurns && failure is CancellationException)) {
                     val terminalFailure = failure?.takeUnless {
                         it is CancellationException || it is RecoverableTurnInterruptionException ||
@@ -601,6 +612,7 @@ internal class TurnRunner(
                                     val frontier = recoveryOperation { storage.currentMainTrackFrontier() }
                                     if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
                                     settleCancellation(owner(frontier), live, cancelling.reason)
+                                    release.boundTurnClock = frontier.turnClock
                                 }
                             } catch (e: Throwable) {
                                 cleanupFailure = e
@@ -611,7 +623,7 @@ internal class TurnRunner(
                                         stopRenewal()
                                         store.releaseAndWake(agentId, leaseId, stopSettled = true)
                                         release.released = true
-                                        closePgTurnBestEffort(live.turnClock, leaseId)
+                                        closePgTurnBestEffort(release.boundTurnClock, leaseId)
                                     } catch (_: TurnInvalidException) {
                                         // Watchdog owns eviction.
                                     }
@@ -625,6 +637,7 @@ internal class TurnRunner(
                         var endState: AgentState? = null
                         try {
                             val frontier = recoveryOperation { storage.currentMainTrackFrontier() }
+                            if (live.turnClock == frontier.turnClock) release.boundTurnClock = frontier.turnClock
                             if (terminalFailure != null) {
                                 if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
                                 val position = recoveryOperation {
@@ -693,7 +706,7 @@ internal class TurnRunner(
                                     preserveSealedStream = false,
                                 )
                                 release.released = true
-                                closePgTurnBestEffort(live.turnClock ?: release.boundTurnClock, leaseId)
+                                closePgTurnBestEffort(release.boundTurnClock, leaseId)
                                 if (releasePhase == TurnReleasePhase.Active &&
                                     (failure == null || turnCommittedTerminal) &&
                                     pendingCleanupFailure == null &&
@@ -719,10 +732,11 @@ internal class TurnRunner(
                                             val requested = cancelledTurn.phase as? TurnPhase.Cancelling
                                                 ?: throw TurnOwnershipLost()
                                             settleCancellation(owner(frontier), cancelledTurn, requested.reason)
+                                            release.boundTurnClock = frontier.turnClock
                                         }
                                         store.releaseAndWake(agentId, leaseId, stopSettled = true)
                                         release.released = true
-                                        closePgTurnBestEffort(boundClock, leaseId)
+                                        closePgTurnBestEffort(release.boundTurnClock, leaseId)
                                     } catch (_: TurnInvalidException) {
                                         // Watchdog owns eviction.
                                     } catch (stopErr: Throwable) {

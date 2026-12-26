@@ -20,6 +20,7 @@ import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
+import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.agentstorage.postgres.settleAgentStopWithHead
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnRecoveryPendingException
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.WatchdogEntry
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
+import io.github.stream29.kodex.eventbus.postgres.suspendTransactionRetryingDrift
 import java.sql.Connection
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -132,8 +134,36 @@ private suspend fun inspectSnapshot(
 }
 
 /**
- * The runtime records the proposed turn clock in Redis before issuing it in PostgreSQL.
- * Seal only that exact issued clock: an unbound lease must not settle the previous Turn.
+ * Inspects a Watchdog claim. Without a work boundary, wait for any in-flight beginTurn
+ * before checking that the expired lease still owns the issued clock.
+ */
+public suspend fun inspectClaimedPostgresAgentSnapshot(
+    database: PostgresDatabase,
+    entry: WatchdogEntry,
+    turnStore: TurnStore,
+    dispatcher: CoroutineDispatcher = database.ioDispatcher,
+    onTurnSettled: (suspend (AgentId, AgentTurnSettlement) -> Unit)? = null,
+): TurnAgentSnapshot? {
+    val expired = entry.expiredTurn
+    val clock = expired?.turnClock
+    if (expired != null && clock != null && clock.value > 0L && expired.workBoundary == null) {
+        val open = database.suspendTransactionRetryingDrift(dispatcher) {
+            val locked = lockSingleAgentInTree(entry.agentId)
+            locked != null && locked.turnClock == clock && locked.turnOpen
+        }
+        if (!open) return inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher)
+        val recovery = turnStore.inspectTurnRecoveryState(entry.agentId)
+        val retained = recovery.retainedState
+        if (recovery.liveTurn != null || !recovery.hasActiveClaim ||
+            retained?.leaseId != expired.leaseId || retained.turnClock != clock
+        ) return inspectPostgresAgentSnapshot(database, entry.agentId, dispatcher)
+    }
+    return sealAndInspectPostgresAgentSnapshot(database, entry, dispatcher, onTurnSettled)
+}
+
+/**
+ * Only for callers that have established ownership of any positive clock to seal.
+ * Watchdog claims must go through [inspectClaimedPostgresAgentSnapshot].
  */
 public suspend fun sealAndInspectPostgresAgentSnapshot(
     database: PostgresDatabase,

@@ -65,7 +65,7 @@ import io.github.stream29.kodex.app.backend.persistence.handleCloudTurnWakeup
 import io.github.stream29.kodex.app.backend.persistence.monitorCloudCredentialRevocations
 import io.github.stream29.kodex.app.backend.persistence.openCloudStorage
 import io.github.stream29.kodex.app.backend.persistence.resolveMcpOAuthRedirectUri
-import io.github.stream29.kodex.app.backend.persistence.sealAndInspectPostgresAgentSnapshot
+import io.github.stream29.kodex.app.backend.persistence.inspectClaimedPostgresAgentSnapshot
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliDrain
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.auth.AgentPrincipal
@@ -834,7 +834,7 @@ internal class CloudBackendAssembly(
         val watchdog = TurnWatchdog(
             turnStore = turnStore,
             activeOwner = database::activeAgentOwner,
-            inspectEntry = { sealAndInspectPostgresAgentSnapshot(database, it, onTurnSettled = onTurnSettled) },
+            inspectEntry = { inspectClaimedPostgresAgentSnapshot(database, it, turnStore, onTurnSettled = onTurnSettled) },
         )
         val worker = TurnWakeupWorker(source = checkNotNull(turnWakeupSource), prefetch = config.turnWakeupPrefetch,
             activeOwner = database::activeAgentOwner) { agentId ->

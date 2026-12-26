@@ -19,8 +19,9 @@ public interface TurnStore : AutoCloseable {
     public suspend fun currentTimeMs(): Long = Clock.System.now().toEpochMilliseconds()
 
     /**
-     * Atomically acquires the unique Agent slot in the running phase, with no durable turn clock
-     * bound yet, registers the Watchdog deadline, and clears the pending wakeup marker.
+     * Atomically acquires the unique Agent slot, registers the Watchdog deadline and clears the
+     * pending wakeup marker. A fresh turn starts running without a clock. Cancellation takeover
+     * preserves the cancelling phase, any proposed clock and any issued work boundary.
      * @throws TurnAlreadyActiveException if the slot is owned by a live lease.
      * @throws TurnRecoveryPendingException if an unprocessed expired turn or active Watchdog claim holds recovery.
      */
@@ -87,8 +88,9 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Compare-and-set of the complete live state, including lease identity, without extending the
-     * lease's TTL. Enforces [canTransitionTurnState]: the lease ID must be unchanged; the durable
-     * turn clock may bind once from null to the value returned by storage's `beginTurn`; once
+     * lease's TTL. Enforces [canTransitionTurnState]: the lease ID must be unchanged; the clock
+     * may be proposed once before storage's `beginTurn`. Only after issuance may the worker bind
+     * [TurnState.Active.workBoundary]. Once
      * [TurnState.Active.workBoundary] is set its `(revertClock, mainTrackIndex)` cannot be cleared
      * or modified (only `revertedHeadIndex` may be updated). A changed state, cancellation, or loss
      * of the lease returns `false` without writing. Cancellation may only be set by [signalCancel];

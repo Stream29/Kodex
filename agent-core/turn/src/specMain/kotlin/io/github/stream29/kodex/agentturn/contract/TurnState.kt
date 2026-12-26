@@ -58,7 +58,7 @@ public sealed interface TurnState {
     @SerialName("active")
     public data class Active(
         public val leaseId: TurnLeaseId,
-        /** Null only before the lease is bound to the durable clock allocated by beginTurn. */
+        /** Proposed before beginTurn and inherited on cancellation takeover. A proposal alone does not prove issuance. */
         public val turnClock: TurnClock? = null,
         public val phase: TurnPhase = TurnPhase.Running,
         /** Unbound lease only. Survives exact ACK so recovery need not infer its cause from the remaining queue. */
