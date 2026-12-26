@@ -1264,6 +1264,12 @@ internal class TurnOwner(
         replayThrough: Long?,
     ): Long = commitStrict(expected, commits, replayThrough, cleanup = false, pendingDrafts = pendingDrafts, protectCommit = true)
 
+    suspend fun commitResume(expected: MainTrackFrontier, resume: Resume, sourceId: String?): Long =
+        commitStrict(
+            expected, listOf(resume), replayThrough = null, cleanup = false,
+            explicitSourceEventIds = sourceId?.let { mapOf(0 to it) }.orEmpty(),
+        )
+
     suspend fun commitProgressNote(command: TurnControl.ProgressNote): Long = writes.withLock {
         persistProgressNoteLocked(command)
     }

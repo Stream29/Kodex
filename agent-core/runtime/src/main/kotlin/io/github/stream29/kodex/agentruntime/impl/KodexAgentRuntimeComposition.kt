@@ -544,13 +544,22 @@ internal class TurnRunner(
                                 val validEpoch = command.targetEpoch == null || command.targetEpoch == preFrontier.revertClock
                                 // beginTurn would clear the completion even when only its delivery ACK is missing.
                                 if (validEpoch && prePosition.state is AgentState.Completed.Failure &&
-                                    recoverSteer(entry, snapshot.version, preFrontier.revertClock, command.sourceId(entry))
+                                    recoverSource(entry, snapshot.version, preFrontier.revertClock, command.sourceId(entry))
                                 ) {
                                     fastPathHandled = true
                                     continue
                                 }
                                 val observedEventId = if (validEpoch) command.pureListenerObservedEventIdOrNull(agentId) else null
                                 if (observedEventId == null || prePosition.pending.hasActiveBuiltinAwaitFor(observedEventId)) break
+                            }
+                            is TurnControl.Resume -> {
+                                if (prePosition.state !is AgentState.Completed ||
+                                    command.targetEpoch != null && command.targetEpoch != preFrontier.revertClock
+                                ) break
+                                val source = command.sourceId(entry) ?: break
+                                if (!recoverSource(entry, snapshot.version, preFrontier.revertClock, source)) break
+                                fastPathHandled = true
+                                continue
                             }
                             is TurnControl.AwaitTimeout -> {
                                 if (command.matchesActiveAwait(prePosition.state, preFrontier)) break
@@ -1160,10 +1169,14 @@ internal class TurnRunner(
                     }
                     val entry = rawEntry as QueuedControlEntry.Valid
                     val command = entry.control
+                    val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
+                    val resumeSourceId = (command as? TurnControl.Resume)?.sourceId(entry)
+                    if (validEpoch && resumeSourceId != null &&
+                        recoverSource(entry, snapshot.version, frontier.revertClock, resumeSourceId)
+                    ) continue
                     if (command !is TurnControl.ReconfigureExecution && command !is TurnControl.Compact &&
                         command !is TurnControl.ProgressNote
                     ) isolatedControls = false
-                    val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
                     if (command is TurnControl.ProgressNote && !validEpoch) {
                         noProgress = 0
                         lastNoProgressFact = null
@@ -1205,7 +1218,7 @@ internal class TurnRunner(
                     }
                     val steerSourceId = (command as? TurnControl.Steer)?.sourceId(entry)
                     if (validEpoch && steerSourceId != null &&
-                        recoverSteer(entry, snapshot.version, frontier.revertClock, steerSourceId)
+                        recoverSource(entry, snapshot.version, frontier.revertClock, steerSourceId)
                     ) {
                         continue
                     }
@@ -1248,31 +1261,6 @@ internal class TurnRunner(
                         }
                     }
                     if (steerPreflightYielded) continue
-                    val resumeRejection = if (command is TurnControl.Resume && validEpoch) {
-                        try {
-                            if (frontier.mainTrackIndex == 0L) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
-                            if (stillNeedsResume(command, frontier) &&
-                                (command.interruptedAtIndex == null || !phase.canPark) &&
-                            (command.interruptedAtIndex == null || !storage.continuationAt(
-                                frontier, storage.getSettingsAt(frontier.mainTrackIndex), position.stateCommit,
-                            ).waiting) &&
-                                phase !is AgentState.AwaitPending
-                            ) {
-                                val ready = host.currentFrontier()
-                                val readyPhase = storage.getStateAt(ready.revertClock, ready.mainTrackIndex)
-                                if (readyPhase.canRequestLlm || readyPhase is AgentState.Completed) {
-                                    val recorded = if (readyPhase == AgentState.Resuming) resumeAt(ready) else null
-                                    val reason = mergeResumeReason(recorded?.reason, command.reason)
-                                    if (recorded?.reason != reason) {
-                                        host.commit(ready, listOf(Resume(reason)))
-                                    }
-                                }
-                            }
-                            null
-                        } catch (rejection: RejectedControl) {
-                            rejection
-                        }
-                    } else null
                     // The selected wrapper stays in the queue until the outcome is known.
                     noProgress = 0
                     lastNoProgressFact = null
@@ -1291,9 +1279,9 @@ internal class TurnRunner(
                     observation?.command(command, command is TurnControl.Resume && command.interruptedAtIndex != null)
                     var reverted = false
                     var switchReceipt: ReconfigureReceipt? = null
+                    var committedResumeSource: String? = null
                     var acknowledge = true
                     try {
-                        if (resumeRejection != null) throw resumeRejection
                         if (unavailable != null) throw unavailable
                         when (command) {
                             is TurnControl.Steer -> {
@@ -1393,6 +1381,26 @@ internal class TurnRunner(
                                 continue
                             }
                             is TurnControl.Resume -> {
+                                if (frontier.mainTrackIndex == 0L) {
+                                    throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
+                                }
+                                if (stillNeedsResume(command, frontier) &&
+                                    (command.interruptedAtIndex == null || !phase.canPark) &&
+                                    (command.interruptedAtIndex == null || !storage.continuationAt(
+                                        frontier, storage.getSettingsAt(frontier.mainTrackIndex), position.stateCommit,
+                                    ).waiting) && phase !is AgentState.AwaitPending
+                                ) {
+                                    val ready = host.currentFrontier()
+                                    val readyPhase = storage.getStateAt(ready.revertClock, ready.mainTrackIndex)
+                                    if (readyPhase.canRequestLlm || readyPhase is AgentState.Completed) {
+                                        val recorded = if (readyPhase == AgentState.Resuming) resumeAt(ready) else null
+                                        val reason = mergeResumeReason(recorded?.reason, command.reason)
+                                        if (recorded?.reason != reason) {
+                                            host.commitResume(ready, Resume(reason), resumeSourceId)
+                                            committedResumeSource = resumeSourceId
+                                        }
+                                    }
+                                }
                                 dispatchTools = null
                                 continue
                             }
@@ -1516,7 +1524,7 @@ internal class TurnRunner(
                                 rejectedSteerId = steerSourceId,
                             )
                             if (command is TurnControl.Resume) acknowledge = true
-                            else if (confirmed != null) ackSteer(entry, snapshot.version, frontier.revertClock, confirmed)
+                            else if (confirmed != null) ackSource(entry, snapshot.version, frontier.revertClock, confirmed)
                             return
                         }
                         if (!rejection.unavailable) isolatedControls = false
@@ -1560,7 +1568,9 @@ internal class TurnRunner(
                         throw e
                     } finally {
                         if (acknowledge && !reverted) {
-                            controls.ackExact(
+                            if (committedResumeSource != null) {
+                                ackSource(entry, snapshot.version, frontier.revertClock, committedResumeSource)
+                            } else controls.ackExact(
                                 entry, snapshot.version,
                                 refreshOnSuccess = command !is TurnControl.ProgressNote,
                             ) {
@@ -2029,19 +2039,24 @@ internal class TurnRunner(
             }
         }
 
-        private fun TurnControl.Steer.sourceId(entry: QueuedControlEntry.Valid): String =
-            sourceEventId ?: entry.deliveryId?.let { "control-delivery:$it" } ?: "control:$commandId"
+        private fun QueuedControlEntry.Valid.deliverySourceId(): String? = deliveryId?.let { "control-delivery:$it" }
 
-        private suspend fun recoverSteer(
+        private fun TurnControl.Steer.sourceId(entry: QueuedControlEntry.Valid): String =
+            sourceEventId ?: entry.deliverySourceId() ?: "control:$commandId"
+
+        private fun TurnControl.Resume.sourceId(entry: QueuedControlEntry.Valid): String? =
+            if (interruptedAtIndex == null) entry.deliverySourceId() else null
+
+        private suspend fun recoverSource(
             entry: QueuedControlEntry.Valid, version: Long, epoch: RevertClock, sourceId: String,
         ): Boolean {
             if (sourceId !in recoveryOperation { storage.findCommittedSourceEventIds(setOf(sourceId), epoch) }) return false
             republishRecoveredHead()
-            ackSteer(entry, version, epoch, sourceId)
+            ackSource(entry, version, epoch, sourceId)
             return true
         }
 
-        private suspend fun ackSteer(
+        private suspend fun ackSource(
             entry: QueuedControlEntry.Valid, version: Long, epoch: RevertClock, sourceId: String,
         ) = recoveryOperation {
             controls.ackExact(entry, version) {
