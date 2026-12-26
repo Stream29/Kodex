@@ -1,9 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Unified ergonomics flags: MUST remain identical to the aot-train stage in
-# deploy/docker/Dockerfile.cloud-backend so both kodex-api (2C/1152MiB) and
-# kodex-worker (3C/1408MiB) pass JDK 26 -XX:AOTMode=on ergonomics validation.
+# Start with the same defaults as the aot-train stage in Dockerfile.cloud-backend.
 AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
 
 AOT_MODE="${KODEX_AOT_MODE:-on}"
@@ -33,8 +31,8 @@ case "${KODEX_AOT_LOG:-false}" in
     ;;
 esac
 
-# Optional non-ergonomics JVM options (e.g. -Djavax.net.ssl.trustStore=...).
-# Do not override heap, GC, compressed oops, or ActiveProcessorCount here.
+# Keep extra options last so the worker manifest can override -Xmx.
+# GC, compressed oops and ActiveProcessorCount must still match AOT training.
 EXTRA_OPTS="${KODEX_EXTRA_JAVA_OPTS:-}"
 
 # shellcheck disable=SC2086

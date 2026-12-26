@@ -7,12 +7,13 @@ Declarative Kubernetes manifests for running `kodex-api` (×2), `kodex-worker` (
 | Workload | Replicas | CPU req / lim | Memory req / lim | Key runtime settings |
 | --- | --- | --- | --- | --- |
 | `kodex-api` | 2 | `250m / 2` | `640Mi / 1152Mi` | `--role api`, Hikari primary 8 / read-only 8, NodePort `30443 -> 8443` |
-| `kodex-worker` | 1 | `500m / 3` | `768Mi / 1408Mi` | `--role worker`, `Recreate`, Hikari primary 8 / read-only 0, probe `8081` |
+| `kodex-worker` | 1 | `500m / 3` | `2Gi / 4Gi` | `--role worker`, `-Xmx3072m`, `Recreate`, Hikari primary 8 / read-only 0, probe `8081` |
 | `postgres` | 1 | `500m / 3` | `768Mi / 1536Mi` | PG 17, `shared_buffers=384MB`, `work_mem=2MB`, `max_connections=80`, 64 GiB PVC |
 | `redis` | 1 | `100m / 1` | `128Mi / 768Mi` | Redis 7, `maxmemory 256mb`, `noeviction`, toggleable `appendonly`, 8 GiB PVC |
 | OTel 5 components | 1 each | `50m / 500m` | `128/256`, `192/512`, `128/384`, `96/256`, `32/64 Mi` | Collector `memory_limiter` 180/48 MiB, `service.role`-split alerts |
 
-- Steady-state memory limit sum: `7488 MiB`; `kodex-api` `maxSurge=1` peak: `8640 MiB`. Verify at least `9.5 GiB` free host memory (excluding swap) before enabling rolling surge; otherwise switch `kodex-api` to `maxSurge: 0, maxUnavailable: 1`.
+- The steady-state memory limits total `10176 MiB`. With one extra API replica during rollout, they total `11328 MiB`. Allow `12.125 GiB` of host RAM for the stack including the existing safety margin, excluding swap. If less is available, set `maxSurge: 0, maxUnavailable: 1` on `kodex-api`.
+- The API and AOT training use a 640 MiB maximum heap. The worker appends `-Xmx3072m` in `KODEX_EXTRA_JAVA_OPTS` for concurrent history recovery, leaving 1 GiB of its container limit for memory outside the Java heap.
 - PostgreSQL connection sum: `2*(8+8) + 8 = 40` steady, `56` at API surge peak, leaving 24 connections within `max_connections=80` for replication, LISTEN, admin, and `kodex-migrate`.
 
 ## Host Prerequisites on `xiaoxin-ubuntu`

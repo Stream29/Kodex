@@ -46,9 +46,8 @@ COPY --chown=10001:10001 ${KODEX_JAR_PATH} /opt/kodex/app.jar
 RUN touch -d '2026-01-01T00:00:00Z' /opt/kodex/app.jar \
     && chmod 0444 /opt/kodex/app.jar
 
-# Unified JVM ergonomics flags shared strictly by aot-train, kodex-api, and kodex-worker.
-# API (2C/1152MiB) and Worker (3C/1408MiB) have different cgroup limits, so pinning heap,
-# GC, compressed oops, and ActiveProcessorCount prevents AOT ergonomics drift.
+# Train with the API defaults. The worker raises only the maximum heap at launch.
+# Keep GC, compressed oops and processor count identical across both roles and training.
 ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
 
 # ---------------------------------------------------------------------------

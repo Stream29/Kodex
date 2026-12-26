@@ -31,7 +31,7 @@ metadata:
     app.kubernetes.io/part-of: kodex
 spec:
   replicas: 2
-  # Steady-state peak with maxSurge=1 is 8640 MiB (requires >= 9.5 GiB free host RAM without swap).
+  # See the host memory budget in README.md before using maxSurge=1.
   # If host RAM is below gate, switch to maxSurge: 0, maxUnavailable: 1 before rollout.
   strategy:
     type: RollingUpdate

@@ -78,8 +78,9 @@ spec:
               value: "on"
             - name: KODEX_AOT_LOG
               value: "false"
+            # History recovery needs more heap than the 640 MiB API and training default.
             - name: KODEX_EXTRA_JAVA_OPTS
-              value: "-Djavax.net.ssl.trustStore=/run/secrets/otel-trust/cacerts -Djavax.net.ssl.trustStorePassword=changeit -Dhttp.proxyHost=10.42.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=10.42.0.1 -Dhttps.proxyPort=7897 -Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|*.svc|*.svc.cluster.local|postgres|redis|collector|prometheus|tempo|grafana|probe|kodex-api|kodex-worker|10.*|100.*"
+              value: "-Djavax.net.ssl.trustStore=/run/secrets/otel-trust/cacerts -Djavax.net.ssl.trustStorePassword=changeit -Dhttp.proxyHost=10.42.0.1 -Dhttp.proxyPort=7897 -Dhttps.proxyHost=10.42.0.1 -Dhttps.proxyPort=7897 -Dhttp.nonProxyHosts=localhost|127.0.0.1|::1|*.svc|*.svc.cluster.local|postgres|redis|collector|prometheus|tempo|grafana|probe|kodex-api|kodex-worker|10.*|100.* -Xmx3072m"
             - name: KODEX_TURN_KEY_PREFIX
               valueFrom:
                 configMapKeyRef:
@@ -200,10 +201,10 @@ spec:
           resources:
             requests:
               cpu: "500m"
-              memory: "768Mi"
+              memory: "2Gi"
             limits:
               cpu: "3"
-              memory: "1408Mi"
+              memory: "4Gi"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
