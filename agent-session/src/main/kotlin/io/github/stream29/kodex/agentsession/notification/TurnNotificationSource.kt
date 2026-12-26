@@ -68,7 +68,7 @@ public class TurnNotificationSource : TurnNotificationCallbacks, AutoCloseable {
 
     override fun onTurnFailed(agentId: AgentId, leaseId: TurnLeaseId, revertClock: RevertClock, error: TurnError) {
         finalMessages.remove(agentId to leaseId)
-        if (error.kind == "turn" || error.kind == "stop") {
+        if (error.kind == "turn") {
             onFact?.invoke(TurnFact.TurnFailed(agentId, revertClock, error))
         }
     }
