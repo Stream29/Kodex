@@ -163,6 +163,14 @@ public interface CliCoreBackend {
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
     ): AgentCommitPage
     public suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
+
+    /**
+     * The state must reflect the durable position at lease sampling during this read, wrapped
+     * in Running exactly once iff a lease was active. Override unless [readAgentSnapshot] already
+     * provides this guarantee. Other fields need not be atomic with the state.
+     */
+    public suspend fun readAgentStatusSnapshot(agentId: AgentId): CliAgentSnapshot = readAgentSnapshot(agentId)
+
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted

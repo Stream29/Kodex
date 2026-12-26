@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentschedule.ScheduleService
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentControlOperations
 import io.github.stream29.kodex.agentsession.AgentProviderUnavailable
+import io.github.stream29.kodex.agentsession.AgentStatusSnapshot
 import io.github.stream29.kodex.agentsession.AskOperations
 import io.github.stream29.kodex.agentsession.CreationConditions
 import io.github.stream29.kodex.agentsession.SessionOperations
@@ -114,7 +115,9 @@ import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlin.random.Random
 import kotlin.time.Clock
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -263,15 +266,39 @@ internal class CloudCliBackend(
     override suspend fun readCreationFacts(agentId: AgentId) =
         sessions.readCreationFacts(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
 
-    override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
+    override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot =
+        readAgentSnapshot(agentId, forStatus = false)
+
+    override suspend fun readAgentStatusSnapshot(agentId: AgentId): CliAgentSnapshot =
+        readAgentSnapshot(agentId, forStatus = true)
+
+    private suspend fun readAgentSnapshot(agentId: AgentId, forStatus: Boolean): CliAgentSnapshot {
         val storage = storage(agentId)
-        val head = agent.getHead(agentId)
+        val initial = agent.getHead(agentId)
+        var head = initial
+        var sampled: AgentStatusSnapshot? = null
+        if (forStatus && initial.headIndex > 0L) {
+            // A main-track append can retire pending tools between reading the head and sampling the lease.
+            for (attempt in 1..3) {
+                val candidate = agent.getAgentStatusSnapshot(agentId)
+                val frontier = storage.currentMainTrackFrontier()
+                if (frontier.revertClock != initial.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+                if (frontier.mainTrackIndex <= head.headIndex) {
+                    sampled = candidate
+                    break
+                }
+                if (attempt == 3) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                delay(Random.nextLong(1, 6))
+                head = storage.currentHead()
+                if (head.revertClock != initial.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+            }
+        }
         val core = agent.snapshot(agentId, AgentSnapshotQuery.Core(head)).core
-        val status = agent.getAgentStatusSnapshot(agentId)
+        val status = sampled ?: agent.getAgentStatusSnapshot(agentId)
         val isRoot = status.parentAgentId == null
         val lifecycle = if (isRoot) repository.readRootLifecycle(agentId) else null
         val position = core.state.value.durablePosition
-        if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+        if (storage.currentHead().revertClock != initial.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(
             latestIndex = head.headIndex,
             settings = core.settings.copy(name = repository.getAgentName(agentId).orEmpty()),

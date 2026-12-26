@@ -415,7 +415,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 }
 
 private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId): CliAgentStatusOutput {
-    val snapshot = backend.readAgentSnapshot(agentId)
+    val snapshot = backend.readAgentStatusSnapshot(agentId)
     val settings = snapshot.settings
     val provider = settings.runner.providerConfig
     val responses = provider as? AgentProviderConfig.Responses
