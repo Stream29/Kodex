@@ -25,7 +25,7 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
 
     public suspend fun bind(caller: UserContext): BoundSharedResources = database.suspendTransaction {
         val owner = ResourceOwner.User(caller.userId, caller.tenantId)
-        bindResources(owner, readSettings(caller).effective, forWrite = false)
+        bindResources(owner, readEffectiveSettings(caller), forWrite = false)
     }
 
     /** A missing row has revision zero. Null means another writer won the CAS. */

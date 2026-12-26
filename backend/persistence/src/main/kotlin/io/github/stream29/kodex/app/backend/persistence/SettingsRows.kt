@@ -18,6 +18,7 @@ import io.github.stream29.kodex.rpc.models.effectiveContextDirs
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
 import io.github.stream29.kodex.rpc.models.normalizeContextPath
 import java.sql.Connection
+import java.sql.ResultSet
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -29,31 +30,50 @@ import org.jetbrains.exposed.v1.jdbc.update
 
 internal fun List<String>.normalizedDirs(): List<String> = mapTo(linkedSetOf(), ::normalizeContextPath).toList()
 
+private const val SettingsPatchColumns = "u.settings_json, t.settings_json"
+private const val SettingsSnapshotExtraColumns =
+    "t.context_dirs_json, u.rejected_tenant_context_dirs_json, u.custom_context_dirs_json, u.revision, t.revision"
+private const val SettingsMembershipFrom =
+    """FROM users a LEFT JOIN user_shared_settings u ON u.user_id = a.user_id
+       LEFT JOIN tenant_shared_settings t ON t.tenant_id = a.tenant_id"""
+private const val SettingsMembershipWhere =
+    "WHERE a.user_id = ? AND a.tenant_id = ? AND a.deleting_at IS NULL"
+
+private fun decodeSettingsPatch(raw: String?): SharedSettingsPatch =
+    Json.decodeFromString<SharedSettingsPatch>(raw ?: "{}")
+
 /** The user row anchors both optional settings rows in a single PostgreSQL snapshot. */
-internal fun JdbcTransaction.readSettings(caller: UserContext): SharedSettingsSnapshot =
-    (connection.connection as Connection).prepareStatement(
-        """SELECT u.settings_json, t.settings_json, t.context_dirs_json,
-                  u.rejected_tenant_context_dirs_json, u.custom_context_dirs_json, u.revision, t.revision
-           FROM users a LEFT JOIN user_shared_settings u ON u.user_id = a.user_id
-           LEFT JOIN tenant_shared_settings t ON t.tenant_id = a.tenant_id
-           WHERE a.user_id = ? AND a.tenant_id = ? AND a.deleting_at IS NULL""",
+private fun <T> JdbcTransaction.readSettingsRow(
+    caller: UserContext,
+    extraColumns: String? = null,
+    map: (user: SharedSettingsPatch, tenant: SharedSettingsPatch, rows: ResultSet) -> T,
+): T {
+    val columns = if (extraColumns == null) SettingsPatchColumns else "$SettingsPatchColumns, $extraColumns"
+    return (connection.connection as Connection).prepareStatement(
+        "SELECT $columns $SettingsMembershipFrom $SettingsMembershipWhere",
     ).use { statement ->
         statement.setString(1, caller.userId.value)
         statement.setString(2, caller.tenantId.value)
         statement.executeQuery().use { rows ->
             require(rows.next()) { "Membership is unavailable." }
-            fun patch(index: Int) = Json.decodeFromString<SharedSettingsPatch>(rows.getString(index) ?: "{}")
-            fun dirs(index: Int) = Json.decodeFromString<List<String>>(rows.getString(index) ?: "[]").normalizedDirs()
-            val user = patch(1)
-            val tenant = patch(2)
-            val inherited = dirs(3)
-            val rejected = dirs(4).intersect(inherited.toSet()).toList()
-            val custom = dirs(5)
-            SharedSettingsSnapshot(
-                user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
-                effectiveContextDirs(inherited, rejected, custom), rows.getLong(6), rows.getLong(7),
-            )
+            map(decodeSettingsPatch(rows.getString(1)), decodeSettingsPatch(rows.getString(2)), rows)
         }
+    }
+}
+
+internal fun JdbcTransaction.readEffectiveSettings(caller: UserContext): EffectiveSharedSettings =
+    readSettingsRow(caller) { user, tenant, _ -> evalSharedSettings(user, tenant) }
+
+internal fun JdbcTransaction.readSettings(caller: UserContext): SharedSettingsSnapshot =
+    readSettingsRow(caller, SettingsSnapshotExtraColumns) { user, tenant, rows ->
+        fun dirs(index: Int) = Json.decodeFromString<List<String>>(rows.getString(index) ?: "[]").normalizedDirs()
+        val inherited = dirs(3)
+        val rejected = dirs(4).intersect(inherited.toSet()).toList()
+        val custom = dirs(5)
+        SharedSettingsSnapshot(
+            user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
+            effectiveContextDirs(inherited, rejected, custom), rows.getLong(6), rows.getLong(7),
+        )
     }
 
 /** One bounded query, including the environment behind an ACP client. No credentials leave SQL. */
@@ -61,6 +81,22 @@ internal fun JdbcTransaction.bindResources(
     owner: ResourceOwner, settings: EffectiveSharedSettings, forWrite: Boolean,
 ): BoundSharedResources {
     val runner = settings.defaultRunner.selectedValue
+    val responsesProviderId = (runner as? SharedRunnerDefault.Responses)?.providerId
+    val sessionTitleProviderId = settings.sessionTitle.selectedValue?.providerId
+    val webSearchProviderId = settings.webSearchProvider.selectedValue
+    val imageProviderId = settings.imageProvider.selectedValue
+    val acpClientConfigId = (runner as? SharedRunnerDefault.Acp)?.clientConfigId
+    val defaultEnvironmentId = settings.defaultEnvironment.selectedValue
+    if (!forWrite &&
+        responsesProviderId == null &&
+        sessionTitleProviderId == null &&
+        webSearchProviderId == null &&
+        imageProviderId == null &&
+        acpClientConfigId == null &&
+        defaultEnvironmentId == null
+    ) {
+        return SharedSettingsResources(emptyMap(), emptyMap(), emptyMap()).bind(owner, settings)
+    }
     val lock = if (forWrite) "FOR SHARE" else ""
     val providers = mutableMapOf<String, SharedProviderResource>()
     val clients = mutableMapOf<String, SharedAcpResource>()
@@ -85,12 +121,12 @@ internal fun JdbcTransaction.bindResources(
     (connection.connection as Connection).prepareStatement(sql).use { statement ->
         statement.setString(1, owner.dbTenantId)
         statement.setString(2, owner.dbUserId)
-        statement.setString(3, (runner as? SharedRunnerDefault.Responses)?.providerId)
-        statement.setString(4, settings.sessionTitle.selectedValue?.providerId)
-        statement.setString(5, settings.webSearchProvider.selectedValue)
-        statement.setString(6, settings.imageProvider.selectedValue)
-        statement.setString(7, (runner as? SharedRunnerDefault.Acp)?.clientConfigId)
-        statement.setString(8, settings.defaultEnvironment.selectedValue)
+        statement.setString(3, responsesProviderId)
+        statement.setString(4, sessionTitleProviderId)
+        statement.setString(5, webSearchProviderId)
+        statement.setString(6, imageProviderId)
+        statement.setString(7, acpClientConfigId)
+        statement.setString(8, defaultEnvironmentId)
         statement.setBoolean(9, forWrite)
         statement.executeQuery().use { rows ->
             while (rows.next()) {
