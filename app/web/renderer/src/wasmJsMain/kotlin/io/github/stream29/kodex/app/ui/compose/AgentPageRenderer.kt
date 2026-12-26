@@ -52,14 +52,12 @@ internal fun rememberComposeAgentPageRenderer(
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     sessionTitle: String? = null,
-    onCancel: (() -> Unit)? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
-    agent: AgentViewModel? = null,
+    agent: AgentViewModel,
     sessionConfigExpanded: Boolean = false,
 ): AgentPageRenderer {
     val currentTitle = rememberUpdatedState(sessionTitle)
-    val currentCancel = rememberUpdatedState(onCancel)
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
     val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
     val currentConfigExpanded = rememberUpdatedState(sessionConfigExpanded)
@@ -72,7 +70,6 @@ internal fun rememberComposeAgentPageRenderer(
             composerFocus = composerFocus,
             onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
             sessionTitle = currentTitle,
-            onCancel = currentCancel,
             executionUnavailable = currentUnavailable,
             runtimeConfiguration = currentRuntimeConfiguration,
             agent = agent,
@@ -88,10 +85,9 @@ private class ComposeAgentPageRenderer(
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val sessionTitle: State<String?>,
-    private val onCancel: State<(() -> Unit)?>,
     private val executionUnavailable: State<ExecutionUnavailableReason?>,
     private val runtimeConfiguration: State<RuntimeConfigurationState?>,
-    private val agent: AgentViewModel?,
+    private val agent: AgentViewModel,
     private val sessionConfigExpanded: State<Boolean>,
 ) : AgentPageRenderer {
     @Composable
@@ -106,8 +102,8 @@ private class ComposeAgentPageRenderer(
             val departed = asks.lastDepartedAsk ?: return@LaunchedEffect
             withFrameNanos { }
             if (asks.consume(departed)) {
-                val composer = agent?.composer?.state?.value ?: inputs.composer
-                if (ready && !obscured && (agent == null || agent.coreSync.value == AgentCoreSyncState.Ready) &&
+                val composer = agent.composer.state.value
+                if (ready && !obscured && agent.coreSync.value == AgentCoreSyncState.Ready &&
                     composer.lifecycle == ComposerLifecycle.Open && composer.submission !is ComposerSubmissionState.Submitting &&
                     departed.canReturn() && scene?.host?.browser?.allowsRecovery != false
                 ) handle.requestFocus()
@@ -130,7 +126,6 @@ private class ComposeAgentPageRenderer(
                 ComposeAgentPageScope(
                     inputs = inputs,
                     agent = agent,
-                    onCancel = onCancel.value,
                     historyState = historyState,
                     onOpenHistoryContextMenu = onOpenHistoryContextMenu,
                     composerFocus = handle,
@@ -282,8 +277,7 @@ internal class WebAskFocus(
 
 private class ComposeAgentPageScope(
     private val inputs: AgentPageMeasureInputs,
-    private val agent: AgentViewModel?,
-    private val onCancel: (() -> Unit)?,
+    private val agent: AgentViewModel,
     private val historyState: ComposeHistoryViewState,
     private val onOpenHistoryContextMenu: ((Long, Long, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
@@ -387,27 +381,23 @@ private class ComposeAgentPageScope(
                     stopStyle = stopping,
                     onClick = {
                         val currentDraft = viewModel.state.value
-                        val liveTurn = agent?.turnState?.value ?: inputs.turnState
-                        val liveCanStopParked = if (agent != null) {
-                            canStopParkedAwait(
-                                turnState = liveTurn,
-                                state = agent.state.value.value,
-                                pendingSnapshotIndex = agent.pendingSnapshotIndex.value,
-                                hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
-                            )
-                        } else {
-                            inputs.canStopParked
-                        }
+                        val liveTurn = agent.turnState.value
+                        val liveCanStopParked = canStopParkedAwait(
+                            turnState = liveTurn,
+                            state = agent.state.value.value,
+                            pendingSnapshotIndex = agent.pendingSnapshotIndex.value,
+                            hasPendingAsk = agent.requestUserInput.state.value is RequestUserInputState.Pending,
+                        )
                         val liveAction = composerPrimaryAction(
                             liveTurn,
                             currentDraft,
-                            agent?.coreSync?.value ?: inputs.coreSync,
-                            if (agent != null) agent.pendingWorkspace.value != null else inputs.providerSelectionRequired,
+                            agent.coreSync.value,
+                            agent.pendingWorkspace.value != null,
                             canStopParked = liveCanStopParked,
                         )
                         when {
                             stopping && liveAction is ComposerPrimaryAction.Stop && liveAction.enabled ->
-                                agent?.cancel() ?: onCancel?.invoke()
+                                agent.cancel()
                             !stopping && liveAction is ComposerPrimaryAction.Send && liveAction.enabled ->
                                 scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(currentDraft.revision) }
                             else -> Unit
