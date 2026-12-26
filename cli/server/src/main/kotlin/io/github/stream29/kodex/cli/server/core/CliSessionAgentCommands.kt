@@ -7,7 +7,9 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.agentsession.AgentOperationRejected
 import io.github.stream29.kodex.agentsession.CreationConditions
+import io.github.stream29.kodex.agentsession.CreationDefaults
 import io.github.stream29.kodex.agentsession.CreationFacts
+import io.github.stream29.kodex.agentsession.CreationRunner
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -27,7 +29,6 @@ import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
 import io.github.stream29.kodex.cli.server.contract.parseKeyValuePair
 import io.github.stream29.kodex.cli.server.contract.singleLineCliSummary
-import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.*
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.openai.*
@@ -414,9 +415,9 @@ internal suspend fun foldSpawnOptions(
     var environments: List<EnvironmentDescriptor>? = null
     suspend fun loadEnvironments(): List<EnvironmentDescriptor> =
         environments ?: backend.getEnvironments().also { environments = it }
-    var defaults: KodexNewSessionSettings? = null
-    suspend fun loadDefaults(): KodexNewSessionSettings =
-        defaults ?: backend.getNewSessionSettings().also { defaults = it }
+    var defaults: CreationDefaults? = null
+    suspend fun loadDefaults(): CreationDefaults =
+        defaults ?: backend.getCreationDefaults().also { defaults = it }
     var caller: CreationFacts? = null
     suspend fun loadCaller(src: SessionSpawnSource): CreationFacts =
         caller ?: backend.readCreationFacts(src.agentId).also { caller = it }
@@ -450,14 +451,14 @@ internal suspend fun foldSpawnOptions(
 
     setPhase("resolve_configuration")
     val original = source?.let { loadCaller(it).provider }
-    val inherited = original?.asSpawnSelection() ?: loadDefaults().providerConfig
-    val fallback = if (!spawn.hasAcpOptions && inherited is AgentProviderConfig.Acp) {
-        loadDefaults().providerConfig
+    val inherited = original?.asSpawnSelection() ?: loadDefaults().runner
+    val fallback = if (!spawn.hasAcpOptions && inherited is CreationRunner.Selected && inherited.selection is AgentProviderConfig.Acp) {
+        loadDefaults().runner
     } else null
     val catalogs = if (spawn.hasAcpOptions) emptyList() else backend.getProviderCatalogs()
     val automatic = backend.unboundResponsesMeansAutomatic
     val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs, automatic)
-    val conditions = if (original == null) null else CreationConditions(borrowedEnvironment) { current, default ->
+    val conditions = if (original == null) null else CreationConditions.forSource(borrowedEnvironment) { current, default ->
         current == original || try {
             selectSpawnProvider(spawn, current.asSpawnSelection(), fallback ?: default, catalogs, automatic) == selected
         } catch (_: CliOperationRejected) {
@@ -467,21 +468,24 @@ internal suspend fun foldSpawnOptions(
     return FoldedSpawnOptions(cwd, selected, conditions)
 }
 
-private fun AgentProviderConfig.asSpawnSelection(): AgentProviderSelection = when (this) {
-    is AgentProviderConfig.Responses -> toSelection()
-    is AgentProviderConfig.Gemini -> this
-    is AgentProviderConfig.Acp -> this
-}
+private fun AgentProviderConfig.asSpawnSelection(): CreationRunner.Selected = CreationRunner.Selected(
+    when (this) {
+        is AgentProviderConfig.Responses -> toSelection()
+        is AgentProviderConfig.Gemini -> this
+        is AgentProviderConfig.Acp -> this
+    },
+)
 
 private fun selectSpawnProvider(
     spawn: ParsedSpawnArgs,
-    inherited: AgentProviderSelection,
-    fallback: AgentProviderSelection?,
+    inherited: CreationRunner,
+    fallback: CreationRunner?,
     catalogs: List<ProviderCatalogEntry>,
     unboundResponsesMeansAutomatic: Boolean,
 ): AgentProviderSelection {
+    val inheritedAcp = (inherited as? CreationRunner.Selected)?.selection as? AgentProviderConfig.Acp
     return if (spawn.hasAcpOptions) {
-        val base = inherited as? AgentProviderConfig.Acp
+        val base = inheritedAcp
         val clientId = spawn.acpClientConfigId ?: base?.clientConfigId ?: throw CliOperationRejected(
             "invalid_configuration",
             "--acp-config requires an inherited ACP profile or --acp-client.",
@@ -489,12 +493,9 @@ private fun selectSpawnProvider(
         val overrides = base?.takeIf { it.clientConfigId == clientId }?.configOverrides.orEmpty()
         AgentProviderConfig.Acp(clientId, overrides + spawn.acpConfigOverrides.toMap())
     } else {
-        val base = if (inherited is AgentProviderConfig.Acp) checkNotNull(fallback) else inherited
-        val providerId = spawn.providerId ?: when (base) {
-            is AgentProviderConfig.Acp -> null
-            is AgentProviderConfig.Gemini -> base.providerId
-            is AgentProviderSelection.Responses -> base.providerId
-        }
+        val input = if (inheritedAcp != null) checkNotNull(fallback) else inherited
+        val base = (input as? CreationRunner.Selected)?.selection
+        val providerId = spawn.providerId ?: input.providerId
         val entry = catalogs.firstOrNull {
             val matches = when {
                 providerId != null -> it.provider.id == providerId
@@ -514,7 +515,9 @@ private fun selectSpawnProvider(
                 "Provider '${entry.provider.id}' has no connected LLM catalog.",
             )
         }
-        if (entry.provider.protocol == ProviderProtocol.GeminiInteractions) {
+        if (entry.provider.protocol == ProviderProtocol.GeminiInteractions &&
+            (input !is CreationRunner.SharedResponses || spawn.providerId != null)
+        ) {
             if (spawn.serviceTier != null) {
                 throw CliOperationRejected(
                     "invalid_configuration",
@@ -540,7 +543,11 @@ private fun selectSpawnProvider(
                 if (providerId == null) it.copy(providerId = entry.provider.id) else it
             }
             val effort = (spawn.reasoningEffort as? GeminiReasoningEffortChange.Set)?.value
-            entry.chooseResponses(old, spawn.model, effort, spawn.serviceTier)
+            val selected = when (input) {
+                is CreationRunner.SharedResponses -> input.choose(entry, spawn.model, effort, spawn.serviceTier)
+                is CreationRunner.Selected -> entry.chooseResponses(old, spawn.model, effort, spawn.serviceTier)
+            }
+            selected
                 ?: throw CliOperationRejected(
                     "invalid_configuration",
                     "Ineligible or unsupported model, reasoning effort, or service tier for '${entry.provider.id}'. Check `kodex provider models list ${entry.provider.id}` for API/text capability and supported options (configured extra IDs are unverified; DeepSeek configured models also require --reasoning-effort).",

@@ -538,7 +538,8 @@ internal class CloudCliBackend(
         providerWrite(providerId, scope) { providers.catalog(user).refreshModelCatalog(providerId) }
 
     override val unboundResponsesMeansAutomatic: Boolean get() = false
-    override suspend fun getNewSessionSettings() = admission.read { unified.bind(user).newSessionSettings() }
+    override suspend fun getNewSessionSettings() = getCreationDefaults().legacySettings()
+    override suspend fun getCreationDefaults() = admission.read { unified.bind(user).newSessionSettings() }
     override suspend fun getSharedSettings() = admission.read { unified.read(user) }
     override suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest) = admission.run {
         settingsOutcome {

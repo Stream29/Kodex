@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleSummary
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentsession.AgentCommitPage
 import io.github.stream29.kodex.agentsession.CreationConditions
+import io.github.stream29.kodex.agentsession.CreationDefaults
 import io.github.stream29.kodex.agentsession.CreationFacts
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogPage
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
@@ -238,6 +239,7 @@ public interface CliCoreBackend {
 
     // --- Settings & Hooks ---
     public suspend fun getNewSessionSettings(): KodexNewSessionSettings
+    public suspend fun getCreationDefaults(): CreationDefaults = CreationDefaults(getNewSessionSettings())
     public suspend fun getSharedSettings(): SharedSettingsSnapshot
     public suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest): SharedSettingsSnapshot?
     public suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest): SharedSettingsSnapshot?

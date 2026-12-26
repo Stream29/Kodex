@@ -59,42 +59,61 @@ public fun resolveAgentCreation(
     requestedProvider: AgentProviderSelection?,
     acpConfig: AcpClientConfig?,
     catalog: ProviderCatalogEntry? = null,
+): AgentCreation = resolveSelectedCreation(
+    source, defaults.defaultEnvironmentId, requestedCwd,
+    selectProvider(source, CreationRunner.Selected(defaults.providerConfig), requestedProvider), acpConfig, catalog,
+)
+
+private fun resolveSelectedCreation(
+    source: KodexAgentSettings?,
+    defaultEnvironmentId: String?,
+    requestedCwd: AgentCwd?,
+    input: CreationRunner,
+    acpConfig: AcpClientConfig?,
+    catalog: ProviderCatalogEntry?,
 ): AgentCreation {
-    val base = source?.cwd ?: defaults.defaultEnvironmentId?.let { AgentCwd(it, "~") }
+    val base = source?.cwd ?: defaultEnvironmentId?.let { AgentCwd(it, "~") }
     val cwd = requestedCwd ?: base ?: return AgentCreation.Rejected(Rejection.EnvironmentRequired)
     val sameEnvironment = cwd.environmentId == base?.environmentId
     if (!sameEnvironment && !isAbsoluteOrHome(cwd.path)) return AgentCreation.Rejected(Rejection.InvalidDirectory)
 
     var acpFrozenDefaultModel: String? = null
-    val provider = when (val config = selectProvider(source, defaults, requestedProvider)) {
-        is AgentProviderConfig.Acp -> {
-            val valid = resolveAcpClientBinding(config.clientConfigId, cwd.environmentId, acpConfig) as? AcpClientBinding.Valid
-                ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
-            val sourceAcp = (source?.runner as? AgentRunnerSettings.Acp)
-                ?.takeIf { it.providerConfig.clientConfigId == config.clientConfigId }
-            acpFrozenDefaultModel = when {
-                "model" in config.configOverrides -> null
-                sourceAcp != null -> sourceAcp.frozenDefaultModel
-                else -> valid.config.defaults["model"]
-            }
-            config
-        }
-        is AgentProviderConfig.Gemini -> {
-            val entry = catalog?.takeIf { it.provider.id == config.providerId && it.isLlmCatalogConnected }
+    val provider = when (input) {
+        is CreationRunner.SharedResponses -> {
+            val entry = catalog?.takeIf { it.provider.id == input.providerId && it.isLlmCatalogConnected }
                 ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            entry.chooseGemini(config.model, config.reasoningEffort) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            input.choose(entry)?.bind(input.providerId) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
         }
-        is AgentProviderSelection.Responses -> {
-            val entry = catalog?.takeIf { (config.providerId == null || it.provider.id == config.providerId) && it.isLlmCatalogConnected }
-                ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
-            if (entry.provider.protocol.responsesProtocol == null || config.model.value.isBlank()) {
-                return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+        is CreationRunner.Selected -> when (val config = input.selection) {
+            is AgentProviderConfig.Acp -> {
+                val valid = resolveAcpClientBinding(config.clientConfigId, cwd.environmentId, acpConfig) as? AcpClientBinding.Valid
+                    ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+                val sourceAcp = (source?.runner as? AgentRunnerSettings.Acp)
+                    ?.takeIf { it.providerConfig.clientConfigId == config.clientConfigId }
+                acpFrozenDefaultModel = when {
+                    "model" in config.configOverrides -> null
+                    sourceAcp != null -> sourceAcp.frozenDefaultModel
+                    else -> valid.config.defaults["model"]
+                }
+                config
             }
-            entry.chooseResponses(
-                model = config.model,
-                reasoningEffort = config.reasoningEffort,
-                serviceTier = config.serviceTier,
-            )?.bind(entry.provider.id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            is AgentProviderConfig.Gemini -> {
+                val entry = catalog?.takeIf { it.provider.id == config.providerId && it.isLlmCatalogConnected }
+                    ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+                entry.chooseGemini(config.model, config.reasoningEffort) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            }
+            is AgentProviderSelection.Responses -> {
+                val entry = catalog?.takeIf { (config.providerId == null || it.provider.id == config.providerId) && it.isLlmCatalogConnected }
+                    ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
+                if (entry.provider.protocol.responsesProtocol == null || config.model.value.isBlank()) {
+                    return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+                }
+                entry.chooseResponses(
+                    model = config.model,
+                    reasoningEffort = config.reasoningEffort,
+                    serviceTier = config.serviceTier,
+                )?.bind(entry.provider.id) ?: return AgentCreation.Rejected(Rejection.InvalidConfiguration)
+            }
         }
     }
     val directoryPath = if (
@@ -123,15 +142,18 @@ public fun resolveAgentCreation(
 
 private fun selectProvider(
     source: KodexAgentSettings?,
-    defaults: KodexNewSessionSettings,
+    default: CreationRunner,
     requested: AgentProviderSelection?,
-): AgentProviderSelection {
+): CreationRunner {
     val inherited = source?.runner?.providerConfig
-    return when (requested) {
+    val selection: AgentProviderSelection = when (requested) {
         is AgentProviderSelection.Responses -> {
             if (requested.providerId != null) requested
             else requested.copy(providerId = (inherited as? AgentProviderConfig.Responses)?.providerId
-                ?: (defaults.providerConfig as? AgentProviderSelection.Responses)?.providerId)
+                ?: when (default) {
+                    is CreationRunner.SharedResponses -> default.providerId
+                    is CreationRunner.Selected -> (default.selection as? AgentProviderSelection.Responses)?.providerId
+                })
         }
         is AgentProviderConfig.Acp -> requested
         is AgentProviderConfig.Gemini -> requested
@@ -139,9 +161,10 @@ private fun selectProvider(
             is AgentProviderConfig.Responses -> inherited.toSelection()
             is AgentProviderConfig.Acp -> inherited
             is AgentProviderConfig.Gemini -> inherited
-            null -> defaults.providerConfig
+            null -> return default
         }
     }
+    return CreationRunner.Selected(selection)
 }
 
 public fun isAbsoluteOrHome(path: String): Boolean =
@@ -150,17 +173,44 @@ public fun isAbsoluteOrHome(path: String): Boolean =
         (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] in "/\\")
 
 /** Shared I/O adapter for roots and children; no allocation happens before the directory is validated. */
-public class AgentCreationResolver(
-    private val defaults: suspend () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
-    private val resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
-    private val resolveCatalogWithIdentity: (suspend (String?, Boolean) -> CreationCatalogHandle?)? = null,
-    private val revalidateCatalog: (suspend (String, Any) -> ProviderCatalogEntry?)? = null,
-    private val acpClientLookup: AcpClientConfigLookup? = null,
-    private val environments: suspend () -> List<EnvironmentDescriptor> = { emptyList() },
-    private val cwdValidator: CwdValidatorPort = CwdValidatorPort { _, query ->
-        DirectoryValidationResult.Directory(query.path)
-    },
+public class AgentCreationResolver private constructor(
+    private val cwdValidator: CwdValidatorPort,
+    private val loadDefaults: suspend () -> CreationDefaults,
+    private val resolveCatalog: suspend (String?) -> ProviderCatalogEntry?,
+    private val resolveCatalogWithIdentity: (suspend (String?, Boolean) -> CreationCatalogHandle?)?,
+    private val revalidateCatalog: (suspend (String, Any) -> ProviderCatalogEntry?)?,
+    private val acpClientLookup: AcpClientConfigLookup?,
+    private val environments: suspend () -> List<EnvironmentDescriptor>,
 ) {
+    public constructor() : this(defaults = { KodexNewSessionSettings() })
+
+    public constructor(
+        defaults: suspend () -> KodexNewSessionSettings = { KodexNewSessionSettings() },
+        resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
+        resolveCatalogWithIdentity: (suspend (String?, Boolean) -> CreationCatalogHandle?)? = null,
+        revalidateCatalog: (suspend (String, Any) -> ProviderCatalogEntry?)? = null,
+        acpClientLookup: AcpClientConfigLookup? = null,
+        environments: suspend () -> List<EnvironmentDescriptor> = { emptyList() },
+        cwdValidator: CwdValidatorPort = CwdValidatorPort { _, query -> DirectoryValidationResult.Directory(query.path) },
+    ) : this(
+        cwdValidator, { CreationDefaults(defaults()) }, resolveCatalog, resolveCatalogWithIdentity,
+        revalidateCatalog, acpClientLookup, environments,
+    )
+
+    public companion object {
+        public fun withCreationDefaults(
+            defaults: suspend () -> CreationDefaults,
+            resolveCatalogWithIdentity: suspend (String?, Boolean) -> CreationCatalogHandle?,
+            revalidateCatalog: suspend (String, Any) -> ProviderCatalogEntry?,
+            acpClientLookup: AcpClientConfigLookup,
+            environments: suspend () -> List<EnvironmentDescriptor>,
+            cwdValidator: CwdValidatorPort,
+            resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
+        ): AgentCreationResolver = AgentCreationResolver(
+            cwdValidator, defaults, resolveCatalog, resolveCatalogWithIdentity, revalidateCatalog, acpClientLookup, environments,
+        )
+    }
+
     internal suspend fun allocationRejection(decision: AgentCreation.Ready): Rejection? {
         val config = decision.settings.runner.providerConfig
         val providerId = when (config) {
@@ -198,10 +248,10 @@ public class AgentCreationResolver(
         conditions: CreationConditions? = null,
         isRoot: Boolean = false,
     ): AgentCreation {
-        val defaults = defaults()
+        val defaults = loadDefaults()
         if (conditions != null) {
             if (source == null) return AgentCreation.Rejected(Rejection.InvalidSource)
-            conditions.mismatch(source.creationFacts(), defaults.providerConfig)?.let {
+            conditions.mismatch(source.creationFacts(), defaults.runner)?.let {
                 return AgentCreation.Rejected(if (isRoot) Rejection.InvalidSource else it)
             }
         }
@@ -211,30 +261,15 @@ public class AgentCreationResolver(
         if (environments().none { it.environmentId.value == environmentId && it.owner?.isVisibleTo(owner) == true }) {
             return AgentCreation.Rejected(Rejection.UnknownEnvironment)
         }
-        val config = selectProvider(source, defaults, provider)
-        val acp = (config as? AgentProviderConfig.Acp)?.let { acpClientLookup?.getClientConfig(it.clientConfigId) }
-        val catalogHandle: CreationCatalogHandle?
-        val catalog: ProviderCatalogEntry? = when (config) {
-            is AgentProviderConfig.Acp -> {
-                catalogHandle = null
-                null
-            }
-            is AgentProviderConfig.Gemini -> {
-                catalogHandle = resolveCatalogWithIdentity?.invoke(config.providerId, false)
-                catalogHandle?.entry ?: if (resolveCatalogWithIdentity == null) resolveCatalog(config.providerId) else null
-            }
-            is AgentProviderSelection.Responses -> {
-                if (config.providerId?.isBlank() == true) {
-                    catalogHandle = null
-                    null
-                } else {
-                    catalogHandle = resolveCatalogWithIdentity?.invoke(config.providerId, config.providerId == null)
-                    catalogHandle?.entry ?: if (resolveCatalogWithIdentity == null) resolveCatalog(config.providerId) else null
-                }
-            }
-        }
-        val decision = resolveAgentCreation(
-            source, defaults, cwd, provider, acp, catalog,
+        val input = selectProvider(source, defaults.runner, provider)
+        val acpSelection = (input as? CreationRunner.Selected)?.selection as? AgentProviderConfig.Acp
+        val acp = acpSelection?.let { acpClientLookup?.getClientConfig(it.clientConfigId) }
+        val id = input.providerId
+        val needsCatalog = acpSelection == null && id?.isBlank() != true
+        val catalogHandle = if (needsCatalog) resolveCatalogWithIdentity?.invoke(id, id == null) else null
+        val catalog = if (needsCatalog && resolveCatalogWithIdentity == null) resolveCatalog(id) else catalogHandle?.entry
+        val decision = resolveSelectedCreation(
+            source, defaults.defaultEnvironmentId, cwd, input, acp, catalog,
         )
         if (decision !is AgentCreation.Ready) return decision
         val resolvedRowSource = when (val bound = decision.settings.runner.providerConfig) {
@@ -275,11 +310,28 @@ public data class CreationFacts(
 )
 
 /** Only dependencies of the caller's preselection, checked against the first service read. */
-public class CreationConditions(
+public class CreationConditions private constructor(
+    private val matchesSelection: ((AgentProviderConfig, CreationRunner) -> Boolean)?,
     private val borrowedEnvironmentId: String?,
-    private val matchesSelection: ((AgentProviderConfig, AgentProviderSelection) -> Boolean)? = null,
 ) {
-    internal fun mismatch(source: CreationFacts, defaultProvider: AgentProviderSelection): Rejection? = when {
+    public constructor(
+        borrowedEnvironmentId: String?,
+        matchesSelection: ((AgentProviderConfig, AgentProviderSelection) -> Boolean)? = null,
+    ) : this(
+        matchesSelection?.let { matches ->
+            { current: AgentProviderConfig, default: CreationRunner -> matches(current, default.legacySelection()) }
+        },
+        borrowedEnvironmentId,
+    )
+
+    public companion object {
+        public fun forSource(
+            borrowedEnvironmentId: String?,
+            matchesSelection: (AgentProviderConfig, CreationRunner) -> Boolean,
+        ): CreationConditions = CreationConditions(matchesSelection, borrowedEnvironmentId)
+    }
+
+    internal fun mismatch(source: CreationFacts, defaultProvider: CreationRunner): Rejection? = when {
         borrowedEnvironmentId != null && borrowedEnvironmentId != source.cwd.environmentId -> Rejection.InvalidDirectory
         matchesSelection?.invoke(source.provider, defaultProvider) == false -> Rejection.InvalidConfiguration
         else -> null

@@ -504,7 +504,7 @@ internal class CloudBackendAssembly(
         val titles = OpenAiSessionTitleGenerator(api) { providers.execution(currentUser()).resolveSessionTitleTarget() }
         val sessions = SessionOperations(
             repository, invocations,
-            creation = AgentCreationResolver(
+            creation = AgentCreationResolver.withCreationDefaults(
                 defaults = { unified.bind(currentUser()).newSessionSettings() },
                 resolveCatalog = { providers.execution(currentUser()).resolveCreationCatalog(it) },
                 resolveCatalogWithIdentity = { providerId, responsesOnly ->
