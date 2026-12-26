@@ -48,7 +48,7 @@ BEGIN
         user_handle = sha256(convert_to('kodex:webauthn:admin:' || (SELECT backend_instance_id FROM cloud_backend_metadata), 'UTF8'));
     UPDATE cloud_browser_sessions SET user_id = initial_owner;
     UPDATE user_web_push_subscriptions SET user_id = initial_owner;
-    UPDATE cloud_device_tokens SET user_id = initial_owner WHERE role = 'FrontendClient';
+    UPDATE cloud_device_tokens SET user_id = initial_owner, bound_environment_id = NULL WHERE role = 'FrontendClient';
     UPDATE cloud_device_auth SET approved_user_id = initial_owner, target_owner_kind = 'user'
         WHERE status IN ('APPROVED', 'CLAIMED');
     UPDATE cloud_passkey_challenges SET user_id = initial_owner;
