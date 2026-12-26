@@ -70,6 +70,9 @@ public interface SharedPreferencesViewModel : AutoCloseable {
     override fun close(): Unit
 }
 
+/** Validates [raw] as a candidate custom directory for this layer only; never represents an operation outcome. */
+public expect fun SharedPreferencesLayer.directoryError(raw: String): String?
+
 public expect fun createSharedPreferencesViewModel(
     dependencies: SharedPreferencesDependencies,
     ownerScope: CoroutineScope,

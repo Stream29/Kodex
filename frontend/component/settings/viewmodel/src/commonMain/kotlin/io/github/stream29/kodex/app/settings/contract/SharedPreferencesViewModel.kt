@@ -16,6 +16,27 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 
+private const val StaleSettingsMessage = "Settings changed. Review the latest values and try again."
+
+private inline fun SharedPreferencesLayer.validatedDirectoryCandidate(
+    raw: String,
+    reject: (String) -> Nothing,
+): String? {
+    if (raw.isBlank()) return null
+    val path = try {
+        normalizeContextPath(raw)
+    } catch (_: IllegalArgumentException) {
+        reject("Enter a valid directory path.")
+    }
+    if (path in directories) reject("This directory is already listed.")
+    return path
+}
+
+public actual fun SharedPreferencesLayer.directoryError(raw: String): String? {
+    validatedDirectoryCandidate(raw) { return it }
+    return null
+}
+
 public actual fun createSharedPreferencesViewModel(
     dependencies: SharedPreferencesDependencies,
     ownerScope: CoroutineScope,
@@ -68,6 +89,16 @@ private class DefaultSharedPreferencesViewModel(
         return if (samePages) state else state.copy(pages = resolvedPages)
     }
 
+    private fun currentLivePage(
+        current: SharedPreferencesState,
+        page: SharedPreferencesPage,
+    ): SharedPreferencesPage? {
+        val livePage = current.pages[page.layer.scope]
+        if (livePage == page) return livePage
+        report(StaleSettingsMessage)
+        return null
+    }
+
     override fun select(page: SharedPreferencesPage, fieldKey: String, optionKey: String) {
         val field = page.sections.values.firstNotNullOfOrNull { fields -> fields.find { it.key == fieldKey } } ?: return
         if (field.selectedKey == optionKey) return
@@ -75,11 +106,7 @@ private class DefaultSharedPreferencesViewModel(
         if (!option.enabled) return
         val current = state.value
         if (current.closed || current.saving || !owner.isActive) return
-        val livePage = current.pages[page.layer.scope]
-        if (livePage != page) {
-            report("Settings changed. Review the latest values and try again.")
-            return
-        }
+        val livePage = currentLivePage(current, page) ?: return
         val patch = livePage.selectPatch(fieldKey, optionKey) ?: return
         submit(livePage, livePage.layer.copy(patch = patch))
     }
@@ -98,19 +125,13 @@ private class DefaultSharedPreferencesViewModel(
 
     override fun addDirectory(page: SharedPreferencesPage) {
         val layer = page.layer
-        val raw = state.value.drafts[layer.scope].orEmpty()
+        val current = state.value
+        if (current.closed || current.saving || !owner.isActive) return
+        val raw = current.drafts[layer.scope] ?: return
         if (raw.isBlank()) return
-        val path = try {
-            normalizeContextPath(raw)
-        } catch (_: IllegalArgumentException) {
-            report("Enter a valid directory path.")
-            return
-        }
-        if (path in layer.directories) {
-            report("This directory is already listed.")
-            return
-        }
-        submit(page, layer.copy(directories = layer.directories + path), clearDraft = true)
+        if (currentLivePage(current, page) == null) return
+        val path = layer.validatedDirectoryCandidate(raw) { return } ?: return
+        submit(page, layer.copy(directories = layer.directories + path), expectedDraft = raw)
     }
 
     override fun removeDirectory(page: SharedPreferencesPage, path: String) {
@@ -130,15 +151,17 @@ private class DefaultSharedPreferencesViewModel(
 
     override fun refresh() = submit(null, null)
 
-    private fun submit(page: SharedPreferencesPage?, change: SharedPreferencesLayer?, clearDraft: Boolean = false) {
+    private fun submit(
+        page: SharedPreferencesPage?,
+        change: SharedPreferencesLayer?,
+        expectedDraft: String? = null,
+    ) {
         val current = state.value
         if (current.closed || current.saving || !owner.isActive) return
         if (page != null) {
             if (page.layer == change) return
-            if (current.pages[page.layer.scope] != page) {
-                report("Settings changed. Review the latest values and try again.")
-                return
-            }
+            if (expectedDraft != null && current.drafts[page.layer.scope] != expectedDraft) return
+            if (currentLivePage(current, page) == null) return
         }
         if (!mutable.compareAndSet(current, current.copy(saving = true, error = null))) return
         scope.launch {
@@ -149,8 +172,10 @@ private class DefaultSharedPreferencesViewModel(
                 ensureActive()
                 mutable.update { state ->
                     if (state.closed) state else project(state, latest).copy(
-                        drafts = if (clearDraft && receipt != null) state.drafts - change.scope else state.drafts,
-                        error = if (conflict) "Settings changed. Review the latest values and try again." else null,
+                        drafts = if (change != null && expectedDraft != null && receipt != null) {
+                            state.drafts - change.scope
+                        } else state.drafts,
+                        error = if (conflict) StaleSettingsMessage else null,
                     )
                 }
             } catch (cancelled: CancellationException) {

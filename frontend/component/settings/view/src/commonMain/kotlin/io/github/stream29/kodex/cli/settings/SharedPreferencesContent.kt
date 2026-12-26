@@ -1,12 +1,17 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesPage
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesState
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesViewModel
+import io.github.stream29.kodex.app.settings.contract.directoryError
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActions
@@ -93,13 +98,41 @@ private fun SharedDirectories(
         }
     }
     if (editable && draft != null) {
-        val add = { viewModel.addDirectory(page) }
+        var attemptedDraft by remember(layer.directories) { mutableStateOf<String?>(null) }
+        if (attemptedDraft != null && attemptedDraft != draft) {
+            SideEffect {
+                if (viewModel.state.value.drafts[layer.scope] != attemptedDraft) {
+                    attemptedDraft = null
+                }
+            }
+        }
+        val localError = if (attemptedDraft == draft) {
+            remember(draft, layer.directories) { layer.directoryError(draft) }
+        } else null
+        val add = {
+            if (enabled) {
+                val current = viewModel.state.value
+                val currentDraft = current.drafts[layer.scope]
+                if (!current.closed && !current.saving && current.pages[layer.scope] == page && !currentDraft.isNullOrBlank()) {
+                    attemptedDraft = currentDraft
+                }
+                viewModel.addDirectory(page)
+            }
+        }
+        val updateDraft: (String?) -> Unit = { next ->
+            val before = viewModel.state.value.drafts[layer.scope]
+            viewModel.editDirectory(layer.scope, next)
+            if (viewModel.state.value.drafts[layer.scope] != before) {
+                attemptedDraft = null
+            }
+        }
         renderer.TextField(
             token = layer.scope, label = "Directory path", value = draft, autoFocus = true, enabled = enabled,
-            onSubmit = add, onChange = { viewModel.editDirectory(layer.scope, it) },
+            onSubmit = add, onChange = { updateDraft(it) },
         )
+        localError?.let { UiProse(it, UiTextRole.Error) }
         UiActions {
-            renderer.Action("Cancel", { viewModel.editDirectory(layer.scope, null) }, enabled, false, UiActionRole.Normal)
+            renderer.Action("Cancel", { updateDraft(null) }, enabled, false, UiActionRole.Normal)
             renderer.Action("Add", add, enabled && draft.isNotBlank(), false, UiActionRole.Primary)
         }
     }
