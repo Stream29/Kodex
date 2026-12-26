@@ -7,6 +7,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.SettingsModelOptions
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.isDownwardClosedReference
+import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
@@ -73,8 +74,14 @@ private fun SharedPreferenceProjectionInput.page(
         visible(owner) && owner.isDownwardClosedReference(host)
     }
     val catalogs = providerCatalogs.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
-    fun providers(capability: ProviderCapability) = catalogs.map { it.provider }
-        .filter { capability in it.capabilities }.associate { it.id to it.label }
+    fun providers(capability: ProviderCapability) = catalogs
+        .filter { entry ->
+            capability in entry.provider.capabilities &&
+                (capability != ProviderCapability.WebSearch ||
+                    entry.catalogStatus.source != ModelCatalogSource.Remote ||
+                    entry.webSearchModel != null)
+        }
+        .associate { it.provider.id to it.provider.label }
     val runner = (patch.defaultRunner as? SettingChoice.Set)?.value
     val responsesRunner = runner as? SharedRunnerDefault.Responses
     val title = (patch.sessionTitle as? SettingChoice.Set)?.value
