@@ -506,9 +506,10 @@ internal class CloudBackendAssembly(
             repository, invocations,
             creation = AgentCreationResolver.withCreationDefaults(
                 defaults = { unified.bind(currentUser()).newSessionSettings() },
-                resolveCatalog = { providers.execution(currentUser()).resolveCreationCatalog(it) },
                 resolveCatalogWithIdentity = { providerId, responsesOnly ->
-                    providers.execution(currentUser()).resolveCreationCatalogWithStore(providerId, responsesOnly)?.let {
+                    // A null ID must not borrow a runner from a later settings revision.
+                    if (providerId == null) null
+                    else providers.execution(currentUser()).resolveCreationCatalogWithStore(providerId, responsesOnly)?.let {
                         CreationCatalogHandle(it.entry, it.store)
                     }
                 },

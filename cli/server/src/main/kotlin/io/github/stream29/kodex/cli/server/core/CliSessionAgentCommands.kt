@@ -406,6 +406,9 @@ internal data class FoldedSpawnOptions(
     val conditions: CreationConditions?,
 )
 
+private fun List<EnvironmentDescriptor>.onlyOnlineId(): String? =
+    singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
+
 internal suspend fun foldSpawnOptions(
     backend: CliCoreBackend,
     spawn: ParsedSpawnArgs,
@@ -433,7 +436,7 @@ internal suspend fun foldSpawnOptions(
                     loadCaller(source).cwd.environmentId
                 } else {
                     loadDefaults().defaultEnvironmentId
-                        ?: loadEnvironments().singleOrNull { it.status == EnvironmentStatus.Online }?.environmentId?.value
+                        ?: loadEnvironments().onlyOnlineId()
                         ?: throw CliOperationRejected(
                             "environment_required",
                             "An online Kodex daemon is required. Run `kodex environment list` and specify `--cwd :env:<env_name>:<path>`.",
@@ -443,10 +446,25 @@ internal suspend fun foldSpawnOptions(
             }
         }
     }
-    // Only a bare path could have loaded the caller before runner selection.
-    val borrowedEnvironment = caller?.cwd?.environmentId
+    // Only a bare path could have loaded the caller or defaults before runner selection.
+    val borrowedEnvironment = if (caller != null || defaults != null) cwd?.environmentId else null
+    val usedOnlineFallback = borrowedEnvironment != null && defaults?.defaultEnvironmentId == null
+    fun externalConditions(matches: ((CreationRunner) -> Boolean)? = null): CreationConditions =
+        CreationConditions.forExternalRoot { current, visible ->
+            if (borrowedEnvironment != null) {
+                val expected = current.defaultEnvironmentId
+                    ?: if (usedOnlineFallback) borrowedEnvironment else visible.onlyOnlineId()
+                if (expected != borrowedEnvironment) return@forExternalRoot SessionSpawnRejection.InvalidDirectory
+            }
+            if (matches?.invoke(current.runner) == false) SessionSpawnRejection.InvalidConfiguration else null
+        }
     if (!spawn.hasProviderOptions && !spawn.hasAcpOptions) {
-        return FoldedSpawnOptions(cwd, null, borrowedEnvironment?.let { CreationConditions(it) })
+        val conditions = when {
+            borrowedEnvironment == null -> null
+            source == null -> externalConditions()
+            else -> CreationConditions(borrowedEnvironment)
+        }
+        return FoldedSpawnOptions(cwd, null, conditions)
     }
 
     setPhase("resolve_configuration")
@@ -458,11 +476,16 @@ internal suspend fun foldSpawnOptions(
     val catalogs = if (spawn.hasAcpOptions) emptyList() else backend.getProviderCatalogs()
     val automatic = backend.unboundResponsesMeansAutomatic
     val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs, automatic)
-    val conditions = if (original == null) null else CreationConditions.forSource(borrowedEnvironment) { current, default ->
-        current == original || try {
-            selectSpawnProvider(spawn, current.asSpawnSelection(), fallback ?: default, catalogs, automatic) == selected
-        } catch (_: CliOperationRejected) {
-            false
+    fun matchesSelection(current: CreationRunner, default: CreationRunner): Boolean = try {
+        selectSpawnProvider(spawn, current, default, catalogs, automatic) == selected
+    } catch (_: CliOperationRejected) {
+        false
+    }
+    val conditions = if (original == null) {
+        externalConditions { current -> matchesSelection(current, current) }
+    } else {
+        CreationConditions.forSource(borrowedEnvironment) { current, default ->
+            current == original || matchesSelection(current.asSpawnSelection(), fallback ?: default)
         }
     }
     return FoldedSpawnOptions(cwd, selected, conditions)

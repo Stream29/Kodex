@@ -205,9 +205,8 @@ public class AgentCreationResolver private constructor(
             acpClientLookup: AcpClientConfigLookup,
             environments: suspend () -> List<EnvironmentDescriptor>,
             cwdValidator: CwdValidatorPort,
-            resolveCatalog: suspend (String?) -> ProviderCatalogEntry? = { null },
         ): AgentCreationResolver = AgentCreationResolver(
-            cwdValidator, defaults, resolveCatalog, resolveCatalogWithIdentity, revalidateCatalog, acpClientLookup, environments,
+            cwdValidator, defaults, { null }, resolveCatalogWithIdentity, revalidateCatalog, acpClientLookup, environments,
         )
     }
 
@@ -249,7 +248,10 @@ public class AgentCreationResolver private constructor(
         isRoot: Boolean = false,
     ): AgentCreation {
         val defaults = loadDefaults()
-        if (conditions != null) {
+        val external = conditions?.externalRootCheck
+        if (external != null) {
+            if (!isRoot || source != null) return AgentCreation.Rejected(Rejection.InvalidSource)
+        } else if (conditions != null) {
             if (source == null) return AgentCreation.Rejected(Rejection.InvalidSource)
             conditions.mismatch(source.creationFacts(), defaults.runner)?.let {
                 return AgentCreation.Rejected(if (isRoot) Rejection.InvalidSource else it)
@@ -258,9 +260,12 @@ public class AgentCreationResolver private constructor(
         val environmentId = cwd?.environmentId ?: source?.cwd?.environmentId ?: defaults.defaultEnvironmentId
             ?: return AgentCreation.Rejected(Rejection.EnvironmentRequired)
         val owner = currentUser()
-        if (environments().none { it.environmentId.value == environmentId && it.owner?.isVisibleTo(owner) == true }) {
+        val inventory = environments()
+        fun visible(environment: EnvironmentDescriptor): Boolean = environment.owner?.isVisibleTo(owner) == true
+        if (inventory.none { it.environmentId.value == environmentId && visible(it) }) {
             return AgentCreation.Rejected(Rejection.UnknownEnvironment)
         }
+        external?.invoke(defaults, inventory.filter(::visible))?.let { return AgentCreation.Rejected(it) }
         val input = selectProvider(source, defaults.runner, provider)
         val acpSelection = (input as? CreationRunner.Selected)?.selection as? AgentProviderConfig.Acp
         val acp = acpSelection?.let { acpClientLookup?.getClientConfig(it.clientConfigId) }
@@ -313,6 +318,7 @@ public data class CreationFacts(
 public class CreationConditions private constructor(
     private val matchesSelection: ((AgentProviderConfig, CreationRunner) -> Boolean)?,
     private val borrowedEnvironmentId: String?,
+    internal val externalRootCheck: ((CreationDefaults, List<EnvironmentDescriptor>) -> Rejection?)?,
 ) {
     public constructor(
         borrowedEnvironmentId: String?,
@@ -322,13 +328,18 @@ public class CreationConditions private constructor(
             { current: AgentProviderConfig, default: CreationRunner -> matches(current, default.legacySelection()) }
         },
         borrowedEnvironmentId,
+        null,
     )
 
     public companion object {
         public fun forSource(
             borrowedEnvironmentId: String?,
             matchesSelection: (AgentProviderConfig, CreationRunner) -> Boolean,
-        ): CreationConditions = CreationConditions(matchesSelection, borrowedEnvironmentId)
+        ): CreationConditions = CreationConditions(matchesSelection, borrowedEnvironmentId, null)
+
+        public fun forExternalRoot(
+            check: (CreationDefaults, List<EnvironmentDescriptor>) -> Rejection?,
+        ): CreationConditions = CreationConditions(null, null, check)
     }
 
     internal fun mismatch(source: CreationFacts, defaultProvider: CreationRunner): Rejection? = when {
