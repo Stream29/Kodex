@@ -184,14 +184,25 @@ internal class RedisTurnStoreImpl(
     override suspend fun transitionTurnState(agentId: AgentId, expected: TurnState.Active, next: TurnState.Active): Boolean {
         checkOpen()
         if (!canTransitionTurnState(expected, next)) return false
+        val expectedRaw = if (expected.phase is TurnPhase.Cancelling) {
+            // Cancellation and takeover re-encode with Lua cjson. CAS the exact bytes we validated.
+            val raw = liveTurnRaw(agentId) ?: return false
+            if (decodeTurn(raw, agentId, keys.turnKey(agentId)) != expected) return false
+            raw
+        } else encodeTurn(expected)
         return runTurnScript<Long>(
-            agentId, LUA_TRANSITION_TURN, ScriptOutputType.INTEGER, encodeTurn(expected), encodeTurn(next),
+            agentId, LUA_TRANSITION_TURN, ScriptOutputType.INTEGER, expectedRaw, encodeTurn(next),
         ) == 1L
     }
 
-    override suspend fun getTurnState(agentId: AgentId): TurnState {
+    private suspend fun liveTurnRaw(agentId: AgentId): String? {
         val result = runTurnScript<List<String>>(agentId, LUA_GET_TURN, ScriptOutputType.MULTI)
-        return if (result.isEmpty()) TurnState.NotActive else decodeTurn(result.single(), agentId, keys.turnKey(agentId))
+        return if (result.isEmpty()) null else result.single()
+    }
+
+    override suspend fun getTurnState(agentId: AgentId): TurnState {
+        val raw = liveTurnRaw(agentId) ?: return TurnState.NotActive
+        return decodeTurn(raw, agentId, keys.turnKey(agentId))
     }
 
     override suspend fun readTurnStreamBatch(

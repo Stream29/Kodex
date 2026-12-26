@@ -90,10 +90,11 @@ public interface TurnStore : AutoCloseable {
      * Compare-and-set of the complete live state, including lease identity, without extending the
      * lease's TTL. Enforces [canTransitionTurnState]: the lease ID must be unchanged; the clock
      * may be proposed once before storage's `beginTurn`. Only after issuance may the worker bind
-     * [TurnState.Active.workBoundary]. Once
-     * [TurnState.Active.workBoundary] is set its `(revertClock, mainTrackIndex)` cannot be cleared
-     * or modified (only `revertedHeadIndex` may be updated). A changed state, cancellation, or loss
-     * of the lease returns `false` without writing. Cancellation may only be set by [signalCancel];
+     * [TurnState.Active.workBoundary]. Once set its `(revertClock, mainTrackIndex)` cannot be cleared
+     * or modified (only `revertedHeadIndex` may be updated). A changed state or lost lease returns
+     * `false` without writing. During manual cancellation only a positive clock proposal on an otherwise
+     * unchanged, unbound state without a drain frontier is allowed, solely for settlement.
+     * Cancellation may only be set by [signalCancel];
      * a worker losing the lease must stop accepting callbacks.
      */
     public suspend fun transitionTurnState(

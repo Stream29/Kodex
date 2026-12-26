@@ -28,13 +28,19 @@ public data class TurnWorkBoundary(
 
 /**
  * Shared CAS validation for [TurnStore.transitionTurnState] across all store implementations.
- * Lease identity cannot change, cancellation is reserved for [TurnStore.signalCancel], `turnClock`
+ * Lease identity cannot change, cancellation is reserved for [TurnStore.signalCancel]. An unchanged
+ * manual cancellation may only reserve a positive clock for settlement, without drain or work bounds. `turnClock`
  * binds at most once, and once [TurnState.Active.workBoundary] is bound its `(E, I)` cannot be
  * modified or cleared (only `J` may be updated).
  */
 public fun canTransitionTurnState(expected: TurnState.Active, next: TurnState.Active): Boolean {
     if (expected.leaseId != next.leaseId) return false
-    if (expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling) return false
+    if (expected.phase is TurnPhase.Cancelling || next.phase is TurnPhase.Cancelling) {
+        return expected.phase == TurnPhase.Cancelling(TurnStopReason.Cancelled) &&
+            expected.turnClock == null && next.turnClock != null && next.turnClock.value > 0L &&
+            expected.geminiDrainFrontier == null && expected.workBoundary == null &&
+            next == expected.copy(turnClock = next.turnClock)
+    }
     if (expected.turnClock != null && expected.turnClock != next.turnClock) return false
     if (next.workBoundary != null && next.turnClock == null) return false
     val priorBoundary = expected.workBoundary

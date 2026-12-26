@@ -359,17 +359,54 @@ internal class TurnRunner(
             return stop.turnClock == frontier.turnClock && stop.lastStopped == frontier.turnClock
         }
 
+        private fun nextTurnClock(previous: TurnClock): TurnClock {
+            check(previous.value < Long.MAX_VALUE) { "Agent $agentId turn clock is exhausted." }
+            return TurnClock(previous.value + 1L)
+        }
+
+        private suspend fun issueTurn(previous: TurnClock, proposal: TurnState.Active) =
+            storage.beginTurn(expectedTurnClock = previous) {
+                // PG's short row-locked callback must not outlive the Redis request budget.
+                val live = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
+                if (live?.leaseId != leaseId || live.turnClock != proposal.turnClock ||
+                    proposal.phase is TurnPhase.Cancelling && live != proposal
+                ) throw TurnOwnershipLost()
+            }
+
+        private suspend fun settleInherited(inherited: TurnState.Active, reason: TurnStopReason) {
+            val current = recoveryOperation { storage.currentMainTrackFrontier() }
+            val previous = current.turnClock
+            val proposed = inherited.turnClock
+            var turn = inherited
+            var frontier = current
+            if (proposed != previous) {
+                if (reason != TurnStopReason.Cancelled || inherited.workBoundary != null ||
+                    proposed != null && (previous.value == Long.MAX_VALUE || proposed != nextTurnClock(previous))
+                ) return
+                val position = recoveryOperation { storage.getStateAndPendingAt(current.revertClock, current.mainTrackIndex) }
+                if (position.state != AgentState.Resuming) return
+                val settings = recoveryOperation { storage.getSettingsAtOrNull(current.mainTrackIndex) }
+                if (settings != null) {
+                    val continuation = recoveryOperation { storage.continuationAt(current, settings, position.stateCommit) }
+                    if (continuation.shouldPark(null)) return
+                }
+
+                // Reserve the cancellation clock before issuance so a takeover can reconcile either outcome.
+                if (proposed == null) {
+                    turn = inherited.copy(turnClock = recoveryOperation { nextTurnClock(previous) })
+                    if (!recoveryOperation { store.transitionTurnState(agentId, inherited, turn) }) throw TurnOwnershipLost()
+                }
+                frontier = recoveryOperation { issueTurn(previous, turn).second }
+            }
+            settleCancellation(owner(frontier), turn, reason, handoff = true)
+            release.boundTurnClock = frontier.turnClock
+        }
+
         suspend fun advance(inherited: TurnState.Active) {
             val cancellation = inherited.phase as? TurnPhase.Cancelling
             if (cancellation != null) {
                 withContext(NonCancellable) {
-                    settling<Unit> {
-                        val frontier = recoveryOperation { storage.currentMainTrackFrontier() }
-                        if (inherited.turnClock == frontier.turnClock) {
-                            settleCancellation(owner(frontier), inherited, cancellation.reason, handoff = true)
-                            release.boundTurnClock = frontier.turnClock
-                        }
-                    }
+                    settling { settleInherited(inherited, cancellation.reason) }
                     store.releaseAndWake(agentId, leaseId, stopSettled = true)
                     closePgTurnBestEffort(release.boundTurnClock, leaseId)
                 }
@@ -401,7 +438,8 @@ internal class TurnRunner(
                 parkedOrigin = preFrontier.takeIf { parked }
                 if (!canSilentPark && !parked) break
                 if (selected == null) {
-                    if (!fastPathHandled && snapshot.entries.isEmpty()) break
+                    val cancelled = (prePosition.state as? AgentState.Completed.Failure)?.cancelled == true
+                    if (!fastPathHandled && snapshot.entries.isEmpty() && !cancelled) break
                     val finished = finishIdle(snapshot.version) {
                         release.parked = prePosition.state is AgentState.AwaitPending ||
                             prePosition.state is AgentState.Completed.Failure
@@ -527,8 +565,7 @@ internal class TurnRunner(
                 }
             }
             val previous = recoveryOperation { storage.currentMainTrackFrontier().turnClock }
-            check(previous.value < Long.MAX_VALUE) { "Agent $agentId turn clock is exhausted." }
-            val proposed = TurnClock(previous.value + 1)
+            val proposed = nextTurnClock(previous)
             val boundClock = TurnState.Active(leaseId, turnClock = proposed)
             if (!store.transitionTurnState(agentId, initial, boundClock)) {
                 val live = store.getTurnState(agentId) as? TurnState.Active
@@ -536,11 +573,7 @@ internal class TurnRunner(
                 throw TurnOwnershipLost()
             }
             val preBeginHead = if (storage !is DynamicEventAgentStorage) storage.currentHead() else null
-            val (beginHead, frontier) = storage.beginTurn(expectedTurnClock = previous) {
-                // PG's short row-locked callback must not outlive the Redis request budget.
-                val live = runBlocking { withTimeout(2_000) { store.getTurnState(agentId) } } as? TurnState.Active
-                if (live?.leaseId != leaseId || live.turnClock != proposed) throw TurnOwnershipLost()
-            }
+            val (beginHead, frontier) = issueTurn(previous, boundClock)
             release.boundTurnClock = frontier.turnClock
             val withBoundary = boundClock.copy(
                 workBoundary = TurnWorkBoundary(

@@ -942,6 +942,7 @@ private class SafepointOracleModel {
             return
         }
         val initialPhase = effectivePhase()
+        if (initialPhase == ObservedPhase.Error && queue.isEmpty()) return park(initialPhase)
         if (initialPhase != ObservedPhase.ToolPending && !canRequestLlm(initialPhase)) {
             if (queue.any { it is QueuedCmd.Note }) {
                 if (terminalAwait == null) flushNotes()

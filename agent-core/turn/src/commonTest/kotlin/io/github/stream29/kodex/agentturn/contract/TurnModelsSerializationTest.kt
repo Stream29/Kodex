@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
@@ -79,6 +80,23 @@ val turnModelsSerializationTest by testSuite {
         assertFalse(canTransitionTurnState(bounded, bounded.copy(leaseId = TurnLeaseId("other"))))
         assertFalse(canTransitionTurnState(bounded, bounded.copy(turnClock = TurnClock(8L))))
         assertFalse(canTransitionTurnState(bounded, bounded.copy(phase = TurnPhase.Cancelling())))
+
+        val stopping = unbound.copy(phase = TurnPhase.Cancelling())
+        val proposed = stopping.copy(turnClock = TurnClock(bigTail))
+        val failed = TurnPhase.Cancelling(TurnStopReason.Failed("failure"))
+        val drain = MainTrackFrontier(bigEpoch, TurnClock(6L), bigIndex)
+        assertTrue(canTransitionTurnState(stopping, proposed))
+        assertFalse(canTransitionTurnState(unbound, proposed))
+        assertFalse(canTransitionTurnState(stopping, boundClock))
+        assertFalse(canTransitionTurnState(stopping, proposed.copy(leaseId = TurnLeaseId("other"))))
+        assertFalse(canTransitionTurnState(stopping, proposed.copy(phase = failed)))
+        assertFalse(canTransitionTurnState(stopping.copy(phase = failed), proposed.copy(phase = failed)))
+        assertFalse(canTransitionTurnState(stopping, proposed.copy(workBoundary = bounded.workBoundary)))
+        assertFalse(canTransitionTurnState(stopping, proposed.copy(geminiDrainFrontier = drain)))
+        assertFalse(canTransitionTurnState(stopping.copy(geminiDrainFrontier = drain), proposed.copy(geminiDrainFrontier = drain)))
+        assertFalse(canTransitionTurnState(proposed, proposed.copy(turnClock = TurnClock(8L))))
+        assertFalse(canTransitionTurnState(stopping, stopping))
+        assertFalse(canTransitionTurnState(stopping, stopping.copy(turnClock = TurnClock(0L))))
     }
 
     test("TurnControl polymorphic serialization round-trip including AgentCommit.Steerable and 64-bit targetEpoch") {
