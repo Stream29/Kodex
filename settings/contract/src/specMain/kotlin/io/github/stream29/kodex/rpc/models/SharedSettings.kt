@@ -110,7 +110,9 @@ public data class SharedSettingsSnapshot(
 )
 
 /**
- * Trim whitespace, collapse repeated slashes and remove trailing slashes except at root.
+ * Idempotent lexical key: trim whitespace, collapse repeated `/`, then strip the entire
+ * trailing run of whitespace and `/`. Preserve `/` and explicit ASCII drive roots (`C:/`),
+ * but never turn a bare `C:` into a root. The host resolves the resulting path.
  * @throws IllegalArgumentException if the path is blank or contains NUL.
  */
 public expect fun normalizeContextPath(raw: String): String

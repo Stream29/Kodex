@@ -38,7 +38,12 @@ private val repeatedSlashes = Regex("/{2,}")
 public actual fun normalizeContextPath(raw: String): String {
     val path = raw.trim()
     require(path.isNotEmpty() && '\u0000' !in path)
-    return path.replace(repeatedSlashes, "/").trimEnd('/').ifEmpty { "/" }
+    val collapsed = path.replace(repeatedSlashes, "/")
+    val body = collapsed.trimEnd { it == '/' || it.isWhitespace() }
+    if (body.isEmpty()) return "/"
+    val driveRoot = body.length == 2 && body[1] == ':' && (body[0] in 'A'..'Z' || body[0] in 'a'..'z') &&
+        collapsed.getOrNull(2) == '/'
+    return if (driveRoot) "$body/" else body
 }
 
 public actual fun effectiveContextDirs(

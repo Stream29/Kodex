@@ -72,11 +72,17 @@ val sharedSettingsAlgebraTest by testSuite {
     }
 
     test("normalization is idempotent, preserves root and rejects blank and NUL paths") {
-        for ((raw, expected) in mapOf(" /// " to "/", " /a///b c//" to "/a/b c", "~//.agents/" to "~/.agents")) {
+        val keys = mapOf(
+            " /// " to "/", " /a///b c//" to "/a/b c", "~//.agents/" to "~/.agents",
+            "/a / / / " to "/a", "/a/ / / / " to "/a", "/ / /" to "/", "/a /b c" to "/a /b c",
+            "\u3000/a\u00a0/\u2007//" to "/a", "c:/// /" to "c:/", "C:/" to "C:/", "C: /" to "C:",
+            "C:dir/" to "C:dir", "É:/" to "É:", "C:\\" to "C:\\", "//z" to "/z", ".././" to "../.",
+        )
+        for ((raw, expected) in keys) {
             assertEquals(expected, normalizeContextPath(raw))
             assertEquals(expected, normalizeContextPath(expected))
         }
-        for (raw in listOf("", " \t", "/a\u0000/b")) {
+        for (raw in listOf("", " \t", "\u3000\u00a0", "/a\u0000/b", "/a/\u0000")) {
             assertFailsWith<IllegalArgumentException> { normalizeContextPath(raw) }
         }
     }
@@ -86,5 +92,16 @@ val sharedSettingsAlgebraTest by testSuite {
         val rejected = listOf(" /a/", "/gone", "//d")
         val custom = listOf("/c", "//b", "/a", "/c/", "/gone")
         assertEquals(listOf("/z", "/b", "/c", "/a", "/gone"), effectiveContextDirs(tenant, rejected, custom))
+    }
+
+    test("normalizing each input before composition preserves keys and order") {
+        val tenant = listOf("C:/", "/a /", "/b", "/a", "C:")
+        val rejected = listOf("/a", "C:///")
+        val custom = listOf("/b", "/a /", "C:/")
+        val expected = listOf("/b", "C:", "/a", "C:/")
+        assertEquals(expected, effectiveContextDirs(tenant, rejected, custom))
+        assertEquals(expected, effectiveContextDirs(
+            tenant.map(::normalizeContextPath), rejected.map(::normalizeContextPath), custom.map(::normalizeContextPath),
+        ))
     }
 }

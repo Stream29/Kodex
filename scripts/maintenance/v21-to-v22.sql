@@ -73,6 +73,9 @@ DO $$ DECLARE
     title JSONB;
     dirs JSONB;
     patch JSONB;
+    -- Kotlin/JVM Char.isWhitespace, independent of the database locale.
+    whitespace CONSTANT TEXT := U&'\0009\000A\000B\000C\000D\001C\001D\001E\001F\0020\00A0\1680'
+        || U&'\2000\2001\2002\2003\2004\2005\2006\2007\2008\2009\200A\2028\2029\202F\205F\3000';
 BEGIN
     SELECT * INTO legacy FROM cloud_settings WHERE singleton_key = 1;
     IF NOT FOUND THEN
@@ -115,12 +118,19 @@ BEGIN
         'environmentAgentsHome', pg_temp.v22_choice(cfg#>'{contextSources,agentsHomeEnabled}'),
         'gitRoot', pg_temp.v22_choice(cfg#>'{contextSources,gitRootEnabled}')
     ));
-    SELECT coalesce(jsonb_agg(path ORDER BY first_seen), '[]') INTO dirs FROM (
-        SELECT coalesce(nullif(rtrim(regexp_replace(regexp_replace(item->>'path', '^[[:space:]]+|[[:space:]]+$', '', 'g'),
-                        '/+', '/', 'g'), '/'), ''), '/') AS path, min(ord) AS first_seen
+    WITH collapsed AS (
+        SELECT regexp_replace(btrim(item->>'path', whitespace) COLLATE "C", '/+', '/', 'g') AS p, ord
         FROM jsonb_array_elements(cfg#>'{contextSources,customSources}') WITH ORDINALITY AS src(item, ord)
-        WHERE coalesce((item->>'enabled')::boolean, true) AND item->>'path' ~ '[^[:space:]]' GROUP BY 1
-    ) normalized;
+        WHERE coalesce((item->>'enabled')::boolean, true)
+    ), trimmed AS (
+        SELECT p, rtrim(p, whitespace || '/') AS b, ord FROM collapsed WHERE p <> ''
+    ), normalized AS (
+        SELECT CASE WHEN b = '' THEN '/'
+                    WHEN b COLLATE "C" ~ '^[A-Za-z]:$' AND substr(p, 3, 1) = '/' THEN b || '/'
+                    ELSE b END COLLATE "C" AS path, min(ord) AS first_seen
+        FROM trimmed GROUP BY 1
+    )
+    SELECT coalesce(jsonb_agg(path ORDER BY first_seen), '[]') INTO dirs FROM normalized;
     INSERT INTO user_shared_settings (user_id, settings_json, custom_context_dirs_json, revision, updated_at)
         VALUES (initial_owner, patch, dirs, legacy.revision, legacy.updated_at);
     INSERT INTO cloud_mcp_servers (server_id, owner_kind, tenant_id, user_id, name, config_json, oauth_state_json, created_at, updated_at)
