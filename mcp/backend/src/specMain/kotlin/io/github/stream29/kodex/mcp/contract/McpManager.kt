@@ -2,9 +2,26 @@ package io.github.stream29.kodex.mcp.contract
 
 import kotlinx.coroutines.flow.StateFlow
 
+/** One replica's management frame. Keys remain stable IDs until [bind] attaches the row identity. */
+public interface McpManagementSnapshot {
+    public val configurations: Map<String, McpServerConfiguration>
+    public val preparationFailures: Map<String, McpAuthenticationState.Failed>
+    public fun bind(states: List<McpManagedServerState>): List<McpManagedServerState>
+}
+
+/** Preparation depends on the complete OAuth state, not on connection identity or static headers. */
+public fun McpServerConfiguration?.matchesPreparationTarget(url: String, oauth: McpOAuthConfiguration?): Boolean =
+    this is McpServerConfiguration.StreamableHttp && this.url == url && this.oauth == oauth
+
 /** Atomic persistence port shared by the manager and runtime token refresher. */
 public interface McpConfigurationStore {
-    public val configurations: StateFlow<Map<String, McpServerConfiguration>>
+    public val management: StateFlow<McpManagementSnapshot>
+
+    public suspend fun recordPreparationFailure(
+        configuration: McpServerConfiguration.StreamableHttp, failure: McpAuthenticationState.Failed,
+    )
+
+    public fun clearPreparationFailures(serverIds: Set<String>)
 
     public suspend fun update(
         transform: (Map<String, McpServerConfiguration>) -> Map<String, McpServerConfiguration>,

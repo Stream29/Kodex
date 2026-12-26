@@ -118,12 +118,9 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         stream(CliOAuthResumeTarget.McpLogin(name), args.writeScope)
     }
     addMcpWithOAuth = add@ { args ->
-        val rawName = args.positionals.single()
         val url = args.option("--url")!!
-
-        val description = args.option("--description") ?: ""
         val disabled = args.flag("--disabled")
-        val headers = parseOAuthMcpHeaders(args.values("--header"))
+        val headers = parseMcpHeaders(args.values("--header"))
         val scopes = args.values("--oauth-scope")
             .flatMap { it.split(',') }
             .map(String::trim)
@@ -171,37 +168,21 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             }
         }
 
-        val draft = McpServerDraft.StreamableHttp(
-            serverName = rawName,
-            enabled = !disabled,
-            description = description,
-            configuration = McpStreamableHttpDraft(
-                url = url,
-                headers = headers,
-                oauth = McpOAuthDraft(
-                    clientId = args.option("--client-id")?.trim()?.ifEmpty { null },
-                    clientSecret = clientSecret,
-                    redirectUri = redirectUri,
-                    authorizationEndpoint = args.option("--authorization-endpoint")?.trim()?.ifEmpty { null },
-                    tokenEndpoint = args.option("--token-endpoint")?.trim()?.ifEmpty { null },
-                    resource = args.option("--resource")?.trim()?.ifEmpty { null },
-                    scopes = scopes,
-                ),
+        val draft = args.mcpHttpDraft(
+            url = url,
+            headers = headers,
+            oauth = McpOAuthDraft(
+                clientId = args.option("--client-id")?.trim()?.ifEmpty { null },
+                clientSecret = clientSecret,
+                redirectUri = redirectUri,
+                authorizationEndpoint = args.option("--authorization-endpoint")?.trim()?.ifEmpty { null },
+                tokenEndpoint = args.option("--token-endpoint")?.trim()?.ifEmpty { null },
+                resource = args.option("--resource")?.trim()?.ifEmpty { null },
+                scopes = scopes,
             ),
         )
-
-        val name = try {
-            draft.validatedName()
-        } catch (invalid: IllegalArgumentException) {
-            cliUsage(invalid.message ?: "Invalid MCP server name.")
-        }
-        try {
-            draft.toConfiguration(existing = null, preserveOAuth = false)
-        } catch (invalid: IllegalArgumentException) {
-            cliUsage(invalid.message ?: "Invalid MCP server configuration.")
-        }
-
-        backend.saveMcpServer(SaveMcpServerRequest(draft, scope = args.writeScope))
+        val scope = args.writeScope
+        val name = submitNewMcpServer(draft, scope, backend::saveMcpServer)
 
         if (disabled) {
             return@add cliJson(
@@ -216,7 +197,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
             )
         }
 
-        stream(CliOAuthResumeTarget.McpAdd(name), args.writeScope)
+        stream(CliOAuthResumeTarget.McpAdd(name), scope)
     }
 }
 
@@ -334,16 +315,5 @@ private fun formatOAuthStartRejection(
         }
         BusinessErrorCode.UNAVAILABLE -> cleanDetail ?: "OAuth sign-in is temporarily unavailable."
         else -> cleanDetail ?: "Unable to start OAuth sign-in (${code.name})."
-    }
-}
-
-private fun parseOAuthMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> = buildMap {
-    for (entry in entries) {
-        val eq = entry.indexOf('=')
-        if (eq <= 0) cliUsage("Invalid --header format: expected NAME=VALUE with a non-blank header name.")
-        val name = entry.substring(0, eq).trim()
-        if (name.isEmpty()) cliUsage("Invalid --header format: header name must not be blank.")
-        if (name in this) cliUsage("Duplicate HTTP header name '$name'.")
-        put(name, McpSecretDraft.Replace(entry.substring(eq + 1)))
     }
 }

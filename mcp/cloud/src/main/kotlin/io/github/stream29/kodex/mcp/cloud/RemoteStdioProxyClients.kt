@@ -39,13 +39,13 @@ public class RemoteStdioBinding(
 
     public fun mount(control: EnvironmentStdioMcpControl?): Unit = synchronized(this) {
         mounted.value?.takeIf { it !== control }?.bindTargets(null)
-        control?.bindTargets(source?.let { settings -> { settings.value.enabledStdioTargets() } })
+        control?.bindTargets(source)
         mounted.value = control
     }
 
     internal fun bind(settings: StateFlow<McpSettings>): Unit = synchronized(this) {
         check(source == null) { "An MCP service is already bound to this environment bridge." }
-        mounted.value?.bindTargets { settings.value.enabledStdioTargets() }
+        mounted.value?.bindTargets(settings)
         source = settings
     }
 

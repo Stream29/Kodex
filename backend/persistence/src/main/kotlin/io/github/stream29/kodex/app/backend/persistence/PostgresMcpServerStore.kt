@@ -9,10 +9,15 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.mcp.cloud.McpServerRef
+import io.github.stream29.kodex.mcp.cloud.projectFor
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClient
+import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
+import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpLogin
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.mcp.contract.McpManagementSnapshot
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -22,6 +27,8 @@ import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.invalidatedMcpOAuthServerNames
+import io.github.stream29.kodex.mcp.contract.matchesPreparationTarget
+import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.mcp.contract.resolveMcpServerName
 import io.github.stream29.kodex.mcp.contract.toConfiguration
 import io.github.stream29.kodex.mcp.contract.validateMcpConfigurationUpdate
@@ -43,8 +50,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -61,6 +69,22 @@ internal class McpWrite(
     val logout: Boolean = false,
 ) : AbstractCoroutineContextElement(Key) {
     companion object Key : CoroutineContext.Key<McpWrite>
+
+    var preparationRef: McpServerRef? = null
+        private set
+    private var canBind = !logout
+
+    fun bindPreparation(ref: McpServerRef) {
+        if (canBind) {
+            preparationRef = ref
+            canBind = false
+        }
+    }
+
+    fun rejectPreparation() {
+        preparationRef = null
+        canBind = false
+    }
 }
 
 internal data class McpRow(val ref: McpServerRef, val config: McpServerConfiguration) {
@@ -95,8 +119,66 @@ private fun McpServerConfiguration.enabled(value: Boolean): McpServerConfigurati
     is Stdio -> copy(enabled = value)
 }
 
-private data class McpSnapshot(val rows: Map<String, McpRow>) : McpSettings {
-    override val mcpServers = rows.mapValues { it.value.config }
+private data class McpSnapshot(
+    val rows: Map<String, McpRow>,
+    override val mcpServers: Map<String, McpServerConfiguration>,
+) : McpSettings {
+    val configurations = rows.mapValues { it.value.config }
+
+    // A stale manager state can still describe the previous binding or even another transport.
+    val unavailable = projectMcpServers(
+        configurations.filterKeys { it !in mcpServers }, emptyMap(), emptyMap(),
+    ).map { state ->
+        if (state.enabled) state.copy(connection = McpClientState.Failed(McpClientFailureReason.EnvironmentOffline))
+        else state
+    }
+}
+
+// Identity distinguishes two attempts with identical sanitized diagnostics.
+private class PreparationFailure(
+    val ref: McpServerRef, configuration: StreamableHttp, val diagnostic: McpAuthenticationState.Failed,
+) {
+    private val url = configuration.url
+    private val oauth = checkNotNull(configuration.oauth)
+
+    fun matches(row: McpRow): Boolean = row.ref.owner == ref.owner && row.ref.name == ref.name &&
+        row.config.matchesPreparationTarget(url, oauth)
+}
+
+// Reference equality makes a write followed by a clear observable even across a conflated collection.
+private class McpManagement(
+    private val snapshot: McpSnapshot,
+    val failures: Map<String, PreparationFailure> = emptyMap(),
+) : McpManagementSnapshot {
+    override val configurations get() = snapshot.configurations
+    override val preparationFailures = buildMap<String, McpAuthenticationState.Failed> {
+        for ((id, failure) in failures) {
+            val row = snapshot.rows[id] ?: continue
+            if (row.ref.generation >= failure.ref.generation) put(id, failure.diagnostic)
+        }
+    }
+
+    fun reconcile(
+        current: McpSnapshot = snapshot,
+        candidates: Map<String, PreparationFailure> = failures,
+        beforeRead: Map<String, PreparationFailure> = emptyMap(),
+    ): McpManagement {
+        val retained = candidates.filter { (id, failure) ->
+            val row = current.rows[id]
+            when {
+                row == null -> beforeRead[id] !== failure
+                row.ref.generation < failure.ref.generation -> true
+                else -> failure.matches(row)
+            }
+        }
+        return if (current == snapshot && retained == failures) this else McpManagement(current, retained)
+    }
+
+    override fun bind(states: List<McpManagedServerState>): List<McpManagedServerState> =
+        states.asSequence().filter { it.serverName in snapshot.mcpServers }
+            .plus(snapshot.unavailable)
+            .mapNotNull { snapshot.rows.getValue(it.serverName).ref.bind(it) }
+            .toList()
 }
 
 /** Invalid legacy or subsequently revoked bindings remain editable but must not reach a daemon. */
@@ -109,16 +191,19 @@ private suspend fun PostgresDatabase.readMcpSnapshot(): McpSnapshot = suspendTra
                                              AND u.tenant_id=m.tenant_id AND u.deleting_at IS NULL)""",
     ) { stmt ->
         stmt.executeQuery().use { rows ->
-            McpSnapshot(buildMap {
-                while (rows.next()) {
-                    val row = rows.mcpRow()
-                    val env = rows.getString("env_kind")?.let {
-                        resourceOwner(it, rows.getString("env_tenant"), rows.getString("env_user"))
-                    }
-                    val unavailable = row.config is Stdio && (env == null || !row.ref.owner.isDownwardClosedReference(env))
-                    put(row.serverId, if (unavailable) row.copy(config = row.config.enabled(false)) else row)
+            val byId = mutableMapOf<String, McpRow>()
+            val runtime = mutableMapOf<String, McpServerConfiguration>()
+            while (rows.next()) {
+                val row = rows.mcpRow()
+                byId[row.serverId] = row
+                if (row.config is Stdio) {
+                    val kind = rows.getString("env_kind") ?: continue
+                    val env = resourceOwner(kind, rows.getString("env_tenant"), rows.getString("env_user"))
+                    if (!row.ref.owner.isDownwardClosedReference(env)) continue
                 }
-            })
+                runtime[row.serverId] = row.config
+            }
+            McpSnapshot(byId, runtime)
         }
     }
 }
@@ -141,12 +226,12 @@ public class PostgresMcpServerStore private constructor(
     }
 
     private val snapshot = MutableStateFlow(initial)
-    private val configs = MutableStateFlow(initial.mcpServers)
+    private val configs = MutableStateFlow(McpManagement(initial))
     private val refreshMutex = Mutex()
     internal val channel = "kodex:mcp:$namespace"
     internal val bus get() = redis.bus
     public val settings: StateFlow<McpSettings> = snapshot.asStateFlow()
-    public override val configurations: StateFlow<Map<String, McpServerConfiguration>> = configs.asStateFlow()
+    public override val management: StateFlow<McpManagementSnapshot> = configs.asStateFlow()
     public val mcpRefresh: PostgresMcpRefresh = PostgresMcpRefresh(this)
 
     internal fun runtimeRef(id: String): McpServerRef? = snapshot.value.rows[id]?.ref
@@ -156,15 +241,16 @@ public class PostgresMcpServerStore private constructor(
         .singleOrNull { it.ref.name == name && it.ref.owner.isVisibleTo(caller) }?.ref
 
     public fun servers(caller: UserContext, manager: McpManager): Flow<List<McpManagedServerState>> =
-        combine(snapshot, manager.servers) { current, states ->
-            states.mapNotNull { current.rows[it.serverName]?.ref?.project(caller, it) }.sortedBy { it.serverName }
+        manager.servers.map { states ->
+            states.mapNotNull { it.projectFor(caller) }.sortedBy { it.serverName }
         }.distinctUntilChanged()
 
     public fun clients(caller: UserContext, service: McpService): Map<String, McpClient> {
-        val current = snapshot.value.rows
+        val current = snapshot.value
         return buildMap {
             for ((id, client) in service.clients.value) {
-                val row = current[id]?.takeIf { it.config.enabled } ?: continue
+                if (current.mcpServers[id]?.enabled != true) continue
+                val row = current.rows.getValue(id)
                 val bound = row.ref.bind(caller, client) { write ->
                     database.suspendTransaction {
                         if (write) requireResourceWrite(caller, row.ref.owner)
@@ -186,10 +272,23 @@ public class PostgresMcpServerStore private constructor(
         }
     }
 
+    override suspend fun recordPreparationFailure(
+        configuration: StreamableHttp, failure: McpAuthenticationState.Failed,
+    ) {
+        val ref = currentCoroutineContext()[McpWrite]?.preparationRef ?: return
+        val record = PreparationFailure(ref, configuration, failure)
+        configs.update { it.reconcile(candidates = it.failures + (ref.serverId to record)) }
+    }
+
+    override fun clearPreparationFailures(serverIds: Set<String>) {
+        configs.update { it.reconcile(candidates = it.failures - serverIds) }
+    }
+
     public suspend fun refresh(): Unit = refreshMutex.withLock {
+        val beforeRead = configs.value.failures
         val current = database.readMcpSnapshot()
         snapshot.value = current
-        configs.value = current.mcpServers
+        configs.update { it.reconcile(current, beforeRead = beforeRead) }
     }
 
     public suspend fun observe() {
@@ -223,11 +322,13 @@ public class PostgresMcpServerStore private constructor(
         }
     }
 
-    private suspend fun changed(cancelled: List<AttemptRef>) = withContext(NonCancellable) {
-        signal(channel, "changed")
-        if (cancelled.isNotEmpty()) {
-            publishOAuthAttemptChanged(redis, namespace, cancelled)
-            onMcpLiveChanged()
+    private suspend fun afterCommit(cancelled: List<AttemptRef>?) = withContext(NonCancellable) {
+        if (cancelled != null) {
+            signal(channel, "changed")
+            if (cancelled.isNotEmpty()) {
+                publishOAuthAttemptChanged(redis, namespace, cancelled)
+                onMcpLiveChanged()
+            }
         }
         try {
             refresh()
@@ -247,7 +348,7 @@ public class PostgresMcpServerStore private constructor(
     }
 
     public suspend fun setEnabled(caller: UserContext, expected: McpServerRef, enabled: Boolean): McpServerRef =
-        checkNotNull(edit(caller, expected.owner, expected) { old ->
+        checkNotNull(edit(caller, expected.owner, expected, requireStdioBinding = enabled) { old ->
             checkNotNull(old)
             old.copy(config = old.config.enabled(enabled))
         })
@@ -265,7 +366,9 @@ public class PostgresMcpServerStore private constructor(
     }
 
     private suspend fun edit(
-        caller: UserContext, owner: ResourceOwner, expected: McpServerRef?, transform: (McpRow?) -> McpRow?,
+        caller: UserContext, owner: ResourceOwner, expected: McpServerRef?,
+        requireStdioBinding: Boolean = true,
+        transform: (McpRow?) -> McpRow?,
     ): McpServerRef? {
         val (next, cancelled) = database.suspendTransaction {
             requireResourceWrite(caller, owner)
@@ -275,12 +378,15 @@ public class PostgresMcpServerStore private constructor(
             val before = old?.let { mapOf(it.ref.name to it.config) }.orEmpty()
             val after = new?.let { mapOf(it.ref.name to it.config) }.orEmpty()
             validateMcpConfigurationUpdate(before, after)
-            (new?.config as? Stdio)?.let { requireEnvironmentBinding(owner, it.environmentId) }
+            if (requireStdioBinding) {
+                (new?.config as? Stdio)?.let { requireEnvironmentBinding(owner, it.environmentId) }
+            }
+            if (new == old) return@suspendTransaction old?.ref to null
             val result = persist(old, new)
             val targets = invalidatedMcpOAuthServerNames(before, after).map { OAuthTarget.Mcp(it) }
             result to cancelLiveInteractiveAttempts(targets, owner)
         }
-        changed(cancelled)
+        afterCommit(cancelled)
         return next
     }
 
@@ -295,15 +401,28 @@ public class PostgresMcpServerStore private constructor(
         check((access == null) != (claim == null))
         val owner = access?.owner ?: checkNotNull(claim).server.owner
         val id = access?.serverId ?: checkNotNull(claim).server.serverId
-        val (result, written) = database.suspendTransaction {
-            if (access != null) requireResourceWrite(access.caller, owner)
+        val (result, written, original) = database.suspendTransaction {
+            if (access != null) {
+                try {
+                    requireResourceWrite(access.caller, owner)
+                } catch (denied: IllegalArgumentException) {
+                    access.rejectPreparation()
+                    throw denied
+                }
+            }
             val old = mcpById(owner, id, lock = true)
             if (old == null) {
-                if (access != null) rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
-                return@suspendTransaction emptyMap<String, McpServerConfiguration>() to false
+                if (access != null) {
+                    access.rejectPreparation()
+                    rejectBusiness(BusinessErrorCode.MCP_SERVER_NOT_FOUND)
+                }
+                return@suspendTransaction Triple(emptyMap<String, McpServerConfiguration>(), false, null)
             }
             if (access != null) {
-                require(old.ref.name == access.name) { "MCP server changed." }
+                require(old.ref.name == access.name) {
+                    access.rejectPreparation()
+                    "MCP server changed."
+                }
                 if (access.logout && oauthBusy(owner, OAuthTarget.Mcp(access.name))) {
                     rejectBusiness(BusinessErrorCode.OAUTH_BUSY)
                 }
@@ -328,18 +447,19 @@ public class PostgresMcpServerStore private constructor(
                 commit.complete(this)
             }
             if (claim != null && written) check(claim.finishCommitted(this)) { "MCP refresh claim expired." }
-            after to written
+            Triple(after, written, old.ref)
         }
+        // Bind only the successful first read, never an intermediate database retry or a later recheck.
+        if (access != null && commit == null) access.bindPreparation(checkNotNull(original))
         if (written) {
             claim?.persisted = true
-            changed(emptyList())
+            afterCommit(emptyList())
         }
         return result
     }
 }
 
 private fun JdbcTransaction.persist(old: McpRow?, new: McpRow?): McpServerRef? {
-    if (new == old) return old?.ref
     if (new == null) {
         val ref = checkNotNull(old).ref
         statement("DELETE FROM cloud_mcp_servers WHERE $oauthOwnerSql AND server_id=? AND generation=?",

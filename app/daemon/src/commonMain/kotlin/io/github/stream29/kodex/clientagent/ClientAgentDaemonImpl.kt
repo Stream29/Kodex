@@ -1020,6 +1020,7 @@ public actual class ClientAgentDaemon internal constructor(
                     )
                 } finally {
                     withContext(NonCancellable) {
+                        admittedMcpCall?.abortIfUnused()
                         registry.markCompleted(frame.callId, handle)
                     }
                 }

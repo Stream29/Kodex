@@ -13,6 +13,7 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
+import io.github.stream29.kodex.mcp.contract.McpSettings
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -83,22 +84,22 @@ public class EnvironmentStdioMcpControl(
 
     // Only an explicit detach clears the projection without reconciling daemon configuration.
     private var targets: Map<String, StdioMcpTarget>? = emptyMap()
-    private var readTargets: (() -> Map<String, StdioMcpTarget>)? = null
+    private var settings: StateFlow<McpSettings>? = null
     private val mutableRuntimes = MutableStateFlow<Map<String, StdioMcpRuntime>>(emptyMap())
     internal val runtimes: StateFlow<Map<String, StdioMcpRuntime>> = mutableRuntimes.asStateFlow()
 
-    internal fun bindTargets(source: (() -> Map<String, StdioMcpTarget>)?): Unit = synchronized(stateLock) {
-        readTargets = source
+    internal fun bindTargets(source: StateFlow<McpSettings>?): Unit = synchronized(stateLock) {
+        settings = source
         if (source == null) {
             targets = null
             publishLocked()
         } else {
-            updateTargetsLocked(source())
+            updateTargetsLocked(source.value.enabledStdioTargets())
         }
     }
 
     internal fun refreshTargets() {
-        synchronized(stateLock) { readTargets?.let { updateTargetsLocked(it()) } }
+        synchronized(stateLock) { settings?.let { updateTargetsLocked(it.value.enabledStdioTargets()) } }
     }
 
     private fun updateTargetsLocked(next: Map<String, StdioMcpTarget>) {
@@ -119,7 +120,7 @@ public class EnvironmentStdioMcpControl(
         liveSessions[id] = live
         // Sample the durable settings projection directly; the async settings collector
         // need not have observed the last commit for this handshake to send the right specs.
-        readTargets?.let { updateTargetsLocked(it()) }
+        settings?.let { updateTargetsLocked(it.value.enabledStdioTargets()) }
         val targets = targets ?: return
         val specs = targets.filterValues { it.environmentId == live.environmentId.value }.mapValues { it.value.spec }
         syncLocked(live, specs)
@@ -154,7 +155,7 @@ public class EnvironmentStdioMcpControl(
         }
         val target = targets?.get(name) ?: return false
         val remote = live.stdioStates[name] ?: return false
-        return target == readTargets?.invoke()?.get(name) && live.environmentId == target.id &&
+        return target == settings?.value?.mcpServers?.get(name).enabledStdioTarget() && live.environmentId == target.id &&
             live.stdioSync?.servers?.get(name) == target.spec &&
             admission.serverName == name && admission.commandHash == target.commandHash &&
             admission.generation == live.generation && admission.remoteGeneration == remote.catalogGeneration &&

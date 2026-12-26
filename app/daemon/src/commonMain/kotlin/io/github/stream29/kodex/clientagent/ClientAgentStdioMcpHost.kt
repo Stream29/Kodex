@@ -18,6 +18,7 @@ import io.github.stream29.kodex.mcp.contract.McpTool
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.mcpCommandDiagnosticSecrets
 import io.github.stream29.kodex.mcp.backend.ManagedMcpService
+import io.github.stream29.kodex.mcp.backend.awaitOrdinaryStdioInitialFailure
 import io.github.stream29.kodex.mcp.backend.createMcpService
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
@@ -74,7 +75,6 @@ internal class ClientAgentStdioMcpHost(
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val catalogSequence = MutableStateFlow(0L)
     private var nextSyncNonce: Long = 0L
-    private var nextIntentId: Long = 0L
 
     init {
         hostScope.launch {
@@ -152,19 +152,12 @@ internal class ClientAgentStdioMcpHost(
             for ((name, oldServer) in previousServers) {
                 if (frame.servers[name] != oldServer.spec) {
                     toRetire += oldServer
-                    val gate = nextGates[name] ?: NameGate()
+                    val gate = state.nameGates[name]
                     // Only an admitted predecessor becomes the release gate for future namesakes.
-                    val lastRetirement = if (oldServer.admittedInState) {
+                    if (gate?.admittedServer === oldServer) {
                         nextRetirements += oldServer.retirementResult
-                        oldServer.retirementResult
-                    } else {
-                        gate.lastRetirement
+                        nextGates[name] = gate.copy(admittedServer = null, lastRetirement = oldServer.retirementResult)
                     }
-                    nextGates[name] = gate.copy(
-                        intentId = if (gate.intentId == oldServer.intentId) gate.intentId + 1L else gate.intentId,
-                        admittedServer = if (gate.admittedServer === oldServer) null else gate.admittedServer,
-                        lastRetirement = lastRetirement,
-                    )
                 }
             }
             val nextServers = mutableMapOf<String, HostedServer>()
@@ -173,16 +166,13 @@ internal class ClientAgentStdioMcpHost(
                 if (retained != null) {
                     nextServers[name] = retained
                 } else {
-                    val intentId = ++nextIntentId
-                    val gate = nextGates[name] ?: NameGate()
+                    val gate = nextGates[name]
                     val server = HostedServer(
                         name = name,
                         spec = spec,
-                        intentId = intentId,
-                        predecessor = gate.lastRetirement,
-                        initialUnconfirmed = gate.unconfirmedFailure,
+                        predecessor = gate?.lastRetirement,
+                        initialUnconfirmed = gate?.unconfirmedFailure,
                     )
-                    nextGates[name] = gate.copy(intentId = intentId, admittedServer = null)
                     nextServers[name] = server
                     toStart += server
                 }
@@ -211,7 +201,9 @@ internal class ClientAgentStdioMcpHost(
             toRetire.addAll(servers)
             val nextRetirements = state.retirements.toMutableList()
             for (server in servers) {
-                if (server.admittedInState) nextRetirements += server.retirementResult
+                if (state.nameGates[server.name]?.admittedServer === server) {
+                    nextRetirements += server.retirementResult
+                }
             }
             state.copy(
                 sealed = true,
@@ -320,11 +312,17 @@ internal class ClientAgentStdioMcpHost(
         }
     }
 
-    private fun clearRetirementIfSame(name: String, retirement: Deferred<Throwable?>) {
+    private fun clearRetirementIfSame(name: String, retirement: Deferred<Throwable?>, releaseErr: Throwable?) {
         hostState.update { state ->
             val gate = state.nameGates[name] ?: return@update state
             if (gate.lastRetirement !== retirement) return@update state
-            state.copy(nameGates = state.nameGates + (name to gate.copy(lastRetirement = null)))
+            if (releaseErr != null && gate.unconfirmedFailure == null) return@update state
+            val gates = if (gate.admittedServer == null && gate.unconfirmedFailure == null) {
+                state.nameGates - name
+            } else {
+                state.nameGates + (name to gate.copy(lastRetirement = null))
+            }
+            state.copy(nameGates = gates)
         }
     }
 
@@ -359,7 +357,11 @@ internal class ClientAgentStdioMcpHost(
             check(isSlotCurrent(session, server)) {
                 "Stdio MCP server '${server.name}' slot is no longer active in this session."
             }
-            attempt.await().getOrThrow()
+            try {
+                attempt.await().getOrThrow()
+            } catch (_: CancellationException) {
+                interruptedSlotRequest(server.name)
+            }
             return EnvironmentOperationResult.McpReconnectOutput
         }
 
@@ -371,10 +373,7 @@ internal class ClientAgentStdioMcpHost(
         private val server: HostedServer,
         private val attempt: CompletableDeferred<Result<Unit>>,
     ) : AdmittedMcpCall<EnvironmentOperationResult.McpReconnectOutput> {
-        private val started = AtomicBoolean(false)
-
         override suspend fun execute(): EnvironmentOperationResult.McpReconnectOutput {
-            started.store(true)
             try {
                 check(isSlotCurrent(session, server)) {
                     "Stdio MCP server '${server.name}' slot is no longer active in this session."
@@ -385,27 +384,27 @@ internal class ClientAgentStdioMcpHost(
                     client.reconnect()
                 }
                 awaitSlotRequest(server.name, request)
-                attempt.complete(Result.success(Unit))
-                return EnvironmentOperationResult.McpReconnectOutput
             } catch (failure: Throwable) {
-                attempt.complete(Result.failure(failure))
+                settle { Result.failure(failure) }
                 throw failure
-            } finally {
-                withContext(NonCancellable) {
-                    if (!attempt.isCompleted) {
-                        attempt.complete(Result.failure(CancellationException("Reconnect interrupted.")))
-                    }
-                    server.activeReconnect.compareAndSet(attempt, null)
-                }
             }
+            settle { Result.success(Unit) }
+            return EnvironmentOperationResult.McpReconnectOutput
         }
 
         override fun abortIfUnused() {
-            if (!started.load()) {
-                attempt.complete(Result.failure(CancellationException("Reconnect dispatch aborted.")))
-                server.activeReconnect.compareAndSet(attempt, null)
-            }
+            settle { Result.failure(CancellationException("Reconnect dispatch aborted.")) }
         }
+
+        private inline fun settle(result: () -> Result<Unit>) {
+            // A resumed waiter may immediately request a new reconnect.
+            if (server.activeReconnect.compareAndSet(attempt, null)) attempt.complete(result())
+        }
+    }
+
+    private suspend fun interruptedSlotRequest(name: String): Nothing {
+        currentCoroutineContext().ensureActive()
+        error("Stdio MCP request for '$name' was interrupted; the outcome may be unknown.")
     }
 
     private suspend fun <T> awaitSlotRequest(name: String, request: Deferred<T>): T {
@@ -413,8 +412,7 @@ internal class ClientAgentStdioMcpHost(
             return request.await()
         } catch (cancelled: CancellationException) {
             request.cancel(cancelled)
-            currentCoroutineContext().ensureActive()
-            error("Stdio MCP request for '$name' was interrupted; the outcome may be unknown.")
+            interruptedSlotRequest(name)
         } finally {
             withContext(NonCancellable) {
                 request.cancel()
@@ -441,7 +439,6 @@ internal class ClientAgentStdioMcpHost(
     )
 
     private data class NameGate(
-        val intentId: Long = 0L,
         val admittedServer: HostedServer? = null,
         val lastRetirement: Deferred<Throwable?>? = null,
         val unconfirmedFailure: String? = null,
@@ -458,7 +455,6 @@ internal class ClientAgentStdioMcpHost(
     private inner class HostedServer(
         val name: String,
         val spec: StdioMcpSpec,
-        val intentId: Long,
         private val predecessor: Deferred<Throwable?>?,
         private val initialUnconfirmed: String?,
     ) {
@@ -473,9 +469,6 @@ internal class ClientAgentStdioMcpHost(
         private val retirementStarted = AtomicBoolean(false)
         private val localReleaseFailure = AtomicReference<Throwable?>(null)
         private var lifecycleJob: Job? = null
-
-        @kotlin.concurrent.Volatile
-        var admittedInState: Boolean = false
 
         fun start() {
             lifecycleJob = scope.launch(start = CoroutineStart.ATOMIC) {
@@ -510,21 +503,19 @@ internal class ClientAgentStdioMcpHost(
                         return@launch
                     }
 
-                    var admitted = false
-                    hostState.update { snapshot ->
-                        admitted = false
+                    val updated = hostState.updateAndGet { snapshot ->
                         val gate = snapshot.nameGates[name] ?: NameGate()
-                        if (snapshot.sealed || gate.intentId != intentId || gate.unconfirmedFailure != null) {
+                        if (snapshot.sealed || snapshot.applied?.servers?.get(name) !== this@HostedServer ||
+                            gate.unconfirmedFailure != null
+                        ) {
                             snapshot
                         } else {
-                            admitted = true
-                            admittedInState = true
                             snapshot.copy(
                                 nameGates = snapshot.nameGates + (name to gate.copy(admittedServer = this@HostedServer)),
                             )
                         }
                     }
-                    if (!admitted) {
+                    if (updated.nameGates[name]?.admittedServer !== this@HostedServer) {
                         val unconfirmed = hostState.value.nameGates[name]?.unconfirmedFailure
                         if (unconfirmed != null) reportUnconfirmed(unconfirmed)
                         else initialAttempt.complete(Result.failure(CancellationException("MCP server '$name' superseded.")))
@@ -569,11 +560,21 @@ internal class ClientAgentStdioMcpHost(
                                 initialAttempt.complete(Result.success(Unit))
                             } else {
                                 publish(previous.copy(state = health))
-                                if (health is McpClientState.Failed) {
+                                if (health is McpClientState.Failed && !initialAttempt.isCompleted) {
+                                    val ordinaryFailure = client.awaitOrdinaryStdioInitialFailure()
+                                    currentCoroutineContext().ensureActive()
+                                    if (mcp.clients.value[name] !== client ||
+                                        hostState.value.applied?.servers?.get(name) !== this@HostedServer
+                                    ) return@collect
+                                    if (ordinaryFailure) {
+                                        initialAttempt.complete(Result.success(Unit))
+                                        return@collect
+                                    }
+                                    val latest = client.state.value as? McpClientState.Failed ?: health
                                     initialAttempt.complete(
                                         Result.failure(
                                             IllegalStateException(
-                                                health.diagnostic ?: "MCP server '$name' failed (${health.reason}).",
+                                                latest.diagnostic ?: "MCP server '$name' failed (${latest.reason}).",
                                             ),
                                         ),
                                     )
@@ -611,19 +612,13 @@ internal class ClientAgentStdioMcpHost(
 
         fun beginRetirement() {
             if (!retirementStarted.compareAndSet(expectedValue = false, newValue = true)) return
-            hostState.update { state ->
-                if (!admittedInState || retirementResult in state.retirements) state
-                else state.copy(retirements = state.retirements + retirementResult)
-            }
             hostScope.launch(start = CoroutineStart.ATOMIC) {
                 withContext(NonCancellable) {
                     scope.cancel()
                     lifecycleJob?.join()
                     scope.coroutineContext[Job]?.join()
                     val releaseErr = localReleaseFailure.load()
-                    if (releaseErr == null) {
-                        clearRetirementIfSame(name, retirementResult)
-                    }
+                    clearRetirementIfSame(name, retirementResult, releaseErr)
                     retirementResult.complete(releaseErr)
                     hostState.update { state ->
                         if (state.sealed) state

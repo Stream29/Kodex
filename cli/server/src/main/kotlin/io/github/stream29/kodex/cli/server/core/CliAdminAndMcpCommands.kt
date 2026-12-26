@@ -211,26 +211,17 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.McpAdd) { args ->
-        val rawName = args.positionals.single()
         val url = args.option("--url")
-        val envName = args.option("--env")
-        val command = args.option("--command")
-        val description = args.option("--description") ?: ""
-        val disabled = args.flag("--disabled")
         val headersRaw = args.values("--header")
 
         if (url == null && headersRaw.isNotEmpty()) cliUsage("--header is only valid with --url (Streamable HTTP).")
 
         var resolvedEnvName: String? = null
         val draft: McpServerDraft = if (url != null) {
-            val headers = parseMcpHeaders(headersRaw)
-            McpServerDraft.StreamableHttp(
-                serverName = rawName,
-                enabled = !disabled,
-                description = description,
-                configuration = McpStreamableHttpDraft(url = url, headers = headers, oauth = null),
-            )
+            args.mcpHttpDraft(url, parseMcpHeaders(headersRaw), oauth = null)
         } else {
+            val envName = args.option("--env")
+            val command = args.option("--command")
             val target = try {
                 resolveEnvironmentByName(backend.getEnvironments(), envName!!)
             } catch (rejected: CliOperationRejected) {
@@ -238,36 +229,30 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
             }
             resolvedEnvName = target.displayName
             McpServerDraft.Stdio(
-                serverName = rawName,
-                enabled = !disabled,
-                description = description,
-                configuration = McpStdioDraft(command = command!!, environmentId = target.environmentId.value),
+                serverName = args.positionals.single(),
+                enabled = !args.flag("--disabled"),
+                description = args.option("--description") ?: "",
+                configuration = try {
+                    McpStdioDraft(command = command!!, environmentId = target.environmentId.value)
+                } catch (invalid: IllegalArgumentException) {
+                    cliUsage(invalid.message ?: "Invalid MCP server configuration.")
+                },
             )
         }
 
-        val name = try {
-            draft.validatedName()
-        } catch (invalid: IllegalArgumentException) {
-            cliUsage(invalid.message ?: "Invalid MCP server name.")
-        }
-        val configuration = try {
-            draft.toConfiguration(existing = null, preserveOAuth = false)
-        } catch (invalid: IllegalArgumentException) {
-            cliUsage(invalid.message ?: "Invalid MCP server configuration.")
-        }
-        backend.saveMcpServer(SaveMcpServerRequest(draft, scope = args.writeScope))
-        val transport = when (configuration) {
-            is McpServerConfiguration.StreamableHttp -> "streamable_http"
-            is McpServerConfiguration.Stdio -> "stdio"
+        val name = submitNewMcpServer(draft, args.writeScope, backend::saveMcpServer)
+        val transport = when (draft) {
+            is McpServerDraft.StreamableHttp -> "streamable_http"
+            is McpServerDraft.Stdio -> "stdio"
         }
         cliJson(
             CliMcpAddOutput.serializer(),
             CliMcpAddOutput(
                 name = name,
                 transport = transport,
-                enabled = configuration.enabled,
+                enabled = draft.enabled,
                 envName = resolvedEnvName,
-                oauthEnabled = if (configuration is McpServerConfiguration.StreamableHttp) configuration.oauth != null else null,
+                oauthEnabled = if (draft is McpServerDraft.StreamableHttp) draft.configuration.oauth != null else null,
             ),
         )
     }
@@ -305,7 +290,7 @@ private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
     }
 }
 
-private fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> = buildMap {
+internal fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> = buildMap {
     for (entry in entries) {
         val eq = entry.indexOf('=')
         if (eq <= 0) cliUsage("Invalid --header format: expected NAME=VALUE with a non-blank header name.")
@@ -314,6 +299,36 @@ private fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> 
         if (name in this) cliUsage("Duplicate HTTP header name '$name'.")
         put(name, McpSecretDraft.Replace(entry.substring(eq + 1)))
     }
+}
+
+internal fun CliArguments.mcpHttpDraft(
+    url: String,
+    headers: Map<String, McpSecretDraft>,
+    oauth: McpOAuthDraft?,
+): McpServerDraft.StreamableHttp = McpServerDraft.StreamableHttp(
+    serverName = positionals.single(),
+    enabled = !flag("--disabled"),
+    description = option("--description") ?: "",
+    configuration = McpStreamableHttpDraft(url = url, headers = headers, oauth = oauth),
+)
+
+internal suspend fun submitNewMcpServer(
+    draft: McpServerDraft,
+    scope: ResourceScope,
+    save: suspend (SaveMcpServerRequest) -> Unit,
+): String {
+    val name = try {
+        draft.validatedName()
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid MCP server name.")
+    }
+    try {
+        draft.toConfiguration(existing = null, preserveOAuth = false)
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid MCP server configuration.")
+    }
+    save(SaveMcpServerRequest(draft, scope = scope))
+    return name
 }
 
 // --- Provider (non-OAuth; masked summaries only) ---

@@ -198,10 +198,18 @@ internal class McpServiceImpl(
 
             for ((name, configuration) in configurations) {
                 if (!configuration.hasRunnableAuthentication()) {
-                    nextClients[name] = McpAuthenticationBlockedClient(
-                        serverName = name,
-                        tools = currentClients[name]?.listTools().orEmpty(),
-                    )
+                    val old = previousAll[name] as? McpServerConfiguration.StreamableHttp
+                    val previous = currentClients[name]?.takeIf {
+                        old != null && old.copy(
+                            oauth = old.oauth?.toUninitialized(),
+                            description = configuration.description,
+                        ) == configuration
+                    }
+                    nextClients[name] = if (previous is McpAuthenticationBlockedClient) {
+                        previous
+                    } else {
+                        McpAuthenticationBlockedClient(name, previous?.listTools().orEmpty())
+                    }
                     continue
                 }
                 val retained = retainedOwners[name]

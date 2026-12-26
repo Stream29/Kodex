@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.mcp.backend
 
+import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpOAuthLoginPreparer
@@ -13,6 +14,7 @@ import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.McpSettings
 import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.mcp.impl.DefaultMcpOAuthClient
+import io.github.stream29.kodex.mcp.impl.McpClientImpl
 import io.github.stream29.kodex.mcp.impl.McpManagerImpl
 import io.github.stream29.kodex.mcp.impl.McpServiceImpl
 import io.github.stream29.kodex.utils.shellclient.HostShellClient
@@ -29,6 +31,9 @@ public actual fun CoroutineScope.createMcpManager(
 ): McpBackendManager = McpManagerImpl(store, service, loginPreparer, authorizingServers)
 
 public actual fun CoroutineScope.createMcpOAuthClient(): McpOAuthOperations = DefaultMcpOAuthClient()
+
+public actual suspend fun McpClient.awaitOrdinaryStdioInitialFailure(): Boolean =
+    (this as? McpClientImpl)?.awaitOrdinaryInitialFailure() ?: false
 
 public actual fun CoroutineScope.createMcpService(
     settings: StateFlow<McpSettings>,

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpService
 import io.github.stream29.kodex.mcp.contract.PreparedMcpOAuthLogin
 import io.github.stream29.kodex.mcp.contract.loginIdentity
+import io.github.stream29.kodex.mcp.contract.matchesPreparationTarget
 import io.github.stream29.kodex.mcp.contract.projectMcpServers
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlin.concurrent.atomics.AtomicBoolean
@@ -53,8 +54,6 @@ internal class McpManagerImpl(
     private val preparationSlotsMutex = Mutex()
     private val preparationSlots = mutableMapOf<String, PreparationSlot>()
     private val publishMutex = Mutex()
-    private val authenticationOverrides =
-        MutableStateFlow<Map<String, McpAuthenticationState>>(emptyMap())
     private val mutableServers = MutableStateFlow(projectNow())
     private val closed = AtomicBoolean(false)
 
@@ -81,12 +80,11 @@ internal class McpManagerImpl(
                 }
             }
             combine(
-                store.configurations,
+                store.management,
                 clientStates,
                 service.authentication,
-                authenticationOverrides,
                 authorizingServers ?: flowOf(emptySet()),
-            ) { _, _, _, _, _ -> Unit }
+            ) { _, _, _, _ -> Unit }
                 .collect { publishNow() }
         }
     }
@@ -121,7 +119,7 @@ internal class McpManagerImpl(
                         slot.current = ticket
                         activeTicket = ticket
                     }
-                    authenticationOverrides.value -= serverName
+                    store.clearPreparationFailures(setOf(serverName))
                     PreparationSnapshot(configuration, uninitialized, loginConfiguration, ticket)
                 }
 
@@ -152,7 +150,7 @@ internal class McpManagerImpl(
                         } catch (cancellation: CancellationException) {
                             throw cancellation
                         } catch (_: Throwable) {
-                            store.configurations.value
+                            store.management.value.configurations
                         }
                         if (!matchesPreparationSnapshot(latestConfigurations[serverName], snapshot.configuration, expectedRedirectUri)) {
                             throw IllegalStateException("MCP server '$serverName' changed during authorization.")
@@ -161,8 +159,9 @@ internal class McpManagerImpl(
                             "Authorization preparation failed",
                             snapshot.configuration.diagnosticSecrets(),
                         )
-                        authenticationOverrides.value +=
-                            serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
+                        store.recordPreparationFailure(
+                            snapshot.configuration, McpAuthenticationState.Failed(checkNotNull(diagnostic.message)),
+                        )
                         if (failure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
                         throw diagnostic
                     }
@@ -195,8 +194,9 @@ internal class McpManagerImpl(
                             snapshot.configuration.diagnosticSecrets() +
                                 listOfNotNull(prepared.client.clientSecret?.value).withUrlEncodings(),
                         )
-                        authenticationOverrides.value +=
-                            serverName to McpAuthenticationState.Failed(checkNotNull(diagnostic.message))
+                        store.recordPreparationFailure(
+                            snapshot.configuration, McpAuthenticationState.Failed(checkNotNull(diagnostic.message)),
+                        )
                         if (saveFailure is IllegalArgumentException) throw IllegalArgumentException(diagnostic.message)
                         throw diagnostic
                     }
@@ -232,7 +232,7 @@ internal class McpManagerImpl(
         }
         withContext(NonCancellable) {
             invalidatePreparations(listOf(serverName))
-            authenticationOverrides.value -= serverName
+            store.clearPreparationFailures(setOf(serverName))
         }
     }
 
@@ -257,14 +257,14 @@ internal class McpManagerImpl(
             }
             withContext(NonCancellable) {
                 invalidatePreparations(listOf(serverName))
-                authenticationOverrides.value -= serverName
+                store.clearPreparationFailures(setOf(serverName))
             }
         }
     }
 
     override suspend fun reconnect(serverName: String) {
         val client = service.clients.value[serverName] ?: run {
-            val reason = when (store.configurations.value[serverName]?.enabled) {
+            val reason = when (store.management.value.configurations[serverName]?.enabled) {
                 null -> McpOperationRejected.Reason.MissingServer
                 false -> McpOperationRejected.Reason.DisabledServer
                 true -> McpOperationRejected.Reason.ClientUnavailable
@@ -286,11 +286,12 @@ internal class McpManagerImpl(
         commit: suspend () -> Boolean,
     ): Boolean = command {
         if (!commit()) return@command false
-        val changedNames = (expect.keys + update.keys).filter { expect[it] != update[it] }
-        val invalidatedNames = changedNames.filter { !isSamePreparationTarget(expect[it], update[it]) }
-        withContext(NonCancellable) {
-            if (invalidatedNames.isNotEmpty()) invalidatePreparations(invalidatedNames)
-            authenticationOverrides.value -= changedNames.toSet()
+        val invalidatedNames = (expect.keys + update.keys).filterTo(mutableSetOf()) {
+            expect[it] != update[it] && !isSamePreparationTarget(expect[it], update[it])
+        }
+        if (invalidatedNames.isNotEmpty()) withContext(NonCancellable) {
+            invalidatePreparations(invalidatedNames)
+            store.clearPreparationFailures(invalidatedNames)
         }
         true
     }
@@ -339,13 +340,16 @@ internal class McpManagerImpl(
         }
     }
 
-    private fun projectNow(): List<McpManagedServerState> =
-        projectMcpServers(
-            configs = store.configurations.value,
+    private fun projectNow(): List<McpManagedServerState> {
+        val current = store.management.value
+        val states = projectMcpServers(
+            configs = current.configurations,
             clients = service.clients.value,
-            authStates = service.authentication.value + authenticationOverrides.value,
+            authStates = service.authentication.value + current.preparationFailures,
             authorizingServers = authorizingServers?.value.orEmpty(),
         )
+        return current.bind(states)
+    }
 
     private suspend fun publishNow() {
         publishMutex.withLock {
@@ -389,7 +393,7 @@ internal fun CoroutineScope.McpManagerImpl(
         authorizingServers = authorizingServers,
     )
 
-private fun McpOAuthConfiguration.toUninitialized(): McpOAuthConfiguration.Uninitialized =
+internal fun McpOAuthConfiguration.toUninitialized(): McpOAuthConfiguration.Uninitialized =
     McpOAuthConfiguration.Uninitialized(
         client = client,
         resource = resource,
@@ -400,10 +404,7 @@ private fun isSamePreparationTarget(
     before: McpServerConfiguration?,
     after: McpServerConfiguration?,
 ): Boolean =
-    before is McpServerConfiguration.StreamableHttp &&
-        after is McpServerConfiguration.StreamableHttp &&
-        before.url == after.url &&
-        before.oauth == after.oauth
+    before is McpServerConfiguration.StreamableHttp && after.matchesPreparationTarget(before.url, before.oauth)
 
 private fun matchesPreparationSnapshot(
     candidate: McpServerConfiguration?,

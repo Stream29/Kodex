@@ -23,19 +23,13 @@ public data class McpServerRef(
         require(owner != ResourceOwner.Platform) { "Only User and Tenant may own MCP servers." }
     }
 
-    public fun project(caller: UserContext, state: McpManagedServerState): McpManagedServerState? {
-        if (!owner.isVisibleTo(caller) || state.serverName != serverId) return null
-        val named = state.copy(serverName = name, serverId = serverId, owner = owner)
-        if (owner.canWriteBy(caller)) return named
-        return named.copy(
-            readOnly = true, headerNames = emptyList(), oauth = null, streamableHttpUrl = null,
-            description = "", stdioCommand = null,
-            authentication = if (state.authentication is McpAuthenticationState.Failed) {
-                McpAuthenticationState.Failed("Authentication failed.")
-            } else state.authentication,
-            connection = (state.connection as? McpClientState.Failed)?.copy(diagnostic = null) ?: state.connection,
-        )
+    public fun bind(state: McpManagedServerState): McpManagedServerState? {
+        if (state.serverName != serverId) return null
+        return state.copy(serverName = name, serverId = serverId, owner = owner)
     }
+
+    public fun project(caller: UserContext, state: McpManagedServerState): McpManagedServerState? =
+        bind(state)?.projectFor(caller)
 
     /** The underlying client and catalog remain shared. Never hand out its unguarded reconnect handle. */
     public fun bind(
@@ -61,4 +55,19 @@ public data class McpServerRef(
             }
         }
     }
+}
+
+/** Apply caller visibility to a summary already bound to its source row. */
+public fun McpManagedServerState.projectFor(caller: UserContext): McpManagedServerState? {
+    val boundOwner = owner ?: return null
+    if (serverId.isNullOrBlank() || boundOwner == ResourceOwner.Platform || !boundOwner.isVisibleTo(caller)) return null
+    if (boundOwner.canWriteBy(caller)) return this
+    return copy(
+        readOnly = true, headerNames = emptyList(), oauth = null, streamableHttpUrl = null,
+        description = "", stdioCommand = null,
+        authentication = if (authentication is McpAuthenticationState.Failed) {
+            McpAuthenticationState.Failed("Authentication failed.")
+        } else authentication,
+        connection = (connection as? McpClientState.Failed)?.copy(diagnostic = null) ?: connection,
+    )
 }

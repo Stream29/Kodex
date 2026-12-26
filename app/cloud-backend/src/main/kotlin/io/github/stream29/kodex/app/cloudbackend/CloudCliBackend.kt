@@ -488,7 +488,12 @@ internal class CloudCliBackend(
         val ref = mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName)
         val saved = settingsOutcome { mcpStore.setEnabled(user, ref, enabled) }
         mcpStore.servers(user, mcp).first().singleOrNull { it.serverId == saved.serverId && it.enabled == enabled }
-            ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, BusinessEffect.Accepted)
+            ?: throw BusinessRejected(
+                BusinessErrorCode.UNAVAILABLE,
+                BusinessEffect.Accepted,
+                message = "The MCP request for server ${saved.serverId} (enabled=$enabled) was accepted, " +
+                    "but the current status did not confirm that setting. Check `kodex mcp list` before making another change.",
+            )
     }
     override suspend fun reconnectMcpServer(serverName: String, scope: ResourceScope) =
         globalOutcome { admission.run { mcp.reconnect(mcpStore.requireServer(user, user.requireWriteOwner(scope), serverName).serverId) } }

@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.mcp.backend
 
+import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpConfigurationStore
 import io.github.stream29.kodex.mcp.contract.McpManager
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
@@ -71,6 +72,14 @@ public interface ManagedMcpService : McpService, CoroutineScope {
      */
     public suspend fun closeAndJoin()
 }
+
+/**
+ * Waits only for this local stdio owner's initial attempt. Returns true for an ordinary
+ * startup, handshake or catalog failure with no outstanding release, false otherwise.
+ * This historical result indicates neither current health nor permission to restart.
+ * Cancelling the wait does not cancel the connection attempt.
+ */
+public expect suspend fun McpClient.awaitOrdinaryStdioInitialFailure(): Boolean
 
 /**
  * Creates an independently cancellable MCP service under this scope.

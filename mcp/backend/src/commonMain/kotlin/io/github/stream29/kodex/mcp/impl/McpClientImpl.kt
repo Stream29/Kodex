@@ -88,6 +88,8 @@ internal class McpClientImpl(
         owner.reconnect()
     }
 
+    internal suspend fun awaitOrdinaryInitialFailure(): Boolean = owner.awaitOrdinaryInitialFailure()
+
     internal suspend fun <Value> call(
         block: suspend (Client) -> Value,
     ): McpClientCallResult<Value> = owner.call(sourceClient, block)
@@ -139,6 +141,11 @@ internal data class OwnerReleaseResult(
     val diagnostic: String? = null,
 )
 
+/**
+ * @property activeConnect The registered attempt, or null when none is registered.
+ * @property ordinaryInitialFailure Null until a stdio initial attempt records its outcome under
+ * [lifecycleMutex]. The first registration precedes client publication; manual attempts never overwrite it.
+ */
 @OptIn(ExperimentalAtomicApi::class, kotlinx.coroutines.DelicateCoroutinesApi::class)
 internal class McpClientOwner(
     private val scope: CoroutineScope,
@@ -152,7 +159,8 @@ internal class McpClientOwner(
     private val lifecycleMutex = Mutex()
     private val reconnectMutex = Mutex()
     private val snapshot = AtomicReference(OwnerSnapshot())
-    private var activeConnect: ConnectExecution? = null
+    private var activeConnect: Job? = null
+    private var ordinaryInitialFailure: Boolean? = null
     private val trackedCloses = mutableSetOf<Deferred<OwnerReleaseResult>>()
     private var unconfirmedStdioReason: String? = null
     private val closeResult = CompletableDeferred<OwnerReleaseResult>()
@@ -208,19 +216,21 @@ internal class McpClientOwner(
      * joins the same attempt rather than queuing a second start.
      */
     suspend fun startInitialConnect() {
-        val execution = lifecycleMutex.withLock {
+        lifecycleMutex.withLock {
             val current = snapshot.load()
-            if (current.state == McpClientState.Closed || activeConnect != null) return@withLock null
-            val nextGen = current.generation + 1L
-            val created = createConnectExecutionLocked(
-                generation = nextGen,
-                previousConnection = current.connection,
-                isAutomatic = true,
-            )
-            updateSnapshotLocked(OwnerSnapshot(nextGen, McpClientState.Connecting, connection = null))
-            created
-        } ?: return
-        execution.job.start()
+            if (current.state == McpClientState.Closed || activeConnect != null) return
+            startConnectLocked(current)
+        }
+    }
+
+    suspend fun awaitOrdinaryInitialFailure(): Boolean {
+        if (!isStdio) return false
+        val initial = lifecycleMutex.withLock {
+            ordinaryInitialFailure?.let { return it }
+            activeConnect ?: return false
+        }
+        initial.join()
+        return lifecycleMutex.withLock { ordinaryInitialFailure == true }
     }
 
     suspend fun reconnect() {
@@ -231,73 +241,67 @@ internal class McpClientOwner(
         }
         if (existing != null) {
             // Joining an in-flight automatic or manual attempt never cancels it on waiter cancel.
-            existing.done.await()
+            existing.join()
             return
         }
 
         reconnectMutex.withLock reconnect@{
-            val (execution, isInitiator) = lifecycleMutex.withLock {
+            val attempt = lifecycleMutex.withLock {
                 val current = snapshot.load()
                 if (current.state == McpClientState.Closed) return@reconnect
-                val inFlight = activeConnect
-                if (inFlight != null) {
-                    inFlight to false
-                } else {
-                    val blockedReason = unconfirmedStdioReason
-                    if (isStdio && blockedReason != null) {
-                        updateSnapshotLocked(
-                            current.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, blockedReason)),
-                        )
-                        return@reconnect
-                    }
-                    val nextGen = current.generation + 1L
-                    val created = createConnectExecutionLocked(
-                        generation = nextGen,
-                        previousConnection = current.connection,
-                        isAutomatic = false,
+                val blockedReason = unconfirmedStdioReason
+                if (isStdio && blockedReason != null) {
+                    updateSnapshotLocked(
+                        current.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, blockedReason)),
                     )
-                    updateSnapshotLocked(OwnerSnapshot(nextGen, McpClientState.Connecting, connection = null))
-                    created to true
+                    return@reconnect
                 }
+                startConnectLocked(current)
             }
-            if (isInitiator) {
-                execution.job.start()
-                try {
-                    execution.done.await()
-                } catch (cancelled: CancellationException) {
-                    execution.job.cancel(cancelled)
-                    withContext(NonCancellable) { execution.done.join() }
-                    throw cancelled
-                }
-            } else {
-                execution.done.await()
+            try {
+                attempt.join()
+            } catch (cancelled: CancellationException) {
+                attempt.cancel(cancelled)
+                withContext(NonCancellable) { attempt.join() }
+                throw cancelled
             }
         }
     }
 
-    private fun createConnectExecutionLocked(
-        generation: Long,
-        previousConnection: ActiveConnection?,
-        isAutomatic: Boolean,
-    ): ConnectExecution {
-        val done = CompletableDeferred<Unit>()
-        val previousClose = previousConnection?.let { beginCloseConnectionLocked(it) }
-        lateinit var execution: ConnectExecution
-        val job = scope.launch(start = CoroutineStart.LAZY) {
+    private fun startConnectLocked(current: OwnerSnapshot): Job {
+        val generation = current.generation + 1L
+        val previousClose = current.connection?.let(::beginCloseConnectionLocked)
+        updateSnapshotLocked(OwnerSnapshot(generation, McpClientState.Connecting))
+        // Enter even if already cancelled. Both opening and cleanup must reacquire lifecycleMutex.
+        val job = scope.launch(start = CoroutineStart.ATOMIC) {
+            val self = checkNotNull(currentCoroutineContext()[Job])
+            var ordinaryFailure = false
             try {
-                runAttempt(generation, previousClose)
+                ordinaryFailure = runAttempt(generation, previousClose)
             } finally {
                 withContext(NonCancellable) {
                     lifecycleMutex.withLock {
-                        if (activeConnect === execution) activeConnect = null
+                        if (activeConnect !== self) return@withLock
+                        val latest = snapshot.load()
+                        if (isStdio && ordinaryInitialFailure == null) {
+                            ordinaryInitialFailure = ordinaryFailure && self.isActive && unconfirmedStdioReason == null &&
+                                latest.generation == generation && latest.state is McpClientState.Failed
+                        }
+                        activeConnect = null
+                        if (!self.isActive && latest.generation == generation &&
+                            latest.state == McpClientState.Connecting && latest.connection == null
+                        ) {
+                            val reason = unconfirmedStdioReason ?: "Connection attempt cancelled."
+                            updateSnapshotLocked(
+                                latest.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, reason)),
+                            )
+                        }
                     }
-                    done.complete(Unit)
                 }
             }
         }
-        execution = ConnectExecution(generation, job, done, isAutomatic)
-        activeConnect = execution
-        return execution
+        activeConnect = job
+        return job
     }
 
     suspend fun <Value> call(
@@ -332,22 +336,22 @@ internal class McpClientOwner(
 
     suspend fun closeAndAwaitRelease(): OwnerReleaseResult {
         if (closeStarted.compareAndSet(expectedValue = false, newValue = true)) {
-            val (connectExec, pendingCloses) = lifecycleMutex.withLock {
+            val (attempt, pendingCloses) = lifecycleMutex.withLock {
                 val current = snapshot.load()
                 updateSnapshotLocked(OwnerSnapshot(current.generation + 1L, McpClientState.Closed, connection = null))
                 refreshTrigger.close()
                 current.connection?.let(::beginCloseConnectionLocked)
-                val exec = activeConnect
+                val connecting = activeConnect
                 activeConnect = null
-                exec to trackedCloses.toList()
+                connecting to trackedCloses.toList()
             }
             val result = withContext(NonCancellable) {
                 var unconfirmed = false
                 var unconfirmedDiag: String? = null
                 var combinedFailure: Throwable? = null
                 try {
-                    connectExec?.job?.cancel()
-                    connectExec?.done?.join()
+                    attempt?.cancel()
+                    attempt?.join()
                     val allCloses = lifecycleMutex.withLock {
                         (pendingCloses + trackedCloses).distinct()
                     }
@@ -511,10 +515,14 @@ internal class McpClientOwner(
         }
     }
 
+    /**
+     * @param previousClose Null when there was no installed connection to release first.
+     * @return True only for a published startup, handshake or catalog failure after confirmed cleanup.
+     */
     private suspend fun runAttempt(
         generation: Long,
         previousClose: Deferred<OwnerReleaseResult>?,
-    ) {
+    ): Boolean {
         if (previousClose != null) {
             val prevRelease = withContext(NonCancellable) { previousClose.await() }
             if (isStdio && !prevRelease.confirmed) {
@@ -522,19 +530,19 @@ internal class McpClientOwner(
                     ?: prevRelease.failure?.let(::diagnostic)
                     ?: "Previous stdio MCP process release could not be confirmed."
                 recordUnconfirmedAndFail(generation, reason)
-                return
+                return false
             }
         }
 
         lifecycleMutex.withLock {
             val current = snapshot.load()
-            if (current.state == McpClientState.Closed || current.generation != generation) return
+            if (current.state == McpClientState.Closed || current.generation != generation) return false
             val blocked = unconfirmedStdioReason
             if (isStdio && blocked != null) {
                 updateSnapshotLocked(
                     current.copy(state = McpClientState.Failed(McpClientFailureReason.Transport, blocked)),
                 )
-                return
+                return false
             }
         }
         currentCoroutineContext().ensureActive()
@@ -575,10 +583,9 @@ internal class McpClientOwner(
             ).distinct().joinToString("\n")
             if (isStdio && release != null && !release.releaseConfirmed) {
                 recordUnconfirmedAndFail(generation, detail)
-            } else {
-                publishFailureIfCurrent(generation, McpClientFailureReason.Transport, detail)
+                return false
             }
-            return
+            return publishFailureIfCurrent(generation, McpClientFailureReason.Transport, detail)
         }
 
         val client = Client(Implementation(name = "kodex", version = GeneratedKodexApplicationVersion))
@@ -595,32 +602,28 @@ internal class McpClientOwner(
             connectionClosed(generation, active, transportError.value)
         }
 
+        suspend fun failBeforeInstall(reason: McpClientFailureReason, failure: Throwable): Boolean {
+            val rel = closeActiveAndWait(active)
+            val detail = formatAttemptFailure(failure, transportError.value, rel)
+            if (isStdio && !rel.confirmed) {
+                recordUnconfirmedAndFail(generation, detail)
+                return false
+            }
+            return publishFailureIfCurrent(generation, reason, detail) && failure !is Error
+        }
+
         var installed = false
         var published = false
         try {
             currentCoroutineContext().ensureActive()
             val initialized = runCatchingCancellable { client.connect(transport) }
             initialized.exceptionOrNull()?.let { failure ->
-                val rel = closeActiveAndWait(active)
-                val detail = formatAttemptFailure(failure, transportError.value, rel)
-                if (isStdio && !rel.confirmed) {
-                    recordUnconfirmedAndFail(generation, detail)
-                } else {
-                    publishFailureIfCurrent(generation, McpClientFailureReason.Initialization, detail)
-                }
-                return
+                return failBeforeInstall(McpClientFailureReason.Initialization, failure)
             }
 
             val catalog = runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
                 .getOrElse { failure ->
-                    val rel = closeActiveAndWait(active)
-                    val detail = formatAttemptFailure(failure, transportError.value, rel)
-                    if (isStdio && !rel.confirmed) {
-                        recordUnconfirmedAndFail(generation, detail)
-                    } else {
-                        publishFailureIfCurrent(generation, McpClientFailureReason.ToolCatalog, detail)
-                    }
-                    return
+                    return failBeforeInstall(McpClientFailureReason.ToolCatalog, failure)
                 }
 
             if (transportClosed.value) {
@@ -631,7 +634,7 @@ internal class McpClientOwner(
                 } else {
                     publishFailureIfCurrent(generation, McpClientFailureReason.ConnectionLost, detail)
                 }
-                return
+                return false
             }
 
             currentCoroutineContext().ensureActive()
@@ -658,7 +661,7 @@ internal class McpClientOwner(
                         formatAttemptFailure(transportError.value, null, rel),
                     )
                 }
-                return
+                return false
             }
 
             currentCoroutineContext().ensureActive()
@@ -706,6 +709,7 @@ internal class McpClientOwner(
             }
             if (failure is Error) throw failure
         }
+        return false
     }
 
     private suspend fun closeActiveAndWait(active: ActiveConnection): OwnerReleaseResult =
@@ -741,17 +745,15 @@ internal class McpClientOwner(
         generation: Long,
         reason: McpClientFailureReason,
         detail: String,
-    ) {
-        withContext(NonCancellable) {
-            lifecycleMutex.withLock {
-                val current = snapshot.load()
-                if (current.generation == generation && current.state == McpClientState.Connecting) {
-                    logger.warn { "Failed to prepare MCP server $serverName: $reason. $detail" }
-                    updateSnapshotLocked(
-                        current.copy(state = McpClientState.Failed(reason, detail), connection = null),
-                    )
-                }
-            }
+    ): Boolean = withContext(NonCancellable) {
+        lifecycleMutex.withLock {
+            val current = snapshot.load()
+            if (current.generation != generation || current.state != McpClientState.Connecting) return@withLock false
+            logger.warn { "Failed to prepare MCP server $serverName: $reason. $detail" }
+            updateSnapshotLocked(
+                current.copy(state = McpClientState.Failed(reason, detail), connection = null),
+            )
+            true
         }
     }
 
@@ -810,13 +812,6 @@ private class ActiveConnection(
     val transportClosed: MutableStateFlow<Boolean>,
     val transportError: MutableStateFlow<Throwable?>,
     val closeDeferred: AtomicReference<Deferred<OwnerReleaseResult>?> = AtomicReference(null),
-)
-
-private class ConnectExecution(
-    val generation: Long,
-    val job: Job,
-    val done: CompletableDeferred<Unit>,
-    val isAutomatic: Boolean,
 )
 
 private data class OwnerSnapshot(
