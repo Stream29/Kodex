@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.identity.ResourceScope
@@ -25,6 +26,9 @@ import io.github.stream29.kodex.identity.TenantRole
 import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.mcp.contract.McpSecretDraft
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.contract.http.decodeValue
+import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -440,20 +444,21 @@ class FrontendHttpModelGoldenTest {
             }
         }
 
-        val resultSerializer = AgentControlStopResult.serializer()
+        val route = StatelessAgentRoutes.stop
         val wireTags = mapOf(
-            AgentControlStopResult.Requested to "Requested",
-            AgentControlStopResult.AlreadyRequested to "AlreadyRequested",
-            AgentControlStopResult.NoActiveLease to "NoActiveLease",
-            AgentControlStopResult.LeaseChanged to "LeaseChanged",
-            AgentControlStopResult.SettledParked to "SettledParked",
-            AgentControlStopResult.TargetChanged to "TargetChanged",
-            AgentControlStopResult.NoActiveWork to "NoActiveWork",
+            StopResult.Requested to "Requested",
+            StopResult.AlreadyRequested to "AlreadyRequested",
+            StopResult.NoActiveLease to "NoActiveLease",
+            StopResult.LeaseChanged to "LeaseChanged",
+            StopResult.SettledParked to "SettledParked",
+            StopResult.TargetChanged to "TargetChanged",
+            StopResult.NoActiveWork to "NoActiveWork",
         )
+        assertEquals(StopResult.entries.toSet(), wireTags.keys)
         for ((value, wire) in wireTags) {
-            val encoded = BusinessJson.encode(resultSerializer, value)
-            assertJsonEquals("\"$wire\"", encoded)
-            assertEquals(value, BusinessJson.decode(resultSerializer, encoded))
+            val expected = "\"$wire\""
+            assertJsonEquals(expected, route.encodeValue(value))
+            assertEquals(value, route.decodeValue(expected.encodeToByteArray()))
         }
     }
 
