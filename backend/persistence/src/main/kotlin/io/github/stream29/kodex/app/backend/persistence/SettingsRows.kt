@@ -10,6 +10,7 @@ import io.github.stream29.kodex.provider.SharedProviderResource
 import io.github.stream29.kodex.provider.SharedSettingsResources
 import io.github.stream29.kodex.provider.selectedValue
 import io.github.stream29.kodex.provider.withoutProvider
+import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
@@ -48,8 +49,11 @@ private const val SettingsMembershipFrom =
 private const val SettingsMembershipWhere =
     "WHERE a.user_id = ? AND a.tenant_id = ? AND a.deleting_at IS NULL"
 
-private fun decodeSettingsPatch(raw: String?): SharedSettingsPatch =
+internal fun decodeSettingsPatch(raw: String?): SharedSettingsPatch =
     Json.decodeFromString<SharedSettingsPatch>(raw ?: "{}")
+
+internal fun ResultSet.settingsDirs(index: Int): List<String> =
+    Json.decodeFromString<List<String>>(getString(index) ?: "[]").normalizedDirs()
 
 /** The user row anchors both optional settings rows in a single PostgreSQL snapshot. */
 private fun <T> JdbcTransaction.readSettingsRow(
@@ -102,7 +106,7 @@ internal fun JdbcTransaction.readSettings(
     val userRevision = rows.getLong(6)
     if (rows.wasNull()) return@readSettingsRow null
     val tenantRevision = rows.getLong(7)
-    fun dirs(index: Int) = Json.decodeFromString<List<String>>(rows.getString(index) ?: "[]").normalizedDirs()
+    fun dirs(index: Int) = rows.settingsDirs(index)
     val user = decodeSettingsPatch(rows.getString(1))
     val tenant = decodeSettingsPatch(rows.getString(2))
     val inherited = dirs(3)
@@ -191,11 +195,14 @@ internal fun JdbcTransaction.bindResources(
 internal fun JdbcTransaction.saveUserSettings(
     owner: ResourceOwner.User, expected: Long, patch: SharedSettingsPatch, rejected: List<String>, custom: List<String>,
 ): Boolean = with(UserSharedSettingsTable) {
+    val normalizedRejected = rejected.normalizedDirs()
+    val normalizedCustom = custom.normalizedDirs()
+    require(userLayerBytes(patch, normalizedRejected, normalizedCustom) <= BusinessBudget.SharedWrite.requestBytes)
     val now = pgClockTimestamp()
     fun write(row: UpdateBuilder<*>) {
         row[settingsJson] = Json.encodeToString(patch)
-        row[rejectedTenantContextDirsJson] = Json.encodeToString(rejected.normalizedDirs())
-        row[customContextDirsJson] = Json.encodeToString(custom.normalizedDirs())
+        row[rejectedTenantContextDirsJson] = Json.encodeToString(normalizedRejected)
+        row[customContextDirsJson] = Json.encodeToString(normalizedCustom)
         row[revision] = expected + 1
         row[updatedAt] = now
     }
@@ -206,10 +213,12 @@ internal fun JdbcTransaction.saveUserSettings(
 internal fun JdbcTransaction.saveTenantSettings(
     owner: ResourceOwner.Tenant, expected: Long, patch: SharedSettingsPatch, dirs: List<String>,
 ): Boolean = with(TenantSharedSettingsTable) {
+    val normalized = dirs.normalizedDirs()
+    require(tenantLayerBytes(patch, normalized) <= BusinessBudget.SharedWrite.requestBytes)
     val now = pgClockTimestamp()
     fun write(row: UpdateBuilder<*>) {
         row[settingsJson] = Json.encodeToString(patch)
-        row[contextDirsJson] = Json.encodeToString(dirs.normalizedDirs())
+        row[contextDirsJson] = Json.encodeToString(normalized)
         row[revision] = expected + 1
         row[updatedAt] = now
     }

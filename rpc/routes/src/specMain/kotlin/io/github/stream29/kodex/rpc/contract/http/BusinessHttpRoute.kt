@@ -51,6 +51,10 @@ public enum class BusinessBudget(
     W(256 * 1024, 4 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     WX(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),
+    // Two independently bounded layers plus their effective projection and snapshot envelope.
+    SharedQuery(QX.requestBytes, 4 * WX.requestBytes, QX.wait, QX.cancellation, QX.recovery, QX.streamIdleTimeout),
+    SharedStream(S.requestBytes, 4 * WX.requestBytes, S.wait, S.cancellation, S.recovery, S.streamIdleTimeout),
+    SharedWrite(WX.requestBytes, 4 * WX.requestBytes, WX.wait, WX.cancellation, WX.recovery, WX.streamIdleTimeout),
 }
 
 public enum class BusinessFamily { Global, Agent, Auth }

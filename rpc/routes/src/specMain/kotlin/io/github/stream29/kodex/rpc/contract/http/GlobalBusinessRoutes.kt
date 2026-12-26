@@ -84,16 +84,17 @@ public object GlobalBusinessRoutes {
             .post(RevokeTenantInvitationRequest.serializer(), Boolean.serializer(), W)
 
     public val getSharedSettings: BusinessHttpRoute<Unit, Unit, SharedSettingsSnapshot> =
-        g("G132", GlobalBusiness::getSharedSettings, "/settings/shared", Settings).get(SharedSettingsSnapshot.serializer(), QX)
+        g("G132", GlobalBusiness::getSharedSettings, "/settings/shared", Settings)
+            .get(SharedSettingsSnapshot.serializer(), SharedQuery)
     public val getSharedSettingsFlow: BusinessHttpRoute<Unit, Unit, SharedSettingsSnapshot> =
         g("G133", GlobalBusiness::getSharedSettingsFlow, "/settings/shared/changes", Settings)
-            .watch(noUrl, SharedSettingsSnapshot.serializer())
+            .get(noUrl, SharedSettingsSnapshot.serializer(), SharedStream, BusinessHttpResponse.Snapshot)
     public val compareAndSetUserSettings: BusinessHttpRoute<Unit, CompareAndSetUserSettingsRequest, SharedSettingsSnapshot?> =
         g("G134", GlobalBusiness::compareAndSetUserSettings, "/settings/shared/user/compare-and-set", Settings, INVALID_SETTINGS)
-            .post(CompareAndSetUserSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, WX)
+            .post(CompareAndSetUserSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, SharedWrite)
     public val compareAndSetTenantSettings: BusinessHttpRoute<Unit, CompareAndSetTenantSettingsRequest, SharedSettingsSnapshot?> =
         g("G135", GlobalBusiness::compareAndSetTenantSettings, "/settings/shared/tenant/compare-and-set", Settings, INVALID_SETTINGS)
-            .post(CompareAndSetTenantSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, WX)
+            .post(CompareAndSetTenantSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, SharedWrite)
     public val listUserNotificationHooks: BusinessHttpRoute<Unit, BusinessRequests.ListHooks, List<UserNotificationHook>> =
         g("G136", GlobalBusiness::listUserNotificationHooks, "/user/notification-hooks/list", Settings)
             .post(BusinessRequests.ListHooks.serializer(), ListSerializer(UserNotificationHook.serializer()), QX)

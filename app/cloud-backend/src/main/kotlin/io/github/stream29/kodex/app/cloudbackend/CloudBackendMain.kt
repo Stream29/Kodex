@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import ch.qos.logback.classic.LoggerContext
 import com.github.ajalt.clikt.core.Context
 import com.github.ajalt.clikt.core.CoreCliktCommand
 import com.github.ajalt.clikt.core.UsageError
@@ -32,6 +33,7 @@ import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.app.backend.persistence.CloudTurnStreaming
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserTenantStore
+import io.github.stream29.kodex.app.backend.persistence.preflightSharedSettings
 import io.github.stream29.kodex.app.backend.persistence.provisionTenantOwner
 import io.github.stream29.kodex.app.backend.persistence.PostgresAuthTokenStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresEnvironmentStore
@@ -70,6 +72,7 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.slf4j.LoggerFactory
 
 private val cliLogger by lazy { KotlinLogging.logger {} }
 
@@ -89,6 +92,7 @@ internal fun buildCloudBackendCli(serve: ServeCommand = ServeCommand()): CoreCli
     KodexCloudBackendCommand().subcommands(
         serve,
         MigrateCommand(),
+        PreflightSharedSettingsCommand(),
         AotTrainCommand(),
         UserCommand().subcommands(UserInitCommand(), UserResetPasswordCommand()),
         TokenCommand().subcommands(
@@ -214,6 +218,30 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
                 verifyReadOnlySqlRole(database, roUser)
             }
         }
+    }
+}
+
+private class PreflightSharedSettingsCommand : PostgresCliCommand(name = "preflight-shared-settings") {
+    override fun help(context: Context): String = "Check stored shared settings against the wire budget without writing."
+
+    override fun run() {
+        // This standalone command uses only Clikt output; pool/transaction logs can include raw failures.
+        (LoggerFactory.getILoggerFactory() as LoggerContext).stop()
+        val valid = try {
+            openPostgresDatabase(includeReadOnly = false).use { database ->
+                preflightSharedSettings(database) { scope, key, revision, bytes ->
+                    echo(buildJsonObject {
+                        put("scope", scope.name.lowercase())
+                        put("key", key)
+                        put("revision", revision)
+                        if (bytes != null) put("bytes", bytes)
+                    }.toString(), err = true)
+                }
+            }
+        } catch (_: Exception) {
+            throw UsageError("Shared settings preflight incomplete. Check the database, schema, version and read access.")
+        }
+        if (!valid) throw UsageError("Shared settings preflight rejected one or more layers.")
     }
 }
 
