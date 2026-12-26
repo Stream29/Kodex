@@ -195,7 +195,7 @@ All histogram units are seconds; Prometheus exposes classic `_bucket`, `_sum` an
 | `kodex.telemetry.heartbeat` (`s`) | `kodex_telemetry_heartbeat_seconds` | Resource labels only; JVM Unix seconds recorded every SDK collection cycle, independent of agent sampling |
 | `kodex.http.server.requests` (`{request}`) | `kodex_http_server_requests_total` | `route` (template), `method`, `status_code`, `outcome` (`success`, `client_error`, `server_error`, `cancelled`); business-route diagnostics only, excluded from HTTP completion totals |
 | `kodex.sse.handshake_to_first_business_frame` (`s`) | `kodex_sse_handshake_to_first_business_frame_seconds` | `route`, `outcome` (`first_frame`, `terminated_before_first_frame`) |
-| `kodex.sse.connection.duration` (`s`) | `kodex_sse_connection_duration_seconds` | `route`, `termination_reason` (`completed`, `error`, `cancelled`, `revoked`, `expired`, `timeout`, `unknown`) |
+| `kodex.sse.connection.duration` (`s`) | `kodex_sse_connection_duration_seconds` | `route`, `termination_reason` (`completed`, `stale_cursor`, `error`, `cancelled`, `revoked`, `expired`, `timeout`, `unknown`); `completed` marks normal completion, while `stale_cursor` marks an A53 `STREAM_NOT_CURRENT` error frame written locally after the handshake. |
 | `kodex.turn.enqueue.wait` (`s`) | `kodex_turn_enqueue_wait_seconds` | `outcome` (`claimed`, `cancelled`, `expired`, `unknown`) |
 | `kodex.turn.execution.duration` (`s`) | `kodex_turn_execution_duration_seconds` | `stage` (`execution`, `model`, `other`), `outcome` (`success`, `failure`, `cancelled`) |
 

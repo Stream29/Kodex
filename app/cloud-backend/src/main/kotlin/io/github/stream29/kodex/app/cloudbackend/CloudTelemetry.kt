@@ -175,12 +175,16 @@ internal class CloudTelemetry private constructor(
             measurement.record(System.currentTimeMillis() / 1000.0)
         }
     private val sseFirstFrame: DoubleHistogram? = if (httpMetricsEnabled) {
-        meter.histogramBuilder("kodex.sse.handshake_to_first_business_frame").setUnit("s").build()
+        meter.histogramBuilder("kodex.sse.handshake_to_first_business_frame")
+            .setExplicitBucketBoundariesAdvice(listOf(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0))
+            .setUnit("s").build()
     } else {
         null
     }
     private val sseDuration: DoubleHistogram? = if (httpMetricsEnabled) {
-        meter.histogramBuilder("kodex.sse.connection.duration").setUnit("s").build()
+        meter.histogramBuilder("kodex.sse.connection.duration")
+            .setExplicitBucketBoundariesAdvice(listOf(1.0, 5.0, 15.0, 60.0, 300.0, 900.0, 1800.0, 3600.0, 14400.0))
+            .setUnit("s").build()
     } else {
         null
     }
@@ -188,8 +192,12 @@ internal class CloudTelemetry private constructor(
     val providerAttemptDuration = meter.histogramBuilder("kodex.provider.attempt.duration")
         .setExplicitBucketBoundariesAdvice(listOf(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0))
         .setUnit("s").build()
-    val enqueueWait = meter.histogramBuilder("kodex.turn.enqueue.wait").setUnit("s").build()
-    val executionDuration = meter.histogramBuilder("kodex.turn.execution.duration").setUnit("s").build()
+    val enqueueWait = meter.histogramBuilder("kodex.turn.enqueue.wait")
+        .setExplicitBucketBoundariesAdvice(listOf(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 5.0, 10.0, 25.0, 30.0, 50.0))
+        .setUnit("s").build()
+    val executionDuration = meter.histogramBuilder("kodex.turn.execution.duration")
+        .setExplicitBucketBoundariesAdvice(listOf(0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 100.0, 180.0, 600.0, 1800.0, 5000.0))
+        .setUnit("s").build()
     val modelCalls = meter.counterBuilder("kodex.model.calls").setUnit("{call}").build()
     val turns = meter.counterBuilder("kodex.turns").setUnit("{turn}").build()
     val controlObserver = controlEnqueueObserver()
@@ -288,7 +296,7 @@ internal class CloudTelemetry private constructor(
                     .put("first_business_frame", event.firstFrameObserved)
                     .put("termination_reason", when (event.outcome) {
                         BusinessOutcome.Ok, BusinessOutcome.Eof -> "completed"
-                        BusinessOutcome.Error -> "error"
+                        BusinessOutcome.Error -> if (event.isExpectedStaleCursor()) "stale_cursor" else "error"
                         BusinessOutcome.Cancelled -> "cancelled"
                         BusinessOutcome.Revoked -> "revoked"
                         BusinessOutcome.Expired -> "expired"

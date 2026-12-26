@@ -37,6 +37,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
@@ -504,6 +505,13 @@ internal data class BusinessObservationEvent(
     val subscriptionEnd: BusinessSubscriptionEnd? = null,
 )
 
+internal fun isStaleStreamingCursor(operation: String, code: BusinessErrorCode?): Boolean =
+    operation == StatelessAgentRoutes.streamingContent.id && code == BusinessErrorCode.STREAM_NOT_CURRENT
+
+internal fun BusinessObservationEvent.isExpectedStaleCursor(): Boolean =
+    sse && stage == BusinessStage.End && outcome == BusinessOutcome.Error &&
+        (status == 409 || status == 200) && isStaleStreamingCursor(operation, code)
+
 private val businessLogger = KotlinLogging.logger {}
 
 private fun formatBusinessObservation(event: BusinessObservationEvent, slow: Boolean): String =
@@ -546,7 +554,8 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
         BusinessStage.End -> when {
             event.outcome != BusinessOutcome.Ok &&
                 event.outcome != BusinessOutcome.Eof &&
-                event.outcome != BusinessOutcome.Cancelled ->
+                event.outcome != BusinessOutcome.Cancelled &&
+                !event.isExpectedStaleCursor() ->
                 businessLogger.warn { formatBusinessObservation(event, slow) }
             slow -> businessLogger.info { formatBusinessObservation(event, slow) }
             else -> businessLogger.debug { formatBusinessObservation(event, slow) }
@@ -754,6 +763,24 @@ internal class BusinessObservation(
             error.effect,
             (failure as? BusinessSubscriptionStopped)?.reason,
         )
+    }
+
+    fun finishStaleCursor(call: RoutingCall, failure: Exception, staleError: BusinessError, writeFailure: Exception?) {
+        // Jetty can report a write fault and cancel the producer even if writeFrame returned normally.
+        val writer = writerFailure.get()
+        fun Throwable.isWriteFault(): Boolean =
+            this !is CancellationException && !isClosedBusinessTransport() &&
+                !(this is Exception && isWriteInterrupted(call, this))
+
+        val fault = writeFailure?.takeIf { it.isWriteFault() } ?: writer?.takeIf { it.isWriteFault() }
+        when {
+            fault is BusinessSlowWriter ->
+                finish(BusinessOutcome.SlowWriter, 200, BusinessErrorCode.DEADLINE_EXCEEDED, BusinessSseLimitReason.SlowWriter)
+            fault != null -> error(fault as? Exception ?: Exception(fault), 200)
+            writeFailure != null || writer != null || isWriteInterrupted(call) || call.peerClosed() ->
+                finish(BusinessOutcome.Cancelled, 200)
+            else -> finishFailure(failure, staleError, 200)
+        }
     }
 
     fun terminalWriteLimited(reason: BusinessSseLimitReason) {

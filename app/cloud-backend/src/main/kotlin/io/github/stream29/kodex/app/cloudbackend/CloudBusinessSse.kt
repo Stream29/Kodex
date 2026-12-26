@@ -168,23 +168,30 @@ internal suspend fun <P, B, R> RoutingCall.writeBusinessStream(
                     abortBusinessTransport(failure)
                 } catch (failure: Exception) {
                     // Known read/authorization error between complete frames; no second HTTP response.
-                    val error = observation.error(failure, 200)
-                    try {
+                    val error = observation.classifyBusinessFailure(failure)
+                    val stale = isStaleStreamingCursor(spec.id, error.code)
+                    if (!stale) observation.finishFailure(failure, error, 200)
+                    val writeFailure = try {
                         val terminal = BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error)
                         subscriptions.encodeFrame(terminal, spec.budget.responseBytes).use {
                             channel.writeFrame(it.bytes, timing.write)
                         }
+                        null
                     } catch (cancelled: CancellationException) {
                         observation.isWriteInterrupted(this@writeBusinessStream, cancelled)
-                        channel.cancel(cancelled)
-                        throw cancelled
-                    } catch (writeFailure: Exception) {
-                        observation.observeWriteFailure(writeFailure)
-                        when (writeFailure) {
+                        cancelled
+                    } catch (cause: Exception) {
+                        observation.observeWriteFailure(cause)
+                        when (cause) {
                             is BusinessSlowWriter -> observation.terminalWriteLimited(BusinessSseLimitReason.SlowWriter)
-                            is BusinessRejected -> writeFailure.sseLimit?.let(observation::terminalWriteLimited)
+                            is BusinessRejected -> cause.sseLimit?.let(observation::terminalWriteLimited)
                         }
+                        cause
+                    }
+                    if (stale) observation.finishStaleCursor(this@writeBusinessStream, failure, error, writeFailure)
+                    if (writeFailure != null) {
                         channel.cancel(writeFailure)
+                        if (writeFailure is CancellationException) throw writeFailure
                         abortBusinessTransport(writeFailure)
                     }
                 }
