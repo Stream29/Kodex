@@ -109,6 +109,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.ContinuationInterceptor
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
@@ -625,6 +627,7 @@ public class OpenAiClient internal constructor(
             telemetry?.prepareSse()
             val prepared = prepareResponsesRequest(request, target)
             val zstdAvailable = zstdSupport.isAvailable()
+            val beforeSendContext = currentCoroutineContext().minusKey(Job).minusKey(ContinuationInterceptor)
             val events = httpClient.postResponsesSseFrames(
                 socketTimeoutMillis = maxOf(config.sseSocketTimeoutMillis, config.sseIdleTimeoutMillis),
                 observed = telemetry,
@@ -652,7 +655,9 @@ public class OpenAiClient internal constructor(
                 attributes.put(OpenAiRequestModeKey, requestMode)
                 applyCodexResponsesHeaders(request, turnState) { name, value -> headers[name] = value }
                 applyResponsesCompression(prepared, zstdAvailable)
-                if (beforeSend != null) attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { beforeSend() })
+                if (beforeSend != null) {
+                    attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { withContext(beforeSendContext) { beforeSend() } })
+                }
                 protocol = attributes.getOrNull(ProtocolKey) ?: OpenAiResponsesProtocol.Unknown
                 text = diagnosticText()
                 attributes.put(OpenAiResponseAttemptStartKey) {
@@ -771,6 +776,7 @@ public class OpenAiClient internal constructor(
                 val attempt = CompactionAttempt(purpose, prepared, clock.markNow())
                 budget.attempt = attempt
                 var attemptFailure: Throwable? = null
+                val beforeSendContext = currentCoroutineContext().minusKey(Job).minusKey(ContinuationInterceptor)
                 try {
                     httpClient.streamRemoteCompactionEvents(
                         budget = budget,
@@ -785,7 +791,9 @@ public class OpenAiClient internal constructor(
                         headers[HeaderCodexBetaFeatures] = RemoteCompactionV2Feature
                         applyCodexResponsesHeaders(wireRequest) { name, value -> headers[name] = value }
                         applyResponsesCompression(prepared, zstdAvailable)
-                        if (beforeSend != null) attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { beforeSend() })
+                        if (beforeSend != null) {
+                            attributes.put(OpenAiBeforeSendKey, OpenAiBeforeSendCheck { withContext(beforeSendContext) { beforeSend() } })
+                        }
                     }.collectRemoteCompactionV2Response(text = diagnosticText)
                 } catch (failure: Throwable) {
                     try {
