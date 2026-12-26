@@ -5,6 +5,8 @@ import io.github.stream29.kodex.app.backend.persistence.schema.requireCloudSetti
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.BoundSharedResources
+import io.github.stream29.kodex.provider.ProviderManager
+import io.github.stream29.kodex.provider.selectedValue
 import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
@@ -14,11 +16,27 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 /** No process-wide effective value: callers and agents must supply their own identity. */
-public class PostgresUnifiedSettingsStore private constructor(private val database: PostgresDatabase) {
+public class PostgresUnifiedSettingsStore private constructor(
+    private val database: PostgresDatabase,
+    private val providerManager: (() -> ProviderManager)?,
+) {
     public companion object {
-        public suspend fun open(database: PostgresDatabase): PostgresUnifiedSettingsStore {
+        /** Database-only hosts validate resources without a local search catalog. */
+        public suspend fun open(database: PostgresDatabase): PostgresUnifiedSettingsStore =
+            initialize(database, null)
+
+        /** Catalog hosts supply the same live manager that uses this store for runtime binding. */
+        public suspend fun open(
+            database: PostgresDatabase,
+            providerManager: () -> ProviderManager,
+        ): PostgresUnifiedSettingsStore = initialize(database, providerManager)
+
+        private suspend fun initialize(
+            database: PostgresDatabase,
+            providerManager: (() -> ProviderManager)?,
+        ): PostgresUnifiedSettingsStore {
             withContext(database.ioDispatcher) { requireCloudSettingsSchema(database) }
-            return PostgresUnifiedSettingsStore(database)
+            return PostgresUnifiedSettingsStore(database, providerManager)
         }
     }
 
@@ -44,15 +62,13 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
         patch: SharedSettingsPatch,
         rejectedTenantContextDirs: List<String>,
         userCustomContextDirs: List<String>,
-    ): SharedSettingsSnapshot? = database.suspendTransaction {
-        val owner = ResourceOwner.User(caller.userId, caller.tenantId)
-        val matches = validateWrite(caller, owner, expectedUserRevision, patch)
+    ): SharedSettingsSnapshot? = compareAndSet(
+        caller, ResourceOwner.User(caller.userId, caller.tenantId), expectedUserRevision, patch,
+    ) { owner, matches ->
         val rejected = rejectedTenantContextDirs.normalizedDirs()
         val custom = userCustomContextDirs.normalizedDirs()
         require(userLayerBytes(patch, rejected, custom) <= BusinessBudget.SharedWrite.requestBytes)
-        if (matches && saveUserSettings(owner, expectedUserRevision, patch, rejected, custom)) {
-            readSettings(caller)
-        } else null
+        matches && saveUserSettings(owner, expectedUserRevision, patch, rejected, custom)
     }
 
     public suspend fun compareAndSetTenant(
@@ -60,16 +76,38 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
         expectedTenantRevision: Long,
         patch: SharedSettingsPatch,
         tenantContextDirs: List<String>,
-    ): SharedSettingsSnapshot? = database.suspendTransaction {
-        val owner = ResourceOwner.Tenant(caller.tenantId)
-        val matches = validateWrite(caller, owner, expectedTenantRevision, patch)
+    ): SharedSettingsSnapshot? = compareAndSet(
+        caller, ResourceOwner.Tenant(caller.tenantId), expectedTenantRevision, patch,
+    ) { owner, matches ->
         val dirs = tenantContextDirs.normalizedDirs()
         require(tenantLayerBytes(patch, dirs) <= BusinessBudget.SharedWrite.requestBytes)
-        if (matches && saveTenantSettings(owner, expectedTenantRevision, patch, dirs)) readSettings(caller) else null
+        matches && saveTenantSettings(owner, expectedTenantRevision, patch, dirs)
+    }
+
+    private suspend fun <O : ResourceOwner> compareAndSet(
+        caller: UserContext, owner: O, expected: Long, patch: SharedSettingsPatch,
+        save: JdbcTransaction.(O, Boolean) -> Boolean,
+    ): SharedSettingsSnapshot? {
+        // Never wait for the manager's writes mutex while holding database locks.
+        val searchId = patch.webSearchProvider.selectedValue
+        val checkSearch = if (providerManager != null && searchId != null) {
+            providerManager().prepareWebSearchCheck(caller, searchId)
+        } else null
+        return database.suspendTransaction {
+            var afterCas: (() -> Unit)? = null
+            val matches = validateWrite(caller, owner, expected, patch) { target, generation ->
+                if (checkSearch != null) afterCas = { checkSearch(target, generation) }
+            }
+            if (!save(owner, matches)) return@suspendTransaction null
+            // A model can disappear while the CAS waits on the settings row. Reject before commit.
+            afterCas?.invoke()
+            readSettings(caller)
+        }
     }
 
     private fun JdbcTransaction.validateWrite(
         caller: UserContext, owner: ResourceOwner, expected: Long, patch: SharedSettingsPatch,
+        onLockedSearch: (ResourceOwner, Long) -> Unit,
     ): Boolean {
         require(expected in 0 until Long.MAX_VALUE)
         requireResourceWrite(caller, owner)
@@ -85,7 +123,8 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
             webSearchProvider = patch.webSearchProvider.changedFrom(old.webSearchProvider),
             imageProvider = patch.imageProvider.changedFrom(old.imageProvider),
         )
-        bindResources(owner, evalSharedSettings(changes, SharedSettingsPatch()), forWrite = true).requireValidReferences()
+        bindResources(owner, evalSharedSettings(changes, SharedSettingsPatch()), forWrite = true, onLockedSearch = onLockedSearch)
+            .requireValidReferences()
         return true
     }
 }

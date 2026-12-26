@@ -143,6 +143,7 @@ internal fun JdbcTransaction.readSettings(
 /** One bounded query, including the environment behind an ACP client. No credentials leave SQL. */
 internal fun JdbcTransaction.bindResources(
     owner: ResourceOwner, settings: EffectiveSharedSettings, forWrite: Boolean,
+    onLockedSearch: ((ResourceOwner, Long) -> Unit)? = null,
 ): BoundSharedResources {
     val runner = settings.defaultRunner.selectedValue
     val responsesProviderId = (runner as? SharedRunnerDefault.Responses)?.providerId
@@ -166,7 +167,7 @@ internal fun JdbcTransaction.bindResources(
     val clients = mutableMapOf<String, SharedAcpResource>()
     val environments = mutableMapOf<String, ResourceOwner>()
     val sql = """WITH scope AS (SELECT ?::text AS tenant, ?::text AS principal),
-        p AS (SELECT id, owner_kind, tenant_id, user_id, capabilities_json, protocol,
+        p AS (SELECT id, owner_kind, tenant_id, user_id, capabilities_json, protocol, generation,
                     health = 'active' AND CASE WHEN protocol = 'chatgpt_oauth'
                         THEN nullif(btrim(access_token), '') IS NOT NULL
                         ELSE nullif(btrim(api_key), '') IS NOT NULL END AS usable
@@ -179,9 +180,9 @@ internal fun JdbcTransaction.bindResources(
               WHERE (environment_id = ? OR environment_id IN (SELECT environment_id FROM c))
                 AND tenant_id = tenant AND (user_id IS NULL OR user_id = principal) AND revoked_at IS NULL
               ORDER BY environment_id $lock)
-        SELECT 'provider', id, owner_kind, tenant_id, user_id, capabilities_json, protocol FROM p WHERE usable OR ?
-        UNION ALL SELECT 'acp', config_id, owner_kind, tenant_id, user_id, environment_id, NULL FROM c
-        UNION ALL SELECT 'environment', environment_id, owner_kind, tenant_id, user_id, NULL, NULL FROM e"""
+        SELECT 'provider', id, owner_kind, tenant_id, user_id, capabilities_json, protocol, generation FROM p WHERE usable OR ?
+        UNION ALL SELECT 'acp', config_id, owner_kind, tenant_id, user_id, environment_id, NULL, NULL::bigint FROM c
+        UNION ALL SELECT 'environment', environment_id, owner_kind, tenant_id, user_id, NULL, NULL, NULL::bigint FROM e"""
     (connection.connection as Connection).prepareStatement(sql).use { statement ->
         statement.setString(1, owner.dbTenantId)
         statement.setString(2, owner.dbUserId)
@@ -204,6 +205,7 @@ internal fun JdbcTransaction.bindResources(
                             capabilities - ProviderCapability.Llm
                         } else capabilities
                         providers[id] = SharedProviderResource(target, supported)
+                        if (forWrite && id == webSearchProviderId) onLockedSearch?.invoke(target, rows.getLong(8))
                     }
                     "acp" -> clients[id] = SharedAcpResource(target, rows.getString(6))
                     "environment" -> environments[id] = target

@@ -273,7 +273,7 @@ internal class CloudBackendAssembly(
         val tokenStore = PostgresAuthTokenStore(database, onRevoked = onRevoked)
         val environmentStore = PostgresEnvironmentStore(database, onRevoked = onRevoked)
         val mcpObserver = if (role.runsApi) PostgresMcpAuthorizingObserver.open(database, sharedRedis, namespace) else null
-        val unified = PostgresUnifiedSettingsStore.open(database)
+        val unified = PostgresUnifiedSettingsStore.open(database) { checkNotNull(providerManager) }
         val login = OpenAiLoginClient().also { loginClient = it }
         val api = createClient().also { client = it }
         val providers = ProviderManager(

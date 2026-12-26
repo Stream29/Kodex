@@ -27,6 +27,14 @@ private val DeepSeekSearchModels = listOf(OpenAiModelId("deepseek-flash"), OpenA
 
 internal data class WebSearchSelection(val model: OpenAiModelId, val effort: ReasoningEffort.Known?)
 
+/** A cold catalog is distinct from a successful fetch with no eligible rows. */
+internal fun ProviderCatalogSnapshot.requireWebSearchCandidateIfKnown(
+    protocol: ProviderProtocol,
+    capabilities: Set<ProviderCapability>,
+) {
+    if (rawRemoteModels != null) requireNotNull(selectWebSearchModel(protocol, capabilities))
+}
+
 internal fun ProviderCatalogSnapshot.selectWebSearchModel(
     protocol: ProviderProtocol,
     capabilities: Set<ProviderCapability>,

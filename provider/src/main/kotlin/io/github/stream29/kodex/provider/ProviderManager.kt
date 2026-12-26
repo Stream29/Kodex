@@ -18,6 +18,7 @@ import io.github.stream29.kodex.provider.catalog.providerRejection
 import io.github.stream29.kodex.backend.http.providerDenial
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.isVisibleTo
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogStatus
@@ -107,7 +108,7 @@ public class ProviderManager(
     private var lastPublishedRecordsRevision = -1L
     private var lastPublishedSnapshots: Map<String, ProviderCatalogSnapshot> = emptyMap()
     private var oauthRefreshJob: Job? = null
-    private var closed = false
+    @Volatile private var closed = false
 
     internal val catalogManager: MultiProviderModelCatalogManager =
         childScope.ownedMultiProviderModelCatalogManager(openAiClient)
@@ -129,6 +130,36 @@ public class ProviderManager(
 
     public fun providersFlow(caller: UserContext): Flow<List<ProviderSummary>> = providerCatalogs
         .map { entries -> entries.mapNotNull { it.provider.forCaller(caller) } }.distinctUntilChanged()
+
+    /**
+     * Prepare before the settings transaction. Invoke only for a new search binding after its CAS
+     * succeeds, with the owner and generation of the locked provider. The check reads this replica's
+     * latest snapshot synchronously, without refreshing or following a replacement store.
+     */
+    public suspend fun prepareWebSearchCheck(
+        caller: UserContext,
+        providerId: String,
+    ): (ResourceOwner, Long) -> Unit = writes.withLock<(ResourceOwner, Long) -> Unit> {
+        val record = loadedRecords[providerId]?.takeIf { it.owner.isVisibleTo(caller) }
+            ?: return@withLock { _, _ -> throw IllegalArgumentException("Search provider unavailable.") }
+        val owner = record.owner
+        val generation = record.generation
+        val protocol = record.protocol
+        val capabilities = record.capabilities
+        val store = catalogManager.storeOrNull(providerId)
+        return@withLock { lockedOwner, lockedGeneration ->
+            require(lockedOwner == owner && lockedGeneration == generation)
+            val snapshot = if (store == null) {
+                require(catalogManager.storeOrNull(providerId) == null)
+                null
+            } else {
+                requireNotNull(catalogManager.currentSnapshot(providerId, store))
+            }
+            // Shutdown can remove a store or clear its remote rows before the other signal arrives.
+            require(!closed && childScope.isActive)
+            if (snapshot != null) snapshot.requireWebSearchCandidateIfKnown(protocol, capabilities)
+        }
+    }
 
     /**
      * Loads providers, starts local catalog reconciliation and cross-replica change sync, and
