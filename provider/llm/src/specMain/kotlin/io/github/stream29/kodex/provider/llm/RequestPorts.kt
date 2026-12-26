@@ -70,6 +70,13 @@ public interface RequestControl {
      */
     public suspend fun isTurnWriteRevoked(cause: Exception): Boolean = false
 
+    /**
+     * True only if the request's original lease and turn clock are live at the time of the read,
+     * including while cancelling. This does not authorize ordinary writes. Defaults to no proof.
+     * @throws Exception if the lease cannot be read.
+     */
+    public suspend fun holdsTurnLease(): Boolean = false
+
     public fun observePreemptingControl(): Flow<Unit>
     public suspend fun hasValidPreemptingControl(): Boolean
     public suspend fun currentControlsVersion(): Long

@@ -303,9 +303,12 @@ internal class TurnOwner(
     private fun TurnState.Active.matchesLease(): Boolean =
         leaseId == this@TurnOwner.leaseId && turnClock == this@TurnOwner.turnClock
 
-    private suspend fun ownedLease(): TurnState.Active =
+    private suspend fun ownedLeaseOrNull(): TurnState.Active? =
         (store.getTurnState(agentId) as? TurnState.Active)?.takeIf { it.matchesLease() }
-            ?: throw TurnOwnershipLost(leaseId)
+
+    private suspend fun ownedLease(): TurnState.Active = ownedLeaseOrNull() ?: throw TurnOwnershipLost(leaseId)
+
+    override suspend fun holdsTurnLease(): Boolean = ownedLeaseOrNull() != null
 
     private fun Exception.confirmsWriteRevocation(): Boolean =
         !job.isActive || this is TurnStopRequested || this is TurnOwnershipLost && lostLeaseId == leaseId

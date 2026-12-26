@@ -978,6 +978,7 @@ internal class AcpLlmProvider(
                                 },
                                 onUpdate = { updates.trySend(it) },
                                 onQuarantineRequired = { durablyQuarantine() },
+                                canSendStopCancel = host::holdsTurnLease,
                                 canPreempt = { host.hasValidPreemptingControl() },
                             )
                             Result.success(outcome)

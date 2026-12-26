@@ -1162,7 +1162,7 @@ internal class AcpBridgeHandle(
         onSendEntered: () -> Unit = {},
         onUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
         onQuarantineRequired: suspend () -> Unit = {},
-        canSendStopCancel: suspend () -> Boolean = { true },
+        canSendStopCancel: suspend () -> Boolean,
         canPreempt: suspend () -> Boolean = { false },
     ): AcpPromptOutcome = coroutineScope {
         val (active, expectedProcess) = mutex.withLock {
@@ -1494,30 +1494,31 @@ internal class AcpBridgeHandle(
                 } else {
                     // Explicit Stop (A34): only if original lease still held, prompt send completed,
                     // R is still undecided, and no prior cancel write was entered (n == 0).
-                    val shouldSendStopCancel = gate != null &&
+                    if (gate != null &&
                         !gate.isSealed() &&
                         gate.isPromptSendCompleted() &&
-                        gate.cancelWritesEnteredSnapshot() == 0 &&
+                        gate.cancelWritesEnteredSnapshot() == 0
+                    ) {
                         try {
-                            canSendStopCancel()
-                        } catch (_: Exception) {
-                            false
-                        }
-                    if (shouldSendStopCancel) {
-                        val entered = gate.tryEnterCancelWrite {
-                            attachment === active && active.identity === expectedIdentity && active.bridge.isOpen
-                        }
-                        if (entered != null) {
-                            try {
-                                withTimeoutOrNull(CancelWriteTimeoutMs) {
+                            withTimeoutOrNull(CancelWriteTimeoutMs) {
+                                val held = try {
+                                    canSendStopCancel()
+                                } catch (_: Exception) {
+                                    false
+                                }
+                                if (!held || !currentCoroutineContext().isActive) return@withTimeoutOrNull
+                                gate.tryEnterCancelWrite {
+                                    attachment === active && active.identity === expectedIdentity && active.bridge.isOpen
+                                } ?: return@withTimeoutOrNull
+                                try {
                                     active.bridge.sendCancelLineRaw(externalSessionId)
+                                } finally {
+                                    gate.finishCancelWrite(succeeded = false)
                                 }
-                            } catch (failure: Exception) {
-                                AcpHandleLogger.debug(failure) {
-                                    "Could not send ACP Stop cancel for $externalSessionId; closing bridge."
-                                }
-                            } finally {
-                                gate.finishCancelWrite(succeeded = false)
+                            }
+                        } catch (failure: Exception) {
+                            AcpHandleLogger.debug(failure) {
+                                "Could not send ACP Stop cancel for $externalSessionId; closing bridge."
                             }
                         }
                     }
