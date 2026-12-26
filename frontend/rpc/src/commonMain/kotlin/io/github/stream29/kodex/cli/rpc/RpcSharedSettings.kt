@@ -18,7 +18,7 @@ import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 
-private val <T> SettingChoice<T>.selected: T? get() = (this as? SettingChoice.Set)?.value
+internal val <T> SettingChoice<T>.selected: T? get() = (this as? SettingChoice.Set)?.value
 
 internal val SharedSettingsSnapshot.runtimeNewLineKey: NewLineKey
     get() = effective.newLineKey.selected ?: NewLineKey.ShiftEnter
