@@ -63,6 +63,13 @@ public enum class AcpOutputSealMode {
 
 public interface RequestControl {
     public suspend fun requireActiveTurn()
+
+    /**
+     * Checks the direct failure of this request. True proves ordinary writes by the original turn
+     * are revoked. False includes missing evidence and never authorizes a write.
+     */
+    public suspend fun isTurnWriteRevoked(cause: Exception): Boolean = false
+
     public fun observePreemptingControl(): Flow<Unit>
     public suspend fun hasValidPreemptingControl(): Boolean
     public suspend fun currentControlsVersion(): Long

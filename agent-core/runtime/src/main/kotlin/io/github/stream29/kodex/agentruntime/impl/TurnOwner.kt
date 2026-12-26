@@ -252,9 +252,13 @@ internal suspend fun KodexAgentStorage.liveSubagentAskSteer(command: TurnControl
     })
 }
 
-internal class TurnOwnershipLost private constructor(message: String) : CancellationException(message) {
-    constructor() : this("Turn no longer owns its lease.")
-    constructor(lateMs: Long, callMs: Long) : this("Turn no longer owns its lease. (lateMs=$lateMs callMs=$callMs)")
+internal class TurnOwnershipLost private constructor(
+    message: String,
+    val lostLeaseId: TurnLeaseId?,
+) : CancellationException(message) {
+    constructor() : this(null)
+    constructor(lostLeaseId: TurnLeaseId?) : this("Turn no longer owns its lease.", lostLeaseId)
+    constructor(lateMs: Long, callMs: Long) : this("Turn no longer owns its lease. (lateMs=$lateMs callMs=$callMs)", null)
 }
 internal class TurnStopRequested : CancellationException("Turn is cancelling.")
 
@@ -296,10 +300,26 @@ internal class TurnOwner(
         return active
     }
 
+    private fun TurnState.Active.matchesLease(): Boolean =
+        leaseId == this@TurnOwner.leaseId && turnClock == this@TurnOwner.turnClock
+
     private suspend fun ownedLease(): TurnState.Active =
-        (store.getTurnState(agentId) as? TurnState.Active)
-            ?.takeIf { it.leaseId == leaseId && it.turnClock == turnClock }
-            ?: throw TurnOwnershipLost()
+        (store.getTurnState(agentId) as? TurnState.Active)?.takeIf { it.matchesLease() }
+            ?: throw TurnOwnershipLost(leaseId)
+
+    private fun Exception.confirmsWriteRevocation(): Boolean =
+        !job.isActive || this is TurnStopRequested || this is TurnOwnershipLost && lostLeaseId == leaseId
+
+    override suspend fun isTurnWriteRevoked(cause: Exception): Boolean {
+        if (cause.confirmsWriteRevocation()) return true
+        try {
+            ownState()
+        } catch (failure: Exception) {
+            if (failure.confirmsWriteRevocation()) return true
+            throw failure
+        }
+        return !job.isActive
+    }
 
     override suspend fun requireActiveTurn() {
         ownState()
@@ -1086,13 +1106,10 @@ internal class TurnOwner(
             var sealed = false
             var ownershipLost = false
             try {
-                val live = store.getTurnState(agentId) as? TurnState.Active ?: run {
+                val live = store.getTurnState(agentId) as? TurnState.Active
+                if (live == null || !live.matchesLease()) {
                     ownershipLost = true
-                    throw TurnOwnershipLost()
-                }
-                if (live.leaseId != leaseId || live.turnClock != turnClock) {
-                    ownershipLost = true
-                    throw TurnOwnershipLost()
+                    throw TurnOwnershipLost(leaseId)
                 }
                 if (live.phase is TurnPhase.Cancelling) {
                     ownershipLost = true
@@ -1119,7 +1136,7 @@ internal class TurnOwner(
                         if (current?.leaseId == leaseId && current.phase is TurnPhase.Cancelling) {
                             throw TurnStopRequested()
                         }
-                        throw TurnOwnershipLost()
+                        throw TurnOwnershipLost(if (current?.matchesLease() == true) null else leaseId)
                     }
                     TurnStreamSealResult.StreamMissing -> {
                         turnOwnerLogger.warn {

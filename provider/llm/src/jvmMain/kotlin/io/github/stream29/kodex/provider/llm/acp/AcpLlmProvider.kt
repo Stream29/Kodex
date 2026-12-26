@@ -1001,15 +1001,7 @@ internal class AcpLlmProvider(
                 Result.success(outcome)
             } catch (cancelled: CancellationException) {
                 withContext(NonCancellable) {
-                    if (sendEntered) {
-                        cancelled.suppressCleanup {
-                            flush(finalMessage = false, publishEnd = false, duringNormalPhase = false)
-                        }
-                        retirePendingTools(
-                            "ACP prompt interrupted: ${cancelled.acpDiagnostic()}",
-                            interruptedBy = cancelled,
-                        )
-                    }
+                    if (sendEntered) settleInterruptedOutput(cancelled)
                 }
                 throw cancelled
             } catch (failure: Exception) {
@@ -1151,13 +1143,7 @@ internal class AcpLlmProvider(
                 withContext(NonCancellable) {
                     try {
                         if (hasExecutionUpdate) {
-                            failure.suppressCleanup {
-                                flush(finalMessage = false, publishEnd = false, duringNormalPhase = false)
-                            }
-                            retirePendingTools(
-                                "ACP prompt interrupted: $reason",
-                                interruptedBy = failure,
-                            )
+                            settleInterruptedOutput(failure, reason = reason)
                             if (retryCommit != null) {
                                 try {
                                     commitOutputReconciled(listOf(retryCommit))
@@ -1227,13 +1213,7 @@ internal class AcpLlmProvider(
                             )
                         }
                     } else if (sendEntered) {
-                        failure.suppressCleanup {
-                            flush(finalMessage = false, publishEnd = false, duringNormalPhase = false)
-                        }
-                        retirePendingTools(
-                            "ACP prompt interrupted: ${failure.acpDiagnostic()}",
-                            interruptedBy = failure,
-                        )
+                        settleInterruptedOutput(failure)
                     }
                 } finally {
                     if (shouldCloseBridge) {
@@ -1417,14 +1397,8 @@ internal class AcpLlmProvider(
                     cause,
                 )
                 withContext(NonCancellable) {
-                    disconnectError.suppressCleanup { durablyQuarantine() }
-                    disconnectError.suppressCleanup {
-                        flush(finalMessage = false, publishEnd = false, duringNormalPhase = false)
-                    }
-                    retirePendingTools(
-                        "ACP prompt interrupted: ${disconnectError.acpDiagnostic()}",
-                        interruptedBy = disconnectError,
-                    )
+                    val quarantineFailure = disconnectError.suppressCleanup { durablyQuarantine() }
+                    settleInterruptedOutput(disconnectError, cause = quarantineFailure ?: disconnectError)
                     disconnectError.suppressCleanup {
                         handle.closeAttachmentIfMatches(attachedIdentity, planned = false)
                     }
@@ -2104,6 +2078,29 @@ internal class AcpLlmProvider(
             }
         }
 
+        private suspend fun writesRevoked(cause: Exception): Boolean {
+            if (cause !is CancellationException && cause.lostTurnOwnership()) return true
+            return try {
+                host.isTurnWriteRevoked(cause)
+            } catch (_: Exception) {
+                // An inconclusive probe must not change the primary diagnostic or authorize a write.
+                false
+            }
+        }
+
+        private suspend fun settleInterruptedOutput(
+            primary: Exception,
+            reason: String? = null,
+            cause: Exception = primary,
+        ) {
+            if (writesRevoked(cause)) return
+            val failure = primary.suppressCleanup {
+                flush(finalMessage = false, publishEnd = false, duringNormalPhase = false)
+            }
+            if (failure != null && writesRevoked(failure)) return
+            retirePendingTools("ACP prompt interrupted: ${reason ?: primary.acpDiagnostic()}", interruptedBy = primary)
+        }
+
         private suspend fun retirePendingTools(
             message: String,
             interruptedBy: Exception? = null,
@@ -2136,7 +2133,12 @@ internal class AcpLlmProvider(
                         calls.remove()
                     }
                 }
-                if (interruptedBy == null) settle() else interruptedBy.suppressCleanup { settle() }
+                if (interruptedBy == null) {
+                    settle()
+                } else {
+                    val failure = interruptedBy.suppressCleanup { settle() }
+                    if (failure != null && writesRevoked(failure)) return retiredCount
+                }
             }
             if (interruptedBy != null) interruptedBy.suppressCleanup { drainNotes() }
             return retiredCount
@@ -2767,12 +2769,12 @@ private inline fun <T> AcpAttachResult.ExternalMissing.keepCause(action: () -> T
     throw failure
 }
 
-private suspend fun Exception.suppressCleanup(action: suspend () -> Unit) {
-    try {
-        action()
-    } catch (cleanup: Exception) {
-        addSuppressedIfSafe(cleanup)
-    }
+private suspend fun Exception.suppressCleanup(action: suspend () -> Unit): Exception? = try {
+    action()
+    null
+} catch (cleanup: Exception) {
+    addSuppressedIfSafe(cleanup)
+    cleanup
 }
 
 internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List<AcpPromptPart> = buildList {
