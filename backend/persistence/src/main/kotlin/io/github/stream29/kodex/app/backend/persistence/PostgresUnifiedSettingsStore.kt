@@ -5,6 +5,8 @@ import io.github.stream29.kodex.app.backend.persistence.schema.requireCloudSetti
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.BoundSharedResources
+import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
+import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
@@ -44,8 +46,11 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
         userCustomContextDirs: List<String>,
     ): SharedSettingsSnapshot? = database.suspendTransaction {
         val owner = ResourceOwner.User(caller.userId, caller.tenantId)
-        validateWrite(caller, owner, expectedUserRevision, patch)
-        if (saveUserSettings(owner, expectedUserRevision, patch, rejectedTenantContextDirs, userCustomContextDirs)) {
+        val matches = validateWrite(caller, owner, expectedUserRevision, patch)
+        val rejected = rejectedTenantContextDirs.normalizedDirs()
+        val custom = userCustomContextDirs.normalizedDirs()
+        require(userLayerBytes(patch, rejected, custom) <= BusinessBudget.SharedWrite.requestBytes)
+        if (matches && saveUserSettings(owner, expectedUserRevision, patch, rejected, custom)) {
             readSettings(caller)
         } else null
     }
@@ -57,16 +62,30 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
         tenantContextDirs: List<String>,
     ): SharedSettingsSnapshot? = database.suspendTransaction {
         val owner = ResourceOwner.Tenant(caller.tenantId)
-        validateWrite(caller, owner, expectedTenantRevision, patch)
-        if (saveTenantSettings(owner, expectedTenantRevision, patch, tenantContextDirs)) readSettings(caller) else null
+        val matches = validateWrite(caller, owner, expectedTenantRevision, patch)
+        val dirs = tenantContextDirs.normalizedDirs()
+        require(tenantLayerBytes(patch, dirs) <= BusinessBudget.SharedWrite.requestBytes)
+        if (matches && saveTenantSettings(owner, expectedTenantRevision, patch, dirs)) readSettings(caller) else null
     }
 
     private fun JdbcTransaction.validateWrite(
         caller: UserContext, owner: ResourceOwner, expected: Long, patch: SharedSettingsPatch,
-    ) {
+    ): Boolean {
         require(expected in 0 until Long.MAX_VALUE)
         requireResourceWrite(caller, owner)
-        // Only the submitted layer is being written. An inherited dangling reference is not its dependency.
-        bindResources(owner, evalSharedSettings(patch, SharedSettingsPatch()), forWrite = true).requireValidReferences()
+        // An early conflict skips resource locks, not the caller's canonical layer budget check.
+        val old = readSettingsBaseline(owner, expected) ?: return false
+        fun <T> SettingChoice<T>.changedFrom(previous: SettingChoice<T>): SettingChoice<T> =
+            if (this is SettingChoice.Set && this != previous) this else SettingChoice.Unset
+
+        val changes = SharedSettingsPatch(
+            defaultEnvironment = patch.defaultEnvironment.changedFrom(old.defaultEnvironment),
+            defaultRunner = patch.defaultRunner.changedFrom(old.defaultRunner),
+            sessionTitle = patch.sessionTitle.changedFrom(old.sessionTitle),
+            webSearchProvider = patch.webSearchProvider.changedFrom(old.webSearchProvider),
+            imageProvider = patch.imageProvider.changedFrom(old.imageProvider),
+        )
+        bindResources(owner, evalSharedSettings(changes, SharedSettingsPatch()), forWrite = true).requireValidReferences()
+        return true
     }
 }

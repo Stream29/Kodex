@@ -10,7 +10,6 @@ import io.github.stream29.kodex.provider.SharedProviderResource
 import io.github.stream29.kodex.provider.SharedSettingsResources
 import io.github.stream29.kodex.provider.selectedValue
 import io.github.stream29.kodex.provider.withoutProvider
-import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
@@ -28,6 +27,7 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.statements.UpdateBuilder
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.insertIgnore
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 
@@ -54,6 +54,28 @@ internal fun decodeSettingsPatch(raw: String?): SharedSettingsPatch =
 
 internal fun ResultSet.settingsDirs(index: Int): List<String> =
     Json.decodeFromString<List<String>>(getString(index) ?: "[]").normalizedDirs()
+
+/** Unlocked baseline for comparison only. The conditional write still decides the CAS. */
+internal fun JdbcTransaction.readSettingsBaseline(owner: ResourceOwner, expected: Long): SharedSettingsPatch? {
+    if (expected == 0L) return SharedSettingsPatch()
+    val raw = when (owner) {
+        is ResourceOwner.User -> with(UserSharedSettingsTable) {
+            select(settingsJson).where { (userId eq owner.userId.value) and (revision eq expected) }
+                .singleOrNull()?.get(settingsJson)
+        }
+        is ResourceOwner.Tenant -> with(TenantSharedSettingsTable) {
+            select(settingsJson).where { (tenantId eq owner.tenantId.value) and (revision eq expected) }
+                .singleOrNull()?.get(settingsJson)
+        }
+        ResourceOwner.Platform -> error("Platform settings are not writable.")
+    } ?: return null
+    return try {
+        decodeSettingsPatch(raw)
+    } catch (_: IllegalArgumentException) {
+        // A known-revision replacement can repair unreadable JSON, but no reference is grandfathered.
+        SharedSettingsPatch()
+    }
+}
 
 /** The user row anchors both optional settings rows in a single PostgreSQL snapshot. */
 private fun <T> JdbcTransaction.readSettingsRow(
@@ -195,14 +217,11 @@ internal fun JdbcTransaction.bindResources(
 internal fun JdbcTransaction.saveUserSettings(
     owner: ResourceOwner.User, expected: Long, patch: SharedSettingsPatch, rejected: List<String>, custom: List<String>,
 ): Boolean = with(UserSharedSettingsTable) {
-    val normalizedRejected = rejected.normalizedDirs()
-    val normalizedCustom = custom.normalizedDirs()
-    require(userLayerBytes(patch, normalizedRejected, normalizedCustom) <= BusinessBudget.SharedWrite.requestBytes)
     val now = pgClockTimestamp()
     fun write(row: UpdateBuilder<*>) {
         row[settingsJson] = Json.encodeToString(patch)
-        row[rejectedTenantContextDirsJson] = Json.encodeToString(normalizedRejected)
-        row[customContextDirsJson] = Json.encodeToString(normalizedCustom)
+        row[rejectedTenantContextDirsJson] = Json.encodeToString(rejected)
+        row[customContextDirsJson] = Json.encodeToString(custom)
         row[revision] = expected + 1
         row[updatedAt] = now
     }
@@ -213,12 +232,10 @@ internal fun JdbcTransaction.saveUserSettings(
 internal fun JdbcTransaction.saveTenantSettings(
     owner: ResourceOwner.Tenant, expected: Long, patch: SharedSettingsPatch, dirs: List<String>,
 ): Boolean = with(TenantSharedSettingsTable) {
-    val normalized = dirs.normalizedDirs()
-    require(tenantLayerBytes(patch, normalized) <= BusinessBudget.SharedWrite.requestBytes)
     val now = pgClockTimestamp()
     fun write(row: UpdateBuilder<*>) {
         row[settingsJson] = Json.encodeToString(patch)
-        row[contextDirsJson] = Json.encodeToString(normalized)
+        row[contextDirsJson] = Json.encodeToString(dirs)
         row[revision] = expected + 1
         row[updatedAt] = now
     }
