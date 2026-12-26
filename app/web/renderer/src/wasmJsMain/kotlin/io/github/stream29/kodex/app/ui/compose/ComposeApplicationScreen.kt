@@ -109,7 +109,7 @@ private fun GraphicalApplication(
     browserSession: BrowserSessionDisplay?,
 ) {
     val frame = collectApplicationFrame(viewModel)
-    val currentNewLineKey = newLineKey.collectAsState().value
+    val currentNewLineKey = key(frame.popup == ApplicationPopupState.Closed) { newLineKey.collectAsState().value }
     val configuration = sidebarSettings.state.collectAsState().value
     val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)

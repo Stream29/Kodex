@@ -88,7 +88,7 @@ public actual fun httpFrontendServices(
             checkNotNull(session.userId), checkNotNull(session.displayName), checkNotNull(session.tenantId),
             checkNotNull(session.tenantName), checkNotNull(session.role),
         ))
-        val global = httpGlobalBusiness(observedClient)
+        val global = httpGlobalBusiness(observedClient, session)
         val agent = httpAgentBusiness(observedClient)
         val liveErrors = resilientRpcFlow("Turn errors", global::turnErrors, context.rpcReconnectNotifications())
             .buffer(16, BufferOverflow.DROP_OLDEST)

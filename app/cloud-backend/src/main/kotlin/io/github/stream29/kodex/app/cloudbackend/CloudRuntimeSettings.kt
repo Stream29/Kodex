@@ -11,12 +11,17 @@ import io.github.stream29.kodex.provider.selectedValue
 import io.github.stream29.kodex.rpc.models.BoundSetting
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
+import io.github.stream29.kodex.rpc.models.effective
+import io.github.stream29.kodex.rpc.models.effectiveContextDirs
 
-internal fun SharedSettingsSnapshot.contextSources(): AgentContextSourceSettings = AgentContextSourceSettings(
-    agentsHomeEnabled = effective.environmentAgentsHome.selectedValue == true,
-    gitRootEnabled = effective.gitRoot.selectedValue == true,
-    customSources = effectiveContextDirs.map { AgentContextCustomSource(it) },
-)
+internal fun SharedSettingsSnapshot.contextSources(): AgentContextSourceSettings {
+    val settings = effective
+    return AgentContextSourceSettings(
+        agentsHomeEnabled = settings.environmentAgentsHome.selectedValue == true,
+        gitRootEnabled = settings.gitRoot.selectedValue == true,
+        customSources = effectiveContextDirs.map { AgentContextCustomSource(it) },
+    )
+}
 
 internal fun BoundSharedResources.newSessionSettings(): CreationDefaults {
     val environmentId = (defaultEnvironment as? BoundSetting.Resolved)?.value

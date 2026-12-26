@@ -11,6 +11,7 @@ import io.github.stream29.kodex.rpc.models.SettingChoice.Unset
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 
 val sharedSettingsAlgebraTest by testSuite {
     test("Default is a two-sided identity and the first explicit decision wins under either association") {
@@ -94,14 +95,72 @@ val sharedSettingsAlgebraTest by testSuite {
         assertEquals(listOf("/z", "/b", "/c", "/a", "/gone"), effectiveContextDirs(tenant, rejected, custom))
     }
 
-    test("normalizing each input before composition preserves keys and order") {
+    test("raw inputs and server keys agree after normalization, but snapshots compare exact strings") {
         val tenant = listOf("C:/", "/a /", "/b", "/a", "C:")
         val rejected = listOf("/a", "C:///")
         val custom = listOf("/b", "/a /", "C:/")
         val expected = listOf("/b", "C:", "/a", "C:/")
         assertEquals(expected, effectiveContextDirs(tenant, rejected, custom))
+        val canonical = SharedSettingsSnapshot(
+            userPatch = SharedSettingsPatch(), tenantPatch = SharedSettingsPatch(),
+            tenantContextDirs = listOf("C:/", "/a", "/b", "C:"),
+            rejectedTenantContextDirs = listOf("/a", "C:/"),
+            userCustomContextDirs = listOf("/b", "/a", "C:/"),
+            userRevision = 1, tenantRevision = 1,
+        )
+        assertEquals(expected, canonical.effectiveContextDirs)
         assertEquals(expected, effectiveContextDirs(
-            tenant.map(::normalizeContextPath), rejected.map(::normalizeContextPath), custom.map(::normalizeContextPath),
+            canonical.tenantContextDirs, canonical.rejectedTenantContextDirs, canonical.userCustomContextDirs,
         ))
+        // Deliberately not a legal server snapshot: only the raw-input function folds this alias.
+        val nonCanonical = canonical.copy(
+            tenantContextDirs = listOf("/a/"), rejectedTenantContextDirs = listOf("/a"),
+            userCustomContextDirs = emptyList(),
+        )
+        assertEquals(listOf("/a/"), nonCanonical.effectiveContextDirs)
+        assertEquals(emptyList(), effectiveContextDirs(listOf("/a/"), listOf("/a"), emptyList()))
+    }
+
+    test("crossed revisions preserve hidden rejections and derive both projections from the selected layers") {
+        val base = SharedSettingsSnapshot(
+            userPatch = SharedSettingsPatch(), tenantPatch = SharedSettingsPatch(defaultEnvironment = Set("old")),
+            tenantContextDirs = listOf("/y"), rejectedTenantContextDirs = listOf("/x"),
+            userCustomContextDirs = listOf("/x"), userRevision = 1, tenantRevision = 1,
+        )
+        val accepted = base.copy(rejectedTenantContextDirs = emptyList())
+        assertEquals(listOf("/y", "/x"), base.effectiveContextDirs)
+        assertEquals(base.effectiveContextDirs, accepted.effectiveContextDirs)
+        assertNotEquals(base, accepted)
+        val user = base.copy(userPatch = SharedSettingsPatch(newLineKey = Set(NewLineKey.Enter)), userRevision = 2)
+        val tenant = base.copy(
+            tenantPatch = SharedSettingsPatch(defaultEnvironment = Set("new")),
+            tenantContextDirs = listOf("/x", "/y"), tenantRevision = 2,
+        )
+        val combined = user.copy(
+            tenantPatch = tenant.tenantPatch, tenantContextDirs = tenant.tenantContextDirs,
+            tenantRevision = tenant.tenantRevision,
+        )
+        assertEquals(combined, tenant.copy(
+            userPatch = user.userPatch, rejectedTenantContextDirs = user.rejectedTenantContextDirs,
+            userCustomContextDirs = user.userCustomContextDirs, userRevision = user.userRevision,
+        ))
+        assertEquals(listOf("/x"), combined.rejectedTenantContextDirs)
+        assertEquals(listOf("/y", "/x"), combined.effectiveContextDirs)
+        assertEquals(listOf("/y"), combined.copy(userCustomContextDirs = emptyList()).effectiveContextDirs)
+        assertEquals(listOf("/x", "/y"), combined.copy(
+            userPatch = SharedSettingsPatch(), rejectedTenantContextDirs = emptyList(),
+        ).effectiveContextDirs)
+        assertEquals(
+            EffectiveSharedSettings(Set(NewLineKey.Enter), Set("new"), Unset, Unset, Unset, Unset, Set(true), Set(true)),
+            combined.effective,
+        )
+        val explicit = combined.copy(userPatch = user.userPatch.copy(defaultEnvironment = Set("new")))
+        assertEquals(combined.effective, explicit.effective)
+        assertNotEquals(combined, explicit)
+        assertEquals(Set("old"), combined.copy(tenantPatch = base.tenantPatch).effective.defaultEnvironment)
+        assertEquals(Set("new"), explicit.copy(tenantPatch = base.tenantPatch).effective.defaultEnvironment)
+        assertEquals(Unset, combined.copy(userPatch = user.userPatch.copy(defaultEnvironment = Unset)).effective.defaultEnvironment)
+        assertNotEquals(combined, combined.copy(userRevision = 3))
+        assertNotEquals(combined, combined.copy(tenantRevision = 3))
     }
 }

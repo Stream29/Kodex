@@ -45,6 +45,8 @@ public class BusinessHttpRequest internal constructor(
     public val requestId: String,
     /** Never log. A transport-level resend must carry this exact value, not generate another. */
     public val commandNonce: String?,
+    /** Send unchanged as X-Kodex-Expected-Subject when present. Never log or trace. */
+    public val expectedSubject: String?,
 ) {
     /** Do not reuse an engine connection for a non-replayable write where the engine permits this. */
     public val nonReplayable: Boolean get() = commandNonce != null

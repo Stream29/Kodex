@@ -98,7 +98,7 @@ public actual fun SessionTreeCliScreen(
     val navigation = frame.navigation
     val popup = frame.popup
     val rootActions = rememberApplicationRootActions(viewModel, onOperationFailure)
-    val currentNewLineKey by newLineKey.collectAsState()
+    val currentNewLineKey = key(frame.popup == ApplicationPopupState.Closed) { newLineKey.collectAsState().value }
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
     val tabProjection = frame.tabs
     val copyText: (String) -> Unit = { text ->

@@ -37,8 +37,11 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import io.github.stream29.kodex.rpc.contract.http.decode
+import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -106,6 +109,7 @@ internal class CloudBusinessRoutes(
     private val subscriptions: CloudBusinessSubscriptions,
     private val commandAdmission: BusinessCommandAdmission,
     private val database: PostgresDatabase,
+    private val backendInstanceId: String,
     private val timing: BusinessIoTiming = BusinessIoTiming(),
     private val observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
 ) {
@@ -322,6 +326,12 @@ internal class CloudBusinessRoutes(
         observation: BusinessObservation,
     ): Triple<CloudBusinessCall, P, B> {
         val identity = prepareIdentity(observation)
+        if (spec.requiresExpectedSubject) {
+            val expected = request.headers.getAll(SubjectHeader)?.singleOrNull()
+            if (expected != encodeExpectedSubject(backendInstanceId, identity.user.userId, identity.user.tenantId)) {
+                rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+            }
+        }
         val parameters = decodeRequest {
             spec.url.decode(pathParameters.toMap(), request.queryParameters.toMap())
         }

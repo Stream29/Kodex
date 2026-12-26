@@ -31,6 +31,7 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.rpc.models.effective
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job

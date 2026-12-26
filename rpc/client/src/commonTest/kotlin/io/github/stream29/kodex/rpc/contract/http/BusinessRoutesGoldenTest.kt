@@ -47,8 +47,21 @@ class BusinessRoutesGoldenTest {
             assertTrue(BusinessErrorCode.INVALID_INVITATION in route.domainErrors)
         }
         assertEquals(BusinessRecovery.NeverReplay, AuthRoutes.acceptTenantInvitation.recovery)
-        assertEquals(BusinessHttpResponse.Snapshot, GlobalBusinessRoutes.getSharedSettingsFlow.response)
+    }
+
+    @Test
+    fun sharedSettingsRecoveryAndNullConflictAreLayerIndependent() {
+        val read = GlobalBusinessRoutes.getSharedSettings
+        val stream = GlobalBusinessRoutes.getSharedSettingsFlow
+        assertEquals(BusinessRecovery.RetrySameQuery, read.recovery)
+        assertEquals(BusinessRecovery.RefreshSnapshot, stream.recovery)
+        assertEquals(BusinessHttpResponse.Snapshot, stream.response)
+        for (route in listOf(read, stream)) {
+            assertTrue(route.requiresExpectedSubject)
+            assertFailsWith<IllegalArgumentException> { route.decodeValue("null".encodeToByteArray()) }
+        }
         for (route in listOf(GlobalBusinessRoutes.compareAndSetUserSettings, GlobalBusinessRoutes.compareAndSetTenantSettings)) {
+            assertTrue(route.requiresExpectedSubject)
             assertEquals(BusinessRecovery.NeverReplay, route.recovery)
             assertNull(route.decodeValue("null".encodeToByteArray()))
         }

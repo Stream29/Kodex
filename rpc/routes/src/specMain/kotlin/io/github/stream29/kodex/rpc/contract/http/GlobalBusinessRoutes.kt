@@ -85,16 +85,16 @@ public object GlobalBusinessRoutes {
 
     public val getSharedSettings: BusinessHttpRoute<Unit, Unit, SharedSettingsSnapshot> =
         g("G132", GlobalBusiness::getSharedSettings, "/settings/shared", Settings)
-            .get(SharedSettingsSnapshot.serializer(), SharedQuery)
+            .get(SharedSettingsSnapshot.serializer(), QX)
     public val getSharedSettingsFlow: BusinessHttpRoute<Unit, Unit, SharedSettingsSnapshot> =
         g("G133", GlobalBusiness::getSharedSettingsFlow, "/settings/shared/changes", Settings)
-            .get(noUrl, SharedSettingsSnapshot.serializer(), SharedStream, BusinessHttpResponse.Snapshot)
+            .watch(noUrl, SharedSettingsSnapshot.serializer())
     public val compareAndSetUserSettings: BusinessHttpRoute<Unit, CompareAndSetUserSettingsRequest, SharedSettingsSnapshot?> =
         g("G134", GlobalBusiness::compareAndSetUserSettings, "/settings/shared/user/compare-and-set", Settings, INVALID_SETTINGS)
-            .post(CompareAndSetUserSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, SharedWrite)
+            .post(CompareAndSetUserSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, WX)
     public val compareAndSetTenantSettings: BusinessHttpRoute<Unit, CompareAndSetTenantSettingsRequest, SharedSettingsSnapshot?> =
         g("G135", GlobalBusiness::compareAndSetTenantSettings, "/settings/shared/tenant/compare-and-set", Settings, INVALID_SETTINGS)
-            .post(CompareAndSetTenantSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, SharedWrite)
+            .post(CompareAndSetTenantSettingsRequest.serializer(), SharedSettingsSnapshot.serializer().nullable, WX)
     public val listUserNotificationHooks: BusinessHttpRoute<Unit, BusinessRequests.ListHooks, List<UserNotificationHook>> =
         g("G136", GlobalBusiness::listUserNotificationHooks, "/user/notification-hooks/list", Settings)
             .post(BusinessRequests.ListHooks.serializer(), ListSerializer(UserNotificationHook.serializer()), QX)

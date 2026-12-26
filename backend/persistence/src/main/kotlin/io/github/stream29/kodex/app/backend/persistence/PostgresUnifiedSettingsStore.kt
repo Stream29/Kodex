@@ -7,7 +7,6 @@ import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.provider.BoundSharedResources
 import io.github.stream29.kodex.provider.ProviderManager
 import io.github.stream29.kodex.provider.selectedValue
-import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
@@ -67,7 +66,7 @@ public class PostgresUnifiedSettingsStore private constructor(
     ) { owner, matches ->
         val rejected = rejectedTenantContextDirs.normalizedDirs()
         val custom = userCustomContextDirs.normalizedDirs()
-        require(userLayerBytes(patch, rejected, custom) <= BusinessBudget.SharedWrite.requestBytes)
+        require(userLayerBytes(patch, rejected, custom) <= SharedSettingsLayerMaxBytes)
         matches && saveUserSettings(owner, expectedUserRevision, patch, rejected, custom)
     }
 
@@ -80,7 +79,7 @@ public class PostgresUnifiedSettingsStore private constructor(
         caller, ResourceOwner.Tenant(caller.tenantId), expectedTenantRevision, patch,
     ) { owner, matches ->
         val dirs = tenantContextDirs.normalizedDirs()
-        require(tenantLayerBytes(patch, dirs) <= BusinessBudget.SharedWrite.requestBytes)
+        require(tenantLayerBytes(patch, dirs) <= SharedSettingsLayerMaxBytes)
         matches && saveTenantSettings(owner, expectedTenantRevision, patch, dirs)
     }
 

@@ -46,6 +46,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -54,7 +55,7 @@ import kotlin.time.Duration.Companion.seconds
 
 public actual class RpcGlobalSettings private constructor(
     private val rpc: GlobalBusiness,
-    internal val sharedSnapshots: StateFlow<SharedSettingsSnapshot>,
+    private val mutableSharedSnapshots: MutableStateFlow<SharedSettingsSnapshot>,
     private val runtime: StateFlow<RuntimeSettings>,
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
@@ -65,6 +66,13 @@ public actual class RpcGlobalSettings private constructor(
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     private val onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
 ) : AutoCloseable {
+    internal val sharedSnapshots = mutableSharedSnapshots.asStateFlow()
+
+    internal fun publishSharedSettings(snapshot: SharedSettingsSnapshot): SharedSettingsSnapshot {
+        if (!owner.isActive) return snapshot
+        return mutableSharedSnapshots.updateAndGet { mergeSharedSettings(it, snapshot) }
+    }
+
     internal val newSessionDefaults: StateFlow<KodexNewSessionSettings> =
         runtime.projectState { it.newSession }
 
@@ -83,8 +91,10 @@ public actual class RpcGlobalSettings private constructor(
         val snapshot = sharedSnapshots.value
         val entries = providerCatalogs.value
         if (RuntimeSettings(snapshot, entries).backend != expect) return false
-        return expect == update ||
-            rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) != null
+        if (expect == update) return true
+        val receipt = rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) ?: return false
+        publishSharedSettings(receipt)
+        return true
     }
 
     /**
@@ -516,7 +526,9 @@ public actual class RpcGlobalSettings private constructor(
             val owner = SupervisorJob(scope.coroutineContext[Job])
             val local = CoroutineScope(scope.coroutineContext + owner)
             try {
-                val settings = async { local.resilientRpcStateIn("Settings", rpc::getSharedSettingsFlow, notifications) }
+                val settings = async {
+                    local.resilientRpcStateIn("Settings", rpc::getSharedSettingsFlow, notifications, ::mergeSharedSettings)
+                }
                 val providerCatalogs = async { local.resilientRpcStateIn(
                     "Provider catalogs",
                     rpc::getProviderCatalogsFlow,
@@ -528,17 +540,17 @@ public actual class RpcGlobalSettings private constructor(
                 awaitAll(settings, providerCatalogs, mcp, environmentReads)
                 val initialWidth = (applicationWidth / 4).toDouble()
                 val widths = MutableStateFlow(SidebarWidthRequests(initialWidth, initialWidth))
-                val environments = environmentReads.await()
+                val environments = environmentReads.await().asStateFlow()
                 val snapshots = settings.await()
-                val catalogs = providerCatalogs.await()
+                val catalogs = providerCatalogs.await().asStateFlow()
                 val runtime = combine(snapshots, catalogs, ::RuntimeSettings)
                     .stateIn(local, SharingStarted.Eagerly, RuntimeSettings(snapshots.value, catalogs.value))
                 RpcGlobalSettings(
                     rpc = rpc,
-                    sharedSnapshots = snapshots,
+                    mutableSharedSnapshots = snapshots,
                     runtime = runtime,
                     providerCatalogs = catalogs,
-                    mcp = mcp.await(),
+                    mcp = mcp.await().asStateFlow(),
                     environments = environments,
                     widths = widths,
                     localScope = local,

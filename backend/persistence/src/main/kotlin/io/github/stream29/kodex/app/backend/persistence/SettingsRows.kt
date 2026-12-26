@@ -14,7 +14,6 @@ import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
-import io.github.stream29.kodex.rpc.models.effectiveContextDirs
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
 import io.github.stream29.kodex.rpc.models.normalizeContextPath
 import java.sql.Connection
@@ -127,16 +126,14 @@ internal fun JdbcTransaction.readSettings(
 ) { rows ->
     val userRevision = rows.getLong(6)
     if (rows.wasNull()) return@readSettingsRow null
-    val tenantRevision = rows.getLong(7)
-    fun dirs(index: Int) = rows.settingsDirs(index)
-    val user = decodeSettingsPatch(rows.getString(1))
-    val tenant = decodeSettingsPatch(rows.getString(2))
-    val inherited = dirs(3)
-    val rejected = dirs(4)
-    val custom = dirs(5)
     SharedSettingsSnapshot(
-        user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
-        effectiveContextDirs(inherited, rejected, custom), userRevision, tenantRevision,
+        userPatch = decodeSettingsPatch(rows.getString(1)),
+        tenantPatch = decodeSettingsPatch(rows.getString(2)),
+        tenantContextDirs = rows.settingsDirs(3),
+        rejectedTenantContextDirs = rows.settingsDirs(4),
+        userCustomContextDirs = rows.settingsDirs(5),
+        userRevision = userRevision,
+        tenantRevision = rows.getLong(7),
     )
 }
 

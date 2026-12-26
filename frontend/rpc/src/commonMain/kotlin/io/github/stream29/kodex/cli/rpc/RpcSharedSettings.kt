@@ -17,11 +17,33 @@ import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
+import io.github.stream29.kodex.rpc.models.effective
+import io.github.stream29.kodex.rpc.models.effectiveContextDirs
+
+/** Within one subject each revision identifies a whole layer, not necessarily a pair read together. */
+internal fun mergeSharedSettings(
+    current: SharedSettingsSnapshot,
+    incoming: SharedSettingsSnapshot,
+): SharedSettingsSnapshot {
+    if (current.userRevision >= incoming.userRevision && current.tenantRevision >= incoming.tenantRevision) return current
+    if (incoming.userRevision >= current.userRevision && incoming.tenantRevision >= current.tenantRevision) return incoming
+
+    val user = if (current.userRevision > incoming.userRevision) current else incoming
+    val tenant = if (current.tenantRevision > incoming.tenantRevision) current else incoming
+    return user.copy(
+        tenantRevision = tenant.tenantRevision,
+        tenantPatch = tenant.tenantPatch,
+        tenantContextDirs = tenant.tenantContextDirs,
+    )
+}
 
 internal val <T> SettingChoice<T>.selected: T? get() = (this as? SettingChoice.Set)?.value
 
 internal val SharedSettingsSnapshot.runtimeNewLineKey: NewLineKey
-    get() = effective.newLineKey.selected ?: NewLineKey.ShiftEnter
+    get() = effective.runtimeNewLineKey
+
+private val EffectiveSharedSettings.runtimeNewLineKey: NewLineKey
+    get() = newLineKey.selected ?: NewLineKey.ShiftEnter
 
 internal fun EffectiveSharedSettings.newSessionDefaults(
     catalogs: List<ProviderCatalogEntry>,
@@ -51,7 +73,8 @@ internal data class RuntimeSettings(
     val newSession: KodexNewSessionSettings = snapshot.effective.newSessionDefaults(catalogs)
 
     val backend: BackendSettings by lazy {
-        val title = snapshot.effective.sessionTitle.selected
+        val settings = snapshot.effective
+        val title = settings.sessionTitle.selected
             ?.takeUnless { it.reasoningEffort == SettingChoice.Unset }
             ?.let {
                 catalogs.responsesProviderFor(it.providerId)?.chooseResponses(
@@ -61,19 +84,19 @@ internal data class RuntimeSettings(
                 )
             }
         BackendSettings(
-            newLineKey = snapshot.runtimeNewLineKey,
+            newLineKey = settings.runtimeNewLineKey,
             newSession = newSession,
             toolRouting = ToolRoutingSettings(
-                snapshot.effective.webSearchProvider.selected,
-                snapshot.effective.imageProvider.selected,
+                settings.webSearchProvider.selected,
+                settings.imageProvider.selected,
             ),
             sessionTitle = title?.let { SessionTitleSettings(it.providerId, it.model, it.reasoningEffort) }
                 ?: SessionTitleSettings(),
             contextSources = AgentContextSourceSettings(
-                agentsHomeEnabled = snapshot.effective.environmentAgentsHome.selected == true,
+                agentsHomeEnabled = settings.environmentAgentsHome.selected == true,
                 kodexHomeEnabled = false,
                 codexHomeEnabled = false,
-                gitRootEnabled = snapshot.effective.gitRoot.selected == true,
+                gitRootEnabled = settings.gitRoot.selected == true,
                 customSources = snapshot.effectiveContextDirs.map { AgentContextCustomSource(it) },
             ),
             mcpServers = emptyMap(),

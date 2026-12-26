@@ -711,7 +711,10 @@ internal class CloudBackendAssembly(
                         )
 
                         route(BusinessHttpPrefix) {
-                            val business = CloudBusinessRoutes(this, businessAuthentication, businessSubscriptions, commandAdmission, database)
+                            val business = CloudBusinessRoutes(
+                                this, businessAuthentication, businessSubscriptions, commandAdmission, database,
+                                backendInstanceId = activeHub.channel.backendInstanceId.value,
+                            )
                             business.registerAccountAccessDomains(auth, tokenStore, environmentConnectStore, config, trustedProxies, membership, invitations) { id ->
                                 businessSubscriptions.revokeDevice(id)
                                 backgroundScope.launch(CoroutineName("device-token-revocation-close")) {

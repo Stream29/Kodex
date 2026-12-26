@@ -3,10 +3,23 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.backend.http.BusinessDecimal
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.isBusinessOpaqueReference
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.io.encoding.Base64
+
+public actual val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
+    get() = this === GlobalBusinessRoutes.getSharedSettings || this === GlobalBusinessRoutes.getSharedSettingsFlow ||
+        this === GlobalBusinessRoutes.compareAndSetUserSettings || this === GlobalBusinessRoutes.compareAndSetTenantSettings
+
+public actual fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String =
+    listOf(backendInstanceId, userId.value, tenantId.value).joinToString("") { field ->
+        val encoded = Base64.UrlSafe.encode(field.encodeToByteArray(throwOnInvalidSequence = true))
+        "${encoded.length}:$encoded"
+    }
 
 public actual fun <P> BusinessUrl<P>.decode(path: Map<String, List<String>>, query: Map<String, List<String>>): P {
     val fields = urlFields(this.path, path) + urlFields(this.query, query)

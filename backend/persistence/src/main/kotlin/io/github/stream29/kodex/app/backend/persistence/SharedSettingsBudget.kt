@@ -5,12 +5,13 @@ import io.github.stream29.kodex.app.backend.persistence.schema.PostgresSchemaVer
 import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.eventbus.postgres.quotePostgresIdentifier
 import io.github.stream29.kodex.identity.ResourceScope
-import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
 import io.github.stream29.kodex.rpc.models.CompareAndSetTenantSettingsRequest
 import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import java.sql.Connection
 import java.sql.ResultSet
+
+internal const val SharedSettingsLayerMaxBytes: Int = 1024 * 1024
 
 // Revisions are not part of the stored layer's budget. The actual request still has its own limit.
 internal fun userLayerBytes(patch: SharedSettingsPatch, rejected: List<String>, custom: List<String>): Int =
@@ -55,7 +56,7 @@ public fun preflightSharedSettings(
                     } catch (_: IllegalArgumentException) {
                         null
                     }
-                    if (bytes == null || bytes > BusinessBudget.SharedWrite.requestBytes) {
+                    if (bytes == null || bytes > SharedSettingsLayerMaxBytes) {
                         valid = false
                         report(scope, rows.getString(1), rows.getLong(2), bytes)
                     }

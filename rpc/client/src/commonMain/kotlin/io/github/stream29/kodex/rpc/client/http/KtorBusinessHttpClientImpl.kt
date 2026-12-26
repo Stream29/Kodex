@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
+import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import io.ktor.client.HttpClient
 import io.ktor.client.HttpClientConfig
 import io.ktor.client.plugins.HttpSend
@@ -150,6 +151,7 @@ private class KtorBusinessTransport(
                     header(HttpHeaders.XRequestId, request.requestId)
                     header(BusinessProtocolHeader, request.protocol)
                     request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }
+                    request.expectedSubject?.let { header(SubjectHeader, it) }
                     request.body?.let {
                         contentType(ContentType.parse(BusinessJsonContentType))
                         setBody(it)

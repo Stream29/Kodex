@@ -15,6 +15,7 @@ import io.github.stream29.kodex.rpc.client.http.httpAuthBusiness
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.AuthBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.SubjectHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
@@ -62,7 +63,7 @@ private object BrowserBusinessTransport : BusinessHttpTransport {
             val response = fetchBusiness(
                 url, request.method.name, request.body, request.accept, BusinessJsonContentType,
                 BusinessProtocolHeader, request.protocol, request.requestId,
-                BusinessCommandNonceHeader, request.commandNonce, controller,
+                BusinessCommandNonceHeader, request.commandNonce, SubjectHeader, request.expectedSubject, controller,
             ).await()
             return BrowserBusinessReply(response, controller, abortOnExit)
         } catch (failure: Exception) {
@@ -177,10 +178,11 @@ private external fun abort(controller: JsAny)
 }""")
 private external fun resolveBrowserBackendUrlJs(target: String): String
 
-@JsFun("""(url, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, controller) => {
+@JsFun("""(url, method, body, accept, json, protocolHeader, protocol, id, nonceHeader, nonce, subjectHeader, subject, controller) => {
     const headers = { Accept: accept, [protocolHeader]: protocol, 'X-Request-ID': id };
     if (body !== null) headers['Content-Type'] = json;
     if (nonce !== null) headers[nonceHeader] = nonce;
+    if (subject !== null) headers[subjectHeader] = subject;
     return fetch(url, {
         method, headers, body, mode: 'same-origin', credentials: 'same-origin',
         redirect: 'error', cache: 'no-store', signal: controller.signal
@@ -188,7 +190,8 @@ private external fun resolveBrowserBackendUrlJs(target: String): String
 }""")
 private external fun fetchBusiness(
     url: String, method: String, body: String?, accept: String, json: String,
-    protocolHeader: String, protocol: String, requestId: String, nonceHeader: String, nonce: String?, controller: JsAny,
+    protocolHeader: String, protocol: String, requestId: String, nonceHeader: String, nonce: String?,
+    subjectHeader: String, subject: String?, controller: JsAny,
 ): Promise<JsAny>
 
 @JsFun("(response) => response.status")

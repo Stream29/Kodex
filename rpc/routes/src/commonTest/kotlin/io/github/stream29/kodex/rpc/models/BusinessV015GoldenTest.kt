@@ -22,37 +22,90 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class BusinessV015GoldenTest {
     @Test
-    fun layerRevisionsAreDecimalStringsAndDirectoryListsCannotCrossLayers() {
-        val patch = SharedSettingsPatch(defaultEnvironment = SettingChoice.Unset, gitRoot = SettingChoice.Set(false))
-        val wire = """{
+    fun expectedSubjectPreservesUtf8AndFieldBoundaries() {
+        val tenant = TenantId("a:b")
+        assertEquals("4:YQ==8:8J-MkA==4:YTpi", encodeExpectedSubject("a", UserId("🌐"), tenant))
+        assertNotEquals(
+            encodeExpectedSubject("a:b", UserId("c"), tenant),
+            encodeExpectedSubject("a", UserId("b:c"), tenant),
+        )
+    }
+
+    private val patch = SharedSettingsPatch(defaultEnvironment = SettingChoice.Unset, gitRoot = SettingChoice.Set(false))
+    private val patchWire = """{
             "newLineKey":{"type":"default"},"defaultEnvironment":{"type":"unset"},
             "defaultRunner":{"type":"default"},"sessionTitle":{"type":"default"},
             "webSearchProvider":{"type":"default"},"imageProvider":{"type":"default"},
             "environmentAgentsHome":{"type":"default"},"gitRoot":{"type":"set","value":false}
         }"""
+
+    @Test
+    fun layerRevisionsAreDecimalStringsAndDirectoryListsCannotCrossLayers() {
         val user = CompareAndSetUserSettingsRequest.serializer()
         val tenant = CompareAndSetTenantSettingsRequest.serializer()
-        val userWire = """{"expectedRevision":"9223372036854775807","patch":$wire,"rejectedTenantContextDirs":["/t"],"userCustomContextDirs":["/u"]}"""
-        val tenantWire = """{"expectedRevision":"0","patch":$wire,"tenantContextDirs":["/t"]}"""
+        val userWire = """{"expectedRevision":"9223372036854775807","patch":$patchWire,"rejectedTenantContextDirs":["/t"],"userCustomContextDirs":["/u"]}"""
+        val tenantWire = """{"expectedRevision":"0","patch":$patchWire,"tenantContextDirs":["/t"]}"""
         golden(user, CompareAndSetUserSettingsRequest(Long.MAX_VALUE, patch, listOf("/t"), listOf("/u")), userWire)
         golden(tenant, CompareAndSetTenantSettingsRequest(0, patch, listOf("/t")), tenantWire)
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(user, tenantWire) }
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, userWire) }
         assertFailsWith<IllegalArgumentException> { BusinessJson.decode(tenant, tenantWire.replace("\"0\"", "0")) }
+    }
+
+    @Test
+    fun sharedSnapshotHasExactlySevenRequiredInputsAndOneSnapshotFrameEnvelope() {
+        val serializer = SharedSettingsSnapshot.serializer()
+        val snapshot = SharedSettingsSnapshot(
+            userPatch = patch, tenantPatch = patch.copy(gitRoot = SettingChoice.Set(true)),
+            tenantContextDirs = listOf("/t"), rejectedTenantContextDirs = listOf("/gone", "/t"),
+            userCustomContextDirs = listOf("/目录", "/\""), userRevision = Long.MAX_VALUE,
+            tenantRevision = 9_007_199_254_740_993_001L,
+        )
+        val tenantWire = patchWire.replace("false", "true")
+        val wire = """{
+            "userPatch":$patchWire,"tenantPatch":$tenantWire,
+            "tenantContextDirs":["/t"],"rejectedTenantContextDirs":["/gone","/t"],
+            "userCustomContextDirs":["/目录","/\""],
+            "userRevision":"9223372036854775807","tenantRevision":"9007199254740993001"
+        }"""
+        golden(serializer, snapshot, wire)
+        val expected = Json.parseToJsonElement(wire).jsonObject
+        val body = BusinessJson.encode(serializer, snapshot)
+        assertEquals(snapshot, BusinessJson.decode(serializer, body))
+        val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, serializer, snapshot).encodeToByteArray()
+        assertEquals(expected.toString().encodeToByteArray().size + 24, frame.size)
+        assertEquals(BusinessSseFrame.Value(snapshot), BusinessSse.decodeFrame(frame, BusinessSseEvent.Snapshot, serializer))
+
+        fun reject(fields: JsonObject) {
+            assertFailsWith<IllegalArgumentException> { BusinessJson.decode(serializer, fields.toString()) }
+        }
+        for (key in expected.keys) reject(JsonObject(expected - key))
+        reject(JsonObject(expected + ("effective" to expected.getValue("userPatch"))))
+        reject(JsonObject(expected + ("effectiveContextDirs" to expected.getValue("userCustomContextDirs"))))
+        for (key in listOf("userRevision", "tenantRevision")) {
+            reject(JsonObject(expected + (key to JsonPrimitive(1))))
+        }
     }
 
     @Test

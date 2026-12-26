@@ -69,13 +69,13 @@ private class RpcSharedPreferences(
 
     override suspend fun read(): SharedSettingsSnapshot {
         settings.ensureActive()
-        return rpc.getSharedSettings()
+        return settings.publishSharedSettings(rpc.getSharedSettings())
     }
 
     override suspend fun compareAndSet(layer: SharedPreferencesLayer): SharedSettingsSnapshot? {
         settings.ensureActive()
         check(layer.scope == SettingsScope.User || identity.value.role == TenantRole.Owner)
-        return when (layer.scope) {
+        val receipt = when (layer.scope) {
             SettingsScope.User -> rpc.compareAndSetUserSettings(CompareAndSetUserSettingsRequest(
                 expectedRevision = layer.revision, patch = layer.patch,
                 rejectedTenantContextDirs = layer.rejected, userCustomContextDirs = layer.directories,
@@ -84,5 +84,6 @@ private class RpcSharedPreferences(
                 expectedRevision = layer.revision, patch = layer.patch, tenantContextDirs = layer.directories,
             ))
         }
+        return receipt?.let(settings::publishSharedSettings)
     }
 }

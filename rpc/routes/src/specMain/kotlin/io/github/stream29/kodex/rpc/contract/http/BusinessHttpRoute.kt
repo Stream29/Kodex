@@ -3,11 +3,20 @@ package io.github.stream29.kodex.rpc.contract.http
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserId
 import kotlinx.serialization.KSerializer
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 public enum class BusinessHttpMethod { GET, POST }
+
+/** G132–G135 require one exact match against the authenticated subject. Never log or trace its value. */
+public const val SubjectHeader: String = "X-Kodex-Expected-Subject"
+public expect val BusinessHttpRoute<*, *, *>.requiresExpectedSubject: Boolean
+
+/** Concatenate the three padded Base64URL UTF-8 strings, each prefixed by its decimal encoded length and ':'. */
+public expect fun encodeExpectedSubject(backendInstanceId: String, userId: UserId, tenantId: TenantId): String
 
 public enum class BusinessHttpResponse(public val status: Int, public val event: BusinessSseEvent? = null) {
     Json(200), NoContent(204), Snapshot(200, BusinessSseEvent.Snapshot),
@@ -51,10 +60,6 @@ public enum class BusinessBudget(
     W(256 * 1024, 4 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     WX(16 * 1024 * 1024, 16 * 1024 * 1024, 30.seconds, BusinessCancellation.AcceptedWorkOwned, BusinessRecovery.NeverReplay),
     S(256 * 1024, 16 * 1024 * 1024, 15.seconds, BusinessCancellation.SubscriptionOnly, BusinessRecovery.RefreshSnapshot, 45.seconds),
-    // Two independently bounded layers plus their effective projection and snapshot envelope.
-    SharedQuery(QX.requestBytes, 4 * WX.requestBytes, QX.wait, QX.cancellation, QX.recovery, QX.streamIdleTimeout),
-    SharedStream(S.requestBytes, 4 * WX.requestBytes, S.wait, S.cancellation, S.recovery, S.streamIdleTimeout),
-    SharedWrite(WX.requestBytes, 4 * WX.requestBytes, WX.wait, WX.cancellation, WX.recovery, WX.streamIdleTimeout),
 }
 
 public enum class BusinessFamily { Global, Agent, Auth }

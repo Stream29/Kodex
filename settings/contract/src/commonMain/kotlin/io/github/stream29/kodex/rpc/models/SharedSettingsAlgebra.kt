@@ -50,8 +50,18 @@ public actual fun effectiveContextDirs(
     tenantDirs: Iterable<String>,
     rejectedTenantDirs: Iterable<String>,
     customDirs: Iterable<String>,
+): List<String> = composeContextDirs(tenantDirs, rejectedTenantDirs, customDirs, ::normalizeContextPath)
+
+public actual val SharedSettingsSnapshot.effectiveContextDirs: List<String>
+    get() = composeContextDirs(tenantContextDirs, rejectedTenantContextDirs, userCustomContextDirs) { it }
+
+private inline fun composeContextDirs(
+    tenantDirs: Iterable<String>,
+    rejectedTenantDirs: Iterable<String>,
+    customDirs: Iterable<String>,
+    key: (String) -> String,
 ): List<String> {
-    val result = tenantDirs.mapTo(linkedSetOf(), ::normalizeContextPath)
-    for (path in rejectedTenantDirs) result.remove(normalizeContextPath(path))
-    return customDirs.mapTo(result, ::normalizeContextPath).toList()
+    val result = tenantDirs.mapTo(linkedSetOf(), key)
+    for (path in rejectedTenantDirs) result.remove(key(path))
+    return customDirs.mapTo(result, key).toList()
 }

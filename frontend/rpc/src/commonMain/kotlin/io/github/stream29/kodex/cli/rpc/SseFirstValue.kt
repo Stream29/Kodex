@@ -5,9 +5,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /** The opening caller owns failure until the first snapshot. The same collector then owns recovery. */
@@ -15,8 +14,9 @@ internal suspend fun <T> CoroutineScope.resilientRpcStateIn(
     name: String,
     getFlow: () -> Flow<T>,
     notifications: RpcReconnectNotifications,
-): StateFlow<T> {
-    val first = CompletableDeferred<StateFlow<T>>()
+    merge: (T, T) -> T = { _, incoming -> incoming },
+): MutableStateFlow<T> {
+    val first = CompletableDeferred<MutableStateFlow<T>>()
     val subscription = launch {
         var state: MutableStateFlow<T>? = null
         resilientRpcFlow(
@@ -30,9 +30,9 @@ internal suspend fun <T> CoroutineScope.resilientRpcStateIn(
                             if (current == null) {
                                 val initial = MutableStateFlow(snapshot)
                                 state = initial
-                                first.complete(initial.asStateFlow())
+                                first.complete(initial)
                             } else {
-                                current.value = snapshot
+                                current.update { merge(it, snapshot) }
                             }
                             emit(Unit)
                         }

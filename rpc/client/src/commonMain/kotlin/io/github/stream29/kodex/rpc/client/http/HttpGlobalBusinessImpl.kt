@@ -24,13 +24,31 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters as P
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests as B
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.withContext
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
-public actual fun httpGlobalBusiness(client: BusinessHttpClient): GlobalBusiness = HttpGlobalBusiness(client)
+public actual fun httpGlobalBusiness(client: BusinessHttpClient): GlobalBusiness = HttpGlobalBusiness(client, ExpectedSubject(null))
+
+public actual fun httpGlobalBusiness(client: BusinessHttpClient, session: AuthSession): GlobalBusiness {
+    require(session.authenticated)
+    val encoded = encodeExpectedSubject(
+        requireNotNull(session.backendInstanceId), requireNotNull(session.userId), requireNotNull(session.tenantId),
+    )
+    return HttpGlobalBusiness(client, ExpectedSubject(encoded))
+}
+
+internal class ExpectedSubject(val encoded: String?) : AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<ExpectedSubject>
+}
 
 private class HttpGlobalBusiness(
     private val http: BusinessHttpClient,
+    private val subject: ExpectedSubject,
 ) : GlobalBusiness {
     private suspend fun <R> call(route: BusinessHttpRoute<Unit, Unit, R>) = http.unary(route, Unit, Unit)
     private suspend fun <B, R> call(route: BusinessHttpRoute<Unit, B, R>, body: B) = http.unary(route, Unit, body)
@@ -62,12 +80,12 @@ private class HttpGlobalBusiness(
     override suspend fun openEnvironmentFileLocally(environmentId: String, query: EnvironmentFileQuery) =
         http.unary(G.openEnvironmentFileLocally, P.Environment(EnvironmentId(environmentId)), query)
 
-    override suspend fun getSharedSettings() = call(G.getSharedSettings)
-    override fun getSharedSettingsFlow() = watch(G.getSharedSettingsFlow)
+    override suspend fun getSharedSettings() = withContext(subject) { call(G.getSharedSettings) }
+    override fun getSharedSettingsFlow() = watch(G.getSharedSettingsFlow).flowOn(subject)
     override suspend fun compareAndSetUserSettings(request: CompareAndSetUserSettingsRequest) =
-        call(G.compareAndSetUserSettings, request)
+        withContext(subject) { call(G.compareAndSetUserSettings, request) }
     override suspend fun compareAndSetTenantSettings(request: CompareAndSetTenantSettingsRequest) =
-        call(G.compareAndSetTenantSettings, request)
+        withContext(subject) { call(G.compareAndSetTenantSettings, request) }
     override suspend fun listUserNotificationHooks(kind: UserNotificationHookKind) =
         call(G.listUserNotificationHooks, B.ListHooks(kind))
     override suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest) =

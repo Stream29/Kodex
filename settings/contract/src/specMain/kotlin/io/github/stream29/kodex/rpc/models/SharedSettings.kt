@@ -97,22 +97,36 @@ public data class EffectiveSharedSettings(
 public expect fun evalSharedSettings(user: SharedSettingsPatch, tenant: SharedSettingsPatch): EffectiveSharedSettings
 
 /**
+ * Two independently versioned layers. Construction and copy require all three lists to contain
+ * server-normalized [normalizeContextPath] keys, each deduplicated in first-occurrence order.
+ * Treat all inputs as immutable after publication. Directory projections compare keys exactly.
+ *
  * [rejectedTenantContextDirs] is the caller's complete rejection list, including paths no longer
  * in [tenantContextDirs]. Preserve it on unrelated user edits. Only inherited-directory display
- * and [effectiveContextDirs] apply rejections to the current tenant list.
+ * and [SharedSettingsSnapshot.effectiveContextDirs] apply rejections to the current tenant list.
  */
 @Serializable
 public data class SharedSettingsSnapshot(
     public val userPatch: SharedSettingsPatch,
     public val tenantPatch: SharedSettingsPatch,
-    public val effective: EffectiveSharedSettings,
     public val tenantContextDirs: List<String>,
     public val rejectedTenantContextDirs: List<String>,
     public val userCustomContextDirs: List<String>,
-    public val effectiveContextDirs: List<String>,
     public val userRevision: Long,
     public val tenantRevision: Long,
 )
+
+/** Scalar choices before resource binding. Does not traverse the directory lists. */
+public inline val SharedSettingsSnapshot.effective: EffectiveSharedSettings
+    get() = evalSharedSettings(userPatch, tenantPatch)
+
+/**
+ * Accepted tenant keys followed by custom keys, keeping the first occurrence. Construction and
+ * copy must supply three server-normalized, deduplicated lists. Unlike the three-argument
+ * `effectiveContextDirs` function, this compares exact strings without validation, normalization
+ * or platform-dependent whitespace handling.
+ */
+public expect val SharedSettingsSnapshot.effectiveContextDirs: List<String>
 
 /**
  * Idempotent lexical key: trim whitespace, collapse repeated `/`, then strip the entire
@@ -123,7 +137,7 @@ public data class SharedSettingsSnapshot(
 public expect fun normalizeContextPath(raw: String): String
 
 /**
- * Ordered union of accepted tenant paths followed by custom paths, after normalization.
+ * Ordered union of accepted tenant paths followed by custom paths, normalizing all three raw inputs.
  * Rejections never suppress a custom path.
  * @throws IllegalArgumentException if any path is blank or contains NUL.
  */

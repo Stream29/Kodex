@@ -292,7 +292,8 @@ private suspend fun BusinessHttpReply.unexpectedReply(
     // Proxy diagnostics are bounded and must not include reflected credentials.
     val fileRequest = route === GlobalBusinessRoutes.validateEnvironmentDirectory ||
         route === GlobalBusinessRoutes.listEnvironmentEntries || route === GlobalBusinessRoutes.openEnvironmentFileLocally
-    val sample = if ((transient || fileRequest) && content in setOf("text/html", "text/plain")) {
+    // A proxy may reflect the subject, even without the header name.
+    val sample = if (request.expectedSubject == null && (transient || fileRequest) && content in setOf("text/html", "text/plain")) {
         val bytes = ByteArray(512)
         var count = 0
         try {
@@ -446,11 +447,12 @@ private class PreparedRequest(
     val accept: String,
     val protocol: String,
     val commandNonce: String?,
+    val expectedSubject: String?,
 ) {
-    fun request() = BusinessHttpRequest(method, target, body, accept, protocol, Uuid.random().toString(), commandNonce)
+    fun request() = BusinessHttpRequest(method, target, body, accept, protocol, Uuid.random().toString(), commandNonce, expectedSubject)
 }
 
-private fun <P, B, R> prepare(
+private suspend fun <P, B, R> prepare(
     protocolVersion: String,
     route: BusinessHttpRoute<P, B, R>,
     parameters: P,
@@ -472,6 +474,7 @@ private fun <P, B, R> prepare(
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",
         protocolVersion,
         if (route.recovery == BusinessRecovery.NeverReplay) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
+        if (route.requiresExpectedSubject) currentCoroutineContext()[ExpectedSubject]?.encoded else null,
     )
 } catch (failure: IllegalArgumentException) {
     if (route.response.event == null) {
