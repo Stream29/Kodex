@@ -45,16 +45,23 @@ public actual fun SharedPreferencesContent(
             }
             for ((title, fields) in page.sections) {
                 renderer.Section(title) {
-                    for (field in fields) key(field.key) {
-                        renderer.Choice(
-                            fieldKey = "shared:${scope.name}:${field.key}",
-                            label = field.label,
-                            options = field.options.map { UiChoiceOption(it.key, it.label, it.enabled) },
-                            selectedKey = field.selectedKey,
-                            onSelect = { if (enabled) viewModel.select(page, field.key, it) },
-                            enabled = enabled,
-                            supportingText = null,
-                        )
+                    for (field in fields) {
+                        val dotIndex = field.key.indexOf('.')
+                        val parentSelectedKey = if (dotIndex < 0) null else {
+                            val parentKey = field.key.substring(0, dotIndex)
+                            fields.firstOrNull { it.key == parentKey }?.selectedKey
+                        }
+                        key(field.key, parentSelectedKey) {
+                            renderer.Choice(
+                                fieldKey = "shared:${scope.name}:${field.key}",
+                                label = field.label,
+                                options = field.options.map { UiChoiceOption(it.key, it.label, it.enabled) },
+                                selectedKey = field.selectedKey,
+                                onSelect = { if (enabled) viewModel.select(page, field.key, it) },
+                                enabled = enabled,
+                                supportingText = null,
+                            )
+                        }
                     }
                 }
             }
