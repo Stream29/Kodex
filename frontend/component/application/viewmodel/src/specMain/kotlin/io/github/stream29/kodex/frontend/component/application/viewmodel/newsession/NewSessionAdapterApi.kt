@@ -34,6 +34,14 @@ public interface NewSessionAcpClientsPort {
     public fun reportFailure(failure: Throwable): Unit
 }
 
+/**
+ * Optional [NewSessionAcpClientsPort] specialization that publishes settled draft catalog
+ * snapshots directly through [clientConfigs], including background refreshes and draft failures.
+ */
+public interface ObservableNewSessionAcpClientsPort : NewSessionAcpClientsPort {
+    public val clientConfigs: StateFlow<List<AcpClientConfig>?>
+}
+
 public expect class DefaultNewSessionViewModelFactory(
     createDraft: (NewSessionViewModelArguments, CoroutineScope) -> NewSessionDraftPort,
     sessions: AgentTabRegistry,

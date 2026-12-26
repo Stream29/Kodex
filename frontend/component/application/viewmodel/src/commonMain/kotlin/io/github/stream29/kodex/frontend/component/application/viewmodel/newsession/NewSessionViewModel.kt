@@ -55,24 +55,46 @@ private class DefaultNewSessionViewModel(
     override val localOverrides = draft.localOverrides
     override val daemonRegistrationCommand = daemonRegistrationCommand(arguments.backendUrl)
 
-    private val clients = MutableStateFlow<List<AcpClientConfig>?>(null)
+    private val observableAcpPort = acpPort as? ObservableNewSessionAcpClientsPort
+    private val fallbackClients = if (observableAcpPort == null) MutableStateFlow<List<AcpClientConfig>?>(null) else null
+    private val clients: StateFlow<List<AcpClientConfig>?> =
+        observableAcpPort?.clientConfigs ?: checkNotNull(fallbackClients)
     private val refresh = MutableStateFlow(0L)
 
-    private data class ProbeTarget(val cwd: AgentCwd, val clientId: String)
+    private data class ProbeTarget(
+        val cwd: AgentCwd,
+        val clientId: String,
+        val command: String,
+        val args: List<String>,
+    ) {
+        fun matchesLaunchIdentity(client: AcpClientConfig): Boolean =
+            client.id == clientId &&
+                client.environmentId == cwd.environmentId &&
+                client.command == command &&
+                client.args == args
+    }
+
+    private data class ProbeRequest(
+        val target: ProbeTarget,
+        val refreshRevision: Long,
+    )
+
     private data class Probe(val target: ProbeTarget, val result: Result<AcpClientConfig>? = null)
     private val probe = MutableStateFlow<Probe?>(null)
 
     private val onlineClients = combine(clients, environments) { configs, envs ->
         configs?.withWorkspaceOnlineStatus(envs)
     }.stateIn(local, SharingStarted.Eagerly, clients.value?.withWorkspaceOnlineStatus(environments.value))
-    private val menuClients = combine(onlineClients, settings, probe) { configs, settings, probe ->
-        val result = probe?.takeIf { it.target == probeTarget(settings) }?.result?.getOrNull()
-        if (result == null) configs else configs?.map { client ->
-            if (client.id == result.id &&
-                client.environmentId == result.environmentId &&
-                client.command == result.command &&
-                client.args == result.args
-            ) {
+    private val menuClients = combine(onlineClients, settings, probe) { configs, currentSettings, currentProbe ->
+        val target = onlineProbeTarget(currentSettings, configs) ?: return@combine configs
+        val result = currentProbe
+            ?.takeIf { it.target == target }
+            ?.result
+            ?.getOrNull()
+            ?.takeIf(target::matchesLaunchIdentity)
+            ?: return@combine configs
+        configs?.map { client ->
+            if (target.matchesLaunchIdentity(client)) {
                 client.copy(cachedConfigOptions = result.cachedConfigOptions, defaults = result.defaults)
             } else client
         }
@@ -167,7 +189,7 @@ private class DefaultNewSessionViewModel(
             }
 
             override fun retryAcpProbe() {
-                val target = probeTarget(settings.value)
+                val target = onlineProbeTarget(settings.value, clients.value, environments.value)
                 if (target != null && probe.value?.takeIf { it.target == target }?.result?.isFailure == true) {
                     refreshAcpClients()
                 }
@@ -186,47 +208,70 @@ private class DefaultNewSessionViewModel(
                 refresh.collectLatest {
                     try {
                         val current = acpPort.listClientConfigs()
-                        ensureActive()
-                        clients.value = current
+                        currentCoroutineContext().ensureActive()
+                        fallbackClients?.value = current
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
                         // A failed refresh must not leave stale clients eligible to send.
-                        ensureActive()
-                        clients.value = emptyList()
+                        currentCoroutineContext().ensureActive()
+                        fallbackClients?.value = emptyList()
                         acpPort.reportFailure(IllegalStateException("Could not load ACP clients: $failure", failure))
                     }
                 }
             }
             local.launch {
-                combine(settings, onlineClients, refresh) { settings, configs, revision ->
-                    val target = probeTarget(settings)
-                    target?.takeIf { configTarget ->
-                        val client = configs.orEmpty().findOnlineAcpClient(
-                            configTarget.cwd.environmentId,
-                            configTarget.clientId,
-                        )
-                        client != null && (
-                            client.cachedConfigOptions.isEmpty() ||
-                                probe.value?.takeIf { probe -> probe.target == configTarget }?.result?.isFailure == true
-                            )
-                    }?.let { it to revision }
-                }.distinctUntilChanged().collectLatest { request ->
+                val probeCandidates: Flow<ProbeRequest?> = combine(
+                    settings,
+                    clients,
+                    environments,
+                    refresh,
+                ) { currentSettings, currentClients, currentEnvironments, revision ->
+                    probeCandidate(currentSettings, currentClients, currentEnvironments, revision, probe.value)
+                }
+                probeCandidates.distinctUntilChanged().collectLatest { request ->
                     if (request == null) {
                         probe.value = null
-                    } else {
-                        val (target) = request
-                        probe.value = Probe(target)
-                        val result = try {
-                            Result.success(acpPort.probeClientConfigOptions(target.clientId, target.cwd.path))
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            Result.failure(failure)
-                        }
-                        ensureActive()
-                        if (target == probeTarget(settings.value)) probe.value = Probe(target, result)
+                        return@collectLatest
                     }
+                    probe.update { it?.takeIf { existing -> existing.target == request.target } }
+                    while (
+                        probeCandidate(
+                            settings.value,
+                            clients.value,
+                            environments.value,
+                            refresh.value,
+                            probe.value,
+                        ) != request
+                    ) {
+                        probeCandidates.first { it == request }
+                    }
+                    val target = request.target
+                    val active = Probe(target)
+                    probe.value = active
+                    val result = try {
+                        val probed = acpPort.probeClientConfigOptions(target.clientId, target.cwd.path)
+                        currentCoroutineContext().ensureActive()
+                        if (target.matchesLaunchIdentity(probed)) {
+                            Result.success(probed)
+                        } else {
+                            Result.failure(
+                                IllegalStateException(
+                                    "Probed ACP client ${probed.id} no longer matches the selected launch configuration.",
+                                ),
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        probe.compareAndSet(active, null)
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (!currentCoroutineContext().isActive) {
+                            probe.compareAndSet(active, null)
+                            currentCoroutineContext().ensureActive()
+                        }
+                        Result.failure(failure)
+                    }
+                    probe.compareAndSet(active, Probe(target, result))
                 }
             }
         }
@@ -301,9 +346,52 @@ private class DefaultNewSessionViewModel(
 
     override fun close() { runtimeConfiguration.close(); draft.close(); owner.cancel() }
 
-    private fun probeTarget(settings: NewSessionDraftSettings): ProbeTarget? {
+    private fun onlineAcpClientFor(
+        settings: NewSessionDraftSettings,
+        configs: List<AcpClientConfig>?,
+        envs: List<EnvironmentDescriptor>,
+    ): Pair<AgentCwd, AcpClientConfig>? {
         val provider = settings.providerConfig as? AgentProviderConfig.Acp ?: return null
-        return settings.cwd?.let { ProbeTarget(it, provider.clientConfigId) }
+        val cwd = settings.cwd ?: return null
+        val client = configs?.firstOrNull {
+            it.id == provider.clientConfigId &&
+                it.environmentId == cwd.environmentId &&
+                it.isWorkspaceOnline(envs)
+        } ?: return null
+        return cwd to client
+    }
+
+    private fun onlineProbeTarget(
+        settings: NewSessionDraftSettings,
+        configs: List<AcpClientConfig>?,
+        envs: List<EnvironmentDescriptor>,
+    ): ProbeTarget? {
+        val (cwd, client) = onlineAcpClientFor(settings, configs, envs) ?: return null
+        return ProbeTarget(cwd, client.id, client.command, client.args)
+    }
+
+    private fun onlineProbeTarget(
+        settings: NewSessionDraftSettings,
+        onlineConfigs: List<AcpClientConfig>?,
+    ): ProbeTarget? {
+        val provider = settings.providerConfig as? AgentProviderConfig.Acp ?: return null
+        val cwd = settings.cwd ?: return null
+        val client = onlineConfigs?.findOnlineAcpClient(cwd.environmentId, provider.clientConfigId) ?: return null
+        return ProbeTarget(cwd, client.id, client.command, client.args)
+    }
+
+    private fun probeCandidate(
+        settings: NewSessionDraftSettings,
+        configs: List<AcpClientConfig>?,
+        envs: List<EnvironmentDescriptor>,
+        refreshRevision: Long,
+        currentProbe: Probe?,
+    ): ProbeRequest? {
+        val (cwd, client) = onlineAcpClientFor(settings, configs, envs) ?: return null
+        val target = ProbeTarget(cwd, client.id, client.command, client.args)
+        val shouldProbe = client.cachedConfigOptions.isEmpty() ||
+            currentProbe?.takeIf { it.target == target }?.result?.isFailure == true
+        return if (shouldProbe) ProbeRequest(target, refreshRevision) else null
     }
 
     private fun projectRunner(
@@ -332,7 +420,8 @@ private class DefaultNewSessionViewModel(
         )
         is AgentProviderConfig.Acp -> {
             val client = configs?.firstOrNull { it.id == provider.clientConfigId && it.environmentId == settings.cwd?.environmentId }
-            val currentProbe = probe?.takeIf { it.target == probeTarget(settings) }
+            val activeTarget = onlineProbeTarget(settings, configs)
+            val currentProbe = probe?.takeIf { activeTarget != null && it.target == activeTarget }
             RuntimeRunnerConfiguration.Acp(
                 clientConfigId = provider.clientConfigId,
                 clientName = client?.name,

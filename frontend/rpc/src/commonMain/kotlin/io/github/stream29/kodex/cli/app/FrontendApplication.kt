@@ -21,7 +21,7 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.frontend.rpc.newsession.DefaultNewSessionViewModelFactory
-import io.github.stream29.kodex.frontend.component.application.viewmodel.newsession.NewSessionAcpClientsPort
+import io.github.stream29.kodex.frontend.component.application.viewmodel.newsession.ObservableNewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.rpc.*
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
@@ -110,8 +110,9 @@ public actual fun httpFrontendServices(
             catalogChanges = domains.catalogChanges,
         )
         context.onClose { views.close() }
-        val acpClientsPort = object : NewSessionAcpClientsPort {
-            override suspend fun listClientConfigs() = domains.settings.listAcpClientConfigs(global)
+        val acpClientsPort = object : ObservableNewSessionAcpClientsPort {
+            override val clientConfigs = domains.settings.draftAcpClientsOrNull
+            override suspend fun listClientConfigs() = domains.settings.listAcpClientConfigs(global, forDraft = true)
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
                 global.probeAcpClientConfigOptions(clientConfigId, cwd).also { probed ->
                     domains.settings.applyProbedAcpClient(probed)

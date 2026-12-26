@@ -36,6 +36,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -112,7 +113,11 @@ public actual class RpcGlobalSettings private constructor(
 
     private data class AcpClientsSnapshot(
         val epoch: Long = 0L,
+        val floorEpoch: Long = 0L,
+        val draftEpoch: Long = 0L,
         val clients: List<AcpClientConfig>? = null,
+        val draftClients: List<AcpClientConfig>? = null,
+        val probedOptionEpochs: Map<String, Long> = emptyMap(),
     )
 
     private val mutableAcpClientsState = MutableStateFlow(AcpClientsSnapshot())
@@ -120,8 +125,10 @@ public actual class RpcGlobalSettings private constructor(
     internal val acpClientsOrNull: StateFlow<List<AcpClientConfig>?> =
         mutableAcpClientsState.projectState { it.clients }
     internal val acpClients: StateFlow<List<AcpClientConfig>> = acpClientsOrNull.projectState { it.orEmpty() }
+    internal val draftAcpClientsOrNull: StateFlow<List<AcpClientConfig>?> =
+        mutableAcpClientsState.projectState { it.draftClients }
 
-    internal fun beginAcpClientsRefresh(): Long {
+    private fun nextAcpClientsEpoch(): Long {
         var claimed = 0L
         mutableAcpClientsState.update { state ->
             claimed = state.epoch + 1L
@@ -130,34 +137,79 @@ public actual class RpcGlobalSettings private constructor(
         return claimed
     }
 
-    internal fun publishAcpClientsList(expectedEpoch: Long, clients: List<AcpClientConfig>): Boolean {
-        var applied = false
+    private fun settleAcpClientsListSuccess(
+        readEpoch: Long,
+        fetched: List<AcpClientConfig>,
+        forDraft: Boolean,
+    ) {
         mutableAcpClientsState.update { state ->
-            if (state.epoch != expectedEpoch) {
-                applied = false
-                state
+            if (readEpoch > state.floorEpoch) {
+                val (mergedGlobal, remainingProbeEpochs) = mergeGlobalWithProtectedProbes(
+                    currentGlobal = state.clients,
+                    fetched = fetched,
+                    probedOptionEpochs = state.probedOptionEpochs,
+                    readEpoch = readEpoch,
+                )
+                if (readEpoch > state.draftEpoch) {
+                    state.copy(
+                        floorEpoch = readEpoch,
+                        draftEpoch = readEpoch,
+                        clients = mergedGlobal,
+                        draftClients = fetched,
+                        probedOptionEpochs = remainingProbeEpochs,
+                    )
+                } else {
+                    state.copy(
+                        floorEpoch = readEpoch,
+                        clients = mergedGlobal,
+                        probedOptionEpochs = remainingProbeEpochs,
+                    )
+                }
+            } else if (forDraft && readEpoch > state.draftEpoch) {
+                state.copy(
+                    draftEpoch = readEpoch,
+                    draftClients = state.draftClients ?: emptyList(),
+                )
             } else {
-                applied = true
-                state.copy(clients = clients)
+                state
             }
         }
-        return applied
+    }
+
+    private fun settleDraftAcpClientsFailure(readEpoch: Long) {
+        mutableAcpClientsState.update { state ->
+            if (readEpoch > state.draftEpoch) {
+                state.copy(draftEpoch = readEpoch, draftClients = emptyList())
+            } else {
+                state
+            }
+        }
     }
 
     internal fun applySavedAcpClient(saved: AcpClientConfig) {
         mutableAcpClientsState.update { state ->
+            val nextEpoch = state.epoch + 1L
             val current = state.clients.orEmpty()
             val updated = (current.filterNot { it.id == saved.id } + saved)
                 .sortedWith(compareBy<AcpClientConfig> { it.name }.thenBy { it.id })
-            AcpClientsSnapshot(epoch = state.epoch + 1L, clients = updated)
+            state.copy(
+                epoch = nextEpoch,
+                floorEpoch = nextEpoch,
+                clients = updated,
+                probedOptionEpochs = emptyMap(),
+            )
         }
     }
 
     internal fun applyDeletedAcpClient(clientId: String) {
         mutableAcpClientsState.update { state ->
-            AcpClientsSnapshot(
-                epoch = state.epoch + 1L,
+            val nextEpoch = state.epoch + 1L
+            state.copy(
+                epoch = nextEpoch,
+                floorEpoch = nextEpoch,
                 clients = state.clients?.filterNot { it.id == clientId },
+                draftClients = state.draftClients?.filterNot { it.id == clientId },
+                probedOptionEpochs = emptyMap(),
             )
         }
     }
@@ -168,33 +220,51 @@ public actual class RpcGlobalSettings private constructor(
             val index = current.indexOfFirst { it.id == probed.id }
             if (index < 0) return@update state
             val existing = current[index]
-            if (existing.environmentId != probed.environmentId ||
-                existing.command != probed.command ||
-                existing.args != probed.args
-            ) {
-                return@update state
-            }
+            if (!existing.sameLaunchIdentity(probed)) return@update state
+            val nextEpoch = state.epoch + 1L
             val updated = current.toMutableList().apply {
                 set(index, existing.copy(cachedConfigOptions = probed.cachedConfigOptions))
             }
-            AcpClientsSnapshot(epoch = state.epoch + 1L, clients = updated)
+            state.copy(
+                epoch = nextEpoch,
+                clients = updated,
+                probedOptionEpochs = state.probedOptionEpochs + (probed.id to nextEpoch),
+            )
         }
     }
 
-    internal suspend fun listAcpClientConfigs(rpc: GlobalBusiness): List<AcpClientConfig> {
-        val epoch = beginAcpClientsRefresh()
-        val clients = rpc.listAcpClientConfigs()
-        if (owner.isActive) publishAcpClientsList(epoch, clients)
+    internal suspend fun listAcpClientConfigs(
+        rpc: GlobalBusiness,
+        forDraft: Boolean = false,
+    ): List<AcpClientConfig> {
+        val readEpoch = nextAcpClientsEpoch()
+        val clients = try {
+            rpc.listAcpClientConfigs()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            if (forDraft && currentCoroutineContext().isActive && owner.isActive) {
+                settleDraftAcpClientsFailure(readEpoch)
+            }
+            throw failure
+        }
+        currentCoroutineContext().ensureActive()
+        if (owner.isActive) {
+            settleAcpClientsListSuccess(readEpoch, clients, forDraft = forDraft)
+        }
         return clients
     }
 
     internal fun refreshAcpClientsAsync(rpc: GlobalBusiness) {
         if (!owner.isActive) return
-        val epoch = beginAcpClientsRefresh()
+        val readEpoch = nextAcpClientsEpoch()
         localScope.launch {
             try {
                 val clients = rpc.listAcpClientConfigs()
-                if (owner.isActive) publishAcpClientsList(epoch, clients)
+                currentCoroutineContext().ensureActive()
+                if (owner.isActive) {
+                    settleAcpClientsListSuccess(readEpoch, clients, forDraft = false)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -220,11 +290,11 @@ public actual class RpcGlobalSettings private constructor(
             val backoff = SessionRecoveryBackoff(1.seconds, jitter = backoffJitter)
             while (!notifications.isStopped && owner.isActive) {
                 try {
-                    val epoch = beginAcpClientsRefresh()
+                    val readEpoch = nextAcpClientsEpoch()
                     val clients = rpc.listAcpClientConfigs()
                     currentCoroutineContext().ensureActive()
                     if (owner.isActive && !notifications.isStopped) {
-                        publishAcpClientsList(epoch, clients)
+                        settleAcpClientsListSuccess(readEpoch, clients, forDraft = false)
                     }
                     break
                 } catch (cancelled: CancellationException) {
@@ -484,6 +554,39 @@ public actual class RpcGlobalSettings private constructor(
             }
         }
     }
+}
+
+private fun AcpClientConfig.sameLaunchIdentity(other: AcpClientConfig): Boolean =
+    id == other.id &&
+        environmentId == other.environmentId &&
+        command == other.command &&
+        args == other.args
+
+private fun mergeGlobalWithProtectedProbes(
+    currentGlobal: List<AcpClientConfig>?,
+    fetched: List<AcpClientConfig>,
+    probedOptionEpochs: Map<String, Long>,
+    readEpoch: Long,
+): Pair<List<AcpClientConfig>, Map<String, Long>> {
+    if (probedOptionEpochs.isEmpty() || currentGlobal == null) return fetched to emptyMap()
+    var existingById: Map<String, AcpClientConfig>? = null
+    var merged: MutableList<AcpClientConfig>? = null
+    var retained: MutableMap<String, Long>? = null
+    for (index in fetched.indices) {
+        val candidate = fetched[index]
+        val probeEpoch = probedOptionEpochs[candidate.id] ?: continue
+        if (probeEpoch <= readEpoch) continue
+        val byId = existingById ?: currentGlobal.associateBy { it.id }.also { existingById = it }
+        val existing = byId[candidate.id] ?: continue
+        if (!existing.sameLaunchIdentity(candidate)) continue
+        val retainedMap = retained ?: mutableMapOf<String, Long>().also { retained = it }
+        retainedMap[candidate.id] = probeEpoch
+        if (candidate.cachedConfigOptions != existing.cachedConfigOptions) {
+            val list = merged ?: fetched.toMutableList().also { merged = it }
+            list[index] = candidate.copy(cachedConfigOptions = existing.cachedConfigOptions)
+        }
+    }
+    return (merged ?: fetched) to (retained ?: emptyMap())
 }
 
 internal fun projectAcpRefreshTopology(
