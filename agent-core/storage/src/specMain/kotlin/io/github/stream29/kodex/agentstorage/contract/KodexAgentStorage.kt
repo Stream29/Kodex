@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolDra
 import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -388,6 +389,27 @@ public interface KodexAgentStorage {
         limit = 1,
         expectedRevertClock = head.revertClock,
     ).lastOrNull()?.createdAt
+
+    /**
+     * Resolves which terminal references in [candidateRefs] are already durably absorbed in
+     * retained history `1L..upperBound` of [revertClock].
+     *
+     * A `TerminalExited(ref)` notice is absorbed iff retained history proves either:
+     * 1. A real terminal exit/kill/disconnect for `ref` was already recorded (via a typed
+     *    [StableSpawnTerminalResult.Output] with non-Running status or a prior
+     *    [StableTerminalExitedEvent]), OR
+     * 2. The `spawn_terminal` call for `ref` is already durably closed with `notify_on_exit = false`
+     *    (matched via typed [StableSpawnTerminalResult.Output.value.terminalId], or for
+     *    [StableSpawnTerminalResult.Failure] matched by exact `(callId, itemId)` identity to an
+     *    earlier [PendingSpawnTerminalAwait] in `(index, partIndex)` order).
+     *
+     * @throws RevertClockMismatchException if the storage's current revert clock differs from [revertClock].
+     */
+    public suspend fun findAbsorbedTerminalRefs(
+        revertClock: RevertClock,
+        upperBound: Long,
+        candidateRefs: Set<EnvironmentTerminalRef>,
+    ): Set<EnvironmentTerminalRef> = findAbsorbedTerminalRefsDefault(revertClock, upperBound, candidateRefs)
 }
 
 private suspend fun KodexAgentStorage.readHistoryCommitsByRange(
@@ -833,3 +855,9 @@ internal expect suspend fun KodexAgentStorage.readHistoryIndexDisplayDefault(
     direction: CommitGroupPageDirection,
     expectedRevertClock: RevertClock,
 ): List<HistoryDisplayRow>
+
+internal expect suspend fun KodexAgentStorage.findAbsorbedTerminalRefsDefault(
+    revertClock: RevertClock,
+    upperBound: Long,
+    candidateRefs: Set<EnvironmentTerminalRef>,
+): Set<EnvironmentTerminalRef>

@@ -337,6 +337,9 @@ private val ProgressNoteLeafType: String = IndexEvent.NoSteer.ProgressNote.seria
 private val SubagentCreatedLeafType = IndexEvent.NoSteer.SubagentCreated.serializer().descriptor.serialName
 private val SubagentCompletedLeafType = StableSubagentCompletedEvent.serializer().descriptor.serialName
 private val SubagentAskLeafType = StableSubagentAskEvent.serializer().descriptor.serialName
+private val TerminalExitedLeafType = StableTerminalExitedEvent.serializer().descriptor.serialName
+private val SpawnTerminalLeafType = StableSpawnTerminal.serializer().descriptor.serialName
+private val PendingSpawnTerminalAwaitLeafType = PendingSpawnTerminalAwait.serializer().descriptor.serialName
 private val IndexEventNoSteerWireType: String = CommitType.IndexEventNoSteer.wireName
 private val IndexEventSteerWireType: String = CommitType.IndexEventSteer.wireName
 private val OrdinaryIndexWireTypes: Array<String> =
@@ -2114,6 +2117,180 @@ private abstract class AgentReads(
         expectedRevertClock: RevertClock?,
     ): Set<String> = read(expectedRevertClock) {
         queryCommittedSourceEventIds(sqlAgentId, sourceEventIds)
+    }
+
+    override suspend fun findAbsorbedTerminalRefs(
+        revertClock: RevertClock,
+        upperBound: Long,
+        candidateRefs: Set<EnvironmentTerminalRef>,
+    ): Set<EnvironmentTerminalRef> {
+        if (upperBound < 0L || candidateRefs.isEmpty()) return emptySet()
+        val callerContext = currentCoroutineContext()
+        return read(revertClock) {
+            callerContext.ensureActive()
+            val upper = upperBound(upperBound)
+            if (upper <= 0L) return@read emptySet()
+            val jdbc = connection.connection as Connection
+            val refByValue = candidateRefs.associateBy { it.value }
+            val absorbed = HashSet<EnvironmentTerminalRef>()
+            val remaining = candidateRefs.toMutableSet()
+
+            fun queryMatchedRefs(sql: String, bind: (PreparedStatement, java.sql.Array) -> Unit) {
+                val arr = jdbc.createArrayOf("text", remaining.map { it.value }.toTypedArray())
+                try {
+                    jdbc.prepareStatement(sql).use { stmt ->
+                        bind(stmt, arr)
+                        stmt.executeQuery().use { rs ->
+                            while (rs.next()) {
+                                val ref = rs.getString(1)?.let(refByValue::get) ?: continue
+                                if (remaining.remove(ref)) absorbed += ref
+                            }
+                        }
+                    }
+                } finally {
+                    arr.free()
+                }
+            }
+
+            // 1. Direct prior TerminalExited work events (small table slice).
+            queryMatchedRefs(
+                """
+                SELECT DISTINCT c.payload->>'terminal_id'
+                FROM agent_commits c
+                WHERE c.agent_id = ?
+                  AND c.commit_index BETWEEN 1 AND ?
+                  AND c.commit_type = ?
+                  AND c.payload->>'type' = ?
+                  AND c.payload->>'terminal_id' = ANY(?::text[])
+                """.trimIndent(),
+            ) { stmt, arr ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, upper)
+                stmt.setString(3, CommitType.WorkEvent.wireName)
+                stmt.setString(4, TerminalExitedLeafType)
+                stmt.setArray(5, arr)
+            }
+            if (remaining.isEmpty()) return@read absorbed
+            callerContext.ensureActive()
+
+            // 2. Completed SpawnTerminal outputs that either terminated or disabled exit notices.
+            queryMatchedRefs(
+                """
+                SELECT DISTINCT c.payload->'result'->'value'->>'terminal_id'
+                FROM agent_commits c
+                WHERE c.agent_id = ?
+                  AND c.commit_index BETWEEN 1 AND ?
+                  AND c.commit_type = ?
+                  AND c.payload->>'type' = ?
+                  AND c.payload->'result'->>'type' = 'output'
+                  AND c.payload->'result'->'value'->>'terminal_id' = ANY(?::text[])
+                  AND (
+                      COALESCE(c.payload->'result'->'value'->>'status', '') <> 'running'
+                      OR (c.payload->'arguments'->'notify_on_exit') = 'false'::jsonb
+                  )
+                """.trimIndent(),
+            ) { stmt, arr ->
+                stmt.setInt(1, sqlAgentId)
+                stmt.setLong(2, upper)
+                stmt.setString(3, CommitType.WorkCompletedTool.wireName)
+                stmt.setString(4, SpawnTerminalLeafType)
+                stmt.setArray(5, arr)
+            }
+            if (remaining.isEmpty()) return@read absorbed
+            callerContext.ensureActive()
+
+            // 3. PendingSpawnTerminalAwait snapshots for remaining refs, to match later notify_on_exit=false failures.
+            val earliestAwaitByKey = HashMap<Triple<EnvironmentTerminalRef, String, String?>, HistoryPosition>()
+            val remainingArray = jdbc.createArrayOf("text", remaining.map { it.value }.toTypedArray())
+            try {
+                jdbc.prepareStatement(
+                    """
+                    SELECT c.commit_index,
+                           c.part_index,
+                           elem->>'terminal_id' AS terminal_id,
+                           elem->>'call_id' AS call_id,
+                           elem->>'item_id' AS item_id
+                    FROM agent_commits c
+                    CROSS JOIN LATERAL jsonb_array_elements(c.payload->'items') AS elem
+                    WHERE c.agent_id = ?
+                      AND c.commit_type = ?
+                      AND c.commit_index BETWEEN 1 AND ?
+                      AND elem->>'type' = ?
+                      AND elem->>'terminal_id' = ANY(?::text[])
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setInt(1, sqlAgentId)
+                    stmt.setString(2, CommitType.SnapshotPendingTools.wireName)
+                    stmt.setLong(3, upper)
+                    stmt.setString(4, PendingSpawnTerminalAwaitLeafType)
+                    stmt.setArray(5, remainingArray)
+                    stmt.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            val ref = rs.getString("terminal_id")?.let(refByValue::get) ?: continue
+                            val callId = rs.getString("call_id") ?: continue
+                            val itemId = rs.getString("item_id")
+                            val pos = HistoryPosition(rs.getLong("commit_index"), rs.getInt("part_index"))
+                            val key = Triple(ref, callId, itemId)
+                            val prev = earliestAwaitByKey[key]
+                            if (prev == null || pos < prev) {
+                                earliestAwaitByKey[key] = pos
+                            }
+                        }
+                    }
+                }
+            } finally {
+                remainingArray.free()
+            }
+            if (earliestAwaitByKey.isEmpty()) return@read absorbed
+            callerContext.ensureActive()
+
+            // 4. Match later SpawnTerminal failures with notify_on_exit=false on exact (callId, itemId).
+            val minAwaitIndex = earliestAwaitByKey.values.minOf { it.commitIndex }
+            val candidateCallIds = earliestAwaitByKey.keys.mapTo(HashSet()) { it.second }.toTypedArray()
+            val awaitsByCall = earliestAwaitByKey.entries.groupBy { it.key.second to it.key.third }
+            val callIdArray = jdbc.createArrayOf("text", candidateCallIds)
+            try {
+                jdbc.prepareStatement(
+                    """
+                    SELECT c.commit_index,
+                           c.part_index,
+                           c.payload->>'call_id' AS call_id,
+                           c.payload->>'item_id' AS item_id
+                    FROM agent_commits c
+                    WHERE c.agent_id = ?
+                      AND c.commit_type = ?
+                      AND c.commit_index BETWEEN ? AND ?
+                      AND c.payload->>'type' = ?
+                      AND c.payload->'result'->>'type' = 'failure'
+                      AND (c.payload->'arguments'->'notify_on_exit') = 'false'::jsonb
+                      AND c.payload->>'call_id' = ANY(?::text[])
+                    """.trimIndent(),
+                ).use { stmt ->
+                    stmt.setInt(1, sqlAgentId)
+                    stmt.setString(2, CommitType.WorkCompletedTool.wireName)
+                    stmt.setLong(3, minAwaitIndex)
+                    stmt.setLong(4, upper)
+                    stmt.setString(5, SpawnTerminalLeafType)
+                    stmt.setArray(6, callIdArray)
+                    stmt.executeQuery().use { rs ->
+                        while (rs.next()) {
+                            val callId = rs.getString("call_id") ?: continue
+                            val itemId = rs.getString("item_id")
+                            val failPos = HistoryPosition(rs.getLong("commit_index"), rs.getInt("part_index"))
+                            for ((key, snapPos) in awaitsByCall[callId to itemId].orEmpty()) {
+                                if (snapPos < failPos && remaining.remove(key.first)) {
+                                    absorbed += key.first
+                                    if (remaining.isEmpty()) return@read absorbed
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                callIdArray.free()
+            }
+            absorbed
+        }
     }
 
     private fun upperBound(index: Long): Long = snapshot?.let { minOf(index, it.headIndex) } ?: index
