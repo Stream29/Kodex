@@ -131,7 +131,6 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
     commits: List<AgentCommit>,
     through: Long,
     epoch: RevertClock,
-    validate: suspend (List<AgentCommit>) -> Unit = {},
     rebuild: (suspend (Long) -> List<AgentCommit>)? = null,
     write: suspend (List<AgentCommit>, Long) -> Long,
 ): Long {
@@ -150,6 +149,5 @@ internal suspend fun KodexAgentStorage.commitRetainedView(
                 item.copy(retainedItems = buildCompactionRetainedItems(head, epoch, item.requiredInbound()))
             } else item
         }
-        validate(batch)
     }
 }

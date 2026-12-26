@@ -62,9 +62,11 @@ stacks, 1 MiB encoded profile, queue 8, one in-flight push, and 3 s connect /
 `pyroscope.yaml` selects v2 filesystem storage, synchronous segment writes,
 disabled self-profiling/analytics, and a non-zero `48h` retention period. The
 profile endpoint is configured in `grafana/provisioning/datasources/kodex.yaml`
-with UID `kodex-pyroscope`. Tempo correlations extract only the four Resource
-attributes (`service.name`, deployment environment, instance UUID and version)
-and span `startTime` in milliseconds. A valid link opens
+with UID `kodex-pyroscope`. Tempo correlations accept either the four core
+Resource attributes (`service.name`, `deployment.environment.name`,
+`service.instance.id`, `service.version`) or the five-attribute set that adds
+`service.role` (`api`, `worker`, or `all`), extracting only the four core
+attributes and span `startTime` in milliseconds. A valid link opens
 `kodex-jfr-flamegraph` with `time.window=120000`; it never manufactures a
 Pyroscope profile ID. The dashboard has separate execution and allocation
 `queryType=profile` panels with exact equality matchers for all four labels.
@@ -197,7 +199,7 @@ All histogram units are seconds; Prometheus exposes classic `_bucket`, `_sum` an
 | `kodex.turn.enqueue.wait` (`s`) | `kodex_turn_enqueue_wait_seconds` | `outcome` (`claimed`, `cancelled`, `expired`, `unknown`) |
 | `kodex.turn.execution.duration` (`s`) | `kodex_turn_execution_duration_seconds` | `stage` (`execution`, `model`, `other`), `outcome` (`success`, `failure`, `cancelled`) |
 
-Resource attributes: `service.name=kodex-cloud-backend`, `service.instance.id` (hostname-free process UUID), `service.version` (build), and `deployment.environment.name`. `target_info` supplies the deployment annotations; they show when a version's telemetry first appeared, not when it was deployed. Keep provider, model, error, route and operation values bounded at source. Request/session/trace/upstream IDs are not metric labels; `trace_id` and `span_id` are exemplar metadata, not series dimensions. Allowlisted upstream correlation metadata belongs only on spans, and only when received.
+Resource attributes: `service.name=kodex-cloud-backend`, `service.instance.id` (hostname-free process UUID), `service.version` (build), `service.role` (`api`, `worker`, or `all`; defaulted to `all` by the Collector when omitted by legacy senders), and `deployment.environment.name`. `target_info` supplies the deployment annotations; they show when a version's telemetry first appeared, not when it was deployed. Keep provider, model, error, route and operation values bounded at source. Request/session/trace/upstream IDs are not metric labels; `trace_id` and `span_id` are exemplar metadata, not series dimensions. Allowlisted upstream correlation metadata belongs only on spans, and only when received.
 
 The Collector limits ingress payloads, rejects over-budget work, removes unapproved resource, scope, span, event and metric attributes, and clears span status messages. It accepts no logs pipeline. This is defense in depth: a key allowlist cannot sanitize arbitrary values under approved fields, span names or other trace metadata. The authenticated JVM sender must only record controlled fields, route templates and safe names. Do not export prompts, thoughts, replies, tool payloads, paths, request/response bodies, headers, credentials, cookies, full URLs or exception messages.
 

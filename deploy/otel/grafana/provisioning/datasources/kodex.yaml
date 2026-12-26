@@ -18,7 +18,8 @@ datasources:
             url: '/d/kodex-jfr-flamegraph/kodex-jfr?time=$${jfrStartMs}&time.window=120000&var-service_name=$${jfrService:percentencode}&var-deployment_environment_name=$${jfrEnv:percentencode}&var-service_instance_id=$${jfrInstance:percentencode}&var-service_version=$${jfrVersion:percentencode}'
           # Grafana 12.3.6: Go emits value,key; the OTLP transformer emits
           # key,value. Match each pair within one object, in either order.
-          # The four required keys and exact array length rule out duplicates.
+          # Exact length (4 required keys, or 5 with service.role in api|worker|all)
+          # rules out duplicates and unknown keys.
           transformations:
             - type: regex
               field: serviceName
@@ -26,7 +27,7 @@ datasources:
               mapValue: jfrService
             - type: regex
               field: serviceTags
-              expression: '^\[(?=.*\{(?=[^{}]*"key":"service\.name")[^{}]*"value":"kodex-cloud-backend")(?=.*\{(?=[^{}]*"key":"deployment\.environment\.name")[^{}]*"value":"(?<jfrEnv>production|isolated)")(?=.*\{(?=[^{}]*"key":"service\.instance\.id")[^{}]*"value":"(?<jfrInstance>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})")(?=.*\{(?=[^{}]*"key":"service\.version")[^{}]*"value":"(?<jfrVersion>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?)")\{[^{}]+\}(?:,\{[^{}]+\}){3}\]$$'
+              expression: '^\[(?=.*\{(?=[^{}]*"key":"service\.name")[^{}]*"value":"kodex-cloud-backend")(?=.*\{(?=[^{}]*"key":"deployment\.environment\.name")[^{}]*"value":"(?<jfrEnv>production|isolated)")(?=.*\{(?=[^{}]*"key":"service\.instance\.id")[^{}]*"value":"(?<jfrInstance>[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})")(?=.*\{(?=[^{}]*"key":"service\.version")[^{}]*"value":"(?<jfrVersion>[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9a-z.-]+)?(?:\+[0-9a-z.-]+)?)")(?:\{[^{}]+\}(?:,\{[^{}]+\}){3}|(?=.*\{(?=[^{}]*"key":"service\.role")[^{}]*"value":"(?:api|worker|all)")\{[^{}]+\}(?:,\{[^{}]+\}){4})\]$$'
             - type: regex
               field: startTime
               expression: '^([1-9][0-9]{12})(?:\.[0-9]+)?$$'
