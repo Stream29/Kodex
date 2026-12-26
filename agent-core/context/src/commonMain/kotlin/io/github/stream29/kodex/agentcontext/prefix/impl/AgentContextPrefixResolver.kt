@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.agentcontext.prefix.impl
 
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
@@ -20,11 +19,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.QualifiedCwd
-import kotlinx.coroutines.flow.StateFlow
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.io.files.Path
 
 public actual class AgentContextPrefixResolver actual constructor(
-    private val contextSettings: StateFlow<AgentContextSettings>,
+    private val contextSources: AgentContextSourceSettings,
     private val cwdEnvironmentName: (environmentId: String) -> String,
     private val agentPathProvider: suspend (AgentId) -> List<AgentId>,
     private val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> List<RemoteContextDocument>?)?,
@@ -41,10 +40,9 @@ public actual class AgentContextPrefixResolver actual constructor(
             !includeWorkspaceDocs -> null
             workspaceScan == null && remoteContextProvider == null -> emptyList()
             else -> try {
-                val sources = contextSettings.value.sources
-                if (workspaceScan != null) workspaceScan(sources)
-                else checkNotNull(remoteContextProvider).invoke(agentId, cwd, sources)
-            } catch (failure: kotlinx.coroutines.CancellationException) {
+                if (workspaceScan != null) workspaceScan(contextSources)
+                else checkNotNull(remoteContextProvider).invoke(agentId, cwd, contextSources)
+            } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: IllegalStateException) {
                 throw ContextScanRejected(failure.message ?: "Workspace scan failed.", failure)

@@ -2,7 +2,6 @@ package io.github.stream29.kodex.agentcontext.prefix.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdInstruction
@@ -16,7 +15,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.utils.testmodeldsl.propertySuite
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.io.files.Path
 import kotlin.random.Random
 import kotlin.test.assertEquals
@@ -267,15 +265,12 @@ private fun assertInstructions(expected: List<AgentsMdInstruction>, actual: List
 
 private suspend fun resolveDocuments(documents: List<RemoteContextDocument>) =
     AgentContextPrefixResolver(
-        MutableStateFlow(TestContext()),
+        AgentContextSourceSettings(),
         cwdEnvironmentName = { "test" },
         agentPathProvider = { emptyList() },
         remoteContextProvider = { _, _, _ -> documents },
     ).resolve(settings("/root/project"), AgentId(8))
 
-private data class TestContext(
-    override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
-) : AgentContextSettings
 private fun settings(path: String = ".") = KodexAgentSettings(
     cwd = AgentCwd("test-env", path),
     runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("model"))),

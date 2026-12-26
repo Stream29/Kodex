@@ -13,7 +13,6 @@ kotlin {
                 api(project(":agent-core-context-settings"))
                 api(project(":agent-core-history"))
                 api(project(":utils-shell-client"))
-                api(libs.kotlinx.coroutines.core)
                 api(libs.kotlinx.io.core)
             }
         }

@@ -7,8 +7,6 @@ import io.github.stream29.kodex.acp.backend.AcpBridgeQueries
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.HubAcpEnvironmentUsagePort
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
@@ -152,7 +150,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
@@ -368,12 +365,12 @@ internal class CloudBackendAssembly(
             val executionHooks = CloudExecutionReconfigureHooks(database::terminalAuthFloor, environmentBridge, acpBridges)
             ownerBoundAgentRuntimeFactory(database::activeAgentOwner) { user, storage, isSubagent, loadAgentPath, readAgentState, readAcpHistoryBound ->
                 ensureAdmission()
-                val contextSettings = MutableStateFlow(ContextSnapshot(unified.read(user).contextSources()))
+                val contextSources = unified.read(user).contextSources()
                 buildMasterAgentRuntime(
                     storage = storage,
                     dependencies = KodexAgentDependencies(
                         llm = llm,
-                        contextSettings = contextSettings,
+                        contextSources = contextSources,
                         clock = clock,
                         turnStore = turnStore,
                         loadAgentPath = loadAgentPath,
@@ -863,5 +860,3 @@ private inline fun submitNotification(channel: String, fact: TurnFact, submit: (
         serverLogger.warn(failure.forDiagnosticLog()) { "Could not enqueue $channel notification for agent=${fact.agentId}." }
     }
 }
-
-private data class ContextSnapshot(override val sources: AgentContextSourceSettings) : AgentContextSettings

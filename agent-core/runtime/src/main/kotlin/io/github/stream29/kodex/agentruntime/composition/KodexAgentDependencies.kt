@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentruntime.composition
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
-import io.github.stream29.kodex.agentcontext.contract.AgentContextSettings
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -14,7 +13,6 @@ import io.github.stream29.kodex.provider.llm.LlmProvider
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
 
 /**
@@ -24,7 +22,12 @@ import kotlin.time.Clock
  */
 public data class KodexAgentDependencies(
     public val llm: LlmProvider,
-    public val contextSettings: StateFlow<AgentContextSettings>,
+    /**
+     * Context sources bound when this runtime is constructed.
+     * Callers must not mutate [AgentContextSourceSettings.customSources] in place; the bound daemon
+     * resolves all directories on each scan.
+     */
+    public val contextSources: AgentContextSourceSettings,
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
     public val toolSetFactory: ((storage: KodexAgentStorage, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,

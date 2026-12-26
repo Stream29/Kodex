@@ -178,7 +178,7 @@ internal class TurnRunner(
     private val spawnTerminalClient: SpawnTerminalClient get() = fixedTools.spawnTerminalClient
 
     private val prefixResolver = AgentContextPrefixResolver(
-        contextSettings = dependencies.contextSettings,
+        contextSources = dependencies.contextSources,
         cwdEnvironmentName = dependencies.cwdEnvironmentName,
         agentPathProvider = dependencies.loadAgentPath,
         remoteContextProvider = dependencies.remoteContextProvider,

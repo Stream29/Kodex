@@ -27,7 +27,7 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.io.core)
     implementation(libs.kotlinx.serialization.json)
-    testImplementation(project(":provider-llm-test"))
+    testImplementation(project(":agent-core-storage-in-memory"))
     testImplementation(project(":agent-core-turn-in-memory"))
     testImplementation(project(":utils-test-model-dsl"))
 }

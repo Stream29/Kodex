@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentruntime.composition.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
@@ -8,7 +9,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentContextPrefixSource
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
-import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -88,7 +88,7 @@ internal fun runtimeForTest(
     storage = storage,
     dependencies = KodexAgentDependencies(
         llm = provider,
-        contextSettings = TestAgentContextSettings,
+        contextSources = AgentContextSourceSettings(),
         cwdEnvironmentName = { "test" },
         loadAgentPath = { emptyList() },
         toolSetFactory = { _, _, _ -> emptyList<Tool>() to NoopSpawnTerminalClient },
