@@ -96,6 +96,11 @@ public data class EffectiveSharedSettings(
 
 public expect fun evalSharedSettings(user: SharedSettingsPatch, tenant: SharedSettingsPatch): EffectiveSharedSettings
 
+/**
+ * [rejectedTenantContextDirs] is the caller's complete rejection list, including paths no longer
+ * in [tenantContextDirs]. Preserve it on unrelated user edits. Only inherited-directory display
+ * and [effectiveContextDirs] apply rejections to the current tenant list.
+ */
 @Serializable
 public data class SharedSettingsSnapshot(
     public val userPatch: SharedSettingsPatch,

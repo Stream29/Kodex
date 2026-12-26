@@ -110,7 +110,7 @@ internal fun JdbcTransaction.readSettings(
     val user = decodeSettingsPatch(rows.getString(1))
     val tenant = decodeSettingsPatch(rows.getString(2))
     val inherited = dirs(3)
-    val rejected = dirs(4).intersect(inherited.toSet()).toList()
+    val rejected = dirs(4)
     val custom = dirs(5)
     SharedSettingsSnapshot(
         user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
