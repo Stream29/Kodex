@@ -11,7 +11,6 @@ import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 
 internal fun CloudBusinessRoutes.registerSettingsDomains(
@@ -24,11 +23,15 @@ internal fun CloudBusinessRoutes.registerSettingsDomains(
         val caller = identity.user
         // The two revisions can change on any replica, including via CLI writes.
         flow {
+            var seen: Pair<Long, Long>? = null
             while (true) {
-                emit(admission.read { unified.read(caller) })
+                admission.read { unified.readIfChanged(caller, seen) }?.let { snapshot ->
+                    emit(snapshot)
+                    seen = snapshot.userRevision to snapshot.tenantRevision
+                }
                 delay(2.seconds)
             }
-        }.distinctUntilChanged()
+        }
     }
     unary(G.compareAndSetUserSettings) { _, b ->
         admission.run {

@@ -18,7 +18,9 @@ import io.github.stream29.kodex.rpc.models.effectiveContextDirs
 import io.github.stream29.kodex.rpc.models.evalSharedSettings
 import io.github.stream29.kodex.rpc.models.normalizeContextPath
 import java.sql.Connection
+import java.sql.PreparedStatement
 import java.sql.ResultSet
+import java.sql.Types
 import kotlinx.serialization.json.Json
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
@@ -31,8 +33,15 @@ import org.jetbrains.exposed.v1.jdbc.update
 internal fun List<String>.normalizedDirs(): List<String> = mapTo(linkedSetOf(), ::normalizeContextPath).toList()
 
 private const val SettingsPatchColumns = "u.settings_json, t.settings_json"
-private const val SettingsSnapshotExtraColumns =
-    "t.context_dirs_json, u.rejected_tenant_context_dirs_json, u.custom_context_dirs_json, u.revision, t.revision"
+private const val SettingsSnapshotColumns =
+    """d.user_settings_json, d.tenant_settings_json, d.context_dirs_json,
+       d.rejected_tenant_context_dirs_json, d.custom_context_dirs_json, d.ur, d.tr"""
+private const val SettingsSnapshotLateralJoin =
+    """LEFT JOIN LATERAL (
+           SELECT u.settings_json AS user_settings_json, t.settings_json AS tenant_settings_json,
+                  t.context_dirs_json, u.rejected_tenant_context_dirs_json, u.custom_context_dirs_json,
+                  coalesce(u.revision, 0) AS ur, coalesce(t.revision, 0) AS tr
+       ) d ON ROW(d.ur, d.tr) IS DISTINCT FROM ROW(?::bigint, ?::bigint)"""
 private const val SettingsMembershipFrom =
     """FROM users a LEFT JOIN user_shared_settings u ON u.user_id = a.user_id
        LEFT JOIN tenant_shared_settings t ON t.tenant_id = a.tenant_id"""
@@ -45,36 +54,65 @@ private fun decodeSettingsPatch(raw: String?): SharedSettingsPatch =
 /** The user row anchors both optional settings rows in a single PostgreSQL snapshot. */
 private fun <T> JdbcTransaction.readSettingsRow(
     caller: UserContext,
-    extraColumns: String? = null,
-    map: (user: SharedSettingsPatch, tenant: SharedSettingsPatch, rows: ResultSet) -> T,
+    columns: String,
+    lateralJoin: String = "",
+    bindLeading: (PreparedStatement) -> Int = { 1 },
+    map: (ResultSet) -> T,
 ): T {
-    val columns = if (extraColumns == null) SettingsPatchColumns else "$SettingsPatchColumns, $extraColumns"
+    val joinClause = if (lateralJoin.isEmpty()) "" else " $lateralJoin"
     return (connection.connection as Connection).prepareStatement(
-        "SELECT $columns $SettingsMembershipFrom $SettingsMembershipWhere",
+        "SELECT $columns $SettingsMembershipFrom$joinClause $SettingsMembershipWhere",
     ).use { statement ->
-        statement.setString(1, caller.userId.value)
-        statement.setString(2, caller.tenantId.value)
+        val callerIndex = bindLeading(statement)
+        statement.setString(callerIndex, caller.userId.value)
+        statement.setString(callerIndex + 1, caller.tenantId.value)
         statement.executeQuery().use { rows ->
             require(rows.next()) { "Membership is unavailable." }
-            map(decodeSettingsPatch(rows.getString(1)), decodeSettingsPatch(rows.getString(2)), rows)
+            map(rows)
         }
     }
 }
 
 internal fun JdbcTransaction.readEffectiveSettings(caller: UserContext): EffectiveSharedSettings =
-    readSettingsRow(caller) { user, tenant, _ -> evalSharedSettings(user, tenant) }
+    readSettingsRow(caller, SettingsPatchColumns) { rows ->
+        evalSharedSettings(decodeSettingsPatch(rows.getString(1)), decodeSettingsPatch(rows.getString(2)))
+    }
 
 internal fun JdbcTransaction.readSettings(caller: UserContext): SharedSettingsSnapshot =
-    readSettingsRow(caller, SettingsSnapshotExtraColumns) { user, tenant, rows ->
-        fun dirs(index: Int) = Json.decodeFromString<List<String>>(rows.getString(index) ?: "[]").normalizedDirs()
-        val inherited = dirs(3)
-        val rejected = dirs(4).intersect(inherited.toSet()).toList()
-        val custom = dirs(5)
-        SharedSettingsSnapshot(
-            user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
-            effectiveContextDirs(inherited, rejected, custom), rows.getLong(6), rows.getLong(7),
-        )
-    }
+    checkNotNull(readSettings(caller, seen = null))
+
+internal fun JdbcTransaction.readSettings(
+    caller: UserContext,
+    seen: Pair<Long, Long>?,
+): SharedSettingsSnapshot? = readSettingsRow(
+    caller = caller,
+    columns = SettingsSnapshotColumns,
+    lateralJoin = SettingsSnapshotLateralJoin,
+    bindLeading = { statement ->
+        if (seen == null) {
+            statement.setNull(1, Types.BIGINT)
+            statement.setNull(2, Types.BIGINT)
+        } else {
+            statement.setLong(1, seen.first)
+            statement.setLong(2, seen.second)
+        }
+        3
+    },
+) { rows ->
+    val userRevision = rows.getLong(6)
+    if (rows.wasNull()) return@readSettingsRow null
+    val tenantRevision = rows.getLong(7)
+    fun dirs(index: Int) = Json.decodeFromString<List<String>>(rows.getString(index) ?: "[]").normalizedDirs()
+    val user = decodeSettingsPatch(rows.getString(1))
+    val tenant = decodeSettingsPatch(rows.getString(2))
+    val inherited = dirs(3)
+    val rejected = dirs(4).intersect(inherited.toSet()).toList()
+    val custom = dirs(5)
+    SharedSettingsSnapshot(
+        user, tenant, evalSharedSettings(user, tenant), inherited, rejected, custom,
+        effectiveContextDirs(inherited, rejected, custom), userRevision, tenantRevision,
+    )
+}
 
 /** One bounded query, including the environment behind an ACP client. No credentials leave SQL. */
 internal fun JdbcTransaction.bindResources(

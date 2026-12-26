@@ -23,6 +23,13 @@ public class PostgresUnifiedSettingsStore private constructor(private val databa
     public suspend fun read(caller: UserContext): SharedSettingsSnapshot =
         database.suspendTransaction { readSettings(caller) }
 
+    /**
+     * Reads a snapshot only when `(userRevision, tenantRevision)` differs from [seen] (User then Tenant).
+     * Scoped to one collection of the same principal; a null result means only that neither revision changed.
+     */
+    public suspend fun readIfChanged(caller: UserContext, seen: Pair<Long, Long>?): SharedSettingsSnapshot? =
+        database.suspendTransaction { readSettings(caller, seen) }
+
     public suspend fun bind(caller: UserContext): BoundSharedResources = database.suspendTransaction {
         val owner = ResourceOwner.User(caller.userId, caller.tenantId)
         bindResources(owner, readEffectiveSettings(caller), forWrite = false)
