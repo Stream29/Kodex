@@ -70,7 +70,7 @@ internal class RpcSessionDraft constructor(
     private val reportFailure = views::reportDraftFailure
     private val pendingFirstSubmit = MutableStateFlow<PendingFirstSubmit?>(null)
     private val preferredEnvironmentId = initialEnvironmentId.trim()
-    private val seedDefaults = global.settings.value.newSession
+    private val seedDefaults = global.newSessionDefaults.value
     private val seedEnvironmentId = defaultEnvironment(seedDefaults, global.environments.value.onlineIds())
     private val submission = Mutex()
     private var userInteracted: Boolean = false
@@ -104,13 +104,13 @@ internal class RpcSessionDraft constructor(
     override val localOverrides: StateFlow<NewSessionLocalOverrides?> =
         location.projectState { loc -> if (!loc.localOverrideModified) null else loc.toLocalOverrides() }
     override val settings: StateFlow<NewSessionDraftSettings> =
-        combine(global.settings.projectState { it.newSession }, location, ::project)
-            .stateIn(composerScope, SharingStarted.Eagerly, project(global.settings.value.newSession, location.value))
+        combine(global.newSessionDefaults, location, ::project)
+            .stateIn(composerScope, SharingStarted.Eagerly, project(global.newSessionDefaults.value, location.value))
     override val hasMatchingPendingFirstSubmit: StateFlow<Boolean> =
         combine(
             pendingFirstSubmit,
             location,
-            global.settings.projectState { it.newSession },
+            global.newSessionDefaults,
         ) { pending, currentLocation, defaults ->
             pending != null && pending.matches(currentLocation, defaults)
         }.stateIn(composerScope, SharingStarted.Eagerly, false)
@@ -127,7 +127,7 @@ internal class RpcSessionDraft constructor(
     init {
         owner.invokeOnCompletion { close() }
         composerScope.launch {
-            combine(environments, global.settings.projectState { it.newSession }) { environments, defaults ->
+            combine(environments, global.newSessionDefaults) { environments, defaults ->
                 environments.onlineIds() to defaults
             }.distinctUntilChanged().collectLatest { (online, defaults) ->
                 val current = reconcileEnvironment(online, defaults)
@@ -189,7 +189,7 @@ internal class RpcSessionDraft constructor(
 
     private fun DraftLocation.withProvider(selection: AgentProviderSelection): DraftLocation {
         val selected = DraftProviderSelection.Selected(selection)
-        val current = providerFor(global.settings.value.newSession, this)
+        val current = providerFor(global.newSessionDefaults.value, this)
         val target = if (current == selected) this else next(environmentId, path)
         return target.copy(providerOverride = selected, environmentEdited = true, localOverrideModified = true)
     }
@@ -221,7 +221,7 @@ internal class RpcSessionDraft constructor(
 
     private fun PendingFirstSubmit.matches(
         current: DraftLocation,
-        defaults: KodexNewSessionSettings = global.settings.value.newSession,
+        defaults: KodexNewSessionSettings = global.newSessionDefaults.value,
     ): Boolean =
         // Home expansion alone can change the path without advancing the location revision.
         locationRevision == current.revision && (cwd == current.cwd || cwd.path == "~") &&
@@ -237,11 +237,9 @@ internal class RpcSessionDraft constructor(
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
     ) {
         checkOpen()
-        val initial = select(global.settings.value.newSession)
-        check(global.settings.editField(initial, { select(it.newSession) }, { it.copy(newSession = replace(it.newSession)) }) {
-            checkOpen()
-            global.ensureActive()
-        }) { "The edited field changed. Review the latest value." }
+        check(global.editField(select, replace, ::checkOpen)) {
+            "The edited field changed. Review the latest value."
+        }
     }
 
     override suspend fun <F> editResponses(
@@ -252,7 +250,7 @@ internal class RpcSessionDraft constructor(
         userInteracted = true
         val before = location.value
         if (before.providerOverride == null) {
-            val provider = global.settings.value.newSession.providerConfig as? AgentProviderSelection.Responses
+            val provider = global.newSessionDefaults.value.providerConfig as? AgentProviderSelection.Responses
             check(provider?.providerId != null) { "Select a Responses provider first." }
             super<NewSessionDraftPort>.editResponses(select, replace)
         } else {
@@ -307,7 +305,7 @@ internal class RpcSessionDraft constructor(
             current.next(normalized, path).copy(
                 environmentEdited = true,
                 localOverrideModified = true,
-                providerOverride = current.providerAfterMove(global.settings.value.newSession, normalized),
+                providerOverride = current.providerAfterMove(global.newSessionDefaults.value, normalized),
             )
         }
     }
@@ -324,7 +322,7 @@ internal class RpcSessionDraft constructor(
                 previous.next(normalized, "~").copy(
                     environmentEdited = true,
                     localOverrideModified = true,
-                    providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized),
+                    providerOverride = previous.providerAfterMove(global.newSessionDefaults.value, normalized),
                 )
             }
         }
@@ -367,7 +365,7 @@ internal class RpcSessionDraft constructor(
     }
 
     private fun matchesDraftForFirstSubmit(intent: PendingFirstSubmit): Boolean =
-        intent.matches(location.value, global.settings.value.newSession) &&
+        intent.matches(location.value, global.newSessionDefaults.value) &&
             composer.state.value.let { it.lifecycle == ComposerLifecycle.Open && it.revision == intent.draftRevision }
 
     private fun isBoundRunnerValid(boundSettings: KodexAgentSettings): Boolean =
@@ -405,7 +403,7 @@ internal class RpcSessionDraft constructor(
                 captured.revision != expectedRevision || captured.text.isBlank()
             ) return null
             val capturedLocation = location.value
-            val defaults = global.settings.value.newSession
+            val defaults = global.newSessionDefaults.value
             // Drop an obsolete target before deciding between new creation and retrying a known root.
             val previous = pendingFirstSubmit.updateAndGet { it?.takeIf { pending -> pending.matches(capturedLocation, defaults) } }
             val intent: PendingFirstSubmit

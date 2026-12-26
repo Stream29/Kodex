@@ -195,7 +195,6 @@ private fun frontendSettingsFactory(
                     providerCatalogs = settings.providerCatalogs,
                     acpClients = settings.acpClients,
                     environments = settings.environments,
-                    defaultNewSessionSettings = settings.settings.projectState { it.newSession },
                     createDirectoryPicker = { envId, path -> directoryPicker(path, envId.ifBlank { targetEnvId }) },
                     reportUnhandledError = { error, _ -> reportUnhandledError(error) },
                 ),

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesOperationFeedback
 import io.github.stream29.kodex.app.settings.contract.toSettingsOperationFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -50,29 +51,10 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
-/**
- * One editing intent keeps its target's initial value. Only false is retried; a lost response,
- * cancellation, or expired owner is never interpreted as permission to replay a write.
- */
-internal suspend fun <T, F> SuspendMutableStateFlow<T>.editField(
-    initial: F,
-    select: (T) -> F,
-    replace: (T) -> T,
-    checkOwner: () -> Unit = {},
-): Boolean {
-    while (true) {
-        currentCoroutineContext().ensureActive()
-        checkOwner()
-        val expect = value
-        if (select(expect) != initial) return false
-        if (compareAndSet(expect, replace(expect))) return true
-        delay(50)
-    }
-}
-
 public actual class RpcGlobalSettings private constructor(
+    private val rpc: GlobalBusiness,
     internal val sharedSnapshots: StateFlow<SharedSettingsSnapshot>,
-    public actual val settings: SuspendMutableStateFlow<BackendSettings>,
+    private val runtime: StateFlow<RuntimeSettings>,
     public actual val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>,
     public actual val mcp: StateFlow<List<McpManagedServerState>>,
     public actual val environments: StateFlow<List<EnvironmentDescriptor>>,
@@ -82,6 +64,49 @@ public actual class RpcGlobalSettings private constructor(
     private val notifications: RpcReconnectNotifications = RpcReconnectNotifications(),
     private val onUnhandledOperationFailure: ((Throwable) -> Unit)? = null,
 ) : AutoCloseable {
+    internal val newSessionDefaults: StateFlow<KodexNewSessionSettings> =
+        runtime.projectState { it.newSession }
+
+    public actual val settings: SuspendMutableStateFlow<BackendSettings> by lazy {
+        runtime
+            .map { it.backend }
+            .stateIn(localScope, SharingStarted.Eagerly, runtime.value.backend)
+            .asSuspendMutableStateFlow(::compareAndSetBackendSettings)
+    }
+
+    private suspend fun compareAndSetBackendSettings(
+        expect: BackendSettings,
+        update: BackendSettings,
+    ): Boolean {
+        owner.ensureActive()
+        val snapshot = sharedSnapshots.value
+        val entries = providerCatalogs.value
+        if (RuntimeSettings(snapshot, entries).backend != expect) return false
+        return expect == update ||
+            rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) != null
+    }
+
+    /**
+     * One editing intent keeps its target's initial value. Only false is retried; a lost response,
+     * cancellation, or expired owner is never interpreted as permission to replay a write.
+     */
+    internal suspend fun <F> editField(
+        select: (KodexNewSessionSettings) -> F,
+        replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
+        checkOwner: () -> Unit = {},
+    ): Boolean {
+        val initial = select(newSessionDefaults.value)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            checkOwner()
+            ensureActive()
+            val frame = runtime.value
+            if (select(frame.newSession) != initial) return false
+            val expect = frame.backend
+            if (compareAndSetBackendSettings(expect, expect.copy(newSession = replace(expect.newSession)))) return true
+            delay(50)
+        }
+    }
     public actual val providers: StateFlow<List<ProviderSummary>> =
         providerCatalogs.projectState { entries -> entries.map { it.provider } }
 
@@ -436,17 +461,12 @@ public actual class RpcGlobalSettings private constructor(
                 val environments = environmentReads.await()
                 val snapshots = settings.await()
                 val catalogs = providerCatalogs.await()
-                val runtime = combine(snapshots, catalogs) { snapshot, entries -> snapshot.runtimeSettings(entries) }
-                    .stateIn(local, SharingStarted.Eagerly, snapshots.value.runtimeSettings(catalogs.value))
+                val runtime = combine(snapshots, catalogs, ::RuntimeSettings)
+                    .stateIn(local, SharingStarted.Eagerly, RuntimeSettings(snapshots.value, catalogs.value))
                 RpcGlobalSettings(
+                    rpc = rpc,
                     sharedSnapshots = snapshots,
-                    settings = runtime.asSuspendMutableStateFlow { expect, update ->
-                        owner.ensureActive()
-                        val snapshot = snapshots.value
-                        val entries = catalogs.value
-                        if (snapshot.runtimeSettings(entries) != expect) return@asSuspendMutableStateFlow false
-                        expect == update || rpc.compareAndSetUserSettings(snapshot.userSettingsEdit(expect, update, entries)) != null
-                    },
+                    runtime = runtime,
                     providerCatalogs = catalogs,
                     mcp = mcp.await(),
                     environments = environments,

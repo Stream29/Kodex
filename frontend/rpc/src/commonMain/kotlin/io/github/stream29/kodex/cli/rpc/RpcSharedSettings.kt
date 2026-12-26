@@ -13,14 +13,20 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CompareAndSetUserSettingsRequest
+import io.github.stream29.kodex.rpc.models.EffectiveSharedSettings
 import io.github.stream29.kodex.rpc.models.SettingChoice
 import io.github.stream29.kodex.rpc.models.SharedRunnerDefault
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
 
 private val <T> SettingChoice<T>.selected: T? get() = (this as? SettingChoice.Set)?.value
 
-internal fun SharedSettingsSnapshot.runtimeSettings(catalogs: List<ProviderCatalogEntry>): BackendSettings {
-    val runner = when (val choice = effective.defaultRunner.selected) {
+internal val SharedSettingsSnapshot.runtimeNewLineKey: NewLineKey
+    get() = effective.newLineKey.selected ?: NewLineKey.ShiftEnter
+
+internal fun EffectiveSharedSettings.newSessionDefaults(
+    catalogs: List<ProviderCatalogEntry>,
+): KodexNewSessionSettings {
+    val runner = when (val choice = defaultRunner.selected) {
         is SharedRunnerDefault.Acp -> AgentProviderConfig.Acp(choice.clientConfigId, choice.opts)
         is SharedRunnerDefault.Responses -> if (choice.reasoningEffort == SettingChoice.Unset ||
             choice.serviceTier == SettingChoice.Unset
@@ -31,30 +37,48 @@ internal fun SharedSettingsSnapshot.runtimeSettings(catalogs: List<ProviderCatal
         )
         null -> null
     }
-    val title = effective.sessionTitle.selected?.takeUnless { it.reasoningEffort == SettingChoice.Unset }?.let {
-        catalogs.responsesProviderFor(it.providerId)?.chooseResponses(
-            model = it.model, reasoningEffort = it.reasoningEffort.selected, forTitle = true,
+    return KodexNewSessionSettings(
+        defaultEnvironmentId = defaultEnvironment.selected,
+        // The legacy type has no null runner. RpcSessionDraft treats an unbound ID as unselected.
+        providerConfig = runner ?: KodexNewSessionSettings().providerConfig,
+    )
+}
+
+internal data class RuntimeSettings(
+    val snapshot: SharedSettingsSnapshot,
+    val catalogs: List<ProviderCatalogEntry>,
+) {
+    val newSession: KodexNewSessionSettings = snapshot.effective.newSessionDefaults(catalogs)
+
+    val backend: BackendSettings by lazy {
+        val title = snapshot.effective.sessionTitle.selected
+            ?.takeUnless { it.reasoningEffort == SettingChoice.Unset }
+            ?.let {
+                catalogs.responsesProviderFor(it.providerId)?.chooseResponses(
+                    model = it.model,
+                    reasoningEffort = it.reasoningEffort.selected,
+                    forTitle = true,
+                )
+            }
+        BackendSettings(
+            newLineKey = snapshot.runtimeNewLineKey,
+            newSession = newSession,
+            toolRouting = ToolRoutingSettings(
+                snapshot.effective.webSearchProvider.selected,
+                snapshot.effective.imageProvider.selected,
+            ),
+            sessionTitle = title?.let { SessionTitleSettings(it.providerId, it.model, it.reasoningEffort) }
+                ?: SessionTitleSettings(),
+            contextSources = AgentContextSourceSettings(
+                agentsHomeEnabled = snapshot.effective.environmentAgentsHome.selected == true,
+                kodexHomeEnabled = false,
+                codexHomeEnabled = false,
+                gitRootEnabled = snapshot.effective.gitRoot.selected == true,
+                customSources = snapshot.effectiveContextDirs.map { AgentContextCustomSource(it) },
+            ),
+            mcpServers = emptyMap(),
         )
     }
-    return BackendSettings(
-        newLineKey = effective.newLineKey.selected ?: NewLineKey.ShiftEnter,
-        newSession = KodexNewSessionSettings(
-            defaultEnvironmentId = effective.defaultEnvironment.selected,
-            // The legacy type has no null runner. RpcSessionDraft treats an unbound ID as unselected.
-            providerConfig = runner ?: KodexNewSessionSettings().providerConfig,
-        ),
-        toolRouting = ToolRoutingSettings(effective.webSearchProvider.selected, effective.imageProvider.selected),
-        sessionTitle = title?.let { SessionTitleSettings(it.providerId, it.model, it.reasoningEffort) }
-            ?: SessionTitleSettings(),
-        contextSources = AgentContextSourceSettings(
-            agentsHomeEnabled = effective.environmentAgentsHome.selected == true,
-            kodexHomeEnabled = false,
-            codexHomeEnabled = false,
-            gitRootEnabled = effective.gitRoot.selected == true,
-            customSources = effectiveContextDirs.map { AgentContextCustomSource(it) },
-        ),
-        mcpServers = emptyMap(),
-    )
 }
 
 private fun <T : Any> SettingChoice<T>.edit(before: T?, after: T?, providerDefault: T? = null): SettingChoice<T> = when {

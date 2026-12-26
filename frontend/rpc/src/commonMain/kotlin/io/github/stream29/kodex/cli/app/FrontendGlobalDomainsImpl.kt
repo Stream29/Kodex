@@ -17,6 +17,7 @@ import io.github.stream29.kodex.cli.rpc.RpcGlobalEditor
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.rpc.projectState
 import io.github.stream29.kodex.cli.rpc.rpcReconnectNotifications
+import io.github.stream29.kodex.cli.rpc.runtimeNewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.validateBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
@@ -88,7 +89,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
                 OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope, resourceScope) }, scope,
             )
         },
-        newLineKey = settings.settings.projectState { it.newLineKey },
+        newLineKey = settings.sharedSnapshots.projectState { it.runtimeNewLineKey },
         sidebarSettings = createSidebarSettingsViewModel(
             settings,
             scope,
