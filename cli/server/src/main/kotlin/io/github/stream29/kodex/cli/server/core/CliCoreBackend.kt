@@ -77,6 +77,9 @@ public interface CliCoreBackend {
     public val publicBackendUrl: String? get() = null
     public val mcpConnectTimeout: Duration get() = 15.seconds
 
+    /** Fixed backend semantics for an unbound Responses creation default: automatic selection vs unavailable. */
+    public val unboundResponsesMeansAutomatic: Boolean get() = true
+
     // --- Environments ---
     public suspend fun getEnvironments(): List<EnvironmentDescriptor>
     /**

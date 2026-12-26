@@ -455,10 +455,11 @@ internal suspend fun foldSpawnOptions(
         loadDefaults().providerConfig
     } else null
     val catalogs = if (spawn.hasAcpOptions) emptyList() else backend.getProviderCatalogs()
-    val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs)
+    val automatic = backend.unboundResponsesMeansAutomatic
+    val selected = selectSpawnProvider(spawn, inherited, fallback, catalogs, automatic)
     val conditions = if (original == null) null else CreationConditions(borrowedEnvironment) { current, default ->
         current == original || try {
-            selectSpawnProvider(spawn, current.asSpawnSelection(), fallback ?: default, catalogs) == selected
+            selectSpawnProvider(spawn, current.asSpawnSelection(), fallback ?: default, catalogs, automatic) == selected
         } catch (_: CliOperationRejected) {
             false
         }
@@ -477,6 +478,7 @@ private fun selectSpawnProvider(
     inherited: AgentProviderSelection,
     fallback: AgentProviderSelection?,
     catalogs: List<ProviderCatalogEntry>,
+    unboundResponsesMeansAutomatic: Boolean,
 ): AgentProviderSelection {
     return if (spawn.hasAcpOptions) {
         val base = inherited as? AgentProviderConfig.Acp
@@ -494,8 +496,12 @@ private fun selectSpawnProvider(
             is AgentProviderSelection.Responses -> base.providerId
         }
         val entry = catalogs.firstOrNull {
-            val matches = if (providerId != null) it.provider.id == providerId
-                else base !is AgentProviderSelection.Responses || it.provider.protocol.responsesProtocol != null
+            val matches = when {
+                providerId != null -> it.provider.id == providerId
+                base is AgentProviderSelection.Responses ->
+                    unboundResponsesMeansAutomatic && it.provider.protocol.responsesProtocol != null
+                else -> true
+            }
             matches && ProviderCapability.Llm in it.provider.capabilities
         } ?: throw CliOperationRejected(
             "provider_unavailable",
