@@ -173,7 +173,7 @@ private fun frontendSettingsFactory(
         override val identity = principal.asStateFlow()
         override fun create(initialPage: SettingsNavState): SettingsViewModel = createSettingsViewModel(
             initialPage, identity, editSettings(), createGovernance(frontendScope, rpc, settings, principal),
-            createSharedPreferences(frontendScope, rpc, settings, identity), editAccess(), frontendScope,
+            createSharedPreferences(frontendScope, rpc, settings, identity, root), editAccess(), frontendScope,
         )
 
         override fun createSessionEditor(

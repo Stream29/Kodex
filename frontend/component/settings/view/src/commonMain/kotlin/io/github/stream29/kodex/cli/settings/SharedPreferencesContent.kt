@@ -11,6 +11,7 @@ import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesPage
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesState
 import io.github.stream29.kodex.app.settings.contract.SharedPreferencesViewModel
+import io.github.stream29.kodex.app.settings.contract.activeFailureBannerScope
 import io.github.stream29.kodex.app.settings.contract.directoryError
 import io.github.stream29.kodex.frontend.component.widgets.ui.SettingsRenderer
 import io.github.stream29.kodex.frontend.component.widgets.ui.UiActionRole
@@ -31,11 +32,15 @@ public actual fun SharedPreferencesContent(
 ) {
     key(viewModel, scope, editable) {
         val state by viewModel.state.collectAsState()
+        val bannerScope = viewModel.activeFailureBannerScope?.collectAsState()?.value
         val page = state.pages[scope] ?: return@key
         val enabled = editable && !state.saving
         UiColumn {
+            val showBannerRefresh = bannerScope == scope
             state.error?.let { error ->
                 UiProse(error, UiTextRole.Error)
+            }
+            if (state.error != null || showBannerRefresh) {
                 renderer.Action("Refresh", viewModel::refresh, !state.saving, false, UiActionRole.Secondary)
             }
             if (editable && scope == SettingsScope.User && page.layer.patch != SharedSettingsPatch()) {

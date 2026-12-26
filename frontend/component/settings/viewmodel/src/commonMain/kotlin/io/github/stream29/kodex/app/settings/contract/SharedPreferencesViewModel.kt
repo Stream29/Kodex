@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.settings.contract
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.rpc.models.SharedSettingsPatch
 import io.github.stream29.kodex.rpc.models.SharedSettingsSnapshot
@@ -17,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
 
 private const val StaleSettingsMessage = "Settings changed. Review the latest values and try again."
+private val SharedPreferencesLogger = KotlinLogging.logger {}
 
 private inline fun SharedPreferencesLayer.validatedDirectoryCandidate(
     raw: String,
@@ -37,6 +39,9 @@ public actual fun SharedPreferencesLayer.directoryError(raw: String): String? {
     return null
 }
 
+public actual val SharedPreferencesViewModel.activeFailureBannerScope: StateFlow<SettingsScope?>?
+    get() = (this as? DefaultSharedPreferencesViewModel)?.activeFailureBannerScope
+
 public actual fun createSharedPreferencesViewModel(
     dependencies: SharedPreferencesDependencies,
     ownerScope: CoroutineScope,
@@ -49,8 +54,11 @@ private class CachedProjection(
 
 private class DefaultSharedPreferencesViewModel(
     private val dependencies: SharedPreferencesDependencies,
-    ownerScope: CoroutineScope,
+    private val ownerScope: CoroutineScope,
 ) : SharedPreferencesViewModel {
+    private val hostFeedback: SharedPreferencesHostFeedback? = dependencies as? SharedPreferencesHostFeedback
+    val activeFailureBannerScope: StateFlow<SettingsScope?>?
+        get() = hostFeedback?.activeFailureBannerScope
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     @Volatile
@@ -163,29 +171,147 @@ private class DefaultSharedPreferencesViewModel(
             if (expectedDraft != null && current.drafts[page.layer.scope] != expectedDraft) return
             if (currentLivePage(current, page) == null) return
         }
+        val feedback = hostFeedback?.capture(this, change?.scope)
         if (!mutable.compareAndSet(current, current.copy(saving = true, error = null))) return
+        feedback?.accepted()
+        if (change == null) {
+            launchRefresh()
+        } else {
+            launchWrite(change, clearDraft = expectedDraft != null, feedback = feedback)
+        }
+    }
+
+    private fun launchRefresh() {
         scope.launch {
             try {
-                val receipt = change?.let { dependencies.compareAndSet(it) }
-                val conflict = change != null && receipt == null
-                val latest = receipt ?: dependencies.read()
+                val latest = dependencies.read()
                 ensureActive()
                 mutable.update { state ->
-                    if (state.closed) state else project(state, latest).copy(
-                        drafts = if (change != null && expectedDraft != null && receipt != null) {
-                            state.drafts - change.scope
-                        } else state.drafts,
-                        error = if (conflict) StaleSettingsMessage else null,
-                    )
+                    if (state.closed) state else project(state, latest).copy(error = null)
                 }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                val operation = if (change == null) "Could not refresh shared settings" else "Could not confirm the change"
-                report(failure.settingsDiagnostic(operation))
+                ensureActive()
+                report(failure.settingsDiagnostic("Could not refresh shared settings"))
             } finally {
-                mutable.update { it.copy(saving = false) }
+                mutable.update { if (it.closed) it else it.copy(saving = false) }
             }
+        }
+    }
+
+    private fun launchWrite(
+        change: SharedPreferencesLayer,
+        clearDraft: Boolean,
+        feedback: SharedPreferencesOperationFeedback?,
+    ) {
+        ownerScope.launch {
+            try {
+                val receipt = try {
+                    dependencies.compareAndSet(change)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    ensureActive()
+                    reportWriteFailure(feedback, "Could not confirm the change", failure)
+                    return@launch
+                }
+                ensureActive()
+                if (receipt != null) {
+                    try {
+                        mutable.update { state ->
+                            if (state.closed) state else project(state, receipt).copy(
+                                drafts = if (clearDraft) state.drafts - change.scope else state.drafts,
+                                error = null,
+                            )
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (projectionFailure: Exception) {
+                        if (clearDraft) {
+                            mutable.update { state ->
+                                if (state.closed) state else state.copy(drafts = state.drafts - change.scope)
+                            }
+                        }
+                        reportWriteFailure(
+                            feedback,
+                            "Could not update shared settings display",
+                            IllegalStateException(
+                                "Saved shared settings, but the display could not be updated",
+                                projectionFailure,
+                            ),
+                        )
+                    }
+                } else {
+                    val latest = try {
+                        dependencies.read()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (readFailure: Exception) {
+                        ensureActive()
+                        reportWriteFailure(
+                            feedback,
+                            "Could not reload shared settings after conflict",
+                            IllegalStateException(
+                                "Settings changed before this edit was saved, and the latest values could not be reloaded",
+                                readFailure,
+                            ),
+                        )
+                        return@launch
+                    }
+                    ensureActive()
+                    try {
+                        mutable.update { state ->
+                            if (state.closed) state else project(state, latest).copy(error = null)
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (projectionFailure: Exception) {
+                        reportWriteFailure(
+                            feedback,
+                            "Could not update shared settings display",
+                            IllegalStateException(
+                                "Settings changed before this edit was saved, and the display could not be updated",
+                                projectionFailure,
+                            ),
+                        )
+                        return@launch
+                    }
+                    val conflictOperation = when (change.scope) {
+                        SettingsScope.User -> "Personal shared settings changed"
+                        SettingsScope.Tenant -> "Tenant shared settings changed"
+                    }
+                    reportWriteFailure(feedback, conflictOperation, null)
+                }
+            } finally {
+                mutable.update { if (it.closed) it else it.copy(saving = false) }
+            }
+        }
+    }
+
+    private fun reportWriteFailure(
+        feedback: SharedPreferencesOperationFeedback?,
+        operation: String,
+        error: Throwable?,
+    ) {
+        if (feedback != null) {
+            feedback.failed(operation, error)
+            return
+        }
+        val message = error?.settingsDiagnostic(operation) ?: StaleSettingsMessage
+        var reportedInline = false
+        mutable.update { current ->
+            if (current.closed) {
+                reportedInline = false
+                current
+            } else {
+                reportedInline = true
+                current.copy(error = message)
+            }
+        }
+        if (!reportedInline) {
+            if (error != null) SharedPreferencesLogger.error(error) { message }
+            else SharedPreferencesLogger.warn { "$operation. Review the latest values and try again." }
         }
     }
 

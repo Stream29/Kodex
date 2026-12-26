@@ -73,6 +73,39 @@ public interface SharedPreferencesViewModel : AutoCloseable {
 /** Validates [raw] as a candidate custom directory for this layer only; never represents an operation outcome. */
 public expect fun SharedPreferencesLayer.directoryError(raw: String): String?
 
+/** Per-command feedback handle captured before admitting a shared preferences write or refresh. */
+public interface SharedPreferencesOperationFeedback {
+    /** Called synchronously after admission CAS succeeds and before launching the command. */
+    public fun accepted(): Unit
+
+    /**
+     * Reports failure of an accepted write. A null [error] denotes an expected revision conflict,
+     * never an unhandled exception.
+     */
+    public fun failed(operation: String, error: Throwable?): Unit
+}
+
+/**
+ * Optional host capability implemented alongside [SharedPreferencesDependencies] to route
+ * accepted shared-preference write failures between this window's banner and application fallback.
+ */
+public interface SharedPreferencesHostFeedback {
+    /** The layer currently displaying a shared-preference write failure banner for this window, or null. */
+    public val activeFailureBannerScope: StateFlow<SettingsScope?>
+
+    /**
+     * Captures the current banner slot and visibility without side effects.
+     * A null [scope] denotes manual refresh; a non-null [scope] denotes a layer write.
+     */
+    public fun capture(
+        source: SharedPreferencesViewModel,
+        scope: SettingsScope?,
+    ): SharedPreferencesOperationFeedback
+}
+
+/** Read-only stream of the layer currently showing this window's shared-preference write failure banner, if hosted. */
+public expect val SharedPreferencesViewModel.activeFailureBannerScope: StateFlow<SettingsScope?>?
+
 public expect fun createSharedPreferencesViewModel(
     dependencies: SharedPreferencesDependencies,
     ownerScope: CoroutineScope,

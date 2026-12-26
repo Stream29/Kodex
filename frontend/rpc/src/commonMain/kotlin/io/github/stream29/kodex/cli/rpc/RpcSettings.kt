@@ -9,8 +9,10 @@ import io.github.stream29.kodex.frontend.component.sessioncatalog.viewmodel.cont
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure
+import io.github.stream29.kodex.app.settings.contract.SharedPreferencesOperationFeedback
 import io.github.stream29.kodex.app.settings.contract.toSettingsOperationFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -232,24 +234,114 @@ public actual class RpcGlobalSettings private constructor(
     internal val requestedSidebarWidths = widths.asStateFlow()
     public actual val sidebarWidths: StateFlow<Pair<Int, Int>> =
         requestedSidebarWidths.projectState { it.left.roundToInt() to it.right.roundToInt() }
-    private val mutableOperationFailure = MutableStateFlow<SettingsOperationFailure?>(null)
-    internal val operationFailure: StateFlow<SettingsOperationFailure?> = mutableOperationFailure.asStateFlow()
-    private var failureEpoch = 0L
-    internal fun captureFailureReporter(
-        operation: String = "Settings operation failed",
-        isVisible: () -> Boolean = { true },
-    ): (Throwable) -> Unit {
-        val epoch = failureEpoch
-        return { error ->
-            val showInBanner = epoch == failureEpoch && isVisible()
-            reportOperationFailure(
-                operation = operation,
-                error = error,
-                visible = showInBanner,
-                fallbackToUnhandled = !showInBanner,
-            )
+    private data class SharedFailureOrigin(
+        val adapter: Any,
+        val scope: SettingsScope,
+    )
+
+    private class OperationFailureSlot(
+        val epoch: Long = 0L,
+        val failure: SettingsOperationFailure? = null,
+        val sharedOrigin: SharedFailureOrigin? = null,
+    )
+
+    private val mutableFailureSlot = MutableStateFlow(OperationFailureSlot())
+    internal val operationFailure: StateFlow<SettingsOperationFailure?> =
+        mutableFailureSlot.projectState { it.failure }
+
+    internal fun sharedFailureScope(adapter: Any): StateFlow<SettingsScope?> =
+        mutableFailureSlot.projectState { slot ->
+            slot.sharedOrigin?.takeIf { it.adapter === adapter && slot.failure != null }?.scope
+        }
+
+    internal fun captureSharedFailureReporter(
+        adapter: Any,
+        scope: SettingsScope?,
+        isVisible: (SettingsScope) -> Boolean,
+        resolveVisibleScope: () -> SettingsScope?,
+        showConflictToast: (String) -> Unit,
+    ): SharedPreferencesOperationFeedback {
+        val capturedSlot = mutableFailureSlot.value
+        val clearScope = if (scope != null) scope.takeIf(isVisible) else resolveVisibleScope()
+        val publishScope = scope?.takeIf(isVisible)
+        val publishOrigin = publishScope?.let { SharedFailureOrigin(adapter, it) }
+        return object : SharedPreferencesOperationFeedback {
+            override fun accepted() {
+                val targetScope = clearScope ?: return
+                val currentOrigin = capturedSlot.sharedOrigin
+                if (capturedSlot.failure == null || currentOrigin == null ||
+                    currentOrigin.adapter !== adapter || currentOrigin.scope != targetScope
+                ) {
+                    return
+                }
+                if (!isVisible(targetScope)) return
+                mutableFailureSlot.compareAndSet(
+                    capturedSlot,
+                    OperationFailureSlot(epoch = capturedSlot.epoch),
+                )
+            }
+
+            override fun failed(operation: String, error: Throwable?) {
+                if (error is CancellationException) return
+                if (error != null && (
+                        error.hasBusinessErrorCode(BusinessErrorCode.UPGRADE_REQUIRED) ||
+                            error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)
+                    )
+                ) {
+                    forwardStoppedOrUnhandled(error)
+                    return
+                }
+                if (notifications.isStopped) {
+                    if (error != null) forwardStoppedOrUnhandled(error)
+                    return
+                }
+                val failure = error?.toSettingsOperationFailure(operation)
+                    ?: SettingsOperationFailure(operation = operation, message = SharedConflictReviewMessage)
+                var published = false
+                if (publishScope != null && publishOrigin != null) {
+                    val next = OperationFailureSlot(
+                        epoch = capturedSlot.epoch,
+                        failure = failure,
+                        sharedOrigin = publishOrigin,
+                    )
+                    while (true) {
+                        val current = mutableFailureSlot.value
+                        if (current.epoch != capturedSlot.epoch || current.failure != null || !isVisible(publishScope)) {
+                            break
+                        }
+                        if (mutableFailureSlot.compareAndSet(current, next)) {
+                            published = true
+                            break
+                        }
+                    }
+                }
+                if (published) {
+                    if (error != null) SettingsOperationLogger.error(error) { failure.displayText() }
+                    else SettingsOperationLogger.warn { failure.displayText() }
+                } else if (error != null) {
+                    val fallback = onUnhandledOperationFailure
+                    if (fallback != null) {
+                        fallback(error)
+                    } else {
+                        SettingsOperationLogger.error(error) { failure.displayText() }
+                    }
+                } else {
+                    SettingsOperationLogger.warn { failure.displayText() }
+                    showConflictToast("$operation. $SharedConflictReviewMessage")
+                }
+            }
         }
     }
+
+    private fun forwardStoppedOrUnhandled(error: Throwable) {
+        val fallback = onUnhandledOperationFailure
+        if (fallback != null) {
+            fallback(error)
+        } else if (error.hasBusinessErrorCode(BusinessErrorCode.UNAUTHENTICATED)) {
+            notifications.onAuthExpired(error)
+        }
+    }
+
     public actual fun ensureActive(): Unit = owner.ensureActive()
     internal fun reportOperationFailure(error: Throwable) =
         reportOperationFailure("Settings operation failed", error)
@@ -265,7 +357,7 @@ public actual class RpcGlobalSettings private constructor(
         if (visible) {
             val failure = error.toSettingsOperationFailure(operation)
             SettingsOperationLogger.error(error) { failure.displayText() }
-            mutableOperationFailure.value = failure
+            mutableFailureSlot.update { OperationFailureSlot(epoch = it.epoch, failure = failure, sharedOrigin = null) }
         } else if (fallbackToUnhandled) {
             val fallback = onUnhandledOperationFailure
             if (fallback != null) {
@@ -279,9 +371,9 @@ public actual class RpcGlobalSettings private constructor(
             SettingsOperationLogger.error(error) { failure.displayText() }
         }
     }
+
     internal fun dismissOperationFailure() {
-        failureEpoch++
-        mutableOperationFailure.value = null
+        mutableFailureSlot.update { OperationFailureSlot(epoch = it.epoch + 1L) }
     }
 
     public actual fun resizeSidebars(left: Int, right: Int) {
@@ -379,4 +471,5 @@ internal fun projectAcpRefreshTopology(
 ): Map<EnvironmentId, Pair<EnvironmentStatus, ConnectionGeneration?>> =
     environments.associate { it.environmentId to (it.status to it.connectionGeneration) }
 
+private const val SharedConflictReviewMessage = "Review the latest values and try again."
 private val SettingsOperationLogger = KotlinLogging.logger {}
