@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
@@ -248,10 +249,6 @@ private fun StringBuilder.appendDiffLines(prefix: Char, text: String) {
 
 /** Native pending records here are remote observations, never queued for local tool dispatch. */
 internal fun PendingRecord.failAcpTool(message: String): AgentCommit? = when (this) {
-    is PendingAcpToolCall -> toFailedStableToolCall(message)
-    is PendingSpawnTerminal -> StableSpawnTerminal(
-        callId, itemId, arguments, StableSpawnTerminalResult.Failure(message),
-    )
-    is PendingPatch -> StablePatch(callId, itemId, diff, StablePatchToolExecutionResult.Failure(message))
+    is PendingAcpToolCall, is PendingSpawnTerminal, is PendingPatch -> this.toFailedCommitOrNull(message)
     else -> null
 }
