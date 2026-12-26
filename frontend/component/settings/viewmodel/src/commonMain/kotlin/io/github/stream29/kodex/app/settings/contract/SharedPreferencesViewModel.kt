@@ -120,7 +120,9 @@ private class DefaultSharedPreferencesViewModel(
     }
 
     override fun resetOverrides(page: SharedPreferencesPage) {
-        if (page.layer.scope == SettingsScope.User) submit(page, page.layer.copy(patch = SharedSettingsPatch()))
+        if (page.layer.scope == SettingsScope.User) {
+            submit(page, page.layer.copy(patch = SharedSettingsPatch(), rejected = emptyList()))
+        }
     }
 
     override fun editDirectory(scope: SettingsScope, draft: String?) {
