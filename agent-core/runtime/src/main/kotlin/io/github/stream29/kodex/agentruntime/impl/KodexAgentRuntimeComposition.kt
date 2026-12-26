@@ -2123,17 +2123,37 @@ internal class TurnRunner(
 
         private suspend fun ControlsMirror.ackFailureNotes(
             notes: List<Pair<QueuedControlEntry.Valid, TurnControl.ProgressNote>>,
+            version: Long,
             committedIds: Set<String>,
         ) {
+            // Each confirmed FIFO removal shifts later indices by one. Never predict past a conflict.
+            var removed: Int? = 0
             for ((entry, note) in notes) {
                 if ("control:${note.commandId}" !in committedIds) continue
                 runCatching {
                     val latest = current()
-                    val match = latest.entries.firstOrNull {
-                        it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken && it.control == note
-                    } as? QueuedControlEntry.Valid
-                    if (match != null) ackExact(match, latest.version) {}
+                    removed = removed?.takeUnless { latest.version > version + it }
+                    val shift = removed
+                    val candidate: QueuedControlEntry.Valid
+                    val expectedVersion: Long
+                    if (shift != null) {
+                        candidate = entry.copy(index = entry.index - shift)
+                        expectedVersion = version + shift
+                    } else {
+                        candidate = latest.entries.firstOrNull {
+                            it is QueuedControlEntry.Valid && it.rawToken == entry.rawToken && it.control == note
+                        } as? QueuedControlEntry.Valid ?: return@runCatching
+                        expectedVersion = latest.version
+                    }
+                    when (ackExact(candidate, expectedVersion, refreshOnSuccess = false) { removed = null }) {
+                        ExactAckOutcome.NotFound -> removed = null
+                        ExactAckOutcome.ConfirmedRemoved -> {
+                            removed = removed?.plus(1)
+                            if (removed == null) refresh()
+                        }
+                    }
                 }.onFailure { failure ->
+                    removed = null
                     if (failure is CancellationException) throw failure
                     logger.warn(failure) {
                         "Could not ack flushed ProgressNote ${note.commandId} after Completed.Failure."
@@ -2174,7 +2194,7 @@ internal class TurnRunner(
                 }
                 val committedSteer = rejectedSteerId?.takeIf { it in committedIds }
                 if (frontier.failureReceipt in committedIds || committedSteer != null) {
-                    controls.ackFailureNotes(notes, committedIds)
+                    controls.ackFailureNotes(notes, snapshot.version, committedIds)
                     republishRecoveredHead()
                     return committedSteer
                 }
@@ -2257,7 +2277,7 @@ internal class TurnRunner(
                     if (frontier.failureReceipt !in confirmed) {
                         // A prior delivery proves consumption, not that this turn settled its pending tools.
                         if (rejectedSteerId != null && rejectedSteerId in confirmed) {
-                            controls.ackFailureNotes(notes, confirmed)
+                            controls.ackFailureNotes(notes, snapshot.version, confirmed)
                             republishRecoveredHead()
                             return rejectedSteerId
                         }
@@ -2267,11 +2287,11 @@ internal class TurnRunner(
                         }
                         throw RecoverableTurnInterruptionException("Could not confirm failure batch for $frontier.", failure)
                     }
-                    controls.ackFailureNotes(notes, confirmed)
+                    controls.ackFailureNotes(notes, snapshot.version, confirmed)
                     republishRecoveredHead()
                     confirmed
                 }
-                if (recoveredIds == null) controls.ackFailureNotes(notes, receiptIds)
+                if (recoveredIds == null) controls.ackFailureNotes(notes, snapshot.version, receiptIds)
                 if (retirement != null) runCatching { retirement.retire() }
                     .onFailure {
                         if (it is CancellationException) throw it
