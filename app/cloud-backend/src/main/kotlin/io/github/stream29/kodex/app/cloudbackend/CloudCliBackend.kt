@@ -123,6 +123,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.JsonObject
 
+private const val ProviderPreferencesHint = "Check User settings > Shared settings > Provider preferences."
+
 internal class CloudCliBackend(
     private val database: PostgresDatabase,
     private val admission: CloudAdmission,
@@ -574,7 +576,7 @@ internal class CloudCliBackend(
 
     private suspend fun search(commands: SearchCommands, sessionId: String, code: BusinessErrorCode): SearchResponse {
         val route = providers.execution(user).resolveWebSearchClient { rejectBusiness(code, it) }
-            ?: rejectBusiness(code, "No Web Search provider is configured in Settings > Providers > Tool routing.")
+            ?: rejectBusiness(code, "No usable Web Search provider was found. $ProviderPreferencesHint")
         return try {
             client.searchForCli(commands, sessionId, route)
         } catch (failure: OpenAiResponseResultException) {
@@ -612,7 +614,7 @@ internal class CloudCliBackend(
             if (agentId == null) admission.run {
                 val (target, model) = providers.execution(user).resolveImageClient() ?: throw globalRejection(
                     BusinessErrorCode.UNAVAILABLE,
-                    "No Image Generation provider is configured in Settings > Providers > Tool routing.",
+                    "No usable Image Generation provider was found. $ProviderPreferencesHint",
                 )
                 client.generateImageForCli(arguments, imageModel = model, target = target)
             } else sessions.withPersistedAgent(agentId) {
