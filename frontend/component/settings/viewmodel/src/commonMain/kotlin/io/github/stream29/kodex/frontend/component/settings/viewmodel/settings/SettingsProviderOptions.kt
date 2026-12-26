@@ -19,26 +19,25 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 internal fun List<ProviderCatalogEntry>.llmCatalogs(): List<ProviderCatalogEntry> =
     filter { ProviderCapability.Llm in it.provider.capabilities }
 
-internal fun ProviderCatalogEntry.selectableModel(model: OpenAiModelId): ProviderModelPickerRow? =
-    modelPickerRows().firstOrNull { it.selectable && it.row.model.slug == model }
+internal class SettingsModelOptions(private val entry: ProviderCatalogEntry) {
+    val rows: List<ProviderModelPickerRow> = entry.modelPickerRows().filter { it.selectable }
 
-internal class SettingsModelOptions(entry: ProviderCatalogEntry?, model: OpenAiModelId?) {
-    private val rows = entry?.modelPickerRows().orEmpty().filter { it.selectable }
-    val current = rows.firstOrNull { it.row.model.slug == model }
-    val configuredModelIds = rows.filter { it.row.source == ModelCatalogRowSource.Configured }
-        .mapTo(linkedSetOf()) { it.row.model.slug }
+    fun selectableModel(model: OpenAiModelId): ProviderModelPickerRow? =
+        rows.firstOrNull { it.row.model.slug == model }
 
-    // Only display metadata is last-wins. Eligibility and capabilities stay on the first exact row.
-    private val display = buildMap<OpenAiModelId, ModelInfo> {
-        for (candidate in rows) put(candidate.row.model.slug, candidate.row.model)
-        for (remote in entry?.remoteModels.orEmpty()) {
-            if (remote.slug in this) put(remote.slug, remote)
+    fun labels(): Map<OpenAiModelId, String> {
+        val configuredModelIds = rows.filter { it.row.source == ModelCatalogRowSource.Configured }
+            .mapTo(linkedSetOf()) { it.row.model.slug }
+        // Only display metadata is last-wins. Eligibility and capabilities stay on the first exact row.
+        val display = buildMap<OpenAiModelId, ModelInfo> {
+            for (candidate in rows) put(candidate.row.model.slug, candidate.row.model)
+            for (remote in entry.remoteModels) {
+                if (remote.slug in this) put(remote.slug, remote)
+            }
         }
-    }
-    val models = display.keys.toList()
-    val defaultEffort = model?.let { display[it]?.defaultReasoningLevel }
-    val labels = modelPickerBaseLabels(display.values.toList()).mapValues { (slug, label) ->
-        if (slug in configuredModelIds) "$label (configured, unverified)" else label
+        return modelPickerBaseLabels(display.values.toList()).mapValues { (slug, label) ->
+            if (slug in configuredModelIds) "$label (configured, unverified)" else label
+        }
     }
 }
 

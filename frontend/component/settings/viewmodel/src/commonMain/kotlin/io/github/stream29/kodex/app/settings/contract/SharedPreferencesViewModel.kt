@@ -40,8 +40,17 @@ private class DefaultSharedPreferencesViewModel(
     override fun select(page: SharedPreferencesPage, fieldKey: String, optionKey: String) {
         val field = page.sections.values.firstNotNullOfOrNull { fields -> fields.find { it.key == fieldKey } } ?: return
         if (field.selectedKey == optionKey) return
-        val patch = field.options.find { it.key == optionKey }?.patch ?: return
-        submit(page, page.layer.copy(patch = patch))
+        val option = field.options.find { it.key == optionKey } ?: return
+        if (!option.enabled) return
+        val current = state.value
+        if (current.closed || current.saving || !owner.isActive) return
+        val livePage = current.pages[page.layer.scope]
+        if (livePage != page) {
+            report("Settings changed. Review the latest values and try again.")
+            return
+        }
+        val patch = livePage.selectPatch(fieldKey, optionKey) ?: return
+        submit(livePage, livePage.layer.copy(patch = patch))
     }
 
     override fun resetOverrides(page: SharedPreferencesPage) {

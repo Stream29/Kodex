@@ -4,7 +4,6 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsScope
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.SettingsModelOptions
-import io.github.stream29.kodex.frontend.component.settings.viewmodel.settings.selectableModel
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.isDownwardClosedReference
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -56,40 +55,61 @@ private fun SharedPreferencesDependencies.page(
     val catalogs = providerCatalogs.value.filter { visible(it.provider.owner) && it.provider.health == ProviderHealth.Active }
     fun providers(capability: ProviderCapability) = catalogs.map { it.provider }
         .filter { capability in it.capabilities }.associate { it.id to it.label }
+    val runner = (patch.defaultRunner as? SettingChoice.Set)?.value
+    val responsesRunner = runner as? SharedRunnerDefault.Responses
+    val title = (patch.sessionTitle as? SettingChoice.Set)?.value
+    val runnerCatalogIndex = responsesRunner?.let { r -> catalogs.indexOfFirst { it.provider.id == r.providerId } } ?: -1
+    val titleCatalogIndex = title?.let { t -> catalogs.indexOfFirst { it.provider.id == t.providerId } } ?: -1
+    var runnerModelRow: ProviderModelPickerRow? = null
+    var titleModelRow: ProviderModelPickerRow? = null
     val runners = linkedMapOf<SharedRunnerDefault, String>()
     val titles = linkedMapOf<SharedSessionTitleDefault, String>()
-    for (entry in catalogs) {
+    for (index in catalogs.indices) {
+        val entry = catalogs[index]
         val provider = entry.provider
-        if (ProviderCapability.Llm !in provider.capabilities || provider.protocol.responsesProtocol == null) continue
-        val choices = SettingsModelOptions(entry, null)
-        for (model in choices.models) {
-            val label = "${choices.labels[model] ?: model.value} (${provider.label})"
-            runners[SharedRunnerDefault.Responses(provider.id, model)] = label
-            titles[SharedSessionTitleDefault(provider.id, model)] = label
+        val isTopLevel = ProviderCapability.Llm in provider.capabilities && provider.protocol.responsesProtocol != null
+        val isRunnerMatch = index == runnerCatalogIndex
+        val isTitleMatch = index == titleCatalogIndex
+        if (!isTopLevel && !isRunnerMatch && !isTitleMatch) continue
+        val choices = SettingsModelOptions(entry)
+        if (isTopLevel && choices.rows.isNotEmpty()) {
+            val labels = choices.labels()
+            for (row in choices.rows) {
+                val model = row.row.model.slug
+                val label = "${labels[model] ?: model.value} (${provider.label})"
+                runners[SharedRunnerDefault.Responses(provider.id, model)] = label
+                titles[SharedSessionTitleDefault(provider.id, model)] = label
+            }
+        }
+        if (isRunnerMatch && responsesRunner != null) {
+            runnerModelRow = choices.selectableModel(responsesRunner.model)
+        }
+        if (isTitleMatch && title != null) {
+            titleModelRow = choices.selectableModel(title.model)
         }
     }
     for (client in clients) runners[SharedRunnerDefault.Acp(client.id)] = "${client.name} (ACP)"
 
     val sessions = buildList {
-        add(field("newLineKey", "New line key", patch.newLineKey, keys, parent.newLineKey, system.newLineKey) {
-            patch.copy(newLineKey = it)
+        add(patch.field("newLineKey", "New line key", patch.newLineKey, keys, parent.newLineKey, system.newLineKey) {
+            copy(newLineKey = it)
         })
-        add(field("defaultEnvironment", "Default environment", patch.defaultEnvironment,
+        add(patch.field("defaultEnvironment", "Default environment", patch.defaultEnvironment,
             hosts.mapValues { it.value.displayName }, parent.defaultEnvironment, system.defaultEnvironment) {
-            patch.copy(defaultEnvironment = it)
+            copy(defaultEnvironment = it)
         })
-        add(field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner) {
-            patch.copy(defaultRunner = it)
+        add(patch.field("defaultRunner", "Default model", patch.defaultRunner, runners, parent.defaultRunner, system.defaultRunner) {
+            copy(defaultRunner = it)
         })
-        when (val runner = (patch.defaultRunner as? SettingChoice.Set)?.value) {
+        when (runner) {
             is SharedRunnerDefault.Responses -> {
-                val row = catalogs.find { it.provider.id == runner.providerId }?.selectableModel(runner.model)
+                val row = runnerModelRow
                 if (row != null) {
-                    add(field("defaultRunner.effort", "Reasoning effort", runner.reasoningEffort, row.effortLabels()) {
-                        patch.copy(defaultRunner = SettingChoice.Set(runner.copy(reasoningEffort = it)))
+                    add(patch.field("defaultRunner.effort", "Reasoning effort", runner.reasoningEffort, row.effortLabels()) {
+                        copy(defaultRunner = SettingChoice.Set(runner.copy(reasoningEffort = it)))
                     })
-                    add(field("defaultRunner.tier", "Service tier", runner.serviceTier, row.tiers.associateWith { it.name }) {
-                        patch.copy(defaultRunner = SettingChoice.Set(runner.copy(serviceTier = it)))
+                    add(patch.field("defaultRunner.tier", "Service tier", runner.serviceTier, row.tiers.associateWith { it.name }) {
+                        copy(defaultRunner = SettingChoice.Set(runner.copy(serviceTier = it)))
                     })
                 }
             }
@@ -97,45 +117,53 @@ private fun SharedPreferencesDependencies.page(
                 val client = clients.find { it.id == runner.clientConfigId }
                 for (option in client?.cachedConfigOptions.orEmpty().distinctBy { it.id }) {
                     if (option.options.isEmpty()) continue
-                    val selected = runner.opts[option.id]?.let { SettingChoice.Set(it) } ?: SettingChoice.Default
-                    add(field("defaultRunner.acp:${option.id}", option.name, selected,
+                    val optionId = option.id
+                    val selected = runner.opts[optionId]?.let { SettingChoice.Set(it) } ?: SettingChoice.Default
+                    add(patch.field("defaultRunner.acp:$optionId", option.name, selected,
                         option.options.associate { it.value to it.name }, allowUnset = false) { choice ->
-                        val opts = if (choice is SettingChoice.Set) runner.opts + (option.id to choice.value)
-                            else runner.opts - option.id
-                        patch.copy(defaultRunner = SettingChoice.Set(runner.copy(opts = opts)))
+                        val opts = if (choice is SettingChoice.Set) runner.opts + (optionId to choice.value)
+                            else runner.opts - optionId
+                        copy(defaultRunner = SettingChoice.Set(runner.copy(opts = opts)))
                     })
                 }
             }
             null -> Unit
         }
-        add(field("sessionTitle", "Automatic session title", patch.sessionTitle, titles, parent.sessionTitle, system.sessionTitle) {
-            patch.copy(sessionTitle = it)
+        add(patch.field("sessionTitle", "Automatic session title", patch.sessionTitle, titles, parent.sessionTitle, system.sessionTitle) {
+            copy(sessionTitle = it)
         })
-        val title = (patch.sessionTitle as? SettingChoice.Set)?.value
         if (title != null) {
-            val row = catalogs.find { it.provider.id == title.providerId }?.selectableModel(title.model)
-            if (row != null) add(field("sessionTitle.effort", "Title reasoning effort", title.reasoningEffort, row.effortLabels()) {
-                patch.copy(sessionTitle = SettingChoice.Set(title.copy(reasoningEffort = it)))
+            val row = titleModelRow
+            if (row != null) add(patch.field("sessionTitle.effort", "Title reasoning effort", title.reasoningEffort, row.effortLabels()) {
+                copy(sessionTitle = SettingChoice.Set(title.copy(reasoningEffort = it)))
             })
         }
     }
     val routing = listOf(
-        field("webSearchProvider", "Web search provider", patch.webSearchProvider, providers(ProviderCapability.WebSearch),
-            parent.webSearchProvider, system.webSearchProvider) { patch.copy(webSearchProvider = it) },
-        field("imageProvider", "Image generation provider", patch.imageProvider, providers(ProviderCapability.Image),
-            parent.imageProvider, system.imageProvider) { patch.copy(imageProvider = it) },
+        patch.field("webSearchProvider", "Web search provider", patch.webSearchProvider, providers(ProviderCapability.WebSearch),
+            parent.webSearchProvider, system.webSearchProvider) { copy(webSearchProvider = it) },
+        patch.field("imageProvider", "Image generation provider", patch.imageProvider, providers(ProviderCapability.Image),
+            parent.imageProvider, system.imageProvider) { copy(imageProvider = it) },
     )
     val context = listOf(
-        field("environmentAgentsHome", "Environment agents home (~/.agents/)", patch.environmentAgentsHome, switches,
-            parent.environmentAgentsHome, system.environmentAgentsHome) { patch.copy(environmentAgentsHome = it) },
-        field("gitRoot", "Git root (<git-root>/)", patch.gitRoot, switches, parent.gitRoot, system.gitRoot) {
-            patch.copy(gitRoot = it)
+        patch.field("environmentAgentsHome", "Environment agents home (~/.agents/)", patch.environmentAgentsHome, switches,
+            parent.environmentAgentsHome, system.environmentAgentsHome) { copy(environmentAgentsHome = it) },
+        patch.field("gitRoot", "Git root (<git-root>/)", patch.gitRoot, switches, parent.gitRoot, system.gitRoot) {
+            copy(gitRoot = it)
         },
     )
     return SharedPreferencesPage(
         layer, mapOf("Sessions & input" to sessions, "Provider preferences" to routing, "Context" to context),
         tenant?.directories.orEmpty(),
     )
+}
+
+internal fun SharedPreferencesPage.selectPatch(fieldKey: String, optionKey: String): SharedSettingsPatch? {
+    val field = sections.values.firstNotNullOfOrNull { fields -> fields.find { it.key == fieldKey } } ?: return null
+    if (field.selectedKey == optionKey) return null
+    val index = field.options.indexOfFirst { it.key == optionKey }
+    if (index < 0) return null
+    return (field.options as? SharedPreferenceOptions<*>)?.selectAt(index)
 }
 
 private fun ProviderModelPickerRow.effortLabels(): Map<ReasoningEffort, String> =
@@ -150,33 +178,63 @@ private fun valueKey(value: Any): String = when (value) {
     else -> value.toString()
 }
 
-private fun <T : Any> field(
+private class SharedPreferenceOptions<T : Any>(
+    private val items: List<SharedPreferenceOption>,
+    private val values: List<T>,
+    private val allowUnset: Boolean,
+    private val replace: SharedSettingsPatch.(SettingChoice<T>) -> SharedSettingsPatch,
+) : AbstractList<SharedPreferenceOption>() {
+    override val size: Int get() = items.size
+    override fun get(index: Int): SharedPreferenceOption = items[index]
+
+    fun selectAt(index: Int): SharedSettingsPatch? {
+        val base = items.getOrNull(index)?.patch ?: return null
+        val prefix = if (allowUnset) 2 else 1
+        val choice = when {
+            index == 0 -> SettingChoice.Default
+            allowUnset && index == 1 -> SettingChoice.Unset
+            else -> {
+                val value = values.getOrNull(index - prefix) ?: return null
+                SettingChoice.Set(value)
+            }
+        }
+        return base.replace(choice)
+    }
+}
+
+private fun <T : Any> SharedSettingsPatch.field(
     key: String, label: String, selected: SettingChoice<T>, values: Map<T, String>,
     parent: SettingChoice<T> = SettingChoice.Default, systemValue: SettingChoice<T> = SettingChoice.Default,
-    allowUnset: Boolean = true, replace: (SettingChoice<T>) -> SharedSettingsPatch,
+    allowUnset: Boolean = true, replace: SharedSettingsPatch.(SettingChoice<T>) -> SharedSettingsPatch,
 ): SharedPreferenceField {
-    val choices = values.map { (value, name) ->
-        SharedPreferenceOption("set:${valueKey(value)}", name, replace(SettingChoice.Set(value)))
-    }
     val fallback = parent overrideOr systemValue
-    val source = if (parent == SettingChoice.Default) "System" else "Tenant"
-    val defaultLabel = when (fallback) {
-        SettingChoice.Default -> if (allowUnset) "Provider default" else "Client default"
-        SettingChoice.Unset -> "Default ($source: Unset)"
-        is SettingChoice.Set -> {
-            val name = choices.find { it.key == "set:${valueKey(fallback.value)}" }?.label ?: "Unavailable"
-            "Default ($source: $name)"
-        }
-    }
+    val fallbackKey = (fallback as? SettingChoice.Set)?.let { "set:${valueKey(it.value)}" }
     val selectedKey = when (selected) {
         SettingChoice.Default -> "default"
         SettingChoice.Unset -> "unset"
         is SettingChoice.Set -> "set:${valueKey(selected.value)}"
     }
-    return SharedPreferenceField(key, label, selectedKey, buildList {
-        add(SharedPreferenceOption("default", defaultLabel, replace(SettingChoice.Default)))
-        if (allowUnset) add(SharedPreferenceOption("unset", "Unset", replace(SettingChoice.Unset)))
-        addAll(choices)
-        if (none { it.key == selectedKey }) add(SharedPreferenceOption(selectedKey, "Unavailable", null))
-    })
+    val prefix = if (allowUnset) 2 else 1
+    val items = ArrayList<SharedPreferenceOption>(values.size + prefix + 1)
+    val optionValues = ArrayList<T>(values.size)
+    items.add(SharedPreferenceOption("default", "", this))
+    if (allowUnset) items.add(SharedPreferenceOption("unset", "Unset", this))
+    var inheritedName: String? = null
+    var hasSelected = selectedKey == "default" || (allowUnset && selectedKey == "unset")
+    for ((value, name) in values) {
+        val optionKey = "set:${valueKey(value)}"
+        optionValues.add(value)
+        items.add(SharedPreferenceOption(optionKey, name, this))
+        if (inheritedName == null && optionKey == fallbackKey) inheritedName = name
+        if (!hasSelected && optionKey == selectedKey) hasSelected = true
+    }
+    val source = if (parent == SettingChoice.Default) "System" else "Tenant"
+    val defaultLabel = when (fallback) {
+        SettingChoice.Default -> if (allowUnset) "Provider default" else "Client default"
+        SettingChoice.Unset -> "Default ($source: Unset)"
+        is SettingChoice.Set -> "Default ($source: ${inheritedName ?: "Unavailable"})"
+    }
+    items[0] = SharedPreferenceOption("default", defaultLabel, this)
+    if (!hasSelected) items.add(SharedPreferenceOption(selectedKey, "Unavailable", null))
+    return SharedPreferenceField(key, label, selectedKey, SharedPreferenceOptions(items, optionValues, allowUnset, replace))
 }
