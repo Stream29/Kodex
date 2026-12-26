@@ -137,8 +137,9 @@ public class PostgresDatabase internal constructor(
         afterCommit: suspend (T) -> Unit,
     ): T {
         currentCoroutineContext().ensureActive()
+        val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
         return withContext(dispatcher) {
-            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job])
+            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job], requestToken, txKind = "tx")
             val result = try {
                 inTopLevelTransaction(db = exposedDatabase) {
                     val tx = this
@@ -154,8 +155,14 @@ public class PostgresDatabase internal constructor(
                     value
                 }
             } catch (error: Throwable) {
-                rethrowMappedJdbcFailure(error, secrets)
+                try {
+                    rethrowMappedJdbcFailure(error, secrets)
+                } catch (mapped: Throwable) {
+                    lease.emitSummaryIfNeeded(stage = "tx_failed", rawError = error, mappedError = mapped)
+                    throw mapped
+                }
             }
+            lease.emitSummaryIfNeeded(stage = "tx_ok", rawError = null, mappedError = null)
             afterCommit(result)
             result
         }
@@ -172,12 +179,13 @@ public class PostgresDatabase internal constructor(
         afterPrepare: suspend (Connection, P) -> R,
     ): R {
         currentCoroutineContext().ensureActive()
+        val requestToken = currentCoroutineContext()[PostgresDiagnosticContext]?.requestToken ?: "none"
         return withContext(dispatcher) {
-            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job])
+            val lease = JdbcCancelLease(appDataSource, currentCoroutineContext()[Job], requestToken, txKind = "direct")
             var conn: Connection? = null
             var primaryError: Throwable? = null
             try {
-                try {
+                val result = try {
                     val prepared: P
                     try {
                         val acquired = lease.acquireConnection()
@@ -200,8 +208,15 @@ public class PostgresDatabase internal constructor(
                         }
                     }
                 }
+                lease.emitSummaryIfNeeded(stage = "direct_ok", rawError = null, mappedError = null)
+                result
             } catch (error: Throwable) {
-                rethrowMappedJdbcFailure(error, secrets)
+                try {
+                    rethrowMappedJdbcFailure(error, secrets)
+                } catch (mapped: Throwable) {
+                    lease.emitSummaryIfNeeded(stage = "direct_failed", rawError = error, mappedError = mapped)
+                    throw mapped
+                }
             }
         }
     }

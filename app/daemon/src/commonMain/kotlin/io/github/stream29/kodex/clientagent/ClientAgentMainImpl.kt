@@ -106,15 +106,20 @@ internal suspend fun runDaemonLoop(
     protocolVersion: String,
     acquireLock: suspend (ClientAgentConfig, (String) -> String?) -> DaemonInstanceLockResult = DaemonInstanceLock::acquire,
     createDaemon: CoroutineScope.(ClientAgentConfig, Boolean) -> ClientAgentDaemon = { config, disableAutoUpdate ->
-        val warn: (String) -> Unit = { output(it, true) }
+        val statusOutput: (String) -> Unit = { output(it, true) }
         if (disableAutoUpdate) {
             ClientAgentDaemon(
                 this, config, null, null, protocolVersion, env,
                 createAutoUpdater = { null },
-                oneShotWarning = warn,
+                oneShotWarning = statusOutput,
+                onUpdateSummary = statusOutput,
             )
         } else {
-            ClientAgentDaemon(this, config, null, null, protocolVersion, env, oneShotWarning = warn)
+            ClientAgentDaemon(
+                this, config, null, null, protocolVersion, env,
+                oneShotWarning = statusOutput,
+                onUpdateSummary = statusOutput,
+            )
         }
     },
 ): Int {

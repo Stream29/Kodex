@@ -117,6 +117,7 @@ public actual class ClientAgentDaemon internal constructor(
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
     private val createAcpHost: (CoroutineScope) -> ClientAgentAcpHost = { ClientAgentAcpHost(it) },
     oneShotWarning: ((String) -> Unit)? = null,
+    onUpdateSummary: ((String) -> Unit)? = null,
 ) : CoroutineScope, AutoCloseable {
     init {
         require(protocolVersion.isNotBlank()) { "Daemon protocol version must not be blank." }
@@ -141,6 +142,7 @@ public actual class ClientAgentDaemon internal constructor(
     private val httpClient: HttpClient = suppliedHttpClient ?: createClientAgentHttpClient()
 
     private val autoUpdater = createAutoUpdater(httpClient)
+    private val emitUpdateSummary: (String) -> Unit = onUpdateSummary ?: { summary -> DaemonLogger.info { summary } }
 
     init {
         val httpBaseUrl = httpBaseUrlFromAgentBackendUrl(config.backendUrl)
@@ -229,7 +231,7 @@ public actual class ClientAgentDaemon internal constructor(
         var reconnecting = false
         try {
             while (drainReason.value == null) {
-                if (reconnecting && autoUpdater?.checkBeforeReconnect() == true) {
+                if (reconnecting && autoUpdater?.checkBeforeReconnect(emitUpdateSummary) == true) {
                     requestShutdown(AutoUpdateDrainReason)
                     return
                 }
@@ -247,12 +249,33 @@ public actual class ClientAgentDaemon internal constructor(
                         else -> classifyHttpUpgradeRejection(failure)
                     }
                     if (rejection != null) {
-                        if ((rejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
-                                rejection.code == HandshakeErrorCode.INVALID_HELLO) &&
-                            autoUpdater?.checkAndStageUpgrade(force = true) == true
+                        if (rejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
+                            rejection.code == HandshakeErrorCode.INVALID_HELLO
                         ) {
-                            requestShutdown(AutoUpdateDrainReason)
-                        } else if (drainReason.value == null) {
+                            val rejectCode = rejection.code.name.lowercase()
+                            val updater = autoUpdater
+                            val staged = if (updater != null) {
+                                updater.checkAndStageUpgrade(
+                                    force = true,
+                                    trigger = DaemonUpdateTrigger.ProtocolRejected,
+                                    rejectCode = rejectCode,
+                                    onSummary = emitUpdateSummary,
+                                )
+                            } else {
+                                emitUpdateSummary(
+                                    formatDisabledDaemonUpdateSummary(
+                                        trigger = DaemonUpdateTrigger.ProtocolRejected,
+                                        rejectCode = rejectCode,
+                                    ),
+                                )
+                                false
+                            }
+                            if (staged) {
+                                requestShutdown(AutoUpdateDrainReason)
+                                return
+                            }
+                        }
+                        if (drainReason.value == null) {
                             mutableState.value = rejection
                         }
                         return
@@ -564,7 +587,7 @@ public actual class ClientAgentDaemon internal constructor(
 
             if (autoUpdater != null) {
                 callsScope.launch {
-                    autoUpdater.awaitOnlineUpgrade()
+                    autoUpdater.awaitOnlineUpgrade(emitUpdateSummary)
                     requestShutdown(AutoUpdateDrainReason)
                 }
             }

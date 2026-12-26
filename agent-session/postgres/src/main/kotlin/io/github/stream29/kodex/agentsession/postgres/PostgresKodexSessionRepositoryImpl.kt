@@ -115,6 +115,18 @@ import kotlin.time.TimeSource
 
 private val RepositoryLogger = KotlinLogging.logger {}
 
+/** Non-sensitive per-request timing breakdown for [PostgresKodexSessionRepository.readRunningAgents]. */
+public class RunningAgentsTiming {
+    public var redisMs: Long = -1L
+        internal set
+    public var tenantFilterMs: Long = -1L
+        internal set
+    public var activeCount: Int = -1
+        internal set
+    public var failedStage: String? = null
+        internal set
+}
+
 private fun initialCommandId(agentId: AgentId): String = "agent:${agentId.value}:initial"
 
 public class PostgresKodexSessionRepository internal constructor(
@@ -520,14 +532,37 @@ public class PostgresKodexSessionRepository internal constructor(
         type.rootLifecycle(row[AgentsTable.archivedAt])
     }
 
-    public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> {
+    public suspend fun readRunningAgents(
+        agentIds: Collection<AgentId>? = null,
+        timing: RunningAgentsTiming? = null,
+    ): Set<AgentId> {
         val tenant = currentUser().tenantId
-        val active = projections.runningAgents(agentIds)
-        if (active.isEmpty()) return emptySet()
-        return dbTransaction {
-            AgentsTable.select(AgentsTable.agentId).where {
-                (AgentsTable.tenantId eq tenant.value) and (AgentsTable.agentId eq anyFrom(active.map { it.value }))
-            }.mapTo(hashSetOf()) { AgentId(it[AgentsTable.agentId]) }
+        val redisStart = TimeSource.Monotonic.markNow()
+        val active = try {
+            projections.runningAgents(agentIds)
+        } catch (failure: Throwable) {
+            timing?.redisMs = redisStart.elapsedNow().inWholeMilliseconds
+            timing?.failedStage = "running_redis"
+            throw failure
+        }
+        timing?.redisMs = redisStart.elapsedNow().inWholeMilliseconds
+        timing?.activeCount = active.size
+        if (active.isEmpty()) {
+            timing?.tenantFilterMs = 0L
+            return emptySet()
+        }
+        val filterStart = TimeSource.Monotonic.markNow()
+        return try {
+            dbTransaction {
+                AgentsTable.select(AgentsTable.agentId).where {
+                    (AgentsTable.tenantId eq tenant.value) and (AgentsTable.agentId eq anyFrom(active.map { it.value }))
+                }.mapTo(hashSetOf()) { AgentId(it[AgentsTable.agentId]) }
+            }
+        } catch (failure: Throwable) {
+            timing?.failedStage = "running_tenant_filter"
+            throw failure
+        } finally {
+            timing?.tenantFilterMs = filterStart.elapsedNow().inWholeMilliseconds
         }
     }
 

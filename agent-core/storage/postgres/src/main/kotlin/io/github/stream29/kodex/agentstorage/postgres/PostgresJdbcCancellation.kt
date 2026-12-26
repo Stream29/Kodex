@@ -11,12 +11,53 @@ import org.postgresql.core.BaseConnection
 import java.sql.Connection
 import java.sql.SQLException
 import java.sql.Savepoint
+import java.util.UUID
+import java.util.WeakHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 
 private val JdbcCancelLogger = KotlinLogging.logger {}
+
+private const val SlowPoolWaitThresholdMs: Long = 200L
+private const val SlowHoldThresholdMs: Long = 500L
+
+/**
+ * Ephemeral, anonymous diagnostic correlation context propagated across admission, catalog,
+ * and PostgreSQL JDBC operations. Carries no user, tenant, SQL, or credential data.
+ */
+public class PostgresDiagnosticContext(
+    public val requestToken: String,
+) : AbstractCoroutineContextElement(Key) {
+    public companion object Key : CoroutineContext.Key<PostgresDiagnosticContext> {
+        public val processGeneration: String = UUID.randomUUID().toString().substring(0, 8)
+        private val processOrigin: TimeMark = TimeSource.Monotonic.markNow()
+        private val requestSequence: AtomicLong = AtomicLong(0L)
+
+        public fun create(): PostgresDiagnosticContext =
+            PostgresDiagnosticContext("r-${requestSequence.incrementAndGet()}")
+
+        public fun monotonicOffsetUs(): Long = processOrigin.elapsedNow().inWholeMicroseconds
+    }
+}
+
+private object JdbcConnectionTokens {
+    private val sequence = AtomicLong(0L)
+    private val tokens = WeakHashMap<Connection, String>()
+
+    fun tokenFor(connection: Connection): String = synchronized(tokens) {
+        tokens.getOrPut(connection) { "conn-${sequence.incrementAndGet()}" }
+    }
+}
+
+private val LeaseBorrowSequence = AtomicLong(0L)
 
 private val CancelThreadFactory: ThreadFactory =
     Thread.ofVirtual().name("kodex-pg-cancel-", 0).factory()
@@ -106,6 +147,8 @@ private fun cancellationFor(job: Job?): CancellationException =
 internal class JdbcCancelLease(
     private val dataSource: HikariDataSource,
     private val job: Job?,
+    private val requestToken: String = "none",
+    private val txKind: String = "tx",
 ) {
     private enum class Phase {
         IDLE,
@@ -121,6 +164,67 @@ internal class JdbcCancelLease(
 
     private val lock = ReentrantLock()
     private val stateChanged = lock.newCondition()
+
+    internal val borrowSeq: Long = LeaseBorrowSequence.incrementAndGet()
+
+    @Volatile
+    private var connectionToken: String = "none"
+
+    @Volatile
+    private var pgPid: Int = -1
+
+    @Volatile
+    private var borrowAttempted: Boolean = false
+
+    @Volatile
+    private var poolWaitMs: Long = -1L
+
+    @Volatile
+    private var poolActive: Int = -1
+
+    @Volatile
+    private var poolPending: Int = -1
+
+    @Volatile
+    private var handoffMark: TimeMark? = null
+
+    @Volatile
+    private var holdMs: Long = -1L
+
+    @Volatile
+    private var lastStage: String = "idle"
+
+    @Volatile
+    private var cancelTriggerStage: String = "none"
+
+    @Volatile
+    private var cancelClaimedOffsetUs: Long = -1L
+
+    @Volatile
+    private var cancelQueryMs: Long = -1L
+
+    @Volatile
+    private var cancelQueryOutcome: String = "skipped"
+
+    @Volatile
+    private var abortMs: Long = -1L
+
+    @Volatile
+    private var abortOutcome: String = "skipped"
+
+    @Volatile
+    private var drainWaitMs: Long = -1L
+
+    @Volatile
+    private var proxyAlreadyClosed: Boolean? = null
+
+    @Volatile
+    private var evictOutcome: String = "none"
+
+    @Volatile
+    private var cleanupFailureCount: Int = 0
+
+    private val summaryEmitted = AtomicBoolean(false)
 
     private var phase: Phase = Phase.IDLE
     private var borrowThread: Thread? = null
@@ -199,10 +303,15 @@ internal class JdbcCancelLease(
             throw cancellationFor(job)
         }
 
+        borrowAttempted = true
+        lastStage = "borrowing"
+        val borrowStart = TimeSource.Monotonic.markNow()
         val proxy: Connection
         try {
             proxy = dataSource.connection
         } catch (error: Throwable) {
+            poolWaitMs = borrowStart.elapsedNow().inWholeMilliseconds
+            capturePoolStats()
             val handleToDispose: DisposableHandle?
             val wasInterruptedByUs: Boolean
             lock.withLock {
@@ -223,6 +332,9 @@ internal class JdbcCancelLease(
             }
             throw error
         }
+        poolWaitMs = borrowStart.elapsedNow().inWholeMilliseconds
+        capturePoolStats()
+        lastStage = "handing_off"
 
         var handleToDispose: DisposableHandle? = null
         val cancelledAtBorrowExit = lock.withLock {
@@ -253,6 +365,8 @@ internal class JdbcCancelLease(
         try {
             pg = proxy.unwrap(PGConnection::class.java)
             phys = (pg as? Connection) ?: proxy.unwrap(Connection::class.java)
+            pgPid = runCatching { pg.backendPID }.getOrDefault(-1)
+            connectionToken = JdbcConnectionTokens.tokenFor(phys)
         } catch (unwrapError: Throwable) {
             val cancelledDuringUnwrap = lock.withLock {
                 val cancelled = phase == Phase.CANCEL_PENDING_HANDOFF || job?.isActive == false
@@ -290,6 +404,8 @@ internal class JdbcCancelLease(
                 physicalConnection = phys
                 activeWrapper = wrapper
                 phase = Phase.ACTIVE
+                handoffMark = TimeSource.Monotonic.markNow()
+                lastStage = "active"
                 false
             }
         }
@@ -353,11 +469,15 @@ internal class JdbcCancelLease(
             when (phase) {
                 Phase.BORROWING -> {
                     phase = Phase.INTERRUPTING_BORROW
+                    cancelTriggerStage = "borrowing"
+                    cancelClaimedOffsetUs = PostgresDiagnosticContext.monotonicOffsetUs()
                     threadToInterrupt = borrowThread
                     claimedWork = null
                 }
                 Phase.HANDING_OFF -> {
                     phase = Phase.CANCEL_PENDING_HANDOFF
+                    cancelTriggerStage = "handing_off"
+                    cancelClaimedOffsetUs = PostgresDiagnosticContext.monotonicOffsetUs()
                     threadToInterrupt = null
                     claimedWork = null
                 }
@@ -372,6 +492,8 @@ internal class JdbcCancelLease(
                         val done = CountDownLatch(1)
                         phase = Phase.CANCEL_CLAIMED
                         claimed = true
+                        cancelTriggerStage = "active_claimed"
+                        cancelClaimedOffsetUs = PostgresDiagnosticContext.monotonicOffsetUs()
                         cancelDone = done
                         threadToInterrupt = null
                         claimedWork = Triple(pg, phys, done)
@@ -440,17 +562,29 @@ internal class JdbcCancelLease(
         try {
             val exited = lock.withLock { blockExited }
             if (!exited) {
+                val cancelStart = TimeSource.Monotonic.markNow()
                 try {
                     pg.cancelQuery()
+                    cancelQueryOutcome = "ok"
                 } catch (error: Throwable) {
                     cancelFailure = error
+                    cancelQueryOutcome = "failed_${error::class.simpleName ?: "error"}"
+                } finally {
+                    cancelQueryMs = cancelStart.elapsedNow().inWholeMilliseconds
                 }
+            } else {
+                cancelQueryOutcome = "skipped_exited"
             }
         } finally {
+            val abortStart = TimeSource.Monotonic.markNow()
             try {
                 abortPhysicalConnection(phys)
+                abortOutcome = "ok"
             } catch (error: Throwable) {
                 abortFailure = error
+                abortOutcome = "failed_${error::class.simpleName ?: "error"}"
+            } finally {
+                abortMs = abortStart.elapsedNow().inWholeMilliseconds
             }
             try {
                 lock.withLock {
@@ -477,9 +611,15 @@ internal class JdbcCancelLease(
                 phase = Phase.SEALED
             }
         }
+        if (holdMs < 0L) {
+            handoffMark?.let { holdMs = it.elapsedNow().inWholeMilliseconds }
+        }
+        lastStage = "sealed"
         handleToDispose?.dispose()
         if (done != null) {
+            val drainStart = TimeSource.Monotonic.markNow()
             awaitUninterruptibly(done)
+            drainWaitMs = drainStart.elapsedNow().inWholeMilliseconds
             finalizeClaimedRetirement()
         }
         return wasClaimed
@@ -526,10 +666,15 @@ internal class JdbcCancelLease(
         abortFailure?.let { recordCleanupFailure("abort", it) }
 
         if (holderAbort && physToAbort != null) {
+            val abortStart = TimeSource.Monotonic.markNow()
             try {
                 abortPhysicalConnection(physToAbort)
+                abortOutcome = "holder_ok"
             } catch (error: Throwable) {
+                abortOutcome = "holder_failed_${error::class.simpleName ?: "error"}"
                 recordCleanupFailure("abort", error)
+            } finally {
+                abortMs = abortStart.elapsedNow().inWholeMilliseconds
             }
         }
 
@@ -555,12 +700,17 @@ internal class JdbcCancelLease(
             recordCleanupFailure("proxy-isClosed", error)
             false
         }
+        proxyAlreadyClosed = alreadyBroken
         if (!alreadyBroken) {
             try {
                 dataSource.evictConnection(proxy)
+                evictOutcome = "evicted"
             } catch (error: Throwable) {
+                evictOutcome = "failed_${error::class.simpleName ?: "error"}"
                 recordCleanupFailure("evict", error)
             }
+        } else {
+            evictOutcome = "already_closed"
         }
     }
 
@@ -574,7 +724,62 @@ internal class JdbcCancelLease(
 
     private fun recordCleanupFailure(stage: String, error: Throwable) {
         lock.withLock {
+            cleanupFailureCount += 1
             cleanupFailures += stage to error
+        }
+    }
+
+    private fun capturePoolStats() {
+        val mx = runCatching { dataSource.hikariPoolMXBean }.getOrNull() ?: return
+        poolActive = runCatching { mx.activeConnections }.getOrDefault(-1)
+        poolPending = runCatching { mx.threadsAwaitingConnection }.getOrDefault(-1)
+    }
+
+    internal fun emitSummaryIfNeeded(stage: String, rawError: Throwable?, mappedError: Throwable?) {
+        if (!summaryEmitted.compareAndSet(false, true)) return
+        if (holdMs < 0L) {
+            handoffMark?.let { holdMs = it.elapsedNow().inWholeMilliseconds }
+        }
+        val (wasClaimed, wasBorrowCancelled, cleanupCount) = lock.withLock {
+            Triple(claimed, borrowCancelled, cleanupFailureCount)
+        }
+        val rawSqlState = rawError?.let(::findSqlException)?.sqlState
+        val mappedSqlState = (mappedError as? PostgresFailure)?.sqlState
+            ?: mappedError?.let(::findSqlException)?.sqlState
+        val sqlState = rawSqlState ?: mappedSqlState ?: "none"
+        val isConnectionFailure = sqlState.startsWith("08") ||
+            (rawError != null && hasConnectionCause(rawError)) ||
+            (mappedError != null && hasConnectionCause(mappedError))
+        val isSlow = poolWaitMs >= SlowPoolWaitThresholdMs || holdMs >= SlowHoldThresholdMs
+        val isCancelPath = wasClaimed || wasBorrowCancelled || cancelTriggerStage != "none" ||
+            rawError is CancellationException || mappedError is CancellationException
+        val hasCleanupFailure = cleanupCount > 0
+        if (!isSlow && !isConnectionFailure && !hasCleanupFailure && !(isCancelPath && borrowAttempted)) {
+            return
+        }
+        val outcome = when (mappedError) {
+            null -> "ok"
+            is CancellationException -> "cancelled"
+            is PostgresFailure -> "pg_${mappedError.kind.name.lowercase()}"
+            else -> "error_${mappedError::class.simpleName ?: "unknown"}"
+        }
+        val jobActive = job?.isActive?.toString() ?: "none"
+        val msg = "pg_jdbc_diag processGeneration=${PostgresDiagnosticContext.processGeneration} " +
+            "requestToken=$requestToken txKind=$txKind borrowSeq=$borrowSeq " +
+            "connectionToken=$connectionToken pgPid=$pgPid " +
+            "monotonicOffsetUs=${PostgresDiagnosticContext.monotonicOffsetUs()} " +
+            "stage=$stage lastStage=$lastStage claimWon=$wasClaimed " +
+            "cancelTrigger=$cancelTriggerStage cancelOffsetUs=$cancelClaimedOffsetUs " +
+            "jobActive=$jobActive sqlState=$sqlState poolWaitMs=$poolWaitMs holdMs=$holdMs " +
+            "poolActive=$poolActive poolPending=$poolPending " +
+            "cancelQueryMs=$cancelQueryMs cancelQuery=$cancelQueryOutcome " +
+            "abortMs=$abortMs abort=$abortOutcome drainWaitMs=$drainWaitMs " +
+            "proxyClosed=${proxyAlreadyClosed?.toString() ?: "none"} evict=$evictOutcome " +
+            "cleanupFailures=$cleanupCount outcome=$outcome"
+        if (outcome == "ok" && !isCancelPath && !isConnectionFailure && !hasCleanupFailure) {
+            JdbcCancelLogger.info { msg }
+        } else {
+            JdbcCancelLogger.warn { msg }
         }
     }
 

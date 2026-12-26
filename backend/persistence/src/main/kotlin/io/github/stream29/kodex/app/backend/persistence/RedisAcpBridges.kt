@@ -36,13 +36,18 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
 import io.lettuce.core.ScriptOutputType
+import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -62,6 +67,48 @@ import kotlinx.serialization.json.Json
 private val logger = KotlinLogging.logger {}
 private val BridgeLease = 30.seconds
 private val OpenTimeout = 10.seconds
+private const val SlowAcpOpenThresholdMs: Long = 3_000L
+private val AcpOpenAttemptSequence = AtomicLong(0L)
+
+private fun anonymousAcpBridgeToken(bridgeId: String): String {
+    if (bridgeId.isEmpty()) return "none"
+    val digest = MessageDigest.getInstance("SHA-256").digest(bridgeId.toByteArray(Charsets.UTF_8))
+    val chars = CharArray(12)
+    val hex = "0123456789abcdef"
+    for (i in 0 until 6) {
+        val b = digest[i].toInt() and 0xff
+        chars[i * 2] = hex[b ushr 4]
+        chars[i * 2 + 1] = hex[b and 0x0f]
+    }
+    return String(chars)
+}
+
+private class AcpOpenDiag(
+    val attemptToken: String,
+    val bridgeToken: String,
+    val role: String,
+    val forward: String,
+) {
+    val startedAt = TimeSource.Monotonic.markNow()
+    @Volatile var generationRelation: String = "unknown"
+    @Volatile var ownerResult: String = "unknown"
+    @Volatile var retirePollCount: Int = 0
+    @Volatile var lastCompletedStage: String = "init"
+    @Volatile var readyWriteAccepted: String = "unknown"
+    @Volatile var workerObservedReady: Boolean = false
+
+    fun emitIfNeeded(outcome: String) {
+        val elapsedMs = startedAt.elapsedNow().inWholeMilliseconds
+        if (outcome == "ok" && elapsedMs < SlowAcpOpenThresholdMs) return
+        val msg = "acp_bridge_open attemptToken=$attemptToken bridgeToken=$bridgeToken role=$role " +
+            "generationRelation=$generationRelation ownerResult=$ownerResult " +
+            "retirePollCount=$retirePollCount forward=$forward " +
+            "lastCompletedStage=$lastCompletedStage elapsedMs=$elapsedMs " +
+            "readyWriteAccepted=$readyWriteAccepted workerObservedReady=$workerObservedReady " +
+            "outcome=$outcome"
+        if (outcome == "ok") logger.info { msg } else logger.warn { msg }
+    }
+}
 
 /** Only launch coordinates cross the command stream. The WS replica issues its own credential. */
 @Serializable
@@ -141,19 +188,40 @@ public class RedisAcpBridges(
             streamId(direction), env.value, direction, gen, creatorWrites = direction == "c2d", ttl = BridgeLease,
         )
 
-        suspend fun acquire(lease: TurnLeaseId?) {
+        suspend fun acquire(lease: TurnLeaseId?, diag: AcpOpenDiag? = null) {
             val previous = agent?.let { rawOwner(it) }.orEmpty()
+            if (diag != null) {
+                if (previous.isEmpty()) {
+                    diag.generationRelation = "none"
+                } else {
+                    val prevGen = runCatching { Json.decodeFromString<BridgeOwner>(previous).gen }.getOrNull()
+                    diag.generationRelation = when {
+                        prevGen == null -> "unknown"
+                        prevGen == gen -> "same"
+                        gen > prevGen -> "advanced"
+                        else -> "unknown"
+                    }
+                }
+            }
             bus.withSubscription(changes, capacity = 1) { signals ->
                 while (true) {
                     val result = command(key, env, "create", owner, Json.encodeToString(environment),
                         lease?.value.orEmpty(), agent, expected = previous)
                     when (result) {
-                        "opening" -> break
+                        "opening" -> {
+                            diag?.ownerResult = "opening"
+                            break
+                        }
                         "retiring" -> {
+                            diag?.ownerResult = "retiring"
+                            if (diag != null) diag.retirePollCount += 1
                             signalTermination(checkNotNull(agent), Json.decodeFromString(previous))
                             withTimeoutOrNull(500L) { signals.receive() }
                         }
-                        else -> throw AcpEnvironmentOfflineException(env.value, "ACP launch authority changed.")
+                        else -> {
+                            diag?.ownerResult = "rejected"
+                            throw AcpEnvironmentOfflineException(env.value, "ACP launch authority changed.")
+                        }
                     }
                 }
             }
@@ -175,101 +243,179 @@ public class RedisAcpBridges(
         turnLease: TurnLeaseId?,
     ): Pair<Long, RemoteAcpTransport> {
         require(agent == null || (turnLease != null && !invocationId.isNullOrBlank()))
-        val environment = channel().boundOwner(id) ?: throw AcpEnvironmentOfflineException(id.value)
+        val attemptToken = "acp-${AcpOpenAttemptSequence.incrementAndGet()}"
+        val environment = channel().boundOwner(id) ?: run {
+            AcpOpenDiag(attemptToken, "none", role = "worker", forward = "unknown").apply {
+                ownerResult = "rejected"
+                emitIfNeeded("offline")
+            }
+            throw AcpEnvironmentOfflineException(id.value)
+        }
         // Route late receipts without a reverse index or a surviving WS-side handle.
         val bridgeId = (agent?.let { "${it.value}." } ?: "") + UUID.randomUUID().toString()
         val request = AcpOpenRequest(currentUser(), id, bridgeId, replicaId, agent?.value, invocationId, command, args, url)
         val route = Route(request, environment)
-        val c2d = route.create("c2d")
-        val d2c = try {
-            route.create("d2c")
-        } catch (failure: Throwable) {
-            runCatching { c2d.cancel() }.onFailure(failure::addSuppressed)
-            throw failure
-        }
-        val transport = RemoteAcpTransport(route.id, { bytes ->
-            check(route.update("check") == "ready") { "ACP bridge is no longer writable." }
-            c2d.send(bytes)
-        }, d2c::consume, d2c::complete)
-        val ready = CompletableDeferred<Unit>()
-        val worker = scope.launch(userContextElement(request.caller), start = CoroutineStart.UNDISPATCHED) {
-            try {
-                currentCoroutineContext().ensureActive()
-                route.acquire(turnLease)
-                check(route.update("check") == "opening")
-                channel().forwardAcpOpen(environment, request)
-                bus.withSubscription(route.changes, capacity = 1) { signals ->
-                    while (!transport.closed.isCompleted) {
-                        when (val state = route.update("renew")) {
-                            "opening" -> Unit
-                            "ready" -> ready.complete(Unit)
-                            else -> {
-                                val reason = state.ifEmpty { AcpBridgeCloseCause.LostOwner.diagnostic(route.id) }
-                                transport.disconnect(reason)
-                                ready.completeExceptionally(IllegalStateException(reason))
-                                break
-                            }
-                        }
-                        c2d.renew(BridgeLease)
-                        d2c.renew(BridgeLease)
-                        withTimeoutOrNull(if (ready.isCompleted) BridgeLease / 3 else 1.seconds) {
-                            select<Unit> {
-                                signals.onReceive { }
-                                transport.closed.onAwait { }
-                            }
-                        }
-                    }
-                }
-                val cause = transport.closed.await()
-                if (cause != null && !cause.urgentClose && ready.isCompleted) {
-                    // Preserve the WS close barrier: finish after the last send, then wait until
-                    // the socket's bounded outgoing lane has accepted the entire prefix.
-                    withTimeoutOrNull(OpenTimeout) {
-                        c2d.finish(if (cause === AcpBridgeCloseCause.ConsumerStopped) "consumer-stopped" else "")
-                        c2d.awaitCompletion()
-                    }
-                }
+        val diag = AcpOpenDiag(
+            attemptToken = attemptToken,
+            bridgeToken = anonymousAcpBridgeToken(route.id),
+            role = "worker",
+            forward = if (environment.replicaId == replicaId) "local" else "remote",
+        )
+        diag.lastCompletedStage = "bound_owner"
+        var openOutcome = "ok"
+        var worker: kotlinx.coroutines.Job? = null
+        try {
+            val c2d = route.create("c2d")
+            val d2c = try {
+                route.create("d2c")
             } catch (failure: Throwable) {
-                ready.completeExceptionally(failure)
-                if (currentCoroutineContext().isActive) logger.warn { "ACP worker bridge ${route.id} lost its transport." }
-            } finally {
-                val lost = AcpBridgeCloseCause.LostOwner
-                transport.disconnect(lost.diagnostic(route.id))
-                ready.completeExceptionally(IllegalStateException(lost.diagnostic(route.id)))
-                withContext(NonCancellable) {
-                    val cause = transport.closed.await() ?: lost
-                    cleanup(route.id) { route.retire(cause) }
-                    cleanup(route.id) { c2d.cancel() }
-                    cleanup(route.id) { d2c.cancel() }
+                runCatching { c2d.cancel() }.onFailure(failure::addSuppressed)
+                throw failure
+            }
+            diag.lastCompletedStage = "streams_created"
+            val transport = RemoteAcpTransport(route.id, { bytes ->
+                check(route.update("check") == "ready") { "ACP bridge is no longer writable." }
+                c2d.send(bytes)
+            }, d2c::consume, d2c::complete)
+            val ready = CompletableDeferred<Unit>()
+            worker = scope.launch(userContextElement(request.caller), start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    currentCoroutineContext().ensureActive()
+                    route.acquire(turnLease, diag)
+                    diag.lastCompletedStage = "acquired"
+                    check(route.update("check") == "opening")
+                    diag.lastCompletedStage = "checked_opening"
+                    channel().forwardAcpOpen(environment, request)
+                    diag.lastCompletedStage = "forwarded"
+                    bus.withSubscription(route.changes, capacity = 1) { signals ->
+                        while (!transport.closed.isCompleted) {
+                            when (val state = route.update("renew")) {
+                                "opening" -> if (!diag.workerObservedReady) diag.lastCompletedStage = "renew_opening"
+                                "ready" -> {
+                                    if (!diag.workerObservedReady) {
+                                        diag.workerObservedReady = true
+                                        diag.lastCompletedStage = "worker_ready"
+                                    }
+                                    ready.complete(Unit)
+                                }
+                                else -> {
+                                    val reason = state.ifEmpty { AcpBridgeCloseCause.LostOwner.diagnostic(route.id) }
+                                    transport.disconnect(reason)
+                                    ready.completeExceptionally(IllegalStateException(reason))
+                                    break
+                                }
+                            }
+                            c2d.renew(BridgeLease)
+                            d2c.renew(BridgeLease)
+                            withTimeoutOrNull(if (ready.isCompleted) BridgeLease / 3 else 1.seconds) {
+                                select<Unit> {
+                                    signals.onReceive { }
+                                    transport.closed.onAwait { }
+                                }
+                            }
+                        }
+                    }
+                    val cause = transport.closed.await()
+                    if (cause != null && !cause.urgentClose && ready.isCompleted) {
+                        // Preserve the WS close barrier: finish after the last send, then wait until
+                        // the socket's bounded outgoing lane has accepted the entire prefix.
+                        withTimeoutOrNull(OpenTimeout) {
+                            c2d.finish(if (cause === AcpBridgeCloseCause.ConsumerStopped) "consumer-stopped" else "")
+                            c2d.awaitCompletion()
+                        }
+                    }
+                } catch (failure: Throwable) {
+                    ready.completeExceptionally(failure)
+                    if (currentCoroutineContext().isActive) logger.warn { "ACP worker bridge ${route.id} lost its transport." }
+                } finally {
+                    val lost = AcpBridgeCloseCause.LostOwner
+                    transport.disconnect(lost.diagnostic(route.id))
+                    ready.completeExceptionally(IllegalStateException(lost.diagnostic(route.id)))
+                    withContext(NonCancellable) {
+                        val cause = transport.closed.await() ?: lost
+                        cleanup(route.id) { route.retire(cause) }
+                        cleanup(route.id) { c2d.cancel() }
+                        cleanup(route.id) { d2c.cancel() }
+                    }
                 }
             }
-        }
-        try {
-            check(withTimeoutOrNull(OpenTimeout) { ready.await() } != null) { "The environment did not open its ACP bridge." }
-            check(transport.isOpen) { "ACP bridge disconnected during startup." }
+            val readySignalled = withTimeoutOrNull(OpenTimeout) { ready.await() }
+            if (readySignalled == null) {
+                openOutcome = "timeout"
+                error("The environment did not open its ACP bridge.")
+            }
+            if (!transport.isOpen) {
+                openOutcome = "disconnected"
+                error("ACP bridge disconnected during startup.")
+            }
+            diag.lastCompletedStage = "open_returned"
             return route.gen to transport
         } catch (failure: Throwable) {
-            worker.cancel()
+            worker?.cancel()
+            if (openOutcome == "ok") {
+                openOutcome = when (failure) {
+                    is AcpEnvironmentOfflineException -> "offline"
+                    is CancellationException -> "cancelled"
+                    else -> "failed_${failure::class.simpleName ?: "error"}"
+                }
+            }
             throw failure
+        } finally {
+            diag.emitIfNeeded(openOutcome)
         }
     }
 
     /** Called by the environment command pump. Never hold up sibling commands while waiting for Ready. */
     public fun openLocal(live: LiveAgentSession, request: AcpOpenRequest) {
-        if (live.environmentId != request.environmentId || !live.owner(replicaId).permits(request.caller)) return
+        val diag = AcpOpenDiag(
+            attemptToken = "acpl-${AcpOpenAttemptSequence.incrementAndGet()}",
+            bridgeToken = anonymousAcpBridgeToken(request.bridgeId),
+            role = "host",
+            forward = if (request.workerReplicaId == replicaId) "local" else "remote",
+        )
+        if (live.environmentId != request.environmentId || !live.owner(replicaId).permits(request.caller)) {
+            diag.ownerResult = "rejected"
+            diag.emitIfNeeded("caller_or_env_rejected")
+            return
+        }
         if (!listening.get()) bind(turns)
         val route = Route(request, live.owner(replicaId))
         scope.launch(userContextElement(request.caller)) {
             var attached: EnvironmentAcpTransport? = null
             var credentialId: String? = null
             var claimed = false
+            var startupSettled = false
             try {
-                if (channel().boundOwner(route.env) != route.environment || route.update("check") != "opening") return@launch
+                val bound = channel().boundOwner(route.env)
+                if (bound != route.environment) {
+                    diag.generationRelation = when {
+                        bound == null -> "unknown"
+                        bound.generation.value == route.gen -> "same"
+                        bound.generation.value > route.gen -> "advanced"
+                        else -> "unknown"
+                    }
+                    diag.ownerResult = "rejected"
+                    startupSettled = true
+                    diag.emitIfNeeded(if (bound == null) "owner_missing" else "owner_changed")
+                    return@launch
+                }
+                diag.generationRelation = "same"
+                val checkState = route.update("check")
+                if (checkState != "opening") {
+                    diag.ownerResult = if (checkState == "retiring") "retiring" else "rejected"
+                    startupSettled = true
+                    diag.emitIfNeeded("state_not_opening")
+                    return@launch
+                }
+                diag.ownerResult = "opening"
+                diag.lastCompletedStage = "precheck_ok"
                 val c2d = route.claim("c2d")
                 claimed = true
                 val d2c = route.claim("d2c")
+                diag.lastCompletedStage = "streams_claimed"
                 val bridge = channel().attachAcpBridge(live, route.id, creditWindowChunks)
                 attached = bridge
+                diag.lastCompletedStage = "bridge_attached"
                 val environment = request.agentId?.let { id ->
                     val credential = request.invocationId?.let { invocation ->
                         check(route.update("check") == "opening" && bridge.isOpen)
@@ -278,6 +424,7 @@ public class RedisAcpBridges(
                             ttl = 12.hours,
                         ).also { credentialId = it.credentialId }
                     }
+                    diag.lastCompletedStage = "credential_issued"
                     mapOf(
                         "KODEX_AGENT_ID" to id.toString(),
                         KodexInvocationIdEnvironmentVariable to request.invocationId.orEmpty(),
@@ -289,9 +436,16 @@ public class RedisAcpBridges(
                     check(channel().sendAcpOpen(live,
                         EnvironmentControlFrame.AcpBridgeOpen(live.generation, route.id, request.command, request.args, environment),
                     ) { channel().boundOwner(route.env) == route.environment && route.update("check") == "opening" })
+                    diag.lastCompletedStage = "sent_to_daemon"
                     bridge.awaitReady()
+                    diag.lastCompletedStage = "daemon_ready"
                 }
-                check(route.update("ready") == "ready" && (bridge.isOpen || bridge.cleanExit))
+                val readyWrite = route.update("ready")
+                diag.readyWriteAccepted = if (readyWrite == "ready") "true" else "false"
+                check(readyWrite == "ready" && (bridge.isOpen || bridge.cleanExit))
+                diag.lastCompletedStage = "ready_written"
+                startupSettled = true
+                diag.emitIfNeeded("ok")
                 coroutineScope {
                     val inbound = launch { bridge.relayFromDaemon(d2c::send) }
                     val ackObserver = launch { d2c.observeAcked(bridge::notifyAcked) }
@@ -337,6 +491,15 @@ public class RedisAcpBridges(
                     }
                 }
             } catch (failure: Throwable) {
+                if (!startupSettled) {
+                    startupSettled = true
+                    val outcome = when (failure) {
+                        is TimeoutCancellationException -> "timeout"
+                        is CancellationException -> "cancelled"
+                        else -> "failed_${failure::class.simpleName ?: "error"}"
+                    }
+                    diag.emitIfNeeded(outcome)
+                }
                 val bridge = attached
                 if (currentCoroutineContext().isActive && bridge?.isOpen == true) {
                     // Stream cancellation can beat the directory wakeup. Read the fenced reason

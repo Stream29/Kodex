@@ -1,17 +1,29 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDiagnosticContext
 import io.github.stream29.kodex.auth.AuthenticatedAgentCaller
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.userContextElement
-import kotlin.coroutines.EmptyCoroutineContext
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.opentelemetry.context.Context
+import io.opentelemetry.extension.kotlin.asContextElement
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+
+private val admissionLogger = KotlinLogging.logger {}
+private const val SlowAdmissionThresholdMs: Long = 500L
 
 /** Writes survive client disconnect; only cancellable reads follow the request lifetime. */
 internal class CloudAdmission(private val scope: CoroutineScope, private val checkAdmission: () -> Unit) {
@@ -30,20 +42,83 @@ internal class CloudAdmission(private val scope: CoroutineScope, private val che
     suspend fun <T> run(cancelWithCaller: Boolean = false, block: suspend () -> T): T {
         currentCoroutineContext().ensureActive()
         ensureOperationAdmission()
-        val agentCaller = currentCoroutineContext()[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
-        val operation = operations.async(userContextElement(currentUser()) + agentCaller) {
-            ensureOperationAdmission()
-            block()
+        val callerContext = currentCoroutineContext()
+        val agentCaller = callerContext[AuthenticatedAgentCaller] ?: EmptyCoroutineContext
+        val otelContext = Context.current()
+        val otelElement = if (otelContext !== Context.root()) otelContext.asContextElement() else EmptyCoroutineContext
+        val diagContext = callerContext[PostgresDiagnosticContext] ?: PostgresDiagnosticContext.create()
+
+        val launchedAt = TimeSource.Monotonic.markNow()
+        val dispatchWaitMs = AtomicLong(-1L)
+        val operationMs = AtomicLong(-1L)
+        val operationCompletedAt = AtomicReference<TimeMark?>(null)
+        val operationOutcome = AtomicReference("not_started")
+
+        val operation = operations.async(
+            userContextElement(currentUser()) + agentCaller + otelElement + diagContext,
+        ) {
+            val startedAt = TimeSource.Monotonic.markNow()
+            dispatchWaitMs.set(launchedAt.elapsedNow().inWholeMilliseconds)
+            try {
+                ensureOperationAdmission()
+                val value = block()
+                operationOutcome.set("ok")
+                value
+            } catch (cancelled: CancellationException) {
+                operationOutcome.set("cancelled")
+                throw cancelled
+            } catch (failure: Throwable) {
+                operationOutcome.set(failure::class.simpleName ?: "error")
+                throw failure
+            } finally {
+                operationMs.set(startedAt.elapsedNow().inWholeMilliseconds)
+                operationCompletedAt.set(TimeSource.Monotonic.markNow())
+            }
         }
+        var awaitExit = "completed"
+        var operationCancelRequested = false
         try {
             return operation.await()
         } catch (cancelled: CancellationException) {
+            val callerActive = currentCoroutineContext().isActive
+            val scopeActive = scope.isActive
+            awaitExit = when {
+                !callerActive -> "caller_cancelled"
+                !scopeActive -> "backend_stopping"
+                else -> "operation_cancelled"
+            }
             currentCoroutineContext().ensureActive()
             // The owner can stop after the first check but before scheduling, or during work.
-            if (!scope.isActive) throw BackendStopping()
+            if (!scopeActive) throw BackendStopping()
             throw cancelled
+        } catch (failure: Throwable) {
+            awaitExit = "failed_${failure::class.simpleName ?: "error"}"
+            throw failure
         } finally {
-            if (cancelWithCaller) operation.cancel()
+            if (cancelWithCaller) {
+                operationCancelRequested = !operation.isCompleted
+                operation.cancel()
+            }
+            val totalMs = launchedAt.elapsedNow().inWholeMilliseconds
+            if (totalMs >= SlowAdmissionThresholdMs || awaitExit != "completed" || operationCancelRequested) {
+                val awaitResumeMs = operationCompletedAt.get()?.elapsedNow()?.inWholeMilliseconds ?: -1L
+                val callerJobActive = callerContext[Job]?.isActive ?: true
+                val opJobActive = operation.isActive
+                val msg = "cloud_admission processGeneration=${PostgresDiagnosticContext.processGeneration} " +
+                    "requestToken=${diagContext.requestToken} " +
+                    "monotonicOffsetUs=${PostgresDiagnosticContext.monotonicOffsetUs()} " +
+                    "cancelWithCaller=$cancelWithCaller totalMs=$totalMs " +
+                    "dispatchWaitMs=${dispatchWaitMs.get()} operationMs=${operationMs.get()} " +
+                    "awaitResumeMs=$awaitResumeMs awaitExit=$awaitExit " +
+                    "operationCancelRequested=$operationCancelRequested " +
+                    "callerJobActive=$callerJobActive operationJobActive=$opJobActive " +
+                    "scopeActive=${scope.isActive} operationOutcome=${operationOutcome.get()}"
+                if (awaitExit == "completed" && !operationCancelRequested) {
+                    admissionLogger.info { msg }
+                } else {
+                    admissionLogger.warn { msg }
+                }
+            }
         }
     }
 

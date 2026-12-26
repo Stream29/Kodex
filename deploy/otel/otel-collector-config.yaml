@@ -75,7 +75,7 @@ processors:
           - set(trace_state, "")
       - context: spanevent
         statements:
-          - keep_keys(attributes, ["stage", "outcome", "error.code", "error.type", "error.param", "http.response.status_code"])
+          - keep_keys(attributes, ["stage", "outcome", "kodex.stage", "kodex.outcome", "error.code", "error.type", "error.param", "http.response.status_code"])
           - set(name, "event") where not IsMatch(name, "^(exception|[a-z][a-z0-9_.]{0,63})$")
     metric_statements:
       - context: resource

@@ -49,8 +49,77 @@ import kotlinx.serialization.json.Json
 import org.kotlincrypto.hash.sha2.SHA256
 import kotlin.random.Random
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 internal expect fun currentLauncherTarget(): String?
+
+internal enum class DaemonUpdateTrigger(val wireValue: String) {
+    BeforeReconnect("before_reconnect"),
+    ProtocolRejected("protocol_rejected"),
+    Online("online"),
+}
+
+internal fun formatDisabledDaemonUpdateSummary(
+    trigger: DaemonUpdateTrigger,
+    rejectCode: String? = null,
+): String = buildString {
+    append("daemon_update trigger=").append(trigger.wireValue)
+    if (rejectCode != null) append(" rejectCode=").append(rejectCode)
+    append(" updaterEnabled=false manifest=skipped target=skipped guard=skipped remainingMs=0 ")
+    append("launcher=skipped stage=disabled result=not_staged exitClass=skipped")
+}
+
+private class DaemonUpdateSummary(
+    val trigger: DaemonUpdateTrigger,
+    val rejectCode: String?,
+) {
+    var manifest: String = "skipped"
+    var httpStatus: Int? = null
+    var target: String = "skipped"
+    var guard: String = "skipped"
+    var remainingMs: Long = 0L
+    var launcher: String = "skipped"
+    var launcherMs: Long? = null
+    var receiptMatch: String? = null
+    var stage: String = "init"
+    var result: String = "not_staged"
+    var exitClass: String = "skipped"
+
+    fun format(): String = buildString {
+        append("daemon_update trigger=").append(trigger.wireValue)
+        if (rejectCode != null) append(" rejectCode=").append(rejectCode)
+        append(" updaterEnabled=true manifest=").append(manifest)
+        httpStatus?.let { append(" httpStatus=").append(it) }
+        append(" target=").append(target)
+        append(" guard=").append(guard)
+        append(" remainingMs=").append(remainingMs)
+        append(" launcher=").append(launcher)
+        launcherMs?.let { append(" launcherMs=").append(it) }
+        receiptMatch?.let { append(" receiptMatch=").append(it) }
+        append(" stage=").append(stage)
+        append(" result=").append(result)
+        append(" exitClass=").append(exitClass)
+    }
+}
+
+private sealed interface ManifestFetchOutcome {
+    data class Success(val reply: ManifestReply) : ManifestFetchOutcome
+    data object NotModified : ManifestFetchOutcome
+    data object NotFound : ManifestFetchOutcome
+    data class UnexpectedStatus(val statusCode: Int) : ManifestFetchOutcome
+    data object TooLarge : ManifestFetchOutcome
+    data object UnsupportedSchema : ManifestFetchOutcome
+    data object BadJson : ManifestFetchOutcome
+    data object TimedOut : ManifestFetchOutcome
+    data object TransportError : ManifestFetchOutcome
+}
+
+private sealed interface GuardAttemptOutcome {
+    data class Recorded(val attemptedAtEpochMs: Long) : GuardAttemptOutcome
+    data class Cooldown(val guardKind: String, val remainingMs: Long) : GuardAttemptOutcome
+    data object IoFailure : GuardAttemptOutcome
+    data object WriteFailure : GuardAttemptOutcome
+}
 
 internal class ClientAgentAutoUpdater private constructor(
     private val backend: NormalizedBackendEndpoint,
@@ -74,75 +143,215 @@ internal class ClientAgentAutoUpdater private constructor(
     private val legacyBackendOriginHash = SHA256().digest(backend.origin.encodeToByteArray()).toHexString()
     private val guardPath = Path(cacheDir, "daemon-auto-update-guard-$backendKeyPrefix.json")
 
-    suspend fun checkBeforeReconnect(): Boolean {
+    suspend fun checkBeforeReconnect(
+        onSummary: ((String) -> Unit)? = null,
+    ): Boolean {
         delay(reconnectJitterMillis())
-        return checkAndStageUpgrade()
+        return checkAndStageUpgrade(
+            force = false,
+            trigger = DaemonUpdateTrigger.BeforeReconnect,
+            onSummary = onSummary,
+        )
     }
 
-    suspend fun awaitOnlineUpgrade() {
+    suspend fun awaitOnlineUpgrade(
+        onSummary: ((String) -> Unit)? = null,
+    ) {
         do {
             delay(pollDelayMillis())
-        } while (!checkAndStageUpgrade())
+        } while (
+            !checkAndStageUpgrade(
+                force = false,
+                trigger = DaemonUpdateTrigger.Online,
+                onSummary = onSummary,
+            )
+        )
     }
 
-    suspend fun checkAndStageUpgrade(force: Boolean = false): Boolean = mutex.withLock {
-        if (staged) return@withLock true
-        val reply = fetchManifest(force) ?: return@withLock false
-        val sha256 = reply.manifest.targets[target]?.core?.sha256
-        if (sha256 == null || sha256 == currentSha256) {
-            etag = reply.etag
-            return@withLock false
-        }
-        // A failed or cooled-down candidate must be reconsidered even if the manifest doesn't change.
-        etag = null
-        if (!Sha256.matches(sha256)) {
-            reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
-            return@withLock false
-        }
-        val attemptTimestamp = recordAttempt(sha256) ?: return@withLock false
+    suspend fun checkAndStageUpgrade(
+        force: Boolean = false,
+        trigger: DaemonUpdateTrigger = if (force) DaemonUpdateTrigger.ProtocolRejected else DaemonUpdateTrigger.BeforeReconnect,
+        rejectCode: String? = null,
+        onSummary: ((String) -> Unit)? = null,
+    ): Boolean = mutex.withLock {
+        val summary = DaemonUpdateSummary(trigger, rejectCode)
+        val emitSummary: (String) -> Unit = onSummary ?: { line -> UpdateLogger.info { line } }
+        try {
+            if (staged) {
+                summary.stage = "already_staged"
+                summary.result = "staged"
+                return@withLock true
+            }
+            summary.stage = "manifest"
+            val reply = when (val fetched = fetchManifest(force)) {
+                is ManifestFetchOutcome.Success -> {
+                    summary.manifest = "ok"
+                    summary.httpStatus = 200
+                    fetched.reply
+                }
+                ManifestFetchOutcome.NotModified -> {
+                    summary.manifest = "not_modified"
+                    summary.httpStatus = 304
+                    return@withLock false
+                }
+                ManifestFetchOutcome.NotFound -> {
+                    summary.manifest = "not_found"
+                    summary.httpStatus = 404
+                    return@withLock false
+                }
+                is ManifestFetchOutcome.UnexpectedStatus -> {
+                    summary.manifest = "http_status"
+                    summary.httpStatus = fetched.statusCode
+                    return@withLock false
+                }
+                ManifestFetchOutcome.TooLarge -> {
+                    summary.manifest = "too_large"
+                    summary.httpStatus = 200
+                    return@withLock false
+                }
+                ManifestFetchOutcome.UnsupportedSchema -> {
+                    summary.manifest = "bad_schema"
+                    summary.httpStatus = 200
+                    return@withLock false
+                }
+                ManifestFetchOutcome.BadJson -> {
+                    summary.manifest = "bad_json"
+                    summary.httpStatus = 200
+                    return@withLock false
+                }
+                ManifestFetchOutcome.TimedOut -> {
+                    summary.manifest = "timeout"
+                    return@withLock false
+                }
+                ManifestFetchOutcome.TransportError -> {
+                    summary.manifest = "transport_error"
+                    return@withLock false
+                }
+            }
+            summary.stage = "target"
+            val sha256 = reply.manifest.targets[target]?.core?.sha256
+            if (sha256 == null) {
+                summary.target = "missing"
+                etag = reply.etag
+                return@withLock false
+            }
+            if (sha256 == currentSha256) {
+                summary.target = "same"
+                etag = reply.etag
+                return@withLock false
+            }
+            // A failed or cooled-down candidate must be reconsidered even if the manifest doesn't change.
+            etag = null
+            if (!Sha256.matches(sha256)) {
+                summary.target = "invalid_sha"
+                reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
+                return@withLock false
+            }
+            summary.target = "different"
+            summary.stage = "guard"
+            val attemptTimestamp = when (val attempt = recordAttempt(sha256)) {
+                is GuardAttemptOutcome.Recorded -> {
+                    summary.guard = "recorded"
+                    summary.remainingMs = 0L
+                    attempt.attemptedAtEpochMs
+                }
+                is GuardAttemptOutcome.Cooldown -> {
+                    summary.guard = attempt.guardKind
+                    summary.remainingMs = attempt.remainingMs
+                    return@withLock false
+                }
+                GuardAttemptOutcome.IoFailure -> {
+                    summary.guard = "read_io_error"
+                    return@withLock false
+                }
+                GuardAttemptOutcome.WriteFailure -> {
+                    summary.guard = "write_error"
+                    return@withLock false
+                }
+            }
 
-        val result = try {
-            withTimeoutOrNull(LauncherTimeoutMillis) {
-                runLauncher(
-                    ProcessCommand(
-                        executable = launcherBin,
-                        arguments = listOf("launcher", "update", "--backend-url", backend.httpBaseUrl),
-                        // ProcessClient overlays the inherited environment; empty values disable these flags.
-                        environment = mapOf(
-                            "KODEX_LAUNCHER_FORCE_UPDATE" to "",
-                            "KODEX_LAUNCHER_RETRIED" to "",
-                            "KODEX_LAUNCHER_RETRY_BACKEND_URL" to "",
-                            AllowInsecureLoopbackEnvironmentVariable to if (allowInsecureLoopback) "1" else "",
+            summary.stage = "launcher"
+            val launcherStart = TimeSource.Monotonic.markNow()
+            val result = try {
+                withTimeoutOrNull(LauncherTimeoutMillis) {
+                    runLauncher(
+                        ProcessCommand(
+                            executable = launcherBin,
+                            arguments = listOf("launcher", "update", "--backend-url", backend.httpBaseUrl),
+                            // ProcessClient overlays the inherited environment; empty values disable these flags.
+                            environment = mapOf(
+                                "KODEX_LAUNCHER_FORCE_UPDATE" to "",
+                                "KODEX_LAUNCHER_RETRIED" to "",
+                                "KODEX_LAUNCHER_RETRY_BACKEND_URL" to "",
+                                AllowInsecureLoopbackEnvironmentVariable to if (allowInsecureLoopback) "1" else "",
+                            ),
                         ),
-                    ),
-                )
+                    )
+                }
+            } catch (cancelled: CancellationException) {
+                summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
+                summary.launcher = "cancelled"
+                summary.receiptMatch = "unknown"
+                summary.exitClass = "unknown"
+                summary.result = "cancelled"
+                withContext(NonCancellable) {
+                    clearInterruptedAttempt(sha256, attemptTimestamp)
+                }
+                throw cancelled
+            } catch (failure: Exception) {
+                summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
+                summary.launcher = "spawn_failed"
+                summary.receiptMatch = "unknown"
+                summary.exitClass = "unknown"
+                summary.result = "not_staged"
+                markAttemptCompleted(sha256, attemptTimestamp)
+                reportFailure("Could not run launcher update '$launcherBin'; keeping the current core: ${failure.safeClientAgentCause()}")
+                return@withLock false
             }
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                clearInterruptedAttempt(sha256, attemptTimestamp)
-            }
-            throw cancelled
-        } catch (failure: Exception) {
+            summary.launcherMs = launcherStart.elapsedNow().inWholeMilliseconds
             markAttemptCompleted(sha256, attemptTimestamp)
-            reportFailure("Could not run launcher update '$launcherBin'; keeping the current core: ${failure.safeClientAgentCause()}")
-            return@withLock false
-        }
-        markAttemptCompleted(sha256, attemptTimestamp)
-        when {
-            result == null -> reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; keeping the current core")
-            result.exitCode != 0 ->
-                reportFailure("Launcher update exited ${result.exitCode}; keeping the current core${result.diagnosticOutput()}")
-            LauncherOutput.matchEntire(result.stdout.trim())?.groupValues?.get(1) != sha256 ->
-                reportFailure("Launcher update did not report SHA-256 $sha256; keeping the current core${result.diagnosticOutput()}")
-            else -> {
-                staged = true
-                UpdateLogger.info { "Launcher staged core $sha256; draining for automatic restart" }
+            when {
+                result == null -> {
+                    summary.launcher = "timed_out"
+                    summary.receiptMatch = "unknown"
+                    summary.exitClass = "timeout"
+                    summary.result = "not_staged"
+                    reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; keeping the current core")
+                }
+                result.exitCode != 0 -> {
+                    summary.launcher = "exited_nonzero"
+                    summary.receiptMatch = "unknown"
+                    summary.exitClass = "nonzero"
+                    summary.result = "not_staged"
+                    reportFailure("Launcher update exited ${result.exitCode}; keeping the current core${result.diagnosticOutput()}")
+                }
+                LauncherOutput.matchEntire(result.stdout.trim())?.groupValues?.get(1) != sha256 -> {
+                    summary.launcher = "receipt_mismatch"
+                    summary.receiptMatch = "false"
+                    summary.exitClass = "success"
+                    summary.result = "not_staged"
+                    reportFailure("Launcher update did not report SHA-256 $sha256; keeping the current core${result.diagnosticOutput()}")
+                }
+                else -> {
+                    staged = true
+                    summary.launcher = "staged"
+                    summary.receiptMatch = "true"
+                    summary.exitClass = "success"
+                    summary.stage = "completed"
+                    summary.result = "staged"
+                    UpdateLogger.info { "Launcher staged core $sha256; draining for automatic restart" }
+                }
             }
+            staged
+        } catch (cancelled: CancellationException) {
+            summary.result = "cancelled"
+            throw cancelled
+        } finally {
+            emitSummary(summary.format())
         }
-        staged
     }
 
-    private suspend fun fetchManifest(force: Boolean): ManifestReply? {
+    private suspend fun fetchManifest(force: Boolean): ManifestFetchOutcome {
         val endpoint = "${backend.httpBaseUrl}$EnvironmentCliManifestPath"
         return try {
             val result = withTimeoutOrNull(ManifestTimeoutMillis) {
@@ -156,9 +365,13 @@ internal class ClientAgentAutoUpdater private constructor(
                     }
                 }.execute { response ->
                     when (response.status) {
-                        HttpStatusCode.NotModified, HttpStatusCode.NotFound -> return@execute null
+                        HttpStatusCode.NotModified -> return@execute ManifestFetchOutcome.NotModified
+                        HttpStatusCode.NotFound -> return@execute ManifestFetchOutcome.NotFound
                         HttpStatusCode.OK -> Unit
-                        else -> error("unexpected HTTP status ${response.status.value}")
+                        else -> {
+                            reportFailure("CLI manifest request to $endpoint failed: unexpected HTTP status ${response.status.value}")
+                            return@execute ManifestFetchOutcome.UnexpectedStatus(response.status.value)
+                        }
                     }
                     val channel = response.bodyAsChannel()
                     val bytes = try {
@@ -166,18 +379,42 @@ internal class ClientAgentAutoUpdater private constructor(
                     } finally {
                         channel.cancel(null)
                     }
-                    check(bytes.size <= MaxManifestBytes) { "manifest exceeds the $MaxManifestBytes-byte limit" }
-                    val manifest = ManifestJson.decodeFromString<EnvironmentCliManifest>(
-                        bytes.decodeToString(throwOnInvalidSequence = true),
-                    )
-                    check(manifest.schemaVersion == EnvironmentCliManifestSchemaVersion) {
-                        "unsupported manifest schema ${manifest.schemaVersion} (expected $EnvironmentCliManifestSchemaVersion)"
+                    if (bytes.size > MaxManifestBytes) {
+                        reportFailure("CLI manifest request to $endpoint failed: manifest exceeds the $MaxManifestBytes-byte limit")
+                        return@execute ManifestFetchOutcome.TooLarge
                     }
-                    ManifestReply(manifest, response.headers[HttpHeaders.ETag]?.takeIf(ManifestTag::matches))
-                }.let { TimedManifestResult(it) }
+                    val manifest = try {
+                        ManifestJson.decodeFromString<EnvironmentCliManifest>(
+                            bytes.decodeToString(throwOnInvalidSequence = true),
+                        )
+                    } catch (failure: SerializationException) {
+                        val cause = safeClientAgentJsonCause(
+                            failure, diagnosticFieldNames(EnvironmentCliManifest.serializer().descriptor),
+                        )
+                        reportFailure("CLI manifest request to $endpoint failed: ${cause.safeClientAgentCause()}")
+                        return@execute ManifestFetchOutcome.BadJson
+                    } catch (failure: CharacterCodingException) {
+                        reportFailure("CLI manifest request to $endpoint failed: ${failure.safeClientAgentCause()}")
+                        return@execute ManifestFetchOutcome.BadJson
+                    }
+                    if (manifest.schemaVersion != EnvironmentCliManifestSchemaVersion) {
+                        reportFailure(
+                            "CLI manifest request to $endpoint failed: unsupported manifest schema " +
+                                "${manifest.schemaVersion} (expected $EnvironmentCliManifestSchemaVersion)",
+                        )
+                        return@execute ManifestFetchOutcome.UnsupportedSchema
+                    }
+                    ManifestFetchOutcome.Success(
+                        ManifestReply(manifest, response.headers[HttpHeaders.ETag]?.takeIf(ManifestTag::matches)),
+                    )
+                }
             }
-            if (result == null) reportFailure("CLI manifest request to $endpoint timed out after ${ManifestTimeoutMillis}ms")
-            result?.reply
+            if (result == null) {
+                reportFailure("CLI manifest request to $endpoint timed out after ${ManifestTimeoutMillis}ms")
+                ManifestFetchOutcome.TimedOut
+            } else {
+                result
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -185,24 +422,28 @@ internal class ClientAgentAutoUpdater private constructor(
                 failure, diagnosticFieldNames(EnvironmentCliManifest.serializer().descriptor),
             ) else failure
             reportFailure("CLI manifest request to $endpoint failed: ${cause.safeClientAgentCause()}")
-            null
+            ManifestFetchOutcome.TransportError
         }
     }
 
-    private suspend fun recordAttempt(sha256: String): Long? {
+    private suspend fun recordAttempt(sha256: String): GuardAttemptOutcome {
         val fs = SystemCoroutineFileSystem
         val now = nowEpochMillis()
         when (val read = readCurrentGuard()) {
             is GuardReadResult.Present -> {
                 val previous = read.attempt
                 val cooldown = if (!previous.completed) InterruptedCooldownMillis else CooldownMillis
+                val elapsed = now - previous.attemptedAtEpochMs
                 if (previous.backendUrl == backend.httpBaseUrl &&
                     previous.targetSha256 == sha256 &&
-                    now - previous.attemptedAtEpochMs in 0 until cooldown
+                    elapsed in 0 until cooldown
                 ) {
                     val label = if (previous.completed) "10 minutes" else "${InterruptedCooldownMillis / 1000} seconds (interrupted)"
                     UpdateLogger.warn { "Skipping daemon auto-update to $sha256: already attempted within $label" }
-                    return null
+                    return GuardAttemptOutcome.Cooldown(
+                        guardKind = if (previous.completed) "completed_cooldown" else "interrupted_cooldown",
+                        remainingMs = (cooldown - elapsed).coerceAtLeast(0L),
+                    )
                 }
             }
             is GuardReadResult.Corrupt -> {
@@ -212,10 +453,10 @@ internal class ClientAgentAutoUpdater private constructor(
             }
             is GuardReadResult.IoFailure -> {
                 reportFailure("Could not read auto-update cooldown guard $guardPath: ${read.cause.safeClientAgentCause()}")
-                return null
+                return GuardAttemptOutcome.IoFailure
             }
             GuardReadResult.Missing -> {
-                if (isBlockedByLegacyGuard(sha256, now)) return null
+                isBlockedByLegacyGuard(sha256, now)?.let { return it }
             }
         }
         return try {
@@ -226,31 +467,35 @@ internal class ClientAgentAutoUpdater private constructor(
                 guardPath,
                 GuardJson.encodeToString(UpgradeAttempt(backend.httpBaseUrl, sha256, now, completed = false)),
             )
-            now
+            GuardAttemptOutcome.Recorded(now)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
             reportFailure("Could not maintain auto-update cooldown guard $guardPath: ${failure.safeClientAgentCause()}")
-            null
+            GuardAttemptOutcome.WriteFailure
         }
     }
 
-    private suspend fun isBlockedByLegacyGuard(sha256: String, now: Long): Boolean {
+    private suspend fun isBlockedByLegacyGuard(sha256: String, now: Long): GuardAttemptOutcome.Cooldown? {
         for (legacyPath in legacyGuardPaths) {
             when (val read = readLegacyGuard(legacyPath)) {
                 GuardReadResult.Missing -> Unit
                 is GuardReadResult.Present -> {
                     val legacy = read.attempt
                     val cooldown = if (!legacy.completed) InterruptedCooldownMillis else CooldownMillis
+                    val elapsed = now - legacy.attemptedAtEpochMs
                     if (legacy.backendOriginHash == legacyBackendOriginHash &&
                         legacy.targetSha256 == sha256 &&
-                        now - legacy.attemptedAtEpochMs in 0 until cooldown
+                        elapsed in 0 until cooldown
                     ) {
                         val label = if (legacy.completed) "10 minutes" else "${InterruptedCooldownMillis / 1000} seconds (interrupted)"
                         UpdateLogger.warn {
                             "Skipping daemon auto-update to $sha256: already attempted within $label (inherited from legacy guard $legacyPath)"
                         }
-                        return true
+                        return GuardAttemptOutcome.Cooldown(
+                            guardKind = if (legacy.completed) "legacy_completed_cooldown" else "legacy_interrupted_cooldown",
+                            remainingMs = (cooldown - elapsed).coerceAtLeast(0L),
+                        )
                     }
                 }
                 is GuardReadResult.Corrupt -> {
@@ -265,7 +510,7 @@ internal class ClientAgentAutoUpdater private constructor(
                 }
             }
         }
-        return false
+        return null
     }
 
     private suspend fun markAttemptCompleted(sha256: String, attemptedAtEpochMs: Long) {
@@ -426,7 +671,6 @@ private sealed interface GuardReadResult<out T> {
 }
 
 private data class ManifestReply(val manifest: EnvironmentCliManifest, val etag: String?)
-private data class TimedManifestResult(val reply: ManifestReply?)
 
 @Serializable
 private data class UpgradeAttempt(
