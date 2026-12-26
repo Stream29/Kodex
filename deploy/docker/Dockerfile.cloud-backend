@@ -47,8 +47,8 @@ RUN touch -d '2026-01-01T00:00:00Z' /opt/kodex/app.jar \
     && chmod 0444 /opt/kodex/app.jar
 
 # Train with the API defaults. The worker raises only the maximum heap at launch.
-# Keep GC, compressed oops and processor count identical across both roles and training.
-ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
+# Keep GC and compressed oops identical across both roles and training; let the JVM derive parallelism from container CPU limits.
+ENV AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:+UseCompressedOops"
 
 # ---------------------------------------------------------------------------
 # Stage 2: Offline side-effect-free AOT training (no network, no secrets)

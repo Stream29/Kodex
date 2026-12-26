@@ -2,7 +2,7 @@
 set -eu
 
 # Start with the same defaults as the aot-train stage in Dockerfile.cloud-backend.
-AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:ActiveProcessorCount=2 -XX:+UseCompressedOops"
+AOT_COMMON_FLAGS="-Xms256m -Xmx640m -XX:+UseG1GC -XX:+UseCompressedOops"
 
 AOT_MODE="${KODEX_AOT_MODE:-on}"
 case "${AOT_MODE}" in
@@ -32,7 +32,7 @@ case "${KODEX_AOT_LOG:-false}" in
 esac
 
 # Keep extra options last so the worker manifest can override -Xmx.
-# GC, compressed oops and ActiveProcessorCount must still match AOT training.
+# GC and compressed oops must still match AOT training; leave processor count container-derived.
 EXTRA_OPTS="${KODEX_EXTRA_JAVA_OPTS:-}"
 
 # shellcheck disable=SC2086
