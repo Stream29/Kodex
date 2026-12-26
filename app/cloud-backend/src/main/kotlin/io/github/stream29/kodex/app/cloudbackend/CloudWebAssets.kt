@@ -471,7 +471,7 @@ private fun parseStaticLogicalPath(rawPath: String): ParsedStaticPath? {
     val normalizedPath = if (rawPath.isEmpty()) "/" else rawPath
     if (!normalizedPath.startsWith("/")) return null
     if (!isStaticWebPath(normalizedPath)) return null
-    if (normalizedPath == "/") {
+    if (normalizedPath == "/" || normalizedPath == "/invite") {
         return ParsedStaticPath(logicalPath = IndexHtmlPath, isEntryNavigation = true)
     }
     val rawRelative = normalizedPath.substring(1)
