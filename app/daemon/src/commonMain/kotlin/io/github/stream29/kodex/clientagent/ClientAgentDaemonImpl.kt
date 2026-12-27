@@ -1242,8 +1242,9 @@ internal class DaemonOutgoingQueue(
                     pullReplies.isNotEmpty() -> {
                         val iterator = pullReplies.entries.iterator()
                         val entry = iterator.next()
-                        iterator.remove()
+                        // Kotlin/Native invalidates the entry when the iterator removes it.
                         next = DaemonOutboundItem.PullReply(entry.key, entry.value)
+                        iterator.remove()
                     }
                 }
                 closed && next == null
