@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentturn.contract.GeminiReasoningEffortChange
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.auth.CallerIdentity
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.normalizeRejection
@@ -56,7 +55,7 @@ public fun CliHandlers.registerCoreSessionAndAgentCommands(backend: CliCoreBacke
     registerSearchCommands(backend)
 }
 
-private fun CliHandlers.registerToolCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerToolCommands(backend: CliResourceBackend) {
     command(CliCommandId.ToolList) {
         val lines = buildList {
             CliContract.staticCommands.forEach {
@@ -70,7 +69,7 @@ private fun CliHandlers.registerToolCommands(backend: CliCoreBackend) {
     }
 }
 
-private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerEnvironmentCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.EnvironmentList) {
         val rows = projectCliEnvironments(backend.getEnvironments())
@@ -196,6 +195,7 @@ private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
         val ref = parseTerminalRef(args.positionals[0])
         val chars = args.positionals.getOrNull(1)
         val closeInput = args.flag("--eof")
+        if (args.hasFile) backend.getEnvironmentTerminalDetails(ref)
         val text = chars ?: args.readFile() ?: ""
         val result = backend.writeEnvironmentTerminal(
             host,
@@ -219,12 +219,6 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskCreate) { args ->
         val target = agentOrDefaultTarget(args)
-        if (host != null && target != host.agentId) {
-            rejectBusiness(
-                BusinessErrorCode.FORBIDDEN,
-                "An Agent may only create questions for itself; users may only target a root Agent.",
-            )
-        }
         val payload = requireJsonObject(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), payload, "Invalid AskUser question JSON.")
         val (created, revertClock) = backend.createAskUserWithRevertClock(target, parsed, AskUserDeliveryMode.SteerTurn)
@@ -232,13 +226,13 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.AskList) { args ->
-        val entries = backend.listAskUsers(args.explicitAgentId?.let(::AgentId))
+        val entries = backend.listAskUsers(args.target)
         cliJson(JsonArray(entries.map { projectAskUserEntryJson(it.agentId, it.entry, it.revertClock) }))
     }
 
     command(CliCommandId.AskGet) { args ->
         val address = args.requireParsed<ParsedStaticArgs.Ask>().address
-        val target = AgentId(address.agent)
+        val target = args.requiredAgentId()
         val askId = AskId(address.local)
         val (entry, revertClock) = backend.readAskUserAtCurrentRevertClock(target, askId)
             ?: rejectBusiness(BusinessErrorCode.ASK_UNAVAILABLE)
@@ -247,7 +241,7 @@ private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AskAnswer) { args ->
         val parsed = args.requireParsed<ParsedStaticArgs.Ask>()
-        val target = AgentId(parsed.address.agent)
+        val target = args.requiredAgentId()
         val askId = AskId(parsed.address.local)
         val expectedRevertClock = parsed.expectedRevertClock?.let(::RevertClock)
         if (host != null && target == host.agentId) {
@@ -303,18 +297,15 @@ private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
         cliJson(ScheduleRecord.serializer(), created)
     }
 
-    command(CliCommandId.ScheduleList) { args ->
-        val all = args.flag("--all")
-        if (all) {
-            val entries = backend.listAllSchedules().map {
-                CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
-            }
-            cliJson(ListSerializer(CliManagedScheduleEntry.serializer()), entries)
-        } else {
-            val target = agentOrDefaultTarget(args)
-            val records = backend.listSchedules(target)
-            cliJson(ListSerializer(ScheduleRecord.serializer()), records)
+    allSchedules.register {
+        val entries = backend.listAllSchedules().map {
+            CliManagedScheduleEntry(it.record, it.record.agentId, it.sessionName, it.cwd, it.environmentId)
         }
+        cliJson(ListSerializer(CliManagedScheduleEntry.serializer()), entries)
+    }
+    command(CliCommandId.ScheduleList) { args ->
+        val records = backend.listSchedules(agentOrDefaultTarget(args))
+        cliJson(ListSerializer(ScheduleRecord.serializer()), records)
     }
 
     command(CliCommandId.ScheduleUpdate) { args ->
@@ -354,6 +345,8 @@ private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
             val days = query.recency
             if (days != null && days < 0L) cliUsage(recencyError)
         }
+        // Dispatch checked History before file I/O; runWebSearch rechecks the persisted target.
+        if (args.hasFile) verifyMediaCaller()
         val response = backend.runWebSearch(target, commands)
         CliResult.Text(if (response.output.endsWith('\n')) response.output else response.output + "\n")
     }
@@ -595,14 +588,8 @@ private fun selectSpawnProvider(
     }
 }
 
-internal fun CliContext.callerSourceOrNull(): SessionSpawnSource? = when (identity) {
-    is CallerIdentity.AgentCli -> SessionSpawnSource(identity.host.agentId, identity.host.invocationId)
-    is CallerIdentity.OperatorBearer -> {
-        val id = agentId
-        val inv = invocationId
-        if (id != null && inv != null) SessionSpawnSource(AgentId(id), inv) else null
-    }
-}
+internal fun CliContext.callerSourceOrNull(args: CliArguments): SessionSpawnSource? =
+    args.target?.let { SessionSpawnSource(it, checkNotNull(invocationId)) }
 
 internal fun parseTerminalRef(raw: String): EnvironmentTerminalRef =
     runCatching { EnvironmentTerminalRef(raw) }

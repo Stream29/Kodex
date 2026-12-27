@@ -32,9 +32,7 @@ import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.currentUserOrNull
 import io.github.stream29.kodex.mcp.cloud.RemoteStdioBinding
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.shell.ShellCatalogService
-import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.terminal.TerminalShellPort
 import io.github.stream29.kodex.terminal.TerminalStore
 import io.github.stream29.kodex.terminal.TerminalTicketFreezeOutcome
@@ -44,7 +42,6 @@ import io.github.stream29.kodex.tool.readmedia.createRemoteReadMediaTool
 import io.github.stream29.kodex.tool.spawnterminal.*
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import kotlin.time.Clock
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
@@ -52,8 +49,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val KillTerminalTimeoutMillis: Long = 1_000L
-
-private val remoteToolLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
 
 internal class MountedEnvironmentHub(
     val hub: EnvironmentConnectionHub,
@@ -266,16 +261,8 @@ internal suspend fun readAvailableShellNames(
 /** Retires only this Agent's running terminals on the previous environment. */
 internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
     val store = checkNotNull(terminalStore) { "Terminal storage is unavailable." }
-    val operations = TerminalService(HubTerminalEnvironment(this), TerminalShellPort(shellCatalog.resolver::lowerLaunch), store)
-    for (terminal in store.list(environmentId, agentId)) {
-        if (terminal.lifecycle != TerminalLifecycle.Running) continue
-        try {
-            withTimeoutOrNull(KillTerminalTimeoutMillis) { operations.kill(null, terminal.ref) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            remoteToolLogger.warn(failure) { "Could not close retired terminal ${terminal.ref.value}." }
-        }
+    store.retireAgentTerminals(agentId, environmentId) { ref ->
+        withTimeoutOrNull(KillTerminalTimeoutMillis) { dispatchTerminalKill(environmentId, ref, agentId) }
     }
 }
 

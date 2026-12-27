@@ -214,9 +214,9 @@ private class MigrateCommand : PostgresCliCommand(name = "migrate") {
     )
 
     override fun help(context: Context): String =
-        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion, upgrade v27 -> v$PostgresSchemaVersion " +
-            "in one transaction, or verify v$PostgresSchemaVersion idempotently (with writers stopped). " +
-            "For v22–v26, run scripts/maintenance/v22-to-v23.sql through v26-to-v27.sql sequentially offline first."
+        "Initialize an empty PostgreSQL schema to v$PostgresSchemaVersion, upgrade v28 -> v$PostgresSchemaVersion " +
+            "in one transaction, or verify v$PostgresSchemaVersion idempotently (with all backends stopped). " +
+            "For v22–v27, first run the applicable offline scripts through scripts/maintenance/v27-to-v28.sql."
 
     override fun run() {
         val resolvedAppRole = pgAppRole?.trim()?.takeIf(String::isNotEmpty) ?: pgUser

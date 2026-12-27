@@ -14,7 +14,6 @@ import io.github.stream29.kodex.agentsession.CreationConditions
 import io.github.stream29.kodex.agentsession.SessionOperations
 import io.github.stream29.kodex.agentsession.contract.AgentCatalogQuery
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
-import io.github.stream29.kodex.agentsession.readAgentCommits
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
@@ -67,10 +66,12 @@ import io.github.stream29.kodex.backend.http.requireWriteOwner
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentNameMatch
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.rpc.contract.http.ResourceRef
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.cloud.RemoteMcpService
@@ -265,7 +266,7 @@ internal class CloudCliBackend(
     override suspend fun readAgentCommits(
         agentId: AgentId, types: Set<CommitType>, from: Long, to: Long?,
         first: Int?, last: Int?, expectedEpoch: RevertClock?,
-    ) = globalOutcome { admission.read { repository.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
+    ) = globalOutcome { admission.read { agent.readAgentCommits(agentId, types, from, to, first, last, expectedEpoch) } }
 
     override suspend fun readCreationFacts(agentId: AgentId) =
         sessions.readCreationFacts(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
@@ -277,8 +278,8 @@ internal class CloudCliBackend(
         readAgentSnapshot(agentId, forStatus = true)
 
     private suspend fun readAgentSnapshot(agentId: AgentId, forStatus: Boolean): CliAgentSnapshot {
-        val storage = storage(agentId)
         val initial = agent.getHead(agentId)
+        val storage = storage(agentId)
         var head = initial
         var sampled: AgentStatusSnapshot? = null
         if (forStatus && initial.headIndex > 0L) {
@@ -319,8 +320,12 @@ internal class CloudCliBackend(
         )
     }
 
+    override suspend fun requireMediaAgent(agentId: AgentId) {
+        database.requireAgentOwner(agentId, AgentAction.Media)
+    }
+
     override suspend fun readAgentCwd(agentId: AgentId): AgentCwd {
-        database.requireAgentOwner(agentId)
+        database.requireAgentOwner(agentId, AgentAction.Media)
         val cwd = repository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         connectStore.requireEnvironment(user, EnvironmentId(cwd.environmentId))
         return cwd
@@ -330,7 +335,7 @@ internal class CloudCliBackend(
         agent.commitProgress(agentId, commandId, message)
 
     override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
-        val owner = database.requireAgentOwner(agentId)
+        val owner = database.requireAgentOwner(agentId, AgentAction.Configure)
         val storage = storage(agentId)
         val head = storage.currentHead()
         val previous = storage.getSettingsAt(head.headIndex)
@@ -396,7 +401,7 @@ internal class CloudCliBackend(
                 is ExecutionRunnerTarget -> ExecutionConfigurationIntent.Target(workspace, runnerChange)
             }.also {
                 // A peer's opaque references are resolved only by the target's execution owner.
-                if (owner.userId == user.userId) executionAdmission.resolve(previous, it).releaseGuard?.invoke()
+                if (owner.userId == originalAgentCaller().userId) executionAdmission.resolve(previous, it).releaseGuard?.invoke()
             }
         } catch (rejected: RejectedControl) {
             throw CliOperationRejected(rejected.code, requireNotNull(rejected.message))
@@ -415,8 +420,8 @@ internal class CloudCliBackend(
         agent.compact(agentId, TurnControlRequests.Compact(commandId, targetEpoch = null, resume = resume))
 
     override suspend fun readCompactionStatus(agentId: AgentId, commandId: String): CliCompactionStatus {
-        val storage = storage(agentId)
         val head = agent.getHead(agentId)
+        val storage = storage(agentId)
         storage.compactionReceipt(commandId, head).terminal?.let { return CliCompactionStatus(it) }
         // An absent command alone is not evidence of completion.
         return CliCompactionStatus(queued = turnStore.listRawControlsWithVersion(agentId).entries.any {
@@ -428,7 +433,7 @@ internal class CloudCliBackend(
     override suspend fun revertAgent(agentId: AgentId, commandId: String, expectedEpoch: RevertClock, untilExclusive: Long, resume: Boolean) =
         agent.revertTo(agentId, TurnControlRequests.RevertTo(commandId, expectedEpoch, untilExclusive, resume))
     override suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId? {
-        database.requireAgentOwner(agentId)
+        database.requireAgentOwner(agentId, AgentAction.Control)
         return (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
     }
     override suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest) =
@@ -580,7 +585,7 @@ internal class CloudCliBackend(
         globalOutcome {
             if (agentId == null) admission.run {
                 search(commands, "global", BusinessErrorCode.UNAVAILABLE)
-            } else sessions.withPersistedAgent(agentId) { record ->
+            } else sessions.withPersistedAgent(agentId, AgentAction.History) { record ->
                 val settings = repository.getAgentStorage(agentId)?.getSettingsAtOrNull(Long.MAX_VALUE) ?: throw AgentNotFound()
                 val id = settings.threadId.ifEmpty { settings.firstWindowId.ifEmpty { "agent:${record.rootAgentId}" } }
                 search(commands, id, BusinessErrorCode.PROVIDER_UNAVAILABLE)
@@ -630,7 +635,7 @@ internal class CloudCliBackend(
                     "No usable Image Generation provider was found. $ProviderPreferencesHint",
                 )
                 client.generateImageForCli(arguments, imageModel = model, target = target)
-            } else sessions.withPersistedAgent(agentId) {
+            } else sessions.withPersistedAgent(agentId, AgentAction.Media) {
                 val (target, model) = providers.execution(user).resolveImageClient()
                     ?: throw AgentProviderUnavailable("No Image Generation provider is configured.")
                 client.generateImageForCli(arguments, imageModel = model, target = target)

@@ -128,6 +128,8 @@ public interface TerminalStore {
     /**
      * Atomically claims an absent dispatch ticket directly into `dispatching` (version 2)
      * and initializes running metadata, rolling lease, optional hard deadline, and directory indexes.
+     * A winning claim must bind the exit event to the original environment before returning;
+     * if that fails, roll back the undispatched ticket and propagate the failure.
      *
      * Returns non-null only when this call wins the first claim; returns `null` if frozen, expired,
      * already claimed/terminated, or owned by another ticket.
@@ -179,7 +181,15 @@ public interface TerminalStore {
         exitCode: Int?,
     ): TerminalHttpReportResult
 
+    /** @throws TerminalRejected.Local if the registration is missing or no longer visible. */
     public suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean
+
+    /** Owner-bound cleanup after reconfiguration, never a user-facing bulk kill. */
+    public suspend fun retireAgentTerminals(
+        agentId: AgentId,
+        environmentId: EnvironmentId,
+        dispatchKill: suspend (EnvironmentTerminalRef) -> Unit,
+    ): Unit
 
     /**
      * Refreshes `updatedAt` while the terminal is still in the `running` state so callers
@@ -198,6 +208,13 @@ public interface TerminalStore {
 
     public suspend fun disableExitNotification(ref: EnvironmentTerminalRef): Unit
 
+    /**
+     * Recheck a previously admitted registration after a wait, even if its Redis lease expired.
+     * @throws TerminalRejected.Local if the environment or associated Agent is no longer visible.
+     */
+    public suspend fun requireAccess(summary: EnvironmentTerminalSummary): Unit
+
+    /** User reads (including list and output flows) require both environment and associated Agent access. */
     public suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary?
 
     public suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord?

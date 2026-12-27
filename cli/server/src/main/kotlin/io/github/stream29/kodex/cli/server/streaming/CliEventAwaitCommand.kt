@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
+import io.github.stream29.kodex.auth.AuthRejected
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
@@ -24,12 +25,22 @@ internal fun CliContext.waitStream(
 ): CliResult.Stream = CliResult.Stream(
     frames = flow {
         val result = try {
-            block()
+            val output = try {
+                Result.success(block())
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                Result.failure<CliResult.Text>(failure)
+            }
+            // The flow may have waited past a role change, token revocation or host exit.
+            if (!identity.credential.verify()) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+            output.getOrThrow()
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             val rejection = when (failure) {
+                is AuthRejected -> failure.toBusinessRejected()
                 is DynamicEventException -> BusinessRejected(failure.toBusinessRejected().code)
                 is AgentNotActive -> BusinessRejected(BusinessErrorCode.AGENT_NOT_FOUND)
                 is BackendStopping -> BusinessRejected(BusinessErrorCode.UNAVAILABLE)
@@ -64,7 +75,7 @@ public fun CliHandlers.registerCliEventAwaitCommand(
         val targets = ids.map { parseDynamicEventIdOrNull(it) ?: rejectBusiness(BusinessErrorCode.INVALID_EVENT_ID) }
         if (ids.distinct().size != ids.size) cliUsage("Specify each --event ID only once.")
         val timeout = args.requireParsed<ParsedStaticArgs.EventAwait>().timeout
-        val managedAgent = host?.takeIf { it.terminalId == null }?.agentId?.takeIf { agent ->
+        val managedAgent = args.target?.takeIf { agent ->
             isAcpRunner(agent)
                 ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         }

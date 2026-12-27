@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.server.core
 
 import com.github.ajalt.clikt.core.PrintHelpMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.auth.CallerIdentity
@@ -11,6 +12,8 @@ import io.github.stream29.kodex.cli.server.contract.CliArguments as ContractArgu
 import io.github.stream29.kodex.cli.usage.contract.CliScope
 import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.ResourceScope
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.originalAgentCallerElement
 import io.github.stream29.kodex.cli.server.contract.CliCommand
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.usage.contract.CliNamespace
@@ -28,6 +31,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerializationStrategy
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -49,11 +53,17 @@ public class CliContext(
     }
     public val agentId: Int? = host?.agentId?.value ?: agentHeader?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
     public val invocationId: String? = host?.invocationId ?: invocationHeader?.takeIf { it.isNotBlank() }
+    public var requiresAgentDeliveryCheck: Boolean = false
+        internal set
 
-    public suspend fun <T> withVerifiedCaller(block: suspend () -> T): T = when (identity) {
-        is CallerIdentity.OperatorBearer -> block()
-        is CallerIdentity.AgentCli -> withAuthenticatedAgentCaller(identity.host.agentId, identity.host.invocationId, block)
-    }
+    // Called both for initial dispatch and when the HTTP writer collects a cold stream.
+    public suspend fun <T> withVerifiedCaller(block: suspend () -> T): T =
+        withContext(originalAgentCallerElement(identity.user)) {
+            when (identity) {
+                is CallerIdentity.OperatorBearer -> block()
+                is CallerIdentity.AgentCli -> withAuthenticatedAgentCaller(identity.host.agentId, identity.host.invocationId, block)
+            }
+        }
 }
 
 /** An explicit target changes the resource, never the calling identity. */
@@ -61,12 +71,10 @@ internal fun CliContext.agentOrDefaultTarget(args: CliArguments): AgentId =
     optionalAgentTarget(args) ?: cliUsage("Specify --agent or use an Agent execution context.")
 
 /** Optional target resolution for commands like `search` that do not require an Agent. */
-internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? =
-    args.explicitAgentId?.let(::AgentId) ?: agentId?.let(::AgentId)
+internal fun CliContext.optionalAgentTarget(args: CliArguments): AgentId? = args.target
 
 /** Target resolution for commands requiring an explicit `--agent` flag. */
-internal fun CliArguments.requiredAgentId(): AgentId =
-    AgentId(checkNotNull(explicitAgentId) { "Missing validated --agent ID." })
+internal fun CliArguments.requiredAgentId(): AgentId = checkNotNull(target) { "Missing validated Agent ID." }
 
 public sealed interface CliResult {
     public data class Text(public val body: String, public val exitCode: Int = 0, public val status: HttpStatusCode = HttpStatusCode.OK) : CliResult
@@ -110,8 +118,11 @@ internal fun JsonElement.withOwner(owner: String): JsonObject = JsonObject(jsonO
 
 internal class CliArguments internal constructor(
     private val parsed: ContractArguments,
+    val target: AgentId? = null,
     private val read: suspend (path: String, maxBytes: Int) -> String,
 ) {
+    fun bind(target: AgentId?): CliArguments = if (target == null) this else CliArguments(parsed, target, read)
+
     val positionals: List<String> get() = parsed.positionals
     val explicitAgentId: Int? get() = parsed.explicitAgentId
     val validated: ParsedStaticArgs get() = parsed.parsed
@@ -143,36 +154,85 @@ internal fun CliArguments.mcpServerNameOperand(): String =
 
 internal typealias CliHandler = suspend CliContext.(CliArguments) -> CliResult
 
+internal class CliSlot<T>(val name: String, val access: CliAccess) {
+    private var handler: (suspend CliContext.(T) -> CliResult)? = null
+
+    fun register(block: suspend CliContext.(T) -> CliResult) {
+        check(handler == null) { "Duplicate remote CLI handler: $name" }
+        handler = block
+    }
+
+    fun requireRegistered(): Unit = check(handler != null) { "Missing remote CLI handler: $name" }
+
+    suspend fun dispatch(
+        context: CliContext, input: T, reviewer: AgentAccessReviewer,
+        agent: AgentId? = null, denied: suspend () -> CliResult = { throw AgentNotFound() },
+    ): CliResult {
+        if (!access.review(context, reviewer, agent)) return denied()
+        return checkNotNull(handler).invoke(context, input)
+    }
+}
+
 /** Execution bindings only. Command paths, options, and help belong to CliContract. */
-public class CliHandlers {
-    private val commands = mutableMapOf<CliCommandId, CliHandler>()
-    internal var followTerminal: CliHandler? = null
-    internal var createAskAndWait: CliHandler? = null
-    internal var addMcpWithOAuth: CliHandler? = null
-    internal var resumeTerminal: (suspend CliContext.(CliResumeCursor.TerminalFollow) -> CliResult)? = null
-    internal var resumeOAuth: (suspend CliContext.(CliResumeCursor.OAuthAttempt) -> CliResult)? = null
+public class CliHandlers(private val reviewer: AgentAccessReviewer) {
+    private val slots = mutableListOf<CliSlot<*>>()
+    private fun <T> slot(name: String, access: CliAccess): CliSlot<T> =
+        CliSlot<T>(name, access).also { slots.add(it) }
+
+    private val commands = CliCommandId.entries.associateWith { slot<CliArguments>(it.name, it.access()) }
+    private val alternatives = mutableMapOf<CliCommandId, Pair<String, CliSlot<CliArguments>>>()
+
+    private fun variant(id: CliCommandId, flag: String, access: CliAccess): CliSlot<CliArguments> {
+        val slot = slot<CliArguments>("${id.name} $flag", access)
+        check(alternatives.putIfAbsent(id, flag to slot) == null)
+        return slot
+    }
+
+    internal val followTerminal = variant(CliCommandId.TerminalRead, "--follow", CliCommandId.TerminalRead.access())
+    internal val createAskAndWait = variant(CliCommandId.AskCreate, "--wait", CliCommandId.AskCreate.access())
+    internal val addMcpWithOAuth = variant(CliCommandId.McpAdd, "--oauth", nonAgentAccess)
+    internal val allSchedules = variant(CliCommandId.ScheduleList, "--all", CliAccess(AgentAction.Personal, CliTarget.Collection))
+    internal val resumeTerminal = slot<CliResumeCursor.TerminalFollow>("resume TerminalFollow", followTerminal.access)
+    internal val resumeOAuth = slot<CliResumeCursor.OAuthAttempt>("resume OAuthAttempt", nonAgentAccess)
 
     internal fun command(id: CliCommandId, handler: CliHandler) {
-        check(commands.putIfAbsent(id, handler) == null) {
-            "Duplicate remote CLI handler: $id"
-        }
+        commands.getValue(id).register(handler)
+    }
+
+    internal fun bindings(): Map<String, CliAccess> {
+        return slots.associate {
+            it.requireRegistered()
+            it.name to it.access
+        }.also { check(it.size == slots.size) }
     }
 
     internal suspend fun execute(context: CliContext, id: CliCommandId, args: CliArguments): CliResult {
-        val handler = when {
-            id == CliCommandId.TerminalRead && args.flag("--follow") -> followTerminal
-            id == CliCommandId.AskCreate && args.flag("--wait") -> createAskAndWait
-            id == CliCommandId.McpAdd && args.flag("--oauth") -> addMcpWithOAuth
-            else -> commands[id]
-        } ?: return cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
-        return handler(context, args)
+        val slot = alternatives[id]?.takeIf { args.flag(it.first) }?.second ?: commands.getValue(id)
+        val target = slot.access.target.resolve(context, args)
+        // Host restrictions must not depend on whether the requested address exists.
+        if (id == CliCommandId.AskCreate && context.host != null && target != context.host.agentId) {
+            if (args.flag("--wait")) rejectBusiness(BusinessErrorCode.FORBIDDEN)
+            rejectBusiness(
+                BusinessErrorCode.FORBIDDEN,
+                "An Agent may only create questions for itself; users may only target a root Agent.",
+            )
+        }
+        if (id == CliCommandId.AgentCommit && context.agentId != null && target?.value != context.agentId) {
+            rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
+        }
+        // An omitted --agent requests pending child asks of the verified host. Keep the
+        // handler input null: passing the host instead would request its own history.
+        val reviewed = target ?: context.host?.agentId?.takeIf { slot.access.target == CliTarget.ExplicitOrChildAsks }
+        return slot.dispatch(context, args.bind(target), reviewer, reviewed) {
+            context.deniedAgentTarget(id, checkNotNull(reviewed), args)
+        }
     }
 
     internal suspend fun resume(context: CliContext, cursor: CliResumeCursor): CliResult =
         when (cursor) {
-            is CliResumeCursor.TerminalFollow -> resumeTerminal?.invoke(context, cursor)
-            is CliResumeCursor.OAuthAttempt -> resumeOAuth?.invoke(context, cursor)
-        } ?: cliBusinessFailure(BusinessErrorCode.UNAVAILABLE)
+            is CliResumeCursor.TerminalFollow -> resumeTerminal.dispatch(context, cursor, reviewer)
+            is CliResumeCursor.OAuthAttempt -> resumeOAuth.dispatch(context, cursor, reviewer)
+        }
 }
 
 internal inline fun <T> withCliRejections(block: () -> T): T = try {
@@ -195,6 +255,14 @@ public class CliEngine internal constructor(
     private val media: CliMediaGateway?,
 ) {
     public constructor(handlers: CliHandlers, media: CliMediaGateway? = null) : this(handlers, null, media)
+
+    public val accessBindings: Map<String, String> = buildMap {
+        putAll(handlers.bindings())
+        if (dynamic != null) {
+            put("DynamicMcp", nonAgentAccess)
+            put("DynamicMcp image", dynamic.imageAccess)
+        }
+    }.mapValues { (_, binding) -> "${binding.action ?: "NonAgent"}:${binding.target}" }
 
     public suspend fun execute(context: CliContext): CliResult = try {
         context.withVerifiedCaller {

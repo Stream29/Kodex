@@ -698,6 +698,8 @@ public data class AskUserCreation(
     public val entry: AskUserEntry,
     public val created: Boolean,
     public val revertClock: RevertClock,
+    /** Local cleanup capability bound to this newly created synchronous ask and epoch, never a wire field. */
+    public val withdrawPending: (suspend (Instant) -> Boolean)? = null,
 )
 
 public class AskUserUnavailable(askId: AskId) : IllegalArgumentException("ASK_UNAVAILABLE: $askId")

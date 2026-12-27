@@ -4,13 +4,10 @@ package io.github.stream29.kodex.cli.server.streaming
 
 import io.github.stream29.kodex.backend.http.*
 import io.github.stream29.kodex.cli.server.core.*
-import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.environment.host.EnvironmentInventory
-import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
-import io.github.stream29.kodex.terminal.TerminalStore
+import io.github.stream29.kodex.terminal.TerminalService
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -18,16 +15,13 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.Serializable
 
-public fun CliHandlers.registerCliTerminalFollowCommand(backend: TerminalStore, inventory: EnvironmentInventory): Unit {
+public fun CliHandlers.registerCliTerminalFollowCommand(terminals: TerminalService): Unit {
     suspend fun open(ref: EnvironmentTerminalRef, offset: ULong): CliResult.Stream {
-        val terminal = backend.get(ref) ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-        inventory.bindEnvironment(currentUser(), EnvironmentId(terminal.environmentId))
-            ?: rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-        val stream = backend.openFollowOutput(ref, offset)
+        val stream = terminals.follow(ref, offset)
         return CliResult.Stream(stream.projectTerminalFollow(ref, offset))
     }
-    resumeTerminal = { cursor -> open(parseTerminalRef(cursor.terminalId), cursor.offset) }
-    followTerminal = { args ->
+    resumeTerminal.register { cursor -> open(parseTerminalRef(cursor.terminalId), cursor.offset) }
+    followTerminal.register { args ->
         val ref = parseTerminalRef(args.positionals.single())
         val startOffset = args.parseTerminalOffset()
 

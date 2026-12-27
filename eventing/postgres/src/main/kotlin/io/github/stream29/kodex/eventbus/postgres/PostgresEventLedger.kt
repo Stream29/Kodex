@@ -10,7 +10,10 @@ import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventing.router.DirectWakeup
 import io.github.stream29.kodex.eventing.router.emissionWakeups
 import io.github.stream29.kodex.identity.TenantId
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.originalAgentCaller
 import kotlinx.serialization.json.*
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
@@ -37,23 +40,24 @@ private const val EMISSION_ADDRESS = """
         SELECT 1 FROM agents a WHERE a.agent_id = address.source_id AND a.tenant_id = address.tenant
     )"""
 
-private fun String.sourceAgent(): AgentId? = when (val target = parseDynamicEventId(this)) {
-    is DynamicEventId.Completed -> target.agent
-    is DynamicEventId.Resolved -> target.agent
-    is DynamicEventId.Stopped -> target.agent
-    is DynamicEventId.Exited -> target.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
-}
-
 /** The caller owns the transaction, including notification and relay writes. */
 public class PostgresEventLedger(
     private val tx: JdbcTransaction,
     tenantId: TenantId? = null,
+    private val recipient: UserContext? = null,
 ) : EventLedger {
     private val jdbc = tx.connection.connection as Connection
     private val tenant = currentUserOrNull()?.tenantId?.also {
         require(tenantId == null || tenantId == it) { "Event tenant does not match the caller." }
     } ?: tenantId
     private val tenantId: TenantId get() = checkNotNull(tenant) { "Missing event tenant." }
+    // A long-running Turn can outlive its owner's role. Only refresh the execution user's
+    // role; external observations must keep the original caller and fail on a role change.
+    private fun observer(): UserContext {
+        val observer = recipient ?: originalAgentCaller()
+        check(observer.tenantId == tenantId && (recipient == null || observer.userId == currentUser().userId))
+        return observer
+    }
 
     private fun ResultSet.event(eventId: String): PendingEvent {
         val ids = getArray(1)
@@ -69,50 +73,42 @@ public class PostgresEventLedger(
         )
 
     override fun read(eventId: String): PendingEvent? = jdbc.prepareStatement(
-        """SELECT listeners, payload, deadline FROM pending_events
-           WHERE event_id = ? AND tenant_id = ? AND (payload IS NULL OR $LIVE_OCCURRENCE)""",
+        """SELECT listeners, payload, deadline FROM pending_events p
+           JOIN ($VISIBLE_EVENT_SOURCES) v ON p.event_id = v.id AND p.tenant_id = v.tenant_id
+           WHERE payload IS NULL OR $LIVE_OCCURRENCE""",
     ).use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.setString(2, tenantId.value)
+        if (!stmt.bindEventSources(listOf(eventId), observer())) return null
         stmt.executeQuery().use { if (it.next()) it.event(eventId) else null }
     }
 
     /** Read retained facts without loading listeners or locking event rows. */
     public fun readOccurred(eventIds: Collection<String>): Map<String, PendingEvent> {
         if (eventIds.isEmpty()) return emptyMap()
-        val ids = jdbc.createArrayOf("text", eventIds.distinct().toTypedArray())
-        try {
-            return jdbc.prepareStatement(
-                """SELECT event_id, payload, deadline FROM pending_events
-                   WHERE event_id = ANY(?) AND tenant_id = ? AND payload IS NOT NULL AND $LIVE_OCCURRENCE""",
-            ).use { stmt ->
-                stmt.setArray(1, ids)
-                stmt.setString(2, tenantId.value)
-                stmt.executeQuery().use { rows ->
-                    buildMap {
-                        while (rows.next()) {
-                            val id = rows.getString(1)
-                            put(id, rows.event(id, emptyList()))
-                        }
+        return jdbc.prepareStatement(
+            """SELECT event_id, payload, deadline FROM pending_events p
+               JOIN ($VISIBLE_EVENT_SOURCES) v ON p.event_id = v.id AND p.tenant_id = v.tenant_id
+               WHERE payload IS NOT NULL AND $LIVE_OCCURRENCE""",
+        ).use { stmt ->
+            if (!stmt.bindEventSources(eventIds, observer())) return emptyMap()
+            stmt.executeQuery().use { rows ->
+                buildMap {
+                    while (rows.next()) {
+                        val id = rows.getString(1)
+                        put(id, rows.event(id, emptyList()))
                     }
                 }
             }
-        } finally {
-            ids.free()
         }
     }
 
+    /** Null means a confirmed registration. A rejected INSERT must never park a waiter. */
     override fun listen(eventId: String, agentId: AgentId): PendingEvent? = jdbc.prepareStatement(
-        """INSERT INTO pending_events AS p(event_id, tenant_id, listeners, updated_at)
-           SELECT ?, a.tenant_id, ARRAY[a.agent_id], pg_catalog.statement_timestamp()
-           FROM agents a JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
-           WHERE a.agent_id = ? AND a.tenant_id = ? AND u.deleting_at IS NULL AND (
-               EXISTS (SELECT 1 FROM agents source JOIN users owner
-                       ON (owner.user_id, owner.tenant_id) = (source.owner_user_id, source.tenant_id)
-                       WHERE source.agent_id = ? AND source.tenant_id = a.tenant_id AND owner.deleting_at IS NULL)
-               OR EXISTS (SELECT 1 FROM pending_events e WHERE e.event_id = ? AND e.tenant_id = a.tenant_id
-                          AND (e.deadline > statement_timestamp() OR (e.payload IS NULL AND e.event_id LIKE 'terminal:cli:%')))
-           )
+        """INSERT INTO pending_events AS p(event_id, tenant_id, terminal_environment_id, listeners, updated_at)
+           SELECT v.id, a.tenant_id, v.environment_id, ARRAY[a.agent_id], pg_catalog.statement_timestamp()
+           FROM ($VISIBLE_EVENT_SOURCES) v
+           JOIN agents a ON a.tenant_id = v.tenant_id AND (a.owner_user_id = v.user_id OR v.tenant_scope)
+           JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
+           WHERE a.agent_id = ? AND u.deleting_at IS NULL
            ON CONFLICT (event_id) DO UPDATE SET
              listeners = CASE
                WHEN p.payload IS NULL AND NOT p.listeners @> excluded.listeners THEN p.listeners || excluded.listeners
@@ -121,16 +117,13 @@ public class PostgresEventLedger(
              payload = CASE WHEN p.deadline <= excluded.updated_at THEN NULL ELSE p.payload END,
              deadline = CASE WHEN p.deadline <= excluded.updated_at THEN NULL ELSE p.deadline END,
              updated_at = CASE WHEN p.deadline > excluded.updated_at THEN p.updated_at ELSE excluded.updated_at END
-           WHERE p.tenant_id = excluded.tenant_id
+           WHERE p.tenant_id = excluded.tenant_id AND p.terminal_environment_id IS NOT DISTINCT FROM excluded.terminal_environment_id
            RETURNING payload, deadline""",
     ).use { stmt ->
-        stmt.setString(1, eventId)
-        stmt.setInt(2, agentId.value)
-        stmt.setString(3, tenantId.value)
-        stmt.setObject(4, eventId.sourceAgent()?.value)
-        stmt.setString(5, eventId)
+        if (!stmt.bindEventSources(listOf(eventId), observer())) throw DynamicEventException(DynamicEventErrorCode.NotFound, "Event unavailable.")
+        stmt.setInt(7, agentId.value)
         stmt.executeQuery().use { rows ->
-            if (!rows.next()) return null
+            if (!rows.next()) throw DynamicEventException(DynamicEventErrorCode.NotFound, "Event unavailable.")
             val payload = rows.getString(1)?.let { DynamicEventJson.decodeFromString(DynamicEventRecordPayload.serializer(), it) }
                 ?: return null
             val deadline = checkNotNull(rows.getObject(2, OffsetDateTime::class.java)) {
@@ -175,7 +168,7 @@ public class PostgresEventLedger(
         ).use { stmt ->
             stmt.setString(1, eventId)
             stmt.setString(2, tenantId.value)
-            stmt.setObject(3, eventId.sourceAgent()?.value)
+            stmt.setObject(3, parseDynamicEventId(eventId).sourceAgent()?.value)
             stmt.setString(4, completionSourceId)
             stmt.setString(5, completionSourceId)
             stmt.executeQuery().use { if (!it.next()) return null else it.event(eventId) }
@@ -195,7 +188,7 @@ public class PostgresEventLedger(
     ).use { stmt ->
         stmt.setString(1, eventId)
         stmt.setString(2, tenantId.value)
-        stmt.setObject(3, eventId.sourceAgent()?.value)
+        stmt.setObject(3, parseDynamicEventId(eventId).sourceAgent()?.value)
         stmt.executeQuery().use { rows ->
             if (!rows.next()) throw DynamicEventException(DynamicEventErrorCode.NotFound, "Event unavailable.")
             rows.event(eventId)
@@ -268,7 +261,7 @@ public class PostgresEventLedger(
                WHERE (tenant_id = ? OR ?::text IS NULL) AND (
                    (payload IS NOT NULL AND deadline <= ?)
                    OR (payload IS NULL AND listeners = '{}'::integer[]
-                       AND (event_id NOT LIKE 'terminal:cli:%' OR updated_at <= ?))
+                       AND ((terminal_environment_id IS NULL AND event_id NOT LIKE 'terminal:cli:%') OR updated_at <= ?))
                )
                ORDER BY event_id COLLATE "C" ASC
                FOR UPDATE SKIP LOCKED

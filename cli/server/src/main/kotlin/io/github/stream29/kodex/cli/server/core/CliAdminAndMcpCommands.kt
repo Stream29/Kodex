@@ -6,6 +6,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessRejected
@@ -48,19 +49,20 @@ internal fun registerCliCoreCommands(registry: CliHandlers, backend: CliCoreBack
 
 public fun createCliCoreEngine(
     backend: CliCoreBackend,
+    reviewer: AgentAccessReviewer,
     media: CliMediaGateway = CliMediaGateway(backend),
     configureStreaming: CliHandlers.() -> Unit = {},
 ): CliEngine {
-    val registry = CliHandlers()
+    val registry = CliHandlers(reviewer)
     registerCliCoreCommands(registry, backend)
     registry.configureStreaming()
-    val dynamic = CliDynamicMcpCommands(backend, media)
+    val dynamic = CliDynamicMcpCommands(backend, media, reviewer)
     return CliEngine(registry, dynamic, media)
 }
 
 // --- ACP ---
 
-private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerAcpCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.AcpEnvs) {
         val owners = backend.getEnvironments().associateBy { it.displayName }
@@ -186,7 +188,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
 
 // --- MCP (non-OAuth; T17b registers `mcp login` and OAuth `mcp add --oauth`) ---
 
-private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerMcpCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.McpList) {
         val summaries = backend.getMcpServers().map { state ->
@@ -350,7 +352,7 @@ internal suspend fun submitNewMcpServer(
 
 // --- Provider (non-OAuth; masked summaries only) ---
 
-private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerProviderCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.ProviderList) {
         val settings = backend.getSharedSettings().effective
@@ -729,7 +731,7 @@ private fun settingsConflict() = CliResult.Text(
     "Settings changed. Read the layer again before retrying.\n", exitCode = 1, status = HttpStatusCode.Conflict,
 )
 
-private fun CliHandlers.registerSettingsCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerSettingsCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.SettingsGet) { args ->
         val snapshot = backend.getSharedSettings()
@@ -759,7 +761,7 @@ private fun CliHandlers.registerSettingsCommands(backend: CliCoreBackend) {
 
 // --- Hooks ---
 
-private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
+private fun CliHandlers.registerHookCommands(backend: CliResourceBackend) {
 
     command(CliCommandId.HookList) { args ->
         val scope = args.option("--scope") ?: "all"

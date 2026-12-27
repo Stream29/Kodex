@@ -92,6 +92,7 @@ public class RawJsonbColumnType : ColumnType<String>() {
 public object PendingEventsTable : Table("pending_events") {
     public val eventId: Column<String> = text("event_id")
     public val tenantId: Column<String> = text("tenant_id")
+    public val terminalEnvironmentId: Column<String?> = text("terminal_environment_id").nullable()
     public val listeners: Column<List<Int>> = array<Int>("listeners").default(emptyList())
     public val payload: Column<String?> = registerColumn("payload", RawJsonbColumnType()).nullable()
     public val deadline: Column<Instant?> = instantWithTimeZone("deadline").nullable()

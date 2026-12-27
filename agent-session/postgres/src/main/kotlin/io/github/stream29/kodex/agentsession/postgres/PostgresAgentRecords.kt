@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
 import io.github.stream29.kodex.scheduler.postgres.hintCatalogAfterCommit
@@ -186,13 +187,13 @@ internal object PostgresAgentRecords {
             .singleOrNull()?.get(AgentsTable.name)?.takeIf(String::isNotBlank)
 
     fun JdbcTransaction.renameAgent(agentId: AgentId, name: String) {
-        activeAgentOwner(agentId, lock = true) ?: throw AgentNotFound()
+        lockAgentAccess(agentId, AgentAction.Configure) ?: throw AgentNotFound()
         lockSingleAgentInTree(agentId) ?: throw AgentNotFound()
         updateLockedName(agentId, name)
     }
 
     fun JdbcTransaction.renameRoot(rootAgentId: AgentId, name: String) {
-        activeAgentOwner(rootAgentId, lock = true) ?: throw SessionNotFound()
+        lockAgentAccess(rootAgentId, AgentAction.Configure) ?: throw SessionNotFound()
         if (lockSingleAgentInTree(rootAgentId)?.isRoot != true) throw SessionNotFound()
         updateLockedName(rootAgentId, name)
     }
@@ -210,6 +211,7 @@ internal object PostgresAgentRecords {
         name: String,
         expectedRevertClock: RevertClock,
     ): Boolean {
+        lockAgentAccess(rootAgentId, AgentAction.Personal) ?: return false
         acquireSessionTreeSharedLock(rootAgentId)
         if (!lockAgent(rootAgentId) || get(rootAgentId)?.let { it.parentAgentId == null } != true) return false
         val trimmedName = CustomFunction("btrim", TextColumnType(), AgentsTable.name)
@@ -274,7 +276,7 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.archiveRootSession(rootAgentId: AgentId, now: Instant): SessionArchiveResult? {
-        activeAgentOwner(rootAgentId, lock = true) ?: return null
+        lockAgentAccess(rootAgentId, AgentAction.Control) ?: return null
         acquireSessionTreeSharedLock(rootAgentId)
         val row = AgentsTable
             .select(AgentsTable.sessionType, AgentsTable.archivedAt)
@@ -294,7 +296,7 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.unarchiveRootSession(rootAgentId: AgentId): SessionArchiveResult? {
-        activeAgentOwner(rootAgentId, lock = true) ?: return null
+        lockAgentAccess(rootAgentId, AgentAction.Control) ?: return null
         // Level 1 -> Level 2 -> Level 3.
         acquireSessionTreeSharedLock(rootAgentId)
         val row = AgentsTable

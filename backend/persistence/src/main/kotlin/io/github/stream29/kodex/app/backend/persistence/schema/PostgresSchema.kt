@@ -129,6 +129,23 @@ private val RetiredTables = setOf(
 )
 
 private val CoreRelations = ManagedPrivateTables + setOf("schema_version") + PublicReadOnlyRelations
+private val PolicyFunctions = listOf("agent_sql_owner_ids()", "agent_sql_owner_token(text)")
+private val PrivateFunctions = CatalogPrivateFunctions + listOf(
+    "agent_frozen_outcome_valid(jsonb)", "agent_pending_items_valid(jsonb,boolean)",
+)
+
+private fun resource(name: String): String =
+    checkNotNull(PostgresSchemaCatalog::class.java.getResource("/$name.sql")).readText()
+
+private fun bindMigrationRoles(jdbc: Connection, writer: String?, reader: String?) {
+    jdbc.prepareStatement(
+        "SELECT pg_catalog.set_config('kodex_v29.app_role', ?, true), pg_catalog.set_config('kodex_v29.ro_role', ?, true)",
+    ).use { stmt ->
+        stmt.setString(1, writer.orEmpty())
+        stmt.setString(2, reader.orEmpty())
+        stmt.execute()
+    }
+}
 
 private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
     scheduledJobsDdl.map { statement ->
@@ -139,7 +156,6 @@ private fun qualifyScheduledJobsDdl(schemaIdent: String): List<String> =
     }
 
 private fun coreDdlForSchema(schema: String): List<String> {
-    fun resource(name: String) = checkNotNull(PostgresSchemaCatalog::class.java.getResource("/$name.sql")).readText()
     val s = quotePostgresIdentifier(schema)
     val privateTableList = (ManagedPrivateTables - SubagentDirectory + "schema_version").joinToString { "$s.${quotePostgresIdentifier(it)}" }
     return buildList {
@@ -263,6 +279,7 @@ private fun coreDdlForSchema(schema: String): List<String> {
         add(resource("cloud-v26-tenant-roles"))
         add(PostgresV27CatalogSql)
         add(resource("cloud-v28-admin"))
+        add(resource("cloud-v29-agent-access"))
         add("REVOKE ALL PRIVILEGES ON TABLE $privateTableList FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON TABLE ${PublicReadOnlyRelations.joinToString { "$s.${quotePostgresIdentifier(it)}" }} FROM PUBLIC")
         add("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $s FROM PUBLIC")
@@ -270,10 +287,10 @@ private fun coreDdlForSchema(schema: String): List<String> {
 }
 
 /** Predecessor PostgreSQL schema version supported by [migrateKodexPostgresSchema]. */
-internal const val PredecessorSchemaVersion: Int = 27
+internal const val PredecessorSchemaVersion: Int = 28
 
 /** Target PostgreSQL schema version for the Cloud JVM Backend store. */
-public const val PostgresSchemaVersion: Int = 28
+public const val PostgresSchemaVersion: Int = 29
 
 /** Lock wait timeout (< statement budget < socket timeout < Job 600s deadline) for migrate only. */
 public const val MigrateLockTimeoutSeconds: Int = 30
@@ -304,8 +321,8 @@ public fun requireCloudSettingsSchema(database: PostgresDatabase) {
 }
 
 /**
- * Initializes a fresh schema to v28, upgrades v27 -> v28 in a single transaction, or verifies an
- * existing v28 schema idempotently (verify-only, no writes). Role grants and verification run on
+ * Initializes a fresh schema to v29, upgrades v28 -> v29 in a single transaction, or verifies an
+ * existing v29 schema idempotently (verify-only, no writes). Role grants and verification run on
  * the same migration connection and transaction before commit.
  */
 public fun migrateKodexPostgresSchema(
@@ -335,6 +352,7 @@ public fun migrateKodexPostgresSchema(
         val s = quotePostgresIdentifier(catalog.schema)
         val resolvedAppRole = appRole?.trim()?.takeIf(String::isNotEmpty)
         val resolvedRoRole = readOnlyRole?.trim()?.takeIf(String::isNotEmpty)
+        bindMigrationRoles(jdbc, resolvedAppRole, resolvedRoRole)
         val existing = (CoreRelations + RetiredTables).filter { catalog.hasRelation(it) }
         if (existing.isEmpty()) {
             val ddl = coreDdlForSchema(catalog.schema)
@@ -370,40 +388,15 @@ public fun migrateKodexPostgresSchema(
         }
         when (version) {
             PredecessorSchemaVersion -> {
-                val hasDeletingAtIdx = jdbc.prepareStatement(
-                    "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relnamespace = ? AND relname = 'tenants_deleting_at_idx')",
-                ).use { stmt ->
-                    stmt.setLong(1, catalog.namespaceOid)
-                    stmt.executeQuery().use { it.next() && it.getBoolean(1) }
-                }
-                check(
-                    !catalog.hasColumn("tenants", "deleting_at") &&
-                        !catalog.hasRelation("cloud_admin_audit_logs") &&
-                        !catalog.hasRelation("cloud_system_policy") &&
-                        !hasDeletingAtIdx,
-                ) {
-                    "Inconsistent v$PredecessorSchemaVersion schema '${catalog.schema}': admin panel objects already exist."
-                }
-                jdbc.createStatement().use { stmt ->
-                    stmt.execute("LOCK TABLE ONLY $s.tenants IN ACCESS EXCLUSIVE MODE")
-                }
-                applyRemainingBudget()
-                // Fail fast if predecessor v25/v26/v27 invariants are missing before running v28 DDL.
-                requireStrictV25MetadataIndexes(jdbc, catalog)
-                requireStrictV26TenantRoles(jdbc, catalog)
-                requireStrictCatalogProjection(jdbc, catalog)
+                requireCoreSchema(jdbc, catalog, expectedVersion = version, predecessor = true)
                 verifyCatalogBackfillParity(jdbc, catalog)
+                applyRemainingBudget()
                 jdbc.createStatement().use { stmt ->
                     stmt.execute("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
-                    stmt.execute(checkNotNull(PostgresSchemaCatalog::class.java.getResource("/cloud-v28-admin.sql")).readText())
+                    stmt.execute(resource("cloud-v29-agent-access"))
                 }
                 applyRemainingBudget()
                 catalog = PostgresSchemaCatalog(jdbc, catalog.schema)
-                revokeDefaultReaderGrants(jdbc, catalog, setOf("cloud_admin_audit_logs", "cloud_system_policy"))
-                if (resolvedAppRole != null) {
-                    grantAdminTablesToAppRoleIfSeparate(jdbc, catalog, resolvedAppRole)
-                }
-                applyReadOnlyGrantsInTx(jdbc, catalog, resolvedRoRole)
                 requireCoreSchema(jdbc, catalog, expectedVersion = PredecessorSchemaVersion)
                 verifyCatalogBackfillParity(jdbc, catalog)
                 verifyCatalogAppRolePrivileges(jdbc, catalog, resolvedAppRole)
@@ -439,7 +432,7 @@ public fun migrateKodexPostgresSchema(
     }
 }
 
-/** Validates v28 (or initializes an empty schema) and installs the optional owner-managed G106 index. Never upgrades v27. */
+/** Validates v29 (or initializes an empty schema) and installs the optional owner-managed G106 index. Never upgrades v28. */
 public fun ensureKodexPostgresSchema(database: PostgresDatabase) {
     database.transaction {
         ensureCoreSchema(connection.connection as Connection, database.config.schema, initializeOnly = false)
@@ -469,10 +462,13 @@ private fun ensureCoreSchema(connection: Connection, targetSchema: String?, init
         "Cannot initialize PostgreSQL schema '${catalog.schema}': Kodex relations already exist ($existing)."
     }
     if (existing.isEmpty()) {
+        bindMigrationRoles(connection, null, null)
         val ddl = coreDdlForSchema(catalog.schema)
         connection.createStatement().use { stmt -> ddl.forEach { stmt.execute(it) } }
         catalog = PostgresSchemaCatalog(connection, catalog.schema)
         revokeDefaultReaderGrants(connection, catalog, CoreRelations - SubagentDirectory)
+        revokeCatalogPrivateFunctionsFromDefaults(connection, catalog)
+        applyReadOnlyGrantsInTx(connection, catalog, readOnlyRole = null)
     }
     requireCoreSchema(connection, catalog)
     if (!catalog.hasRelation(SubagentDirectory)) installSubagentDirectory(connection, catalog)
@@ -522,19 +518,24 @@ private fun installSubagentDirectory(connection: Connection, catalog: PostgresSc
 private fun requireCoreSchema(
     connection: Connection,
     catalog: PostgresSchemaCatalog,
-    expectedVersion: Int? = PostgresSchemaVersion,
+    expectedVersion: Int = PostgresSchemaVersion,
+    predecessor: Boolean = false,
 ) = with(catalog) {
     requireTable("schema_version", "singleton:bool!", "version:int4!")
     requireStrictSchemaVersionAndProviderLayout(connection, catalog)
     val s = quotePostgresIdentifier(schema)
-    if (expectedVersion != null) {
-        connection.createStatement().use { stmt ->
-            stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
-                check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == expectedVersion && !rs.next()) {
-                    "Expected PostgreSQL schema v$expectedVersion. Run the applicable maintenance migration before startup."
-                }
+    connection.createStatement().use { stmt ->
+        stmt.executeQuery("SELECT singleton, version FROM $s.schema_version").use { rs ->
+            check(rs.next() && rs.getBoolean(1) && rs.getInt(2) == expectedVersion && !rs.next()) {
+                "Expected PostgreSQL schema v$expectedVersion. Run the applicable maintenance migration before startup."
             }
         }
+        // Pin deparsing and regclass resolution to this namespace, even for callers
+        // whose connection normally selects a different schema.
+        stmt.execute("SET LOCAL search_path TO $s, pg_catalog, pg_temp")
+        check(hasRelation("agent_frozen_outcomes") == !predecessor) { "Unexpected frozen outcome table layout." }
+        stmt.execute(resource("cloud-v29-isolation"))
+        if (!predecessor) stmt.execute(resource("cloud-v29-verify"))
     }
     RetiredTables.forEach(::rejectRelation)
     requireTable(
@@ -579,6 +580,7 @@ private fun requireCoreSchema(
         "pending_events", "event_id:text!", "listeners:_int4!", "payload:jsonb", "deadline:timestamptz",
         "tenant_id:text!",
         "created_at:timestamptz!", "updated_at:timestamptz!",
+        *(if (predecessor) emptyArray() else arrayOf("terminal_environment_id:text")),
     )
     requireTable(
         "pg_wakeup_outbox",
@@ -603,22 +605,7 @@ private fun requireCoreSchema(
     connection.prepareStatement(
         """
         WITH relations AS (SELECT * FROM pg_catalog.pg_class WHERE relnamespace = ?)
-        SELECT (SELECT count(*) FROM relations c WHERE c.relname IN ('agents','agent_commits','schedules','acp_client_configs')
-            AND c.relrowsecurity AND c.relforcerowsecurity
-            AND (SELECT count(*) FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive) = 2
-            AND EXISTS (SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive
-                AND p.polcmd = '*' AND p.polname = c.relname || '_access'
-                AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%has_table_privilege%INSERT%')
-            AND EXISTS (SELECT FROM pg_catalog.pg_policy p WHERE p.polrelid = c.oid AND p.polpermissive
-                AND p.polcmd = 'r' AND p.polname = c.relname || '_tenant_read'
-                AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%kodex.current_tenant_id%'
-                AND (c.relname <> 'acp_client_configs' OR pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%kodex.current_user_id%'))) = 4
-        AND EXISTS (SELECT FROM relations c JOIN pg_catalog.pg_policy p ON p.polrelid = c.oid
-            WHERE c.relname = 'agent_commits' AND p.polname = 'agent_commits_private_payload' AND NOT p.polpermissive
-              AND p.polcmd = 'r' AND pg_catalog.pg_get_expr(p.polqual, c.oid) LIKE '%is_public_agent_commit%')
-        AND (SELECT count(*) FROM relations WHERE relname IN ('session_catalog_view','agent_timeline_preview_view')
-            AND reloptions @> ARRAY['security_invoker=true', 'security_barrier=true']) = 2
-        AND (SELECT count(*) FROM relations c JOIN pg_catalog.pg_trigger t ON t.tgrelid = c.oid
+        SELECT (SELECT count(*) FROM relations c JOIN pg_catalog.pg_trigger t ON t.tgrelid = c.oid
             WHERE (c.relname, t.tgname) IN (('agents','agents_require_owner'),('cloud_providers','cloud_providers_require_label'),
                 ('users','users_fixed_identity'),('tenants','tenants_fixed_identity')) AND t.tgenabled IN ('O','A')) = 4
         """.trimIndent(),
@@ -626,7 +613,7 @@ private fun requireCoreSchema(
         statement.setLong(1, namespaceOid)
         statement.executeQuery().use { rows ->
             check(rows.next() && rows.getBoolean(1)) {
-                "PostgreSQL v$PostgresSchemaVersion isolation policies, views or ownership triggers are missing."
+                "PostgreSQL v$expectedVersion ownership triggers are missing."
             }
         }
     }
@@ -1225,13 +1212,15 @@ private fun grantReadOnlySqlRoleOn(
             stmt.execute("REVOKE $privileges ON TABLE $relations FROM PUBLIC")
         }
         stmt.execute("REVOKE ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA $schemaIdent FROM PUBLIC")
-        for (signature in CatalogPrivateFunctions) {
+        for (signature in PrivateFunctions) {
             if (functionExists(jdbc, catalog.schema, signature)) {
                 stmt.execute("REVOKE ALL PRIVILEGES ON FUNCTION $schemaIdent.$signature FROM PUBLIC, $roleIdent")
             }
         }
         stmt.execute("GRANT USAGE ON SCHEMA $schemaIdent TO $roleIdent")
-        for (signature in ReadOnlyFunctions) stmt.execute("GRANT EXECUTE ON FUNCTION $schemaIdent.$signature TO $roleIdent")
+        for (signature in ReadOnlyFunctions + PolicyFunctions) {
+            stmt.execute("GRANT EXECUTE ON FUNCTION $schemaIdent.$signature TO $roleIdent")
+        }
         stmt.execute(
             "GRANT SELECT ON TABLE " +
                 PublicReadOnlyRelations.joinToString { "$schemaIdent.${quotePostgresIdentifier(it)}" } +
@@ -1293,7 +1282,11 @@ private fun verifyReadOnlySqlRoleOn(
             stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
         }
 
-    val safeReader = jdbc.prepareStatement("SELECT NOT (rolsuper OR rolbypassrls) FROM pg_catalog.pg_roles WHERE rolname = ?").use { stmt ->
+    val safeReader = jdbc.prepareStatement(
+        """SELECT NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+           AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member = r.oid)
+           FROM pg_catalog.pg_roles r WHERE rolname = ?""",
+    ).use { stmt ->
         stmt.setString(1, roleName)
         stmt.executeQuery().use { rs -> rs.next() && rs.getBoolean(1) }
     }
@@ -1346,12 +1339,12 @@ private fun verifyReadOnlySqlRoleOn(
     }
 
     jdbc.prepareStatement("SELECT pg_catalog.has_function_privilege(?, ?, 'EXECUTE')").use { stmt ->
-        for (signature in ReadOnlyFunctions) {
+        for (signature in ReadOnlyFunctions + PolicyFunctions) {
             stmt.setString(1, roleName)
             stmt.setString(2, "${quotePostgresIdentifier(catalog.schema)}.$signature")
             if (!stmt.executeQuery().use { it.next() && it.getBoolean(1) }) violations += "Missing EXECUTE on $signature"
         }
-        for (signature in CatalogPrivateFunctions) {
+        for (signature in PrivateFunctions) {
             if (!functionExists(jdbc, catalog.schema, signature)) continue
             val qualified = "${quotePostgresIdentifier(catalog.schema)}.$signature"
             stmt.setString(1, roleName)
@@ -1463,7 +1456,7 @@ private fun grantFreshAppRoleIfSeparate(jdbc: Connection, catalog: PostgresSchem
         val s = quotePostgresIdentifier(catalog.schema)
         val appIdent = quotePostgresIdentifier(appRole)
         val writableTables = (
-            CoreRelations - AdminPanelTables -
+            CoreRelations - AdminPanelTables - "agent_frozen_outcomes" -
                 setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view", SubagentDirectory)
             ).filter { catalog.hasRelation(it) }
         val readOnlyForApp = setOf("schema_version", "catalog_owner_revision", "session_catalog_view", "agent_timeline_preview_view")

@@ -14,8 +14,6 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.settings.contract.chooseGemini
 import io.github.stream29.kodex.app.settings.contract.chooseResponses
 import io.github.stream29.kodex.app.settings.contract.exactCatalogRow
-import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.cli.usage.contract.CliCommandId
 import io.github.stream29.kodex.cli.server.contract.ParsedStaticArgs
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -35,7 +33,7 @@ import kotlinx.serialization.json.*
 internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentSpawn) { args ->
-        val source = callerSourceOrNull()
+        val source = callerSourceOrNull(args)
         if (args.flag("--root") || source == null) return@command spawnRootSession(backend, args, source)
         val name = args.option("--name") ?: cliUsage("Missing required --name.")
         val spawn = parseSpawnArguments(args, args.requireParsed<ParsedStaticArgs.AcpOverrides>().entries)
@@ -71,7 +69,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
     command(CliCommandId.AgentList) { args ->
         val parsed = args.requireParsed<ParsedStaticArgs.AgentList>()
         val query = AgentCatalogQuery(
-            parentAgentId = parsed.parentAgentId?.let(::AgentId),
+            parentAgentId = args.target,
             sessionTypes = parsed.sessionTypes,
             offset = parsed.offset,
             limit = parsed.limit,
@@ -237,10 +235,6 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
     command(CliCommandId.AgentCommit) { args ->
         val target = agentOrDefaultTarget(args)
-        val callerAgentId = agentId
-        if (callerAgentId != null && callerAgentId != target.value) {
-            rejectBusiness(BusinessErrorCode.FORBIDDEN, "An Agent can record progress only for itself.")
-        }
         val message = args.option("--message")!!
         progressNoteProblem(message)?.let { cliUsage(it) }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "commit", successStatus = HttpStatusCode.Accepted) {
@@ -354,7 +348,7 @@ internal fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
         if (inlineMessage != null && (inlineMessage.isBlank() || '\u0000' in inlineMessage)) {
             cliUsage("Failure message must not be blank or contain NUL.")
         }
-        val target = callerSourceOrNull()?.agentId
+        val target = args.target
         executeSessionAgentEnvelope(agentId = target, initialPhase = "throw") {
             val caller = target
                 ?: throw CliOperationRejected("invalid_source", "Throw requires the calling Agent's own invocation.")

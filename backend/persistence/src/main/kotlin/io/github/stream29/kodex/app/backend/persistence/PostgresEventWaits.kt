@@ -3,9 +3,10 @@ package io.github.stream29.kodex.app.backend.persistence
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.EventOutcome
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.agentstorage.postgres.agentScopeSql
+import io.github.stream29.kodex.agentstorage.postgres.bindAgentScope
 import io.github.stream29.kodex.agentstorage.postgres.findPendingAsks
+import io.github.stream29.kodex.agentstorage.postgres.lockAgentAccess
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -13,6 +14,9 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import java.sql.Connection
 import kotlin.time.Clock
@@ -26,6 +30,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 
 /** External and managed observers register local wakeups before the first authoritative read; neither registers listeners or jobs. */
 public class PostgresEventWaits(
@@ -34,23 +39,28 @@ public class PostgresEventWaits(
     private val terminalPending: suspend (Set<EnvironmentTerminalRef>) -> Set<EnvironmentTerminalRef>,
 ) {
     public suspend fun isAcpRunner(agent: AgentId): Boolean? =
-        database.suspendTransaction { database.agentLocks.isAcpRunner(this, agent) }
+        database.suspendTransaction {
+            if (!canObserve(agent)) return@suspendTransaction null
+            database.agentLocks.isAcpRunner(this, agent)
+        }
 
     public suspend fun await(targets: List<DynamicEventId>, timeout: Duration?): EventOutcome {
         require(targets.isNotEmpty())
+        val caller = originalAgentCaller()
         val started = TimeSource.Monotonic.markNow()
         val encoded = targets.distinct().map { it to it.encode() }
         val ids = encoded.map { it.second }
         val refs = targets.mapNotNullTo(hashSetOf()) { (it as? DynamicEventId.Exited)?.ref }
         return hub.withDynamicEventWakeups(ids) { wake ->
-            var result = inspect(encoded, ids, refs)
+            var result = inspect(encoded, ids, refs, caller)
             while (result == null) {
                 val remaining = timeout?.minus(started.elapsedNow()) ?: Duration.INFINITE
                 if (remaining <= Duration.ZERO) return@withDynamicEventWakeups EventOutcome.TimedOut("await.timeout", Clock.System.now())
                 withTimeoutOrNull(minOf(remaining, 1.seconds)) { wake.receive() }
-                result = inspect(encoded, ids, refs)
+                result = inspect(encoded, ids, refs, caller)
             }
-            result
+            // Includes a synthesized stop and facts frozen before the state queries.
+            database.suspendTransaction { inaccessible(ids, caller) } ?: result
         }
     }
 
@@ -61,15 +71,19 @@ public class PostgresEventWaits(
         message: String?,
         turns: TurnStore,
     ): EventOutcome? {
-        val caller = currentUser()
-        if (database.activeAgentOwner(agent)?.tenantId != caller.tenantId) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        val caller = originalAgentCaller()
+        val ids = targets.map { it.encode() }
+        database.suspendTransaction { inaccessible(ids, caller, agent) }?.let { return it }
         val active = turns.getTurnState(agent) as? TurnState.Active
         val turn = active?.turnClock
         if (turn == null || active.phase !is TurnPhase.RequestLlm) {
             rejectBusiness(BusinessErrorCode.UNAVAILABLE, "No active ACP prompt turn for Agent $agent.")
         }
         // The runner or turn can change between CLI dispatch and collection of the SSE stream.
-        val current = database.suspendTransaction { database.agentLocks.isAcpRunner(this, agent, turn) }
+        val current = database.suspendTransaction {
+            if (!canObserve(agent)) return@suspendTransaction null
+            database.agentLocks.isAcpRunner(this, agent, turn)
+        }
             ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
         if (!current) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         return coroutineScope {
@@ -78,11 +92,15 @@ public class PostgresEventWaits(
                     it !is TurnState.Active || it.leaseId != active.leaseId || it.phase !is TurnPhase.RequestLlm
                 }
             }
-            val result = async { observeManaged(agent, targets.map { it.encode() }, timeout, message) }
+            val refs = targets.mapNotNullTo(hashSetOf()) { (it as? DynamicEventId.Exited)?.ref }
+            val result = async { observeManaged(agent, ids, refs, timeout, message, caller) }
             try {
                 select<EventOutcome?> {
                     ended.onAwait { null }
-                    result.onAwait { it }
+                    result.onAwait { outcome ->
+                        // An owner Steer can defer delivery of the original occurrence until the deadline.
+                        database.suspendTransaction { inaccessible(ids, caller, agent) } ?: outcome
+                    }
                 }
             } finally {
                 coroutineContext.cancelChildren()
@@ -93,8 +111,10 @@ public class PostgresEventWaits(
     private suspend fun observeManaged(
         agent: AgentId,
         ids: List<String>,
+        refs: Set<EnvironmentTerminalRef>,
         timeout: Duration,
         message: String?,
+        caller: UserContext,
     ): EventOutcome {
         fun timedOut() = EventOutcome.TimedOut("await.timeout", Clock.System.now(), message)
         if (ids.isEmpty()) {
@@ -102,16 +122,24 @@ public class PostgresEventWaits(
             return timedOut()
         }
         val started = TimeSource.Monotonic.markNow()
-        suspend fun read() = database.suspendTransaction { PostgresEventLedger(this).firstOccurred(ids) }
+        suspend fun read(): Pair<EventOutcome.Retired?, PendingEvent?> {
+            val missing = missingExits(refs)
+            return database.suspendTransaction {
+                inaccessible(ids, caller, agent)?.let { return@suspendTransaction it to null }
+                PostgresEventLedger(this).inspectEvents(ids, missing)
+            }
+        }
         return hub.withDynamicEventWakeups(ids) { wake ->
             // A retry must see an already committed fact, even when the caller owns it.
-            read()?.toOccurredOrNull()?.let { return@withDynamicEventWakeups it }
+            val (denied, first) = read()
+            (denied ?: first?.toOccurredOrNull())?.let { return@withDynamicEventWakeups it }
             do {
                 val remaining = timeout - started.elapsedNow()
                 if (remaining.isPositive()) withTimeoutOrNull(minOf(remaining, 1.seconds)) { wake.receive() }
                 // A query started before the deadline can finish after it with an older snapshot.
                 val finalRead = started.elapsedNow() >= timeout
-                val hit = read()
+                val (retired, hit) = read()
+                if (retired != null) return@withDynamicEventWakeups retired
                 if (hit != null) {
                     val payload = checkNotNull(hit.payload)
                     val occurred = checkNotNull(hit.toOccurredOrNull())
@@ -127,17 +155,24 @@ public class PostgresEventWaits(
         }
     }
 
+    // Redis drops provenance only after PG commit. A missing or inaccessible pending ref
+    // can be satisfied only by an independently authorized retained exit.
+    private suspend fun missingExits(refs: Set<EnvironmentTerminalRef>): Set<EnvironmentTerminalRef> =
+        if (refs.isEmpty()) emptySet() else refs - terminalPending(refs)
+
     private suspend fun inspect(
         encoded: List<Pair<DynamicEventId, String>>,
         ids: List<String>,
         refs: Set<EnvironmentTerminalRef>,
+        caller: UserContext,
     ): EventOutcome? {
-        // Redis drops provenance only after PG commit. Read it first to avoid retiring an exit in flight.
-        val pendingExits = if (refs.isEmpty()) emptySet() else terminalPending(refs)
+        val missing = missingExits(refs)
         return database.suspendTransaction {
+            inaccessible(ids, caller)?.let { return@suspendTransaction it }
             val ledger = PostgresEventLedger(this)
             val jdbc = connection.connection as Connection
-            val hit = ledger.firstOccurred(ids)
+            val (denied, hit) = ledger.inspectEvents(ids, missing)
+            if (denied != null) return@suspendTransaction denied
             // Only a synthesizable earlier stop can outrank a fact frozen by the first read.
             val candidates = if (hit == null) encoded else {
                 encoded.subList(0, ids.indexOf(hit.eventId)).filter { it.first is DynamicEventId.Stopped }
@@ -145,15 +180,12 @@ public class PostgresEventWaits(
             if (candidates.isEmpty()) return@suspendTransaction hit?.toOccurredOrNull()
             val states = jdbc.readWaitStates(candidates.mapNotNullTo(hashSetOf()) { (target, _) ->
                 when (target) {
-                    is DynamicEventId.Exited -> target.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
+                    is DynamicEventId.Exited -> null
                     is DynamicEventId.Resolved -> target.agent
                     is DynamicEventId.Completed -> target.agent
                     is DynamicEventId.Stopped -> target.agent
                 }
             })
-            // Redis provenance alone cannot authorize a wait. CLI terminals have a tenant-bound
-            // reservation in pending_events; agent terminals inherit the creator's tenant.
-            val reserved = jdbc.reservedExits(pendingExits)
             val pendingAsks = jdbc.findPendingAsks(candidates.mapNotNull { (target, _) ->
                 if (target is DynamicEventId.Resolved && states[target.agent]?.revertClock == target.revertClock.value) {
                     target.agent to target.ask
@@ -163,11 +195,7 @@ public class PostgresEventWaits(
             var retired: EventOutcome.Retired? = null
             for ((target, id) in candidates) {
                 val reason = when (target) {
-                    is DynamicEventId.Exited -> {
-                        val creator = target.ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
-                        val visible = if (creator != null) creator in states else id in reserved
-                        if (!visible || target.ref !in pendingExits) "TERMINAL_UNAVAILABLE" else null
-                    }
+                    is DynamicEventId.Exited -> null
                     is DynamicEventId.Resolved -> {
                         val state = states[target.agent]
                         when {
@@ -205,18 +233,35 @@ public class PostgresEventWaits(
     }
 }
 
+private fun PostgresEventLedger.inspectEvents(
+    ids: List<String>,
+    missing: Set<EnvironmentTerminalRef>,
+): Pair<EventOutcome.Retired?, PendingEvent?> {
+    val rows = readOccurred(ids)
+    for (ref in missing) {
+        val id = DynamicEventId.Exited(ref).encode()
+        if (id !in rows) return EventOutcome.Retired(id, "TERMINAL_UNAVAILABLE") to null
+    }
+    return null to ids.firstNotNullOfOrNull(rows::get)
+}
+
 private fun PostgresEventLedger.firstOccurred(ids: List<String>): PendingEvent? {
     val rows = readOccurred(ids)
     return ids.firstNotNullOfOrNull(rows::get)
 }
 
-private fun Connection.reservedExits(refs: Set<EnvironmentTerminalRef>): Set<String> {
-    val ids = refs.filter { it.parseAgentAddressOrNull() == null }.map { DynamicEventId.Exited(it).encode() }
-    if (ids.isEmpty()) return emptySet()
-    return prepareStatement("SELECT event_id FROM pending_events WHERE tenant_id = ? AND event_id = ANY(?)").use { stmt ->
-        stmt.setString(1, currentUser().tenantId.value)
-        stmt.setObject(2, ids.toTypedArray())
-        stmt.executeQuery().use { rows -> buildSet { while (rows.next()) add(rows.getString(1)) } }
+private fun JdbcTransaction.canObserve(agent: AgentId): Boolean =
+    lockAgentAccess(agent, AgentAction.Observe) != null
+
+private fun JdbcTransaction.inaccessible(
+    ids: List<String>,
+    caller: UserContext,
+    listener: AgentId? = null,
+): EventOutcome.Retired? {
+    if (listener != null && !canObserve(listener)) rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+    val visible = (connection.connection as Connection).visibleEventIds(ids, caller)
+    return ids.firstOrNull { it !in visible }?.let {
+        EventOutcome.Retired(it, if (it.startsWith("terminal:")) "TERMINAL_UNAVAILABLE" else "AGENT_NOT_FOUND")
     }
 }
 
@@ -231,10 +276,10 @@ private fun Connection.readWaitStates(agents: Set<AgentId>): Map<AgentId, AgentW
         return prepareStatement(
             """SELECT a.agent_id, a.revert_clock, a.turn_clock, a.turn_open FROM agents a
                JOIN users u ON u.user_id = a.owner_user_id AND u.tenant_id = a.tenant_id
-               WHERE a.agent_id = ANY(?) AND a.tenant_id = ? AND u.deleting_at IS NULL""",
+               WHERE a.agent_id = ANY(?) AND ${agentScopeSql("a")} AND u.deleting_at IS NULL""",
         ).use { stmt ->
             stmt.setArray(1, ids)
-            stmt.setString(2, currentUser().tenantId.value)
+            stmt.bindAgentScope(2, AgentAction.Observe)
             stmt.executeQuery().use { rows ->
                 buildMap {
                     while (rows.next()) {

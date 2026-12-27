@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.agentstorage.contract.AgentCallerVerifier
 import io.github.stream29.kodex.agentstorage.postgres.PostgresErrorKind
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.app.cloudbackend.BusinessSlowWriter
@@ -17,9 +18,11 @@ import io.github.stream29.kodex.app.cloudbackend.trackBusinessDisconnect
 import io.github.stream29.kodex.app.cloudbackend.translateAuthRejection
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.auth.CallerIdentity
+import io.github.stream29.kodex.identity.originalAgentCallerElement
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.terminal.TerminalCallerVerifier
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessRejected
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
@@ -57,6 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
@@ -217,7 +221,9 @@ internal fun Route.installCloudCliRoute(
                             rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                         }
                     }
-                    withContext(userContextElement(identity.user) + verifyCaller) {
+                    val principal = userContextElement(identity.user)
+                    val verifyAgent = AgentCallerVerifier { withContext(principal) { verifyCaller.verify() } }
+                    withContext(principal + originalAgentCallerElement(identity.user) + verifyCaller + verifyAgent) {
                         call.executeCli(context, execute, drain.draining, sseWriteTimeout, sseKeepaliveInterval)
                     }
                 }
@@ -316,7 +322,24 @@ private suspend fun RoutingCall.executeCli(
     try {
         withClientDisconnectCancellation {
             when (val result = execute(context)) {
-                is CliResult.Text -> respondCliText(result)
+                is CliResult.Text -> {
+                    if (context.requiresAgentDeliveryCheck) {
+                        try {
+                            checkNotNull(currentCoroutineContext()[AgentCallerVerifier]).verify()
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            // The handler may already have committed. Suppress the entire result,
+                            // including diagnostics, without promising that replay is safe.
+                            throw BusinessRejected(
+                                code = (failure as? BusinessRejected)?.code ?: BusinessErrorCode.UNAVAILABLE,
+                                effect = BusinessEffect.Unknown,
+                                message = "Result withheld. Any write outcome is unconfirmed; check before retrying.",
+                            )
+                        }
+                    }
+                    respondCliText(result)
+                }
                 is CliResult.Stream -> {
                     pending = result
                     var streamBodyEntered = false

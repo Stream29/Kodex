@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.rejectBusiness
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
@@ -13,7 +15,7 @@ import io.github.stream29.kodex.environment.host.isAbsolutePathForPlatform
 import io.github.stream29.kodex.environment.host.EnvironmentChannel
 import io.github.stream29.kodex.environment.host.EnvironmentFileSystem
 import io.github.stream29.kodex.environment.host.RemoteExecutionResult
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.ktor.http.HttpStatusCode
 import kotlin.io.encoding.Base64
@@ -21,6 +23,7 @@ import kotlin.io.encoding.Base64
 public data class CliMediaTarget(public val environmentId: EnvironmentId, public val workingDirectory: String = "~")
 
 public interface CliMediaFiles {
+    public suspend fun requireVisible(target: CliMediaTarget): Unit
     /** Returns null if the daemon rejected the size before transferring the bytes. */
     public suspend fun read(target: CliMediaTarget, path: String, maxBytes: Long): ByteArray?
     public suspend fun save(target: CliMediaTarget, homeRelativePath: String, bytes: ByteArray): String
@@ -30,11 +33,24 @@ internal class CliMediaFailure(message: String, val status: HttpStatusCode, val 
     fun toResult(): CliResult.Text = CliResult.Text("${message}\n", exitCode = exitCode, status = status)
 }
 
+internal suspend fun CliContext.verifyMediaCaller() {
+    if (!identity.credential.verify()) rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+}
+
 public class CliMediaGateway(
     private val backend: CliCoreBackend,
     private val files: CliMediaFiles? = null,
 ) {
+    internal suspend fun requireAgent(agentId: AgentId?) {
+        if (agentId != null) backend.requireMediaAgent(agentId)
+    }
+
+    internal suspend fun requireOutput(target: CliMediaTarget) {
+        requireFiles().requireVisible(target)
+    }
+
     public suspend fun target(env: String?, agentId: AgentId?): CliMediaTarget {
+        requireAgent(agentId)
         if (env != null) return explicitTarget(env)
         if (agentId != null) {
             val cwd = backend.readAgentCwd(agentId)
@@ -132,8 +148,8 @@ public class CliMediaGateway(
 }
 
 public class DaemonCliMediaFiles(private val hub: EnvironmentChannel) : CliMediaFiles {
-    private suspend fun requireVisible(target: CliMediaTarget) {
-        hub.inventory.bindEnvironment(currentUser(), target.environmentId)
+    override suspend fun requireVisible(target: CliMediaTarget) {
+        hub.inventory.bindEnvironment(originalAgentCaller(), target.environmentId)
             ?: throw CliMediaFailure("Execution environment not found.", HttpStatusCode.NotFound)
     }
 

@@ -95,7 +95,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         )
     }
 
-    resumeOAuth = { cursor ->
+    resumeOAuth.register { cursor ->
         val ref = try {
             AttemptRef(cursor.attemptRef)
         } catch (_: IllegalArgumentException) {
@@ -117,7 +117,7 @@ public fun CliHandlers.registerCliOAuthCommands(backend: CliOAuthBackend): Unit 
         val name = args.mcpServerNameOperand()
         stream(CliOAuthResumeTarget.McpLogin(name), args.writeScope)
     }
-    addMcpWithOAuth = add@ { args ->
+    addMcpWithOAuth.register add@ { args ->
         val url = args.option("--url")!!
         val disabled = args.flag("--disabled")
         val headers = parseMcpHeaders(args.values("--header"))

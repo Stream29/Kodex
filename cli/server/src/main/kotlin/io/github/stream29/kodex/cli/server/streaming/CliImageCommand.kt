@@ -57,6 +57,7 @@ public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: 
         val paths = args.values("--image")
         val targetAgentId = optionalAgentTarget(args)
         val target = media.target(args.option("--env"), targetAgentId)
+        media.requireOutput(target)
         var remainingEncodedBytes = MaxMediaPayloadBytes.toLong()
         val referencedImages = paths.mapIndexed { index, path ->
             if (remainingEncodedBytes < 4L) {
@@ -89,6 +90,11 @@ public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: 
             gif = gif,
         )
 
+        if (paths.isNotEmpty()) {
+            verifyMediaCaller()
+            media.requireAgent(targetAgentId)
+            media.requireOutput(target)
+        }
         val payload = backend.generateImage(targetAgentId, arguments)
         val bytes = decodeCliMediaBase64(payload.base64)
             ?: throw BusinessRejected(
@@ -97,6 +103,8 @@ public fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: 
                 message = "Generated image payload is empty, invalid, or exceeds the 10 MiB limit.",
             )
         val extension = imageExtensionForMimeType(payload.mimeType)
+        verifyMediaCaller()
+        media.requireAgent(targetAgentId)
         val path = media.save(target, "media/generated/global/${Uuid.random()}-image.$extension", bytes)
         CliResult.Text("$path\n")
     }

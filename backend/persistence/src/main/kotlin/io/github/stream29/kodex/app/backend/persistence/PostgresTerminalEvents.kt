@@ -11,8 +11,10 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.agentstorage.postgres.tenantAgent
+import io.github.stream29.kodex.identity.ResourceOwner
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.agentstorage.postgres.lockSingleAgentInTree
 import io.github.stream29.kodex.eventbus.contract.*
 import io.github.stream29.kodex.eventbus.postgres.*
@@ -20,9 +22,55 @@ import io.github.stream29.kodex.rpc.models.AgentCliHostKey
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalCommandLifecycle
 import io.github.stream29.kodex.terminal.*
+import java.sql.Connection
 import kotlin.time.Duration.Companion.seconds
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.select
+
+/** Called after claiming the dispatch ticket and before sending the command to the environment. */
+public suspend fun PostgresDatabase.bindTerminalEvent(ref: EnvironmentTerminalRef, environmentId: String) {
+    val caller = originalAgentCaller()
+    val creator = ref.parseAgentAddressOrNull()?.agentId?.let(::AgentId)
+    fun unavailable(): Nothing = throw TerminalRejected.Local(TerminalReason.UNAVAILABLE)
+    if (creator == null && !ref.value.startsWith("cli:")) unavailable()
+    suspendTransaction {
+        val owner = ResourceOwner.User(caller.userId, caller.tenantId)
+        requireResourceWrite(caller, owner) { unavailable() }
+        if (creator != null && activeAgentOwner(creator) != caller) unavailable()
+        if (!isEnvironmentBindingAvailable(owner, environmentId)) unavailable()
+        if (!bindExitSource(ref, environmentId, caller.tenantId, verifiedExit = false)) unavailable()
+    }
+}
+
+// A verified exit can recreate a collected reservation. Never reassign an address to another
+// tenant or environment, or attach provenance to a legacy occurrence that lacks it.
+private fun JdbcTransaction.bindExitSource(
+    ref: EnvironmentTerminalRef,
+    environmentId: String,
+    tenant: TenantId,
+    verifiedExit: Boolean,
+): Boolean =
+    (connection.connection as Connection).prepareStatement(
+        """INSERT INTO pending_events AS p(event_id, tenant_id, terminal_environment_id)
+           SELECT source.* FROM (VALUES (?::text, ?::text, ?::text)) AS source(id, tenant, environment)
+           WHERE ? OR EXISTS (SELECT 1 FROM pending_events r
+                              WHERE r.event_id = source.id AND r.tenant_id = source.tenant)
+           ON CONFLICT (event_id) DO UPDATE
+           SET terminal_environment_id = excluded.terminal_environment_id, updated_at = statement_timestamp()
+           WHERE p.tenant_id = excluded.tenant_id AND (p.payload IS NULL OR ?) AND (
+               p.terminal_environment_id = excluded.terminal_environment_id OR
+               (p.terminal_environment_id IS NULL AND p.payload IS NULL)
+           )""",
+    ).use { stmt ->
+        stmt.setString(1, DynamicEventId.Exited(ref).encode())
+        stmt.setString(2, tenant.value)
+        stmt.setString(3, environmentId)
+        // CLI dispatch must match the reservation created by allocateTerminalRef.
+        stmt.setBoolean(4, verifiedExit || ref.parseAgentAddressOrNull() != null)
+        stmt.setBoolean(5, verifiedExit)
+        stmt.executeUpdate() == 1
+    }
 
 public class PostgresTerminalEvents(
     private val database: PostgresDatabase,
@@ -81,6 +129,7 @@ public class PostgresTerminalEvents(
 
     internal suspend fun publish(event: TerminalOutboxEvent): Boolean {
         val creator = event.ownerAgentId?.let(::AgentId)
+        if (event.ref.parseAgentAddressOrNull()?.agentId != event.ownerAgentId) return true
         val payload = DynamicEventRecordPayload(
             ownerAgentId = creator?.takeIf { event.notifyOnExit },
             body = DynamicEventBody.TerminalExited(event.ref, event.name, event.command, event.status, event.exitCode),
@@ -92,6 +141,7 @@ public class PostgresTerminalEvents(
                 select(tenantId).where { environmentId eq event.environmentId }.singleOrNull()?.get(tenantId)
             }?.let(::TenantId) ?: return@suspendTransaction
             if (creator != null && activeAgentOwner(creator, lock = true)?.tenantId != tenant) return@suspendTransaction
+            if (!bindExitSource(event.ref, event.environmentId, tenant, verifiedExit = true)) return@suspendTransaction
             PostgresEventLedger(this, tenant).emit(
                 DynamicEventId.Exited(event.ref).encode(), payload, pgClockTimestamp(),
             )

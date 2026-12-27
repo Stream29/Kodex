@@ -21,9 +21,9 @@ import io.github.stream29.kodex.agentstorage.contract.revertExecutionDecision
 import io.github.stream29.kodex.agentstorage.contract.validateCommitBatch
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.acquireSessionTreeSharedLock
-import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
-import io.github.stream29.kodex.agentstorage.postgres.lockActiveUser
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.agentstorage.postgres.lockAgentAccess
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.agentstorage.postgres.lockAgentsAscending
 import io.github.stream29.kodex.agentstorage.postgres.lookupRootAgentId
 import io.github.stream29.kodex.agentstorage.postgres.readAgentHistoryBoundary
@@ -67,9 +67,8 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
     timestamp: Instant,
 ): AgentForkTxOutcome? {
     exec("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-    val caller = currentUser()
-    lockActiveUser(caller)
-    activeAgentOwner(sourceAgentId) ?: return null
+    val caller = originalAgentCaller()
+    lockAgentAccess(sourceAgentId, AgentAction.Derive) ?: return null
     // Level 1 -> Level 2: shared session-tree lock before locking source agent row.
     val preRoot = lookupRootAgentId(sourceAgentId) ?: return null
     acquireSessionTreeSharedLock(preRoot)
@@ -165,6 +164,24 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         it.setLong(3, last)
         check(it.executeUpdate() > 0)
     }
+    // The copied prefix has new physical row IDs. Keep each outcome with its own snapshot.
+    jdbc.prepareStatement(
+        """
+        INSERT INTO agent_frozen_outcomes(commit_id, item_index, outcome, terminal_environments)
+        SELECT dst.id, f.item_index, f.outcome, f.terminal_environments
+        FROM agent_commits src
+        JOIN agent_frozen_outcomes f ON f.commit_id = src.id
+        JOIN agent_commits dst ON dst.agent_id = ?
+            AND (dst.commit_index, dst.part_index) = (src.commit_index, src.part_index)
+        WHERE src.agent_id = ? AND src.commit_index BETWEEN 1 AND ?
+            AND src.commit_type = 'Snapshot.PendingTools' AND dst.commit_type = src.commit_type
+        """.trimIndent(),
+    ).use {
+        it.setInt(1, target)
+        it.setInt(2, source)
+        it.setLong(3, last)
+        it.executeUpdate()
+    }
     val copiedTail = checkNotNull(
         AgentCommitsTable
             .select(maxIdxExpr)
@@ -215,6 +232,9 @@ internal fun JdbcTransaction.appendForkFinalCommitGroup(
         "Fork final commit prefix must not contain Snapshot.LlmSettings."
     }
     val batch = validateCommitBatch(prefixCommits + freshSettings, currentPending)
+    require(batch.filterIsInstance<Snapshot.PendingTools>().all { it.items.isEmpty() }) {
+        "A fork must interrupt all pending tools."
+    }
     check(batch.last() === freshSettings) {
         "Fork final commit group must end with fresh Snapshot.LlmSettings."
     }

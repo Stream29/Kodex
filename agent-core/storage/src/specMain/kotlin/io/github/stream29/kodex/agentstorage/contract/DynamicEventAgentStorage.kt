@@ -29,6 +29,12 @@ public data class BuiltinAwaitBatchSettlementResult(
 )
 
 public interface DynamicEventAgentStorage : MutableKodexAgentStorage {
+    /** Keyed by call ID. Omit still-authorized, unfrozen waits so reconfiguration can interrupt them. */
+    public suspend fun reconfigureAwaitOutcomes(
+        revertClock: RevertClock,
+        pending: List<PendingRecord>,
+    ): Map<String, EventOutcome>
+
     /** Retained terminal exit facts only; does not consume events or change listeners. */
     public suspend fun readTerminalExits(
         refs: Set<EnvironmentTerminalRef>,

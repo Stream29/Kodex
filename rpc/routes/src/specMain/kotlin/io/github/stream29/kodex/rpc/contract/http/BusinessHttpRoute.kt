@@ -22,11 +22,12 @@ public enum class BusinessHttpResponse(public val status: Int, public val event:
     Json(200), NoContent(204), Snapshot(200, BusinessSseEvent.Snapshot),
 }
 
-/** Business object used by the existing owner. */
+/** Required resource binding. Global is explicitly outside the Agent domain. */
 public enum class BusinessScope {
-    Global, Access, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, EnvironmentTerminal,
-    SessionRoot, SpawnSource, PersistentAgent, ActiveAgent, AgentInvocation, HistoryWindow,
-    CurrentTurn, ActiveOutput, Ask, McpServer, ScheduleRecord, AcpConfig,
+    Global, Access, Settings, Provider, OAuthTarget, OAuthAttempt, Environment, McpServer, AcpConfig,
+    SessionRoot, SpawnSource, ForkSource, PersistentAgent, AgentConfiguration, AgentInvocation,
+    HistoryWindow, CurrentTurn, LiveAgent, ActiveOutput, Ask, ScheduleRecord, PersonalSchedules,
+    PersonalCatalog, PersonalTabs, Subagents, PersonalTurnErrors, EnvironmentTerminal, TerminalList,
 }
 
 public enum class BusinessRecovery {

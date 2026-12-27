@@ -19,15 +19,15 @@ import kotlin.reflect.KFunction
 /** Session-kernel operations registered through [AgentBusinessRoutes.all]. */
 public object StatelessAgentRoutes {
     public val headChanges: BusinessHttpRoute<BusinessParameters.Agent, Unit, TimelineHead> =
-        agent("A50", AgentBusiness::observeHead, "/history/head/changes", BusinessScope.PersistentAgent)
+        agent("A50", AgentBusiness::observeHead, "/history/head/changes", BusinessScope.LiveAgent)
             .watch(agentUrl, TimelineHead.serializer())
 
     public val turnState: BusinessHttpRoute<BusinessParameters.Agent, Unit, TurnState> =
-        agent("A51", AgentBusiness::observeTurnState, "/turn/state/changes", BusinessScope.CurrentTurn)
+        agent("A51", AgentBusiness::observeTurnState, "/turn/state/changes", BusinessScope.LiveAgent)
             .watch(agentUrl, TurnState.serializer())
 
     public val controlsSnapshot: BusinessHttpRoute<BusinessParameters.Agent, Unit, ControlsSnapshot> =
-        agent("A52", AgentBusiness::observeControlsSnapshot, "/controls/changes", BusinessScope.CurrentTurn)
+        agent("A52", AgentBusiness::observeControlsSnapshot, "/controls/changes", BusinessScope.LiveAgent)
             .watch(agentUrl, ControlsSnapshot.serializer())
 
     /** Ordered JSON frames inside the existing SSE snapshot envelope; never auto-replay the request. */
@@ -65,7 +65,7 @@ public object StatelessAgentRoutes {
         turnControl("A60", AgentBusiness::compact, "/turn/compact").accept(agentUrl, TurnControlRequests.Compact.serializer())
 
     public val switchLlm: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.SwitchLlm, TurnControlAccepted> =
-        turnControl("A61", AgentBusiness::switchLlm, "/execution/reconfigure")
+        agent("A61", AgentBusiness::switchLlm, "/execution/reconfigure", BusinessScope.AgentConfiguration, CONTROL_PAYLOAD_CONFLICT)
             .accept(agentUrl, TurnControlRequests.SwitchLlm.serializer(), BusinessBudget.WX)
 
     public val revertTo: BusinessHttpRoute<BusinessParameters.Agent, TurnControlRequests.RevertTo, TurnControlAccepted> =

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import kotlinx.coroutines.CancellationException
@@ -42,7 +43,7 @@ internal class RuntimeStreams(
     private val streaming: StreamingContentReader,
 ) {
     fun head(agentId: AgentId, acp: AcpBridgeRegistry?): Flow<TimelineHead> = channelFlow {
-        val storage = access.storage(agentId, stream = true)
+        val storage = access.storage(agentId, AgentAction.Personal)
         val heads = turns.headInvalidations(agentId).durableHeads { storage.currentHead() }
         if (acp == null) return@channelFlow heads.collect { send(it) }
         heads.map { head ->

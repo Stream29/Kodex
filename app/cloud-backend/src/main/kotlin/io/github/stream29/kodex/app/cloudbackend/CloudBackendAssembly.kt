@@ -39,6 +39,7 @@ import io.github.stream29.kodex.app.backend.persistence.bindCloudCommitHints
 import io.github.stream29.kodex.app.backend.persistence.CloudStorage
 import io.github.stream29.kodex.app.backend.persistence.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.agentstorage.postgres.reviewAgentTarget
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserTenantStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresMcpServerStore
 import io.github.stream29.kodex.app.backend.persistence.PostgresUserNotificationHookStore
@@ -337,6 +338,7 @@ internal class CloudBackendAssembly(
         val environmentTerminalStore = RedisEnvironmentTerminalStore(
             redis = sharedRedis, bus = bus, namespace = "${config.turnKeyPrefix.trimEnd(':')}:env-terminal",
             inventory = environmentConnectStore,
+            database = database,
             outputPullPort = activeHub.terminalOutputPullPort,
         ).also { terminalStore = it }
         environmentBridge.attachHub(activeHub, resolvedBackendUrl::get)
@@ -557,7 +559,7 @@ internal class CloudBackendAssembly(
                 },
             ),
             catalogChanges = persistence.unifiedSessionCatalogNonce,
-            activeAgentOwner = database::activeAgentOwner,
+            reviewer = database::reviewAgentTarget,
             checkAdmission = persistence::ensureAdmission,
             titleGeneration = SessionTitleGenerationConfig(
                 backgroundScope = owner,
@@ -603,10 +605,10 @@ internal class CloudBackendAssembly(
         val agent = AgentControlOperations(
             repository, turnStore, controls, checkNotNull(streamingReader), invocations, caller, acpBridges, persistence::ensureAdmission,
             environments = environments, headBus = heads, sessionTitles = sessions,
-            activeAgentOwner = database::activeAgentOwner,
+            reviewer = database::reviewAgentTarget,
         )
         val asks = AskOperations(repository, heads, invocations, caller, checkAdmission = persistence::ensureAdmission,
-            activeAgentOwner = database::activeAgentOwner) { receipt ->
+            reviewer = database::reviewAgentTarget) { receipt ->
             notificationSource.onAskUserCreated(receipt.agentId, receipt.revertClock, receipt.entry.askId)
         }
         return owner.serveCloudBackend(
@@ -659,7 +661,7 @@ internal class CloudBackendAssembly(
                     refreshMcpAuthorizing = { mcpAuthorizing.refresh() },
                 )
                 val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub.channel))
-                val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
+                val cliEngine = createCliCoreEngine(cliBackend, reviewer = database::reviewAgentTarget, media = cliMedia, configureStreaming = {
                     registerCliEventAwaitCommand(
                         isAcpRunner = waits::isAcpRunner,
                         awaitExternal = waits::await,
@@ -667,7 +669,7 @@ internal class CloudBackendAssembly(
                             waits.awaitManaged(agent, targets, timeout, message, turnStore)
                         },
                     )
-                    registerCliTerminalFollowCommand(environmentTerminalStore, environmentConnectStore)
+                    registerCliTerminalFollowCommand(terminalOperations)
                     registerCliAskWaitCommands(asks)
                     registerCliOAuthCommands(cliBackend)
                     registerCliImageCommand(cliMedia, cliBackend)

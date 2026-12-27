@@ -4,6 +4,7 @@ import io.github.stream29.kodex.scheduler.postgres.hintAfterCommit
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentAskEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.Work
 import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.identity.TenantId
 import io.github.stream29.kodex.identity.TenantRole
@@ -26,9 +27,11 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
+import java.sql.ResultSet
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
@@ -56,16 +59,72 @@ internal fun JdbcTransaction.wakeupOwner(agent: AgentId, lock: Boolean = false):
            WHERE a.agent_id = ? AND u.deleting_at IS NULL$fence""",
     ).use { stmt ->
         stmt.setInt(1, agent.value)
+        stmt.executeQuery().use { rows -> if (rows.next()) rows.wakeupOwner() else null }
+    }
+}
+
+private fun ResultSet.wakeupOwner(): UserContext {
+    val role = when (getString(3)) {
+        "owner" -> TenantRole.Owner
+        "admin" -> TenantRole.Admin
+        "member" -> TenantRole.Member
+        else -> error("Invalid tenant role")
+    }
+    return UserContext(UserId(getString(1)), TenantId(getString(2)), role)
+}
+
+// A pure listener Steer wakes only a matching active wait. Settlement decides Retired; neither the
+// command nor the shared event records a synthetic occurrence. Do not reuse a body-bearing Redis key.
+private fun retirementWakeup(eventId: String, commandId: String): TurnControl.Steer =
+    TurnControl.Steer(
+        commandId = commandId,
+        sourceEventId = commandId,
+        events = listOf(Work.Event.DynamicEventObserved(eventId, notice = "")),
+    )
+
+private fun Connection.reviewWakeup(control: TurnControl, owner: UserContext, rowId: Long): TurnControl {
+    if (control !is TurnControl.Steer) return control
+    val observed = control.events.singleOrNull() as? Work.Event.DynamicEventObserved
+    val id = observed?.eventId ?: control.occurredEvent?.eventId ?: return control
+    if (observed != null && observed.payload == null && observed.notice.isEmpty() &&
+        control.occurredEvent == null && control.ownerAgentId == null
+    ) return control
+    if ((control.occurredEvent == null || control.occurredEvent?.eventId == id) &&
+        id in visibleEventIds(listOf(id), owner)
+    ) return control
+    return retirementWakeup(id, "retired:outbox:$rowId")
+}
+
+private data class Listener(val agent: AgentId, val eventId: String, val revision: Long)
+
+/** Startup and periodic recovery also cover a missed revocation and a source deleted without emitting. */
+private fun JdbcTransaction.recheckListeners() {
+    val jdbc = connection.connection as Connection
+    val listeners = jdbc.prepareStatement(
+        """SELECT u.user_id, u.tenant_id, u.tenant_role, a.agent_id, p.event_id,
+                  (extract(epoch FROM p.updated_at) * 1000000)::bigint
+           FROM pending_events p CROSS JOIN LATERAL unnest(p.listeners) listener(id)
+           JOIN agents a ON a.agent_id = listener.id AND a.tenant_id = p.tenant_id
+           JOIN users u ON (u.user_id, u.tenant_id) = (a.owner_user_id, a.tenant_id)
+           WHERE p.payload IS NULL AND cardinality(p.listeners) > 0 AND u.deleting_at IS NULL""",
+    ).use { stmt ->
         stmt.executeQuery().use { rows ->
-            if (!rows.next()) return null
-            val role = when (rows.getString(3)) {
-                "owner" -> TenantRole.Owner
-                "admin" -> TenantRole.Admin
-                "member" -> TenantRole.Member
-                else -> error("Invalid tenant role")
+            buildMap<UserContext, MutableList<Listener>> {
+                while (rows.next()) {
+                    getOrPut(rows.wakeupOwner()) { mutableListOf() } +=
+                        Listener(AgentId(rows.getInt(4)), rows.getString(5), rows.getLong(6))
+                }
             }
-            UserContext(UserId(rows.getString(1)), TenantId(rows.getString(2)), role)
         }
+    }
+    val denied = listeners.flatMap { (owner, pending) ->
+        val visible = jdbc.visibleEventIds(pending.map { it.eventId }, owner)
+        pending.filterNot { it.eventId in visible }.map { owner.tenantId to it }
+    }
+    for ((tenant, listener) in denied.sortedBy { it.second.agent }) {
+        val (agent, id, revision) = listener
+        val wakeup = retirementWakeup(id, "retired:listener:$agent:$revision:$id")
+        PostgresEventLedger(this, tenant).enqueueDirectWakeup(agent, wakeup)
     }
 }
 
@@ -107,8 +166,19 @@ public class WakeupOutboxWorker(
     }
 
     private val job: Job = scope.launch(database.ioDispatcher) {
+        var nextReview = TimeSource.Monotonic.markNow()
         while (true) {
             currentCoroutineContext().ensureActive()
+            if (nextReview.hasPassedNow()) {
+                nextReview = TimeSource.Monotonic.markNow() + 10.seconds
+                try {
+                    database.suspendTransaction { recheckListeners() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    logger.warn(error) { "Listener access review failed; retrying on the next sweep." }
+                }
+            }
             try {
                 val processed = drainOnce()
                 if (processed >= batchSize) continue
@@ -224,16 +294,17 @@ public class WakeupOutboxWorker(
         val outcome: ControlAdmission? = try {
             withTimeoutOrNull(deliveryTimeout) {
                 val ask = (decoded as? TurnControl.Steer)?.events?.singleOrNull() as? StableSubagentAskEvent
-                val owner = database.suspendTransaction {
+                val (owner, command) = database.suspendTransaction {
                     if (ask != null && !database.agentLocks.isPendingSubagentAsk(this, entry.agentId, ask)) {
                         return@suspendTransaction null
                     }
-                    wakeupOwner(entry.agentId)
+                    val recipient = wakeupOwner(entry.agentId) ?: return@suspendTransaction null
+                    recipient to (connection.connection as Connection).reviewWakeup(decoded, recipient, entry.id)
                 } ?: return@withTimeoutOrNull ControlAdmission.AlreadyAccepted
                 withContext(userContextElement(owner)) {
                     turnStore.enqueueControl(
                         agentId = entry.agentId,
-                        control = decoded,
+                        control = command,
                         deduplicationScope = ControlDeduplicationScope.System,
                         notAfterMs = entry.notAfterMs,
                     )

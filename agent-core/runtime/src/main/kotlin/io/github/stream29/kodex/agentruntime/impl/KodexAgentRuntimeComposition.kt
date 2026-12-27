@@ -158,6 +158,15 @@ internal fun EventOutcome?.awaitOutput(now: Instant): AwaitEventOutput = when (t
     null -> AwaitEventOutput(now, interrupted = true)
 }
 
+private fun PendingAwait.localOutcome(inbound: EventOutcome.Occurred? = null): EventOutcome? = when {
+    outcomeFrozen -> EventOutcome.Retired(arguments.eventIds.orEmpty().firstOrNull().orEmpty(), "Event unavailable.")
+    immediateOutcome != null -> immediateOutcome
+    else -> inbound?.takeIf { it.eventId in arguments.eventIds.orEmpty() }
+}
+
+private fun PendingSpawnTerminalAwait.retired(outcome: EventOutcome.Retired): StableSpawnTerminal =
+    StableSpawnTerminal(callId, itemId, arguments, StableSpawnTerminalResult.Failure(outcome.reason))
+
 private val ProgressCommitTypes: Set<CommitType> =
     CommitType.DisplayStreamInvalidatingTypes - setOf(CommitType.Continuation)
 
@@ -912,6 +921,12 @@ internal class TurnRunner(
                 frozenPending.filterIsInstance<PendingSpawnTerminalAwait>(),
             )
             val settled = mutableListOf<AgentCommit.CompletedTool>()
+            suspend fun reviewedOutcomes(): Map<String, EventOutcome> =
+                if (storage is DynamicEventAgentStorage && frozenPending.isNotEmpty()) {
+                    recoveryOperation { storage.reconfigureAwaitOutcomes(epoch, frozenPending) }
+                } else emptyMap()
+
+            var reviewed = emptyMap<String, EventOutcome>()
             val target = admission.resolve(previous, command.intent)
             val result = try {
                 val actual = host.currentFrontier()
@@ -938,25 +953,31 @@ internal class TurnRunner(
                         }
                         merged
                     }
+                    // Check after all terminal I/O, including cache hits and queued exit notifications.
+                    reviewed = reviewedOutcomes()
                     val now = dependencies.clock.now()
                     for (record in frozenPending) {
                         when (record) {
                             is PendingAwait -> {
+                                val outcome = if (storage is DynamicEventAgentStorage) {
+                                    reviewed[record.callId]
+                                } else record.localOutcome()
                                 settled += StableAwait(
                                     callId = record.callId,
                                     itemId = record.itemId,
                                     arguments = record.arguments,
-                                    result = StableAwaitEventResult.Output(
-                                        record.immediateOutcome.awaitOutput(now),
-                                    ),
+                                    result = StableAwaitEventResult.Output(outcome.awaitOutput(now)),
                                 )
                             }
                             is PendingSpawnTerminalAwait -> {
-                                settled += resolveSpawnTerminalSettlementForReconfigure(
-                                    record = record,
-                                    observation = prefetched.getValue(record),
-                                    exit = exits[record.terminalId],
-                                )
+                                val denied = reviewed[record.callId] as? EventOutcome.Retired
+                                settled += if (denied != null) record.retired(denied) else {
+                                    resolveSpawnTerminalSettlementForReconfigure(
+                                        record = record,
+                                        observation = prefetched.getValue(record),
+                                        exit = exits[record.terminalId],
+                                    )
+                                }
                             }
                             else -> error("Unexpected non-await pending record.")
                         }
@@ -968,6 +989,9 @@ internal class TurnRunner(
                         command.resume, command.commandId, {
                             target.revalidateCatalog?.invoke()
                             (target.releaseGuard as? RevalidatingDirectoryGuard)?.revalidate()
+                            if (reviewedOutcomes() != reviewed) {
+                                throw RecoverableTurnInterruptionException("Await access changed during reconfiguration.")
+                            }
                         },
                     )
                 }
@@ -1240,12 +1264,18 @@ internal class TurnRunner(
                         return
                     }
                     val steerSourceId = (command as? TurnControl.Steer)?.sourceId(entry)
-                    if (validEpoch && steerSourceId != null &&
+                    // A bodyless revocation wakeup asks us to review the *current* wait. A prior
+                    // receipt at the same event address must not swallow it.
+                    val reviewWakeup = if (validEpoch && command is TurnControl.Steer && command.occurredEvent == null) {
+                        (command.events.singleOrNull() as? Work.Event.DynamicEventObserved)
+                            ?.takeIf { it.notice.isEmpty() && it.payload == null }?.eventId
+                    } else null
+                    if (validEpoch && reviewWakeup == null && steerSourceId != null &&
                         recoverSource(entry, snapshot.version, frontier.revertClock, steerSourceId)
                     ) {
                         continue
                     }
-                    val builtinListenerEventId = if (validEpoch && command is TurnControl.Steer) {
+                    val builtinListenerEventId = reviewWakeup ?: if (validEpoch && command is TurnControl.Steer) {
                         command.pureListenerObservedEventIdOrNull(agentId)
                     } else null
                     if (builtinListenerEventId != null && !position.pending.hasActiveBuiltinAwaitFor(builtinListenerEventId)) {
@@ -1811,6 +1841,7 @@ internal class TurnRunner(
                 controls.refresh().terminalExits(epoch, inboundOccurred)
             }
             fun resolve(record: PendingSpawnTerminalAwait, outcome: EventOutcome?): StableSpawnTerminal {
+                if (outcome is EventOutcome.Retired) return record.retired(outcome)
                 val exit = outcome.terminalExit()?.takeIf { it.terminalId == record.terminalId } ?: exits[record.terminalId]
                 return prepared.getValue(record).awaitCommit(record, dependencies.clock, exit, outcome is EventOutcome.TimedOut)
             }
@@ -1839,7 +1870,7 @@ internal class TurnRunner(
                             is PendingSpawnTerminalAwait -> {
                                 val adjustedCommit = resolve(record, outcome)
                                 val output = adjustedCommit.result as? StableSpawnTerminalResult.Output
-                                if (!record.arguments.notifyOnExit && !output?.value.isFinalExit) {
+                                if (outcome !is EventOutcome.Retired && !record.arguments.notifyOnExit && !output?.value.isFinalExit) {
                                     nonNotifyRunning += record.terminalId
                                 }
                                 adjustedCommit
@@ -1864,9 +1895,7 @@ internal class TurnRunner(
                             pending.itemId,
                             pending.arguments,
                             StableAwaitEventResult.Output(
-                                (pending.immediateOutcome ?: inboundOccurred?.takeIf {
-                                    it.eventId in pending.arguments.eventIds.orEmpty()
-                                })?.awaitOutput(now) ?: when {
+                                pending.localOutcome(inboundOccurred)?.awaitOutput(now) ?: when {
                                     timedOut(pending) -> AwaitEventOutput(now, timedOut = true)
                                     else -> AwaitEventOutput(now, interrupted = true)
                                 },

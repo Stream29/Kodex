@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 public val CorePrivateTables: Set<String> = setOf(
-    "scheduled_jobs", "pending_events", "schedules", "pg_wakeup_outbox", "catalog_owner_revision",
+    "scheduled_jobs", "pending_events", "schedules", "pg_wakeup_outbox", "catalog_owner_revision", "agent_frozen_outcomes",
 )
 
 public val ReadOnlyFunctions: List<String> = listOf(

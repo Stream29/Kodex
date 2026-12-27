@@ -27,6 +27,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
@@ -143,7 +144,11 @@ public class TerminalService(
             )
         }
         val awaited = checkNotNull(events).awaitExit(ref, body.timeoutSeconds)
-        return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, awaited)
+        currentCoroutineContext()[TerminalCallerVerifier]?.verify?.invoke()
+        val result = buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens, awaited)
+        // The exit may outlive the registration. Fallback metadata is not an authorization.
+        terminalStore.requireAccess(initialSummary)
+        return result
     }
 
     public suspend fun list(environmentName: String?, agentId: AgentId? = null): List<EnvironmentTerminalSummary> =
@@ -174,6 +179,7 @@ public class TerminalService(
         ref: EnvironmentTerminalRef,
         body: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult {
+        currentCoroutineContext()[TerminalCallerVerifier]?.verify?.invoke()
         val record = terminalStore.getRecord(ref) ?: throw TerminalRejected.Local(SHELL_NOT_REGISTERED)
         val summary = record.summary
         if (summary.lifecycle != TerminalLifecycle.Running) {
@@ -194,7 +200,10 @@ public class TerminalService(
         if (body.closeInput) {
             terminalStore.markStdinClosed(ref)
         }
-        val latest = terminalStore.getRecord(ref) ?: record
+        val latest = terminalStore.getRecord(ref) ?: run {
+            terminalStore.requireAccess(summary)
+            record
+        }
         return EnvironmentTerminalOutputResult(
             ref = ref,
             environmentId = latest.summary.environmentId,
@@ -211,6 +220,7 @@ public class TerminalService(
     }
 
     public suspend fun kill(host: AgentCliHostKey?, ref: EnvironmentTerminalRef): Unit {
+        currentCoroutineContext()[TerminalCallerVerifier]?.verify?.invoke()
         val summary = terminalStore.get(ref) ?: throw TerminalRejected.Local(SHELL_NOT_REGISTERED)
         if (summary.lifecycle != TerminalLifecycle.Running) return
         // Once the tombstone commits, finish dispatch even if the initiating HTTP call disconnects.

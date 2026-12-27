@@ -24,6 +24,11 @@ public data class PendingAwait(
     @EncodeDefault(EncodeDefault.Mode.NEVER)
     @SerialName("immediate_outcome")
     public val immediateOutcome: EventOutcome.Occurred? = null,
+    /** The result is already fixed, but its body is not part of public history. */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    @SerialName("outcome_frozen")
+    public val outcomeFrozen: Boolean = false,
 ) : PendingAwaitRecord {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {

@@ -12,6 +12,26 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 
 val userContextBindingTest by testSuite {
+    test("the first bound caller survives execution identity changes and restores to unbound") {
+        val caller = UserContext(UserId("caller"), TenantId("t"), TenantRole.Member)
+        val owner = caller.copy(userId = UserId("owner"), role = TenantRole.Owner)
+        assertFailsWith<IllegalStateException> { originalAgentCaller() }
+        withContext(userContextElement(caller)) {
+            assertEquals(caller, originalAgentCaller())
+            withContext(originalAgentCallerElement(caller) + userContextElement(owner)) {
+                assertEquals(owner, currentUser())
+                withContext(Dispatchers.Default + originalAgentCallerElement(owner)) {
+                    assertEquals(caller, originalAgentCaller())
+                    assertEquals(owner, currentUser())
+                }
+            }
+            withContext(userContextElement(owner)) {
+                assertEquals(owner, originalAgentCaller())
+            }
+        }
+        assertFailsWith<IllegalStateException> { originalAgentCaller() }
+    }
+
     test("interleaved principals restore their enclosing binding after suspension and failure") {
         val caller = UserContext(UserId("caller"), TenantId("t"), TenantRole.Owner)
         val agent = caller.copy(userId = UserId("agent"), role = TenantRole.Member)

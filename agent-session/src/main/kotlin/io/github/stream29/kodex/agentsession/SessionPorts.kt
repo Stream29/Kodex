@@ -5,13 +5,19 @@ import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessDecision.Allowed
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
+import io.github.stream29.kodex.agentstorage.contract.AgentCallerVerifier
+import io.github.stream29.kodex.agentstorage.contract.AgentWriteDenied
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.UserContext
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.originalAgentCaller
+import io.github.stream29.kodex.identity.originalAgentCallerElement
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -19,6 +25,7 @@ import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 
@@ -70,36 +77,47 @@ public fun TurnStore.asTimelineHeadBus(): TimelineHeadBus =
 internal class AgentAccess(
     private val agents: AgentReadService,
     private val checkAdmission: () -> Unit,
-    private val activeAgentOwner: suspend (AgentId) -> UserContext?,
+    private val reviewer: AgentAccessReviewer,
 ) {
     fun caller(): UserContext {
         checkAdmission()
-        return currentUser()
+        return originalAgentCaller()
     }
 
-    suspend fun ownerOrNull(agentId: AgentId): UserContext? {
-        val caller = caller()
-        return activeAgentOwner(agentId)?.takeIf { it.tenantId == caller.tenantId }
+    suspend fun review(agentId: AgentId, action: AgentAction): Allowed? {
+        checkAdmission()
+        return reviewer.review(agentId, action) as? Allowed
     }
 
-    suspend fun owner(agentId: AgentId): UserContext = ownerOrNull(agentId) ?: throw AgentNotFound()
+    suspend fun require(agentId: AgentId, action: AgentAction): Allowed =
+        review(agentId, action) ?: throw AgentNotFound()
 
-    suspend fun <T> asOwner(agentId: AgentId, action: suspend () -> T): T =
-        withContext(userContextElement(owner(agentId))) { action() }
+    suspend fun <T> asOwner(agentId: AgentId, action: AgentAction, block: suspend () -> T): T =
+        require(agentId, action).asOwner(block)
 
     suspend fun requireStreamOwner(agentId: AgentId) {
-        if (owner(agentId).userId != currentUser().userId) throw AgentNotFound()
+        require(agentId, AgentAction.Personal)
     }
 
-    suspend fun record(agentId: AgentId): StoredAgent {
-        owner(agentId)
+    suspend fun record(agentId: AgentId, action: AgentAction): StoredAgent {
+        require(agentId, action)
         return agents.getAgentRecord(agentId) ?: throw AgentNotFound()
     }
 
-    suspend fun storage(agentId: AgentId, stream: Boolean = false): KodexAgentStorage {
-        if (stream) requireStreamOwner(agentId) else owner(agentId)
+    suspend fun storage(agentId: AgentId, action: AgentAction): KodexAgentStorage {
+        require(agentId, action)
         return agents.getAgentStorage(agentId) ?: throw AgentNotFound()
     }
+}
+
+internal suspend fun <T> Allowed.asOwner(block: suspend () -> T): T = try {
+    withContext(originalAgentCallerElement(caller) + userContextElement(owner)) { block() }
+} catch (denied: AgentWriteDenied) {
+    throw AgentNotFound(denied)
+}
+
+internal suspend fun recheckAgentCaller() {
+    currentCoroutineContext()[AgentCallerVerifier]?.verify?.invoke()
 }
 
 internal suspend fun AgentReadService.mutableStorage(agentId: AgentId): MutableKodexAgentStorage {

@@ -3,11 +3,14 @@
 package io.github.stream29.kodex.cli.server.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.cli.server.contract.CliCommand
 import io.github.stream29.kodex.cli.server.contract.CliContract
 import io.github.stream29.kodex.cli.server.contract.DynamicMcpCommand
 import io.github.stream29.kodex.cli.server.contract.DynamicMcpTool
 import io.github.stream29.kodex.cli.server.contract.formatCliArg
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.mcp.contract.McpCatalogSchemaSerializer
 import io.github.stream29.kodex.mcp.contract.McpClient
 import io.github.stream29.kodex.mcp.contract.McpClientState
@@ -27,21 +30,24 @@ import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 
-private suspend fun CliCoreBackend.currentMcpServers(): List<McpManagedServerState> {
+private suspend fun CliResourceBackend.currentMcpServers(): List<McpManagedServerState> {
     val servers = observeMcpServers()
     currentCoroutineContext().ensureActive()
     return servers.first()
 }
 
-internal suspend fun CliCoreBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = currentMcpServers().asSequence()
+internal suspend fun CliResourceBackend.discoverCliMcpCommands(): List<DynamicMcpCommand> = currentMcpServers().asSequence()
     .filter { isMountableMcpServerName(it.serverName) }
     .map { DynamicMcpCommand(it.serverName, it.toolListSummary()) }
     .toList()
 
 internal class CliDynamicMcpCommands(
-    private val backend: CliCoreBackend,
+    private val backend: CliResourceBackend,
     private val media: CliMediaGateway,
+    private val reviewer: AgentAccessReviewer,
 ) {
+    internal val imageAccess = CliAccess(AgentAction.Media, CliTarget.OptionalOrHost)
+
     suspend fun discover(): List<DynamicMcpCommand> = backend.discoverCliMcpCommands()
 
     suspend fun help(command: CliCommand.DynamicMcp): CliResult {
@@ -95,7 +101,9 @@ internal class CliDynamicMcpCommands(
         result: CallToolResult,
     ): CallToolResult {
         if (result.content.none { (it as? JsonObject)?.string("type") == "image" }) return result
-        val target = media.target(env, context.agentId?.let(::AgentId))
+        val agent = context.agentId?.let(::AgentId)
+        if (!imageAccess.review(context, reviewer, agent)) throw AgentNotFound()
+        val target = media.target(env, agent)
         val safeServer = server.map { ch -> if (ch.isLetterOrDigit() || ch == '-' || ch == '_') ch else '_' }.joinToString("")
         return result.copy(content = result.content.map { item ->
             val image = (item as? JsonObject)?.takeIf { it.string("type") == "image" } ?: return@map item

@@ -10,4 +10,4 @@ public sealed interface PendingAwaitRecord : PendingToolCall {
 }
 
 public val PendingAwaitRecord.hasImmediateOutcome: Boolean
-    get() = this is PendingAwait && immediateOutcome != null
+    get() = this is PendingAwait && (outcomeFrozen || immediateOutcome != null)

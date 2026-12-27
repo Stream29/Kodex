@@ -12,7 +12,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.contract.AgentAccessReviewer
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserCreation
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.contract.DynamicEventAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -20,8 +22,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.eventbus.contract.TimelineHeadBus
-import io.github.stream29.kodex.identity.UserContext
-import io.github.stream29.kodex.identity.userContextElement
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.tool.requestuserinput.InvalidAskUserException
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -47,33 +48,67 @@ public class AskOperations(
     private val callerContext: CallerContextPort = CallerContextPort { null },
     private val clock: Clock = Clock.System,
     checkAdmission: () -> Unit = {},
-    activeAgentOwner: suspend (AgentId) -> UserContext?,
+    reviewer: AgentAccessReviewer,
     private val onRootAskCreated: (BackendAskReceipt) -> Unit = {},
 ) : AskUserApplicationService {
-    private val access = AgentAccess(sessions, checkAdmission, activeAgentOwner)
+    private val access = AgentAccess(sessions, checkAdmission, reviewer)
 
     public suspend fun createAskUserWithRevertClock(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
     ): Pair<AskUserEntry, RevertClock> {
-        val caller = verifiedCaller()
-        return access.asOwner(agentId) {
-            createQuestion(agentId, caller, arguments, deliveryMode)
+        val creation = createQuestion(agentId, arguments, deliveryMode)
+        return creation.entry to creation.revertClock
+    }
+
+    /** Only the creator receives this local handle. No address can be supplied at disconnect. */
+    public class SynchronousAsk internal constructor(
+        public val askId: AskId,
+        public val revertClock: RevertClock,
+        public val disconnect: suspend () -> Unit,
+    )
+
+    public suspend fun createSynchronousAsk(agentId: AgentId, arguments: RequestUserInputArgs): SynchronousAsk {
+        val creation = createQuestion(agentId, arguments, AskUserDeliveryMode.SynchronousCli)
+        check(creation.created && creation.entry.isPending && creation.entry.deliveryMode == AskUserDeliveryMode.SynchronousCli)
+        val withdraw = checkNotNull(creation.withdrawPending)
+        return SynchronousAsk(creation.entry.askId, creation.revertClock) {
+            withContext(NonCancellable) {
+                try {
+                    withdraw(clock.now())
+                } catch (_: RevertClockMismatchException) {
+                    // A revert has retired this receipt.
+                } catch (_: NoSuchElementException) {
+                    // The Agent or its owner is no longer active.
+                }
+            }
         }
     }
 
     private suspend fun createQuestion(
         agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): AskUserCreation {
+        val caller = verifiedCaller()
+        return access.asOwner(agentId, AgentAction.Ask) {
+            createAsOwner(agentId, caller, arguments, deliveryMode)
+        }
+    }
+
+    private suspend fun createAsOwner(
+        agentId: AgentId,
         caller: AgentId?,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
-    ): Pair<AskUserEntry, RevertClock> {
+    ): AskUserCreation {
         val record = sessions.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (if (caller == null) record.parentAgentId != null else caller != record.agentId) {
             forbidden("An Agent may only create questions for itself; users may only target a root Agent.")
         }
         val storage = sessions.mutableStorage(agentId)
+        recheckAgentCaller()
         val creation = try {
             storage.createAskUser(
                 questions = arguments,
@@ -97,7 +132,15 @@ public class AskOperations(
                 AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
             }
         }
-        return entry to revertClock
+        if (!creation.created || deliveryMode != AskUserDeliveryMode.SynchronousCli || creation.withdrawPending != null) {
+            return creation
+        }
+        // Local stores use the same fixed receipt and need an explicit head publication.
+        return creation.copy(withdrawPending = { at ->
+            val removed = storage.removePendingAskUser(entry.askId, revertClock, at)
+            if (removed) headBus.notifyLocalWrite(agentId, storage)
+            removed
+        })
     }
 
     public override suspend fun create(
@@ -109,7 +152,7 @@ public class AskOperations(
     public suspend fun readAskUserAtCurrentRevertClock(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
         mapRevertMismatch {
             val caller = verifiedCaller()
-            val record = access.record(agentId)
+            val record = access.record(agentId, AgentAction.Ask)
             if (caller != null && caller != record.agentId && !record.isAnsweredBy(caller)) {
                 forbidden("An Agent can only read its own questions and questions from its direct children.")
             }
@@ -125,15 +168,19 @@ public class AskOperations(
     ): AskUserEntry {
         val (initialEntry, revertClock) = readAskUserAtCurrentRevertClock(agentId, askId) ?: unavailable()
         if (expectedRevertClock != null && revertClock != expectedRevertClock) unavailable()
-        if (!initialEntry.isPending) return initialEntry
-        return headBus.headInvalidations(agentId)
+        val answer = if (!initialEntry.isPending) initialEntry else headBus.headInvalidations(agentId)
             .withPeriodicReconcile()
             .mapNotNull {
-                val (entry, currentRevertClock) = readAskEntry(agentId, askId)
+                recheckAgentCaller()
+                val (entry, currentRevertClock) = readAskUserAtCurrentRevertClock(agentId, askId) ?: unavailable()
                 if (currentRevertClock != revertClock) unavailable()
-                (entry ?: unavailable()).takeUnless { it.isPending }
+                entry.takeUnless { it.isPending }
             }
             .first()
+        // A retained answer is also a delivery; do not trust the authorization of the creator.
+        recheckAgentCaller()
+        access.require(agentId, AgentAction.Ask)
+        return answer
     }
 
     private fun unavailable(): Nothing =
@@ -142,7 +189,7 @@ public class AskOperations(
     public suspend fun listAskUsers(agentId: AgentId?): List<BackendAskReceipt> = mapRevertMismatch {
         val caller = verifiedCaller()
         if (agentId != null) {
-            val record = access.record(agentId)
+            val record = access.record(agentId, AgentAction.Ask)
             val ownHistory = caller != null && caller == record.agentId
             if (!ownHistory && !record.isAnsweredBy(caller)) {
                 forbidden("The question list is only available to the asking Agent or its designated answerer.")
@@ -163,13 +210,14 @@ public class AskOperations(
         expectedRevertClock: RevertClock?,
     ): AskUserEntry = mapRevertMismatch {
         val caller = verifiedCaller()
-        val owner = access.owner(agentId)
+        val decision = access.require(agentId, AgentAction.Ask)
         val record = sessions.getAgentRecord(agentId) ?: throw AgentNotFound()
         if (!record.isAnsweredBy(caller)) {
             forbidden("Only the user may answer a root Agent, and only the direct parent may answer a subagent.")
         }
-        withContext(userContextElement(owner)) {
+        decision.asOwner {
             val storage = sessions.mutableStorage(agentId)
+            recheckAgentCaller()
             val answered = try {
                 storage.answerAskUser(askId, response, clock.now(), expectedRevertClock = expectedRevertClock)
             } catch (_: AskUserUnavailable) {
@@ -190,26 +238,6 @@ public class AskOperations(
         expectedRevertClock: RevertClock,
         response: RequestUserInputResponse,
     ): AskUserEntry = answer(agentId, askId, response, expectedRevertClock)
-
-    public suspend fun disconnectSynchronousAsk(agentId: AgentId, askId: AskId, revertClock: RevertClock) {
-        withContext(NonCancellable) {
-            val owner = access.ownerOrNull(agentId) ?: return@withContext
-            withContext(userContextElement(owner)) cleanup@{
-                val storage = sessions.getAgentStorage(agentId) ?: return@cleanup
-                val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {
-                    "Agent $agentId storage is read-only."
-                }
-                val removed = try {
-                    mutable.removePendingAskUser(askId, revertClock, clock.now())
-                } catch (_: RevertClockMismatchException) {
-                    false
-                } catch (_: NoSuchElementException) {
-                    false
-                }
-                if (removed) headBus.notifyLocalWrite(agentId, mutable)
-            }
-        }
-    }
 
     private suspend fun readAskEntry(agentId: AgentId, askId: AskId): Pair<AskUserEntry?, RevertClock> =
         sessions.withAgentReadSnapshot(agentId) {
@@ -241,7 +269,7 @@ public class AskOperations(
     }
 
     private suspend fun verifiedCaller(): AgentId? = callerContext.currentCaller()?.let {
-        access.owner(it.agentId)
+        access.require(it.agentId, AgentAction.Personal)
         invocations.requireLive(it.agentId, it.invocationId)
         it.agentId
     }

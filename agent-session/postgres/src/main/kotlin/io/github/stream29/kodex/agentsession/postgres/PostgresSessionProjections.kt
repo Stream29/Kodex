@@ -24,8 +24,10 @@ import io.github.stream29.kodex.agentstorage.postgres.readAgentStates
 import io.github.stream29.kodex.agentstorage.postgres.sessionCatalogSummaryColumns
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionSummaryRow
+import io.github.stream29.kodex.agentstorage.postgres.visibleAgents
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.originalAgentCaller
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -40,6 +42,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.anyFrom
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.exists
 import org.jetbrains.exposed.v1.core.inList
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -85,9 +88,12 @@ internal class PostgresSessionProjections(
     private fun selectCatalogRows(includeArchived: Boolean, columns: List<Column<*>>): Query =
         SessionCatalogViewTable.select(columns)
             .where {
-                val caller = currentUser()
+                val caller = originalAgentCaller()
                 (SessionCatalogViewTable.tenantId eq caller.tenantId.value) and
                     (SessionCatalogViewTable.ownerUserId eq caller.userId.value) and
+                    exists(AgentsTable.select(AgentsTable.agentId).where {
+                        (AgentsTable.agentId eq SessionCatalogViewTable.rootAgentId) and visibleAgents(AgentAction.Personal)
+                    }) and
                     (if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull())
             }
             .orderBy(
@@ -142,7 +148,7 @@ internal class PostgresSessionProjections(
                     else -> sessionType inList listOf(AgentSessionType.Active.wireName, AgentSessionType.Scheduled.wireName)
                 }
                 select(agentId, parentAgentId, sessionType, name, cwdEnvironment, cwdPath, createdAt, updatedAt)
-                    .where { (tenantId eq currentUser().tenantId.value) and filter }
+                    .where { visibleAgents(AgentAction.ListAgents) and filter }
                     .orderBy(updatedAt to SortOrder.DESC_NULLS_LAST, agentId to SortOrder.DESC)
                     .limit(query.limit + 1).offset(query.offset.toLong()).toList()
             }
@@ -181,7 +187,7 @@ internal class PostgresSessionProjections(
             val entry = SessionCatalogViewTable.select(catalogColumns)
                 .where {
                     (SessionCatalogViewTable.rootAgentId eq rootAgentId.value) and
-                        (SessionCatalogViewTable.tenantId eq currentUser().tenantId.value)
+                        (SessionCatalogViewTable.tenantId eq originalAgentCaller().tenantId.value)
                 }
                 .single().toPostgresSessionCatalogRow()
             entry to checkNotNull((connection.connection as Connection).readAgentState(rootAgentId))

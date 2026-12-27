@@ -2,12 +2,11 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.BackendStopping
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.AgentCallerVerifier
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserUnavailable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
-import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
 import io.github.stream29.kodex.app.backend.persistence.BusinessCommandAdmission
 import io.github.stream29.kodex.backend.http.BusinessCacheControl
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -31,6 +30,7 @@ import io.github.stream29.kodex.backend.http.singleLineDiagnostic
 import io.github.stream29.kodex.eventbus.contract.DynamicEventErrorCode
 import io.github.stream29.kodex.eventbus.contract.DynamicEventException
 import io.github.stream29.kodex.identity.UserContext
+import io.github.stream29.kodex.identity.originalAgentCallerElement
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
@@ -43,6 +43,7 @@ import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeExpectedSubject
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.contract.http.requiresExpectedSubject
+import io.github.stream29.kodex.terminal.TerminalCallerVerifier
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
@@ -74,6 +75,7 @@ import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.CoroutineContext
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 import kotlin.time.TimeSource
@@ -115,9 +117,23 @@ internal class CloudBusinessRoutes(
     private val observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
 ) {
     private val registered = mutableSetOf<String>()
+    private val completeRegistration by lazy {
+        // Registration finishes before Ktor serves requests. Binary file routes are not RPCs.
+        val missing = businessAccessBindings.keys - registered
+        check(missing.isEmpty()) { "Missing business routes: $missing" }
+    }
 
-    internal suspend fun CloudBusinessCall.canSeeAgent(id: AgentId): Boolean =
-        database.activeAgentOwner(id)?.tenantId == user.tenantId
+    private suspend fun CloudBusinessCall.verifyCredential() {
+        if (!translateAuthRejection { identity.credential?.verify?.invoke() == true }) {
+            rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
+        }
+    }
+
+    private fun CloudBusinessCall.callerContext(): CoroutineContext {
+        val principal = userContextElement(user)
+        val verify: suspend () -> Unit = { withContext(principal) { verifyCredential() } }
+        return principal + originalAgentCallerElement(user) + AgentCallerVerifier(verify) + TerminalCallerVerifier(verify)
+    }
 
     /**
      * Cancel the HTTP wait, never launch or detach the work here. Use the original owner/admission
@@ -137,6 +153,7 @@ internal class CloudBusinessRoutes(
         serve: suspend RoutingCall.(BusinessObservation, UserContext) -> Unit,
     ) {
         require(method == HttpMethod.Get || method == HttpMethod.Put)
+        check(id !in businessAccessBindings) { "Binary route shadows business operation: $id" }
         val upload = method == HttpMethod.Put
         endpoint(id, path.removePrefix(BusinessHttpPrefix), method, sse = false, requiresCommandNonce = upload,
             preserveBinaryPreflightRejection = upload,
@@ -144,7 +161,7 @@ internal class CloudBusinessRoutes(
         ) { observation ->
             observation.beginUnary(businessHttpProtocol())
             val identity = prepareIdentity(observation)
-            withContext(userContextElement(identity.user)) {
+            withContext(userContextElement(identity.user) + originalAgentCallerElement(identity.user)) {
                 if (upload) admitCommand(observation)
                 identity.recheckProcessCredential()
                 // The HTTP/1 disconnect probe reads a byte. Only the uploader may read the PUT body.
@@ -170,13 +187,21 @@ internal class CloudBusinessRoutes(
         observation.beginUnary(call.businessHttpProtocol())
         val finished = withTimeoutOrNull(spec.wait) {
             val (context, parameters, body) = prepare(spec, observation)
-            val value = withContext(userContextElement(context.user)) {
+            val value = withContext(context.callerContext()) {
                 if (spec.recovery == BusinessRecovery.NeverReplay) admitCommand(observation)
                 context.identity.recheckProcessCredential()
                 observation.measure(BusinessStage.Handler) {
                     withClientDisconnectCancellation {
-                        database.requireBusinessTarget(parameters)
-                        context.handle(parameters, body)
+                        database.reviewBusinessAccess(spec, parameters, body)
+                        val result = context.handle(parameters, body)
+                        try {
+                            context.verifyCredential()
+                        } catch (failure: BusinessRejected) {
+                            // Loss of the credential after a command cannot prove it wasn't applied.
+                            if (spec.recovery == BusinessRecovery.RetrySameQuery) throw failure
+                            throw BusinessRejected(failure.code, BusinessEffect.Unknown, message = failure.message)
+                        }
+                        result
                     }
                 }
             }
@@ -209,11 +234,11 @@ internal class CloudBusinessRoutes(
             val prepared = withTimeoutOrNull(observation.remaining(spec.wait)) { prepare(spec, observation) }
                 ?: throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
             val (context, parameters, body) = prepared
-            withContext(userContextElement(context.user)) {
+            withContext(context.callerContext()) {
                 subscriptions.registered(context.user, checkNotNull(context.identity.credential), observation.remaining(spec.wait)) { lease ->
                     writeBusinessStream(spec, observation, subscriptions, lease, timing) {
                         observation.measure(BusinessStage.Handler) {
-                            database.requireBusinessTarget(parameters)
+                            database.reviewBusinessAccess(spec, parameters, body)
                             context.open(parameters, body)
                         }
                     }
@@ -251,6 +276,7 @@ internal class CloudBusinessRoutes(
                 )
                 call.trackBusinessDisconnect()
                 try {
+                    completeRegistration
                     observation.inContext { call.serve(observation) }
                 } catch (failure: CancellationException) {
                     if (observation.isWriteInterrupted(call, failure)) observation.finishInterrupted(call)

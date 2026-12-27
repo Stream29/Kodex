@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.agentsession.postgres
 
-import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.AgentAction
 
+import io.github.stream29.kodex.agentstorage.postgres.agentScopeSql
 import io.github.stream29.kodex.agentstorage.postgres.agentState
 import io.github.stream29.kodex.agentstorage.postgres.agentStateJoinSql
+import io.github.stream29.kodex.agentstorage.postgres.bindAgentScope
 
 import io.github.stream29.kodex.agentstorage.postgres.pendingAskSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionType
@@ -107,6 +109,8 @@ internal fun JdbcTransaction.readAgentNeighborhood(
     }
     val ids = if (includeChildren) jdbc.createArrayOf("integer", running.map { it.value }.toTypedArray()) else null
     try {
+        // require_agent_owner enforces one immutable owner per tree. Scope the seed before
+        // counting or limiting its children; the directory itself carries no ownership columns.
         return jdbc.prepareStatement(
             """
             WITH selected AS MATERIALIZED (
@@ -120,7 +124,7 @@ internal fun JdbcTransaction.readAgentNeighborhood(
                        a.cwd_environment,
                        a.cwd_path
                 FROM agents a
-                WHERE a.agent_id = ? AND a.tenant_id = ?
+                WHERE a.agent_id = ? AND ${agentScopeSql("a")}
             ), $candidates
             SELECT a.agent_id,
                    selected.root_agent_id,
@@ -160,8 +164,8 @@ internal fun JdbcTransaction.readAgentNeighborhood(
         ).use { statement ->
             statement.setLong(1, selectedHead)
             statement.setInt(2, agentId.value)
-            statement.setString(3, currentUser().tenantId.value)
-            if (ids != null) statement.setArray(4, ids)
+            val next = statement.bindAgentScope(3, AgentAction.History)
+            if (ids != null) statement.setArray(next, ids)
             statement.executeQuery().use result@{ rows ->
                 if (!rows.next()) return@result null
                 val children = mutableListOf<StoredAgentSummary>()

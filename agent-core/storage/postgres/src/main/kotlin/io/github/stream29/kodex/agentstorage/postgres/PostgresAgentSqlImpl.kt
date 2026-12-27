@@ -14,7 +14,10 @@ import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultJson
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlResultRows
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaOutcome
 import io.github.stream29.kodex.agentstorage.contract.AgentSqlSchemaResult
-import io.github.stream29.kodex.identity.currentUserOrNull
+import io.github.stream29.kodex.identity.AgentAction
+import io.github.stream29.kodex.identity.AgentScope
+import io.github.stream29.kodex.identity.originalAgentCaller
+import io.github.stream29.kodex.identity.reviewAgentAccess
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -112,7 +115,6 @@ public class PostgresAgentSql(
         calls: Set<String>,
         read: (ResultSet) -> T,
     ): T = withContext(Dispatchers.Default) {
-        val caller = currentUserOrNull() ?: denied()
         val pool = database.readOnlyDataSource ?: throw SqlRejection(
             AgentSqlError.UNAVAILABLE, "The read-only PostgreSQL pool (kodex_sql_ro) is not configured.",
         )
@@ -123,16 +125,33 @@ public class PostgresAgentSql(
                 val active = AtomicReference<Statement?>()
                 val worker = async(dispatcher) {
                     withConnection(pool) { conn ->
+                        val caller = try {
+                            originalAgentCaller()
+                        } catch (_: IllegalStateException) {
+                            denied()
+                        }
+                        val scope = when (reviewAgentAccess(caller, AgentAction.Sql)) {
+                            AgentScope.None -> denied()
+                            AgentScope.Self -> "Self"
+                            AgentScope.Tenant -> "Tenant"
+                        }
                         val remaining = (-deadline.elapsedNow()).inWholeMilliseconds
                         if (remaining <= 0) deadlineExceeded()
                         conn.createStatement().use { setup ->
                             active.set(setup)
-                            setup.execute("SET LOCAL TRANSACTION READ ONLY")
-                            setup.execute("SET LOCAL kodex.current_tenant_id = ${pgLiteral(caller.tenantId.value)}")
-                            setup.execute("SET LOCAL kodex.current_user_id = ${pgLiteral(caller.userId.value)}")
+                            setup.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
                             setup.execute("SET LOCAL statement_timeout = '${remaining}ms'")
                             setup.execute("SET LOCAL lock_timeout = '${PostgresAgentSqlLockTimeoutMillis}ms'")
                             setup.execute("SET LOCAL idle_in_transaction_session_timeout = '${PostgresAgentSqlIdleInTransactionTimeoutMillis}ms'")
+                        }
+                        conn.prepareStatement(BindReadOnlySql).use { bind ->
+                            active.set(bind)
+                            currentCoroutineContext().ensureActive()
+                            bind.setString(1, caller.tenantId.value)
+                            bind.setString(2, caller.userId.value)
+                            bind.setString(3, caller.role.name.lowercase())
+                            bind.setString(4, scope)
+                            bind.execute()
                         }
                         conn.prepareStatement(CheckReadOnlySql).use { guard ->
                             active.set(guard)
@@ -149,6 +168,7 @@ public class PostgresAgentSql(
                             active.set(statement)
                             currentCoroutineContext().ensureActive()
                             statement.fetchSize = fetchSize
+                            statement.setEscapeProcessing(false)
                             if (!statement.execute(sql)) invalidStatement()
                             statement.resultSet.use(read)
                         }
@@ -276,9 +296,6 @@ public class PostgresAgentSql(
 
 private val AgentSqlLogger = KotlinLogging.logger {}
 
-// PostgreSQL SET cannot take a bind parameter. E strings have explicit backslash semantics.
-private fun pgLiteral(value: String): String = "E'" + value.replace("\\", "\\\\").replace("'", "''") + "'"
-
 internal fun postgresAgentSqlDiagnostic(
     error: Throwable,
     secrets: Collection<String>,
@@ -332,13 +349,32 @@ private fun denied(): Nothing = throw SqlRejection(AgentSqlError.DENIED, "Outsid
 private fun invalidStatement(): Nothing = throw SqlRejection(AgentSqlError.INVALID_INPUT, "Pass one valid read-only SQL statement.")
 private fun tooLarge(): Nothing = throw SqlRejection(AgentSqlError.VALUE_TOO_LARGE, "A cell or row exceeds the result allowance.")
 
+// set_config(..., true) is SET LOCAL with parameters, not identity literals in pg_stat_activity.
+private const val BindReadOnlySql = """
+    SELECT pg_catalog.set_config('kodex.current_tenant_id', ?, true),
+           pg_catalog.set_config('kodex.current_user_id', ?, true),
+           pg_catalog.set_config('kodex.current_tenant_role', ?, true),
+           pg_catalog.set_config('kodex.agent_sql_scope', ?, true),
+           pg_catalog.set_config('kodex.agent_sql_nonce', pg_catalog.gen_random_uuid()::text, true)
+"""
+
+// Keep the GUC namespace bounded even across pooled transactions. An empty positive set
+// yields NULL from bool_and and fails the guard; a missing bucket cannot match a row.
 // Read-only transactions still allow session settings, notifications and advisory locks. Check the
 // actual login and executable routines in this transaction; relation access remains PostgreSQL's ACL.
 private const val CheckReadOnlySql = """
+    WITH proofs AS MATERIALIZED (
+        SELECT token FROM agent_sql_owner_ids() AS owners(token)
+    ), buckets AS (
+        SELECT left(token, 2) AS prefix, ':' || string_agg(token, ':') || ':' AS proofs
+        FROM proofs GROUP BY left(token, 2)
+    )
     SELECT current_user = session_user AND current_user = ?
        AND current_setting('default_transaction_read_only') = 'on'
        AND current_setting('transaction_read_only') = 'on'
+       AND current_setting('transaction_isolation') = 'repeatable read'
        AND current_setting('standard_conforming_strings') = 'on'
+       AND (SELECT bool_and(set_config('kodex.agent_owners_' || prefix, proofs, true) = proofs) FROM buckets)
        AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls)
        AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members WHERE member = r.oid)
        AND NOT EXISTS (
@@ -406,6 +442,10 @@ private fun inspectStatement(sql: String): Set<String> {
                     i++
                     while (i < chars.size && Parser.isIdentifierContChar(chars[i])) i++
                     identifier = sql.substring(start, i).lowercase()
+                }
+                when (identifier) {
+                    "current_setting", "set_config", "pg_settings", "pg_show_all_settings", "pg_file_settings",
+                    "agent_sql_owner_ids", "agent_sql_owner_token" -> denied()
                 }
                 if (first == null) first = identifier
             }
@@ -495,7 +535,7 @@ private val SchemaGuide = AgentSqlSchemaResult(
     } + mapOf(
         "Snapshot.LlmSettings" to listOf("$.cwd.environmentId", "$.cwd.path", "$.runner.type", "$.runner.providerConfig"),
         "Snapshot.AskUser" to listOf("$.entries[*].ask_id", "$.entries[*].answer"),
-        "Snapshot.PendingTools" to listOf("$.items[*].type", "$.items[*].call_id"),
+        "Snapshot.PendingTools" to listOf("$.items[*].type", "$.items[*].call_id", "$.items[*].outcome_frozen"),
         "Continuation" to listOf("$.type", "$.reason", "$.historyUpperBound", "$.lastDispatchedCommitIndex"),
         "IndexEvent.NoSteer.ProgressNote" to listOf("$.message", "$.system_notice"),
         "Work.Event.TerminalExited" to listOf("$.terminal_id", "$.status", "$.exit_code", "$.session_id"),
@@ -505,7 +545,7 @@ private val SchemaGuide = AgentSqlSchemaResult(
     ),
     examples = listOf(
         AgentSqlExample(
-            title = "Recently updated sessions across your tenant (owner_user_id identifies the session owner)",
+            title = "Recently updated visible sessions (your own, or your tenant's for admins and owners)",
             sql = "SELECT root_agent_id, owner_user_id, cwd_environment, cwd_path, provider_config, name, session_type, frontier_is_error, updated_at FROM session_catalog_view " +
                 "WHERE archived_at IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),

@@ -10,6 +10,10 @@ import io.github.stream29.kodex.terminal.TerminalRejected
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.activeAgentOwner
+import io.github.stream29.kodex.agentstorage.postgres.visibleAgents
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -18,8 +22,11 @@ import io.github.stream29.kodex.env.protocol.TerminalOutputFollowChunkBytes
 import io.github.stream29.kodex.env.protocol.TerminalOutputPullTimeoutMillis
 import io.github.stream29.kodex.env.protocol.TerminalOutputPullWaitMillis
 import io.github.stream29.kodex.environment.host.EnvironmentInventory
+import io.github.stream29.kodex.identity.AgentAction
 import io.github.stream29.kodex.identity.UserContext
 import io.github.stream29.kodex.identity.currentUser
+import io.github.stream29.kodex.identity.isVisibleTo
+import io.github.stream29.kodex.identity.originalAgentCaller
 import io.github.stream29.kodex.identity.userContextElement
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
@@ -53,17 +60,22 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -73,6 +85,12 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
+import org.jetbrains.exposed.v1.core.and
+import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.exists
+import org.jetbrains.exposed.v1.core.inList
+import org.jetbrains.exposed.v1.core.isNull
+import org.jetbrains.exposed.v1.jdbc.select
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
@@ -101,6 +119,7 @@ internal enum class TerminalMetaProjection(val fields: List<String>) {
             "ref",
             "environmentId",
             "agentId",
+            "rootAgentId",
             "name",
             "command",
             "cwd",
@@ -120,6 +139,7 @@ internal enum class TerminalMetaProjection(val fields: List<String>) {
             "dispatchTicket",
             "environmentId",
             "agentId",
+            "rootAgentId",
             "name",
             "command",
             "cwd",
@@ -164,12 +184,25 @@ internal fun isTerminalRunningMeta(
     return true
 }
 
+// A missing or malformed owner is not evidence of an independent CLI terminal.
+private fun EnvironmentTerminalRef.matchesOwner(agent: AgentId?): Boolean {
+    if (value.startsWith("cli:")) return agent == null
+    if (agent == null) return false
+    val address = parseAgentAddressOrNull()
+    return address == null || address.agentId == agent.value
+}
+
 internal fun parseTerminalMeta(
     m: Map<String, String>,
     resolveEnvironmentName: (String) -> String,
 ): TerminalRecord? {
     val ref = runCatching { EnvironmentTerminalRef(m["ref"] ?: return null) }.getOrNull() ?: return null
     val envId = m["environmentId"] ?: return null
+    val owner = m["agentId"] ?: return null
+    val agentId = owner.takeIf { it.isNotEmpty() }?.let {
+        AgentId(it.toIntOrNull()?.takeIf { id -> id >= 0 && id.toString() == owner } ?: return null)
+    }
+    if (!ref.matchesOwner(agentId) || (agentId == null && !m["rootAgentId"].isNullOrEmpty())) return null
     val command = m["command"] ?: ""
     val lifecycle = when (m["status"]) {
         "running" -> TerminalLifecycle.Running
@@ -182,7 +215,7 @@ internal fun parseTerminalMeta(
             ref = ref,
             environmentId = envId,
             environmentName = resolveEnvironmentName(envId),
-            agentId = m["agentId"]?.toIntOrNull()?.let(::AgentId),
+            agentId = agentId,
             name = m["name"]?.takeIf { it.isNotEmpty() } ?: command,
             command = command,
             cwd = m["cwd"] ?: "~",
@@ -208,6 +241,7 @@ public class RedisEnvironmentTerminalStore(
     private val bus: RedisPubSubBus,
     namespace: String,
     private val inventory: EnvironmentInventory,
+    private val database: PostgresDatabase,
     private val activeLease: Duration = EnvironmentTerminalActiveLease,
     private val postTerminalRetention: Duration = EnvironmentTerminalRetention,
     private val clock: Clock? = null,
@@ -261,9 +295,47 @@ public class RedisEnvironmentTerminalStore(
         filter { it.status != EnvironmentStatus.Revoked && (id == null || id == it.environmentId) }
             .associate { it.environmentId to it.terminalName() }
 
-    private suspend fun visibleEnvironment(ref: EnvironmentTerminalRef): EnvironmentId? {
-        val raw = conn().async().hget(metaKey(ref), "environmentId".encodeToByteArray()).awaitRedisCancellable() ?: return null
-        return inventory.bindEnvironment(currentUser(), EnvironmentId(raw.decodeToString()))?.environmentId
+    private suspend fun visibleEnvironment(ref: EnvironmentTerminalRef): EnvironmentId? =
+        get(ref)?.environmentId?.let(::EnvironmentId)
+
+    private fun activeCaller() = with(originalAgentCaller()) {
+        exists(AuthUsers.select(AuthUsers.userId).where {
+            (AuthUsers.userId eq userId.value) and (AuthUsers.tenantId eq tenantId.value) and
+                (AuthUsers.role eq role.name.lowercase()) and AuthUsers.isActive()
+        }) and exists(AuthTenants.select(AuthTenants.tenantId).where {
+            (AuthTenants.tenantId eq tenantId.value) and AuthTenants.deletingAt.isNull()
+        })
+    }
+
+    private suspend fun visibleTerminalAgents(ids: Set<AgentId>): Set<AgentId> {
+        if (ids.isEmpty()) return emptySet()
+        return database.suspendTransaction {
+            AgentsTable.select(AgentsTable.agentId).where {
+                (AgentsTable.agentId inList ids.map { it.value }) and visibleAgents(AgentAction.Terminal) and activeCaller()
+            }.mapTo(hashSetOf()) { AgentId(it[AgentsTable.agentId]) }
+        }
+    }
+
+    private suspend fun visibleRecord(ref: EnvironmentTerminalRef, metadata: Map<String, String>): TerminalRecord? {
+        if (metadata["ref"] != ref.value) return null
+        val id = metadata["environmentId"]?.let(::EnvironmentId) ?: return null
+        val descriptor = inventory.bindEnvironment(originalAgentCaller(), id) ?: return null
+        val record = parseTerminalMeta(metadata) { descriptor.terminalName() } ?: return null
+        if (!canAccessAgentTerminal(record.summary.agentId)) return null
+        return record
+    }
+
+    private suspend fun canAccessAgentTerminal(agent: AgentId?): Boolean =
+        agent == null || agent in visibleTerminalAgents(setOf(agent))
+
+    override suspend fun requireAccess(summary: EnvironmentTerminalSummary) {
+        verifyCaller()
+        if (!summary.ref.matchesOwner(summary.agentId) ||
+            inventory.bindEnvironment(originalAgentCaller(), EnvironmentId(summary.environmentId)) == null ||
+            !canAccessAgentTerminal(summary.agentId)
+        ) {
+            throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+        }
     }
 
     private fun clockOverrideArg(): ByteArray =
@@ -301,6 +373,7 @@ public class RedisEnvironmentTerminalStore(
         prepareDeadlineEpochMs: Long?,
     ): EnvironmentTerminalSummary? {
         require(dispatchTicket.isNotBlank()) { "dispatchTicket must not be blank." }
+        if (!ref.matchesOwner(agentId) || (agentId == null && rootAgentId != null)) return null
         val caller = currentUser()
         val environment = inventory.bindEnvironment(caller, environmentId) ?: return null
         val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
@@ -340,10 +413,16 @@ public class RedisEnvironmentTerminalStore(
         )
         val rc = (raw?.getOrNull(0) as? Number)?.toLong()
         return when (rc) {
-            1L -> {
+            1L -> try {
                 val createdAtMs = (raw.getOrNull(1) as? ByteArray)?.decodeToString()?.toLongOrNull()
                     ?: throw IllegalStateException("Missing createdAtMs in Redis ticket claim response for ${ref.value}.")
                 val hardDeadlineMs = (raw.getOrNull(2) as? ByteArray)?.decodeToString()?.takeIf(String::isNotEmpty)?.toLongOrNull()
+                // Neither CLI nor tool dispatch may start until the ledger can prove the original environment.
+                database.bindTerminalEvent(ref, environmentId.value)
+                verifyCaller()
+                if (!canAccessAgentTerminal(agentId) || !isTerminalRunning(ref, environmentId, agentId)) {
+                    throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+                }
                 EnvironmentTerminalSummary(
                     ref = ref,
                     environmentId = environmentId.value,
@@ -357,6 +436,15 @@ public class RedisEnvironmentTerminalStore(
                     createdAt = Instant.fromEpochMilliseconds(createdAtMs),
                     hardDeadlineAt = hardDeadlineMs?.let(Instant::fromEpochMilliseconds),
                 )
+            } catch (failure: Throwable) {
+                withContext(NonCancellable) {
+                    try {
+                        rollbackSpawn(ref, environmentId, agentId, dispatchTicket)
+                    } catch (cleanup: Throwable) {
+                        failure.addSuppressed(cleanup)
+                    }
+                }
+                throw failure
             }
             -1L, -2L, -3L, -4L -> null
             else -> throw IllegalStateException("Unexpected Redis ticket claim outcome ($rc) for ${ref.value}.")
@@ -402,10 +490,7 @@ public class RedisEnvironmentTerminalStore(
         }
     }
 
-    /**
-     * Convenience wrapper for non-PG unit/buffer tests: generates a random ticket and claims it
-     * directly into `dispatching` with a rolling lease in a single Redis call.
-     */
+    /** Generates a ticket and uses the same claim and event binding as normal dispatch. */
     override suspend fun createPendingRunning(
         ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
@@ -545,10 +630,36 @@ public class RedisEnvironmentTerminalStore(
      * while unconditionally recording the `Killed` fact in `terminal-event-outbox`.
      */
     override suspend fun markKilled(ref: EnvironmentTerminalRef): Boolean {
-        val environment = visibleEnvironment(ref) ?: return false
-        if (killBatch(ref, environment).isEmpty()) return false
+        val summary = get(ref) ?: throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+        if (killBatch(ref, EnvironmentId(summary.environmentId), summary.agentId).isEmpty()) return false
         runBestEffortRevoke(ref)
         return true
+    }
+
+    override suspend fun retireAgentTerminals(
+        agentId: AgentId,
+        environmentId: EnvironmentId,
+        dispatchKill: suspend (EnvironmentTerminalRef) -> Unit,
+    ) {
+        // This is an already accepted reconfiguration running as the target's active owner.
+        val owner = currentUser()
+        if (database.activeAgentOwner(agentId) != owner || inventory.bindEnvironment(owner, environmentId) == null) return
+        for (terminal in indexedTerminals(setOf(environmentId.value), agentId)) {
+            currentCoroutineContext().ensureActive()
+            val ref = terminal.ref
+            try {
+                withContext(NonCancellable) {
+                    if (killBatch(ref, environmentId, agentId).isNotEmpty()) {
+                        runBestEffortRevoke(ref)
+                        dispatchKill(ref)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                terminalStoreLogger.warn(failure) { "Could not close retired terminal ${ref.value}." }
+            }
+        }
     }
 
     private suspend fun runBestEffortRevoke(ref: EnvironmentTerminalRef) {
@@ -652,11 +763,12 @@ public class RedisEnvironmentTerminalStore(
 
     private data class KilledTerminal(val ref: EnvironmentTerminalRef, val environmentId: EnvironmentId, val caller: String)
 
-    private suspend fun reapHardDeadlines(): List<KilledTerminal> = killBatch(null, null)
+    private suspend fun reapHardDeadlines(): List<KilledTerminal> = killBatch(null, null, null)
 
     private suspend fun killBatch(
         ref: EnvironmentTerminalRef?,
         environment: EnvironmentId?,
+        agent: AgentId?,
     ): List<KilledTerminal> {
         val killed = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_KILL,
@@ -670,6 +782,7 @@ public class RedisEnvironmentTerminalStore(
                 IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
                 ReapBatchSize.toString().encodeToByteArray(),
                 environment?.value.orEmpty().encodeToByteArray(),
+                agent?.value?.toString().orEmpty().encodeToByteArray(),
             ),
         ).orEmpty()
         if (killed.isNotEmpty()) triggerTerminalEventDrain()
@@ -717,17 +830,28 @@ public class RedisEnvironmentTerminalStore(
         agentId = agentId,
     )
 
+    /**
+     * Unacknowledged exits visible through both the original environment and any associated
+     * Agent. The event reader still verifies reservations and authorizes committed facts.
+     */
     public suspend fun pendingExits(refs: Set<EnvironmentTerminalRef>): Set<EnvironmentTerminalRef> {
         if (refs.isEmpty()) return emptySet()
-        if (refs.size == 1) {
-            val exists = conn().async().hexists(provenanceKey(), refs.single().value.encodeToByteArray()).awaitRedisCancellable()
-            return if (exists == true) refs else emptySet()
-        }
+        // Provenance survives metadata expiry and is removed only after the ledger commits.
         val pending = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_PENDING_EXITS, ScriptOutputType.MULTI, arrayOf(provenanceKey()),
             refs.map { it.value.encodeToByteArray() }.toTypedArray(),
         )
-        return checkNotNull(pending).mapTo(hashSetOf()) { EnvironmentTerminalRef(it.decodeToString()) }
+        val bindings = checkNotNull(pending).chunked(2).associate { (ref, env) ->
+            EnvironmentTerminalRef(ref.decodeToString()) to EnvironmentId(env.decodeToString())
+        }
+        if (bindings.isEmpty()) return emptySet()
+        val environments = activeEnvironments(bindings.values.toSet())
+        val candidates = bindings.filterValues { it.value in environments }.keys
+        // The Lua projection checks the canonical address against provenance, including
+        // ownerAgentId even when notifyOnExit is false. Opaque addresses are not admitted.
+        val agents = candidates.associateWith { it.parseAgentAddressOrNull()?.agentId?.let(::AgentId) }
+        val visible = visibleTerminalAgents(agents.values.filterNotNullTo(hashSetOf()))
+        return agents.filterValues { it == null || it in visible }.keys
     }
 
     /** Verify the frozen bytes and ticket before delivery, ACK only after PG commits. */
@@ -928,12 +1052,8 @@ public class RedisEnvironmentTerminalStore(
     override suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
         getRecord(ref)?.summary
 
-    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? {
-        val metadata = readMeta(ref, TerminalMetaProjection.Record)
-        val id = metadata["environmentId"]?.let(::EnvironmentId) ?: return null
-        val descriptor = inventory.bindEnvironment(currentUser(), id) ?: return null
-        return parseTerminalMeta(metadata) { descriptor.terminalName() }
-    }
+    override suspend fun getRecord(ref: EnvironmentTerminalRef): TerminalRecord? =
+        visibleRecord(ref, readMeta(ref, TerminalMetaProjection.Record))
 
     override suspend fun getDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails? =
         getRecord(ref)?.toDetails()
@@ -946,63 +1066,107 @@ public class RedisEnvironmentTerminalStore(
     private val newestFirst = compareByDescending<EnvironmentTerminalSummary> { it.createdAt }.thenBy { it.ref.value }
 
     override suspend fun list(environmentId: EnvironmentId?, agentId: AgentId?): List<EnvironmentTerminalSummary> =
-        listWithEarliestExpiry(inventory.snapshot(currentUser()).terminalNames(environmentId), agentId).summaries
+        listWithEarliestExpiry(inventory.snapshot(originalAgentCaller()).terminalNames(environmentId), agentId).summaries
 
-    private suspend fun listWithEarliestExpiry(names: Map<EnvironmentId, String>, agentId: AgentId?): TerminalListSnapshot {
-        if (names.isEmpty()) return TerminalListSnapshot(emptyList(), null)
-        val async = conn().async()
+    private suspend fun activeEnvironments(ids: Set<EnvironmentId>): Set<String> {
+        val caller = originalAgentCaller()
+        return database.suspendTransaction {
+            with(OwnedEnvironments) {
+                select(environmentId, ownerKind, tenantId, userId).where {
+                    (environmentId inList ids.map { it.value }) and (tenantId eq caller.tenantId.value) and
+                        revokedAt.isNull() and activeCaller()
+                }.mapNotNullTo(hashSetOf()) { row ->
+                    row[environmentId].takeIf { row.environmentOwner().isVisibleTo(caller) }
+                }
+            }
+        }
+    }
+
+    private data class IndexedTerminal(val ref: EnvironmentTerminalRef, val agent: AgentId?, val remainingMs: Long)
+
+    private suspend fun indexedTerminals(environments: Set<String>, agentId: AgentId?): List<IndexedTerminal> {
         val raw = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray>>(
             LUA_PRUNE_AND_LIST_INDEX,
             ScriptOutputType.MULTI,
-            names.keys.map(::envZsetKey).toTypedArray(),
-            arrayOf(clockOverrideArg(), ExpiryWakeupSlackMs.toString().encodeToByteArray()),
+            environments.map { envZsetKey(EnvironmentId(it)) }.toTypedArray(),
+            arrayOf(clockOverrideArg(), ExpiryWakeupSlackMs.toString().encodeToByteArray(), keyPrefix.encodeToByteArray()),
         ).orEmpty()
-        if (raw.isEmpty()) return TerminalListSnapshot(emptyList(), null)
+        if (raw.isEmpty()) return emptyList()
         val serverNowMs = raw[0].decodeToString().toLong()
-        val pending = raw.drop(1).chunked(2).mapNotNull { pair ->
-            if (pair.size < 2) return@mapNotNull null
-            val ref = runCatching { EnvironmentTerminalRef(pair[0].decodeToString()) }.getOrNull() ?: return@mapNotNull null
-            val scoreStr = pair[1].decodeToString()
-            val scoreMs = scoreStr.toLongOrNull() ?: scoreStr.toDoubleOrNull()?.toLong() ?: return@mapNotNull null
-            scoreMs to async.hgetall(metaKey(ref))
+        return raw.drop(1).chunked(3).mapNotNull { (key, score, owner) ->
+            val ref = runCatching { EnvironmentTerminalRef(key.decodeToString()) }.getOrNull() ?: return@mapNotNull null
+            val agent = owner.decodeToString().takeIf { it.isNotEmpty() }?.let {
+                AgentId(it.toIntOrNull()?.takeIf { id -> id >= 0 } ?: return@mapNotNull null)
+            }
+            if (agentId != null && agent != agentId) return@mapNotNull null
+            if (!ref.matchesOwner(agent)) return@mapNotNull null
+            val expiry = score.decodeToString().toDoubleOrNull()?.toLong() ?: return@mapNotNull null
+            IndexedTerminal(ref, agent, expiry - serverNowMs)
         }
+    }
+
+    private suspend fun listWithEarliestExpiry(names: Map<EnvironmentId, String>, agentId: AgentId?): TerminalListSnapshot {
+        if (names.isEmpty()) return TerminalListSnapshot(emptyList(), null)
+        // The directory is a cache. Recheck its ACL, then authorize all associations before
+        // fetching commands, computing expiry or sorting, including for an unfiltered list.
+        val environments = activeEnvironments(names.keys)
+        if (environments.isEmpty()) return TerminalListSnapshot(emptyList(), null)
+        val candidates = indexedTerminals(environments, agentId)
+        val visible = visibleTerminalAgents(candidates.mapNotNullTo(hashSetOf()) { it.agent })
+        val allowed = candidates.filter { it.agent == null || it.agent in visible }
+        if (allowed.isEmpty()) return TerminalListSnapshot(emptyList(), null)
+        val projection = TerminalMetaProjection.Record
+        val records = conn().evalLuaScript<ByteArray, ByteArray, List<ByteArray?>>(
+            LUA_LIST_RECORDS, ScriptOutputType.MULTI, allowed.map { metaKey(it.ref) }.toTypedArray(), projection.encodedKeys,
+        ).orEmpty()
+        check(records.size == allowed.size * projection.fields.size) { "Incomplete terminal list response." }
         var earliestRemainingMs: Long? = null
-        val out = ArrayList<EnvironmentTerminalSummary>(pending.size)
-        for ((scoreMs, metadata) in pending) {
-            val fields = metadata.awaitRedisCancellable().orEmpty().decodeFields()
+        val out = ArrayList<EnvironmentTerminalSummary>(allowed.size)
+        for ((index, candidate) in allowed.withIndex()) {
+            val start = index * projection.fields.size
+            val fields = buildMap {
+                projection.fields.forEachIndexed { i, field ->
+                    records[start + i]?.let { put(field, it.decodeToString()) }
+                }
+            }
+            if (fields["ref"] != candidate.ref.value || fields["environmentId"] !in environments) continue
             val name = fields["environmentId"]?.let { names[EnvironmentId(it)] } ?: continue
             val summary = parseTerminalMeta(fields) { name }?.summary ?: continue
-            if (agentId != null && summary.agentId != agentId) continue
-            earliestRemainingMs = minOf(earliestRemainingMs ?: Long.MAX_VALUE, scoreMs - serverNowMs)
+            if (summary.agentId != candidate.agent) continue
+            earliestRemainingMs = minOf(earliestRemainingMs ?: Long.MAX_VALUE, candidate.remainingMs)
             out += summary
         }
         return TerminalListSnapshot(out.sortedWith(newestFirst), earliestRemainingMs)
     }
 
     override fun observeList(environmentId: EnvironmentId?, agentId: AgentId?): Flow<List<EnvironmentTerminalSummary>> =
-        inventory.observe(currentUser()).map { it.terminalNames(environmentId) }.distinctUntilChanged().flatMapLatest { names ->
+        inventory.observe(originalAgentCaller()).map { it.terminalNames(environmentId) }.distinctUntilChanged().flatMapLatest { names ->
             if (names.isEmpty()) flowOf(emptyList())
-            else combine(names.map { (id, name) -> observeEnvironment(id, name, agentId) }) { lists ->
-                lists.flatMap { it }.sortedWith(newestFirst)
-            }
-        }.distinctUntilChanged()
+            else observeEnvironments(names, agentId)
+        }.buffer(0).distinctUntilChanged()
 
-    private fun observeEnvironment(id: EnvironmentId, name: String, agentId: AgentId?) = flow {
-        bus.withSubscription(changesChannel(id)) { events ->
+    private fun changes(id: EnvironmentId) = flow {
+        bus.withSubscription(changesChannel(id), capacity = 1) { events ->
+            emit(Unit)
+            for (event in events) emit(Unit)
+        }
+    }
+
+    private fun observeEnvironments(names: Map<EnvironmentId, String>, agentId: AgentId?) = flow {
+        coroutineScope {
+            // Subscribe everywhere before reading. Never merge a fresh list with another
+            // environment's previously authorized (and possibly revoked) rows.
+            val signals = combine(names.keys.map(::changes)) { Unit }.conflate().produceIn(this)
+            signals.receive()
             while (true) {
-                val (summaries, earliestRemainingMs) = listWithEarliestExpiry(mapOf(id to name), agentId)
+                val (summaries, earliestRemainingMs) = listWithEarliestExpiry(names, agentId)
                 emit(summaries)
                 // An empty index has no expiry to wake us if the first creation signal is lost.
                 val waitMs = earliestRemainingMs?.let(::waitForRemainingExpiry) ?: emptyListRecheck.inWholeMilliseconds
-                val signal = withTimeoutOrNull(waitMs) { events.receiveCatching() }
-                if (signal?.isClosed == true) {
-                    signal.exceptionOrNull()?.let { throw it }
-                    return@withSubscription
-                }
-                while (events.tryReceive().isSuccess) { /* coalesce bursts */ }
+                withTimeoutOrNull(waitMs) { signals.receive() }
             }
         }
-    }.distinctUntilChanged()
+    }
 
     /**
      * Returns a coherent byte slice. A cursor inside a UTF-8 code point rounds forward
@@ -1022,6 +1186,7 @@ public class RedisEnvironmentTerminalStore(
         data class OffsetOutOfRange(val totalByteCount: ULong) : PullStep
         data class Chunk(
             val record: TerminalRecord,
+            val dispatchTicket: String,
             val slice: StdoutSlice,
             val sealed: Boolean,
             val sealIncomplete: Boolean,
@@ -1036,9 +1201,7 @@ public class RedisEnvironmentTerminalStore(
 
     private suspend fun readPullMeta(ref: EnvironmentTerminalRef): PullMeta? {
         val metadata = readMeta(ref, TerminalMetaProjection.Pull)
-        val id = metadata["environmentId"]?.let(::EnvironmentId) ?: return null
-        val descriptor = inventory.bindEnvironment(currentUser(), id) ?: return null
-        val record = parseTerminalMeta(metadata) { descriptor.terminalName() } ?: return null
+        val record = visibleRecord(ref, metadata) ?: return null
         return PullMeta(
             record = record.copy(retainedStartOffset = 0uL),
             dispatchTicket = metadata["dispatchTicket"].orEmpty(),
@@ -1062,6 +1225,9 @@ public class RedisEnvironmentTerminalStore(
         val envId = EnvironmentId(before.record.summary.environmentId)
         val pulled = pullPort.pull(envId, ref, before.dispatchTicket, offset, limit, observedTotal)
         verifyCaller()
+        // Even a cursor error can disclose the current output length.
+        val after = readPullMeta(ref) ?: return PullStep.NotFound
+        if (!after.matches(before.record.summary, before.dispatchTicket)) return PullStep.NotFound
         return when (pulled) {
             TerminalOutputPullOutcome.Busy -> throw TerminalRejected.Local(TerminalReason.BUSY)
             TerminalOutputPullOutcome.InvalidCursor -> throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST)
@@ -1073,15 +1239,9 @@ public class RedisEnvironmentTerminalStore(
                 if (prevTotal != null && pulled.slice.totalByteCount < prevTotal) {
                     throw TerminalRejected.Local(TerminalReason.INVALID_REQUEST, "Terminal output total regressed.")
                 }
-                // Re-authorize and confirm the same registration before delivering bytes.
-                val after = readPullMeta(ref) ?: return PullStep.NotFound
-                if (after.dispatchTicket != before.dispatchTicket ||
-                    after.record.summary.environmentId != before.record.summary.environmentId
-                ) {
-                    return PullStep.NotFound
-                }
                 PullStep.Chunk(
                     record = after.record.copy(totalByteCount = pulled.slice.totalByteCount, retainedStartOffset = 0uL),
+                    dispatchTicket = after.dispatchTicket,
                     slice = pulled.slice,
                     sealed = pulled.sealed,
                     sealIncomplete = pulled.sealIncomplete,
@@ -1091,6 +1251,10 @@ public class RedisEnvironmentTerminalStore(
             }
         }
     }
+
+    private fun PullMeta.matches(summary: EnvironmentTerminalSummary, ticket: String): Boolean =
+        dispatchTicket == ticket && record.summary.environmentId == summary.environmentId &&
+            record.summary.agentId == summary.agentId
 
     private fun PullStep.Chunk.canEmitTerminal(): Boolean = !sealIncomplete && (
         (serverLifecycle is TerminalLifecycle.Exited && sealed && slice.totalByteCount == serverTotal) ||
@@ -1190,6 +1354,13 @@ public class RedisEnvironmentTerminalStore(
         offset: ULong,
         initial: PullStep.Chunk?,
     ): Flow<EnvironmentTerminalOutputFrame> = flow {
+        // Collection can start well after preflight, including on a resumed CLI stream.
+        if (initial != null) {
+            verifyCaller()
+            if (readPullMeta(ref)?.matches(initial.record.summary, initial.dispatchTicket) != true) {
+                throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
+            }
+        }
         var cursor = offset
         var observedTotal: ULong? = null
         var initialEmitted = false
@@ -1235,8 +1406,7 @@ public class RedisEnvironmentTerminalStore(
             observedTotal = slice.totalByteCount
             if (terminalEligible) return@flow
             if (step.sealed && !step.sealIncomplete && step.serverLifecycle == TerminalLifecycle.Running && atEnd) {
-                val meta = readPullMeta(ref) ?: throw TerminalRejected.Local(TerminalReason.SHELL_NOT_REGISTERED)
-                awaitTerminalMetaChange(ref, meta.dispatchTicket)
+                awaitTerminalMetaChange(ref, step.dispatchTicket)
             }
         }
     }
@@ -1259,9 +1429,6 @@ public class RedisEnvironmentTerminalStore(
             }
         }
     }.distinctUntilChanged()
-
-    private fun Map<ByteArray, ByteArray>.decodeFields(): Map<String, String> =
-        entries.associate { it.key.decodeToString() to it.value.decodeToString() }
 
     private companion object {
         private val LUA_CLOCK_HELPERS = """
@@ -1551,9 +1718,14 @@ public class RedisEnvironmentTerminalStore(
                 local meta = prefix .. ':meta:' .. ref
                 local row = redis.call('HMGET', meta, 'status', 'environmentId', 'hardDeadlineMs')
                 local envId, deadline = row[2], tonumber(row[3])
-                if ARGV[1] ~= '' and envId ~= ARGV[7] then return {} end
                 local raw = redis.call('HGET', KEYS[4], ref)
                 local provenance = raw and cjson.decode(raw)
+                if ARGV[1] ~= '' then
+                    local owner = ARGV[8] ~= '' and tonumber(ARGV[8]) or cjson.null
+                    if envId ~= ARGV[7] or redis.call('HGET', meta, 'agentId') ~= ARGV[8]
+                        or redis.call('HGET', meta, 'ref') ~= ref or not provenance
+                        or provenance.environmentId ~= envId or provenance.ownerAgentId ~= owner then return {} end
+                end
                 if row[1] ~= 'running' or not envId or not provenance or provenance.ticketState ~= 'dispatching'
                     or (ARGV[1] == '' and not deadline) then
                     redis.call('ZREM', KEYS[2], ref)
@@ -1668,7 +1840,19 @@ public class RedisEnvironmentTerminalStore(
             """
             local pending = {}
             for _, ref in ipairs(ARGV) do
-                if redis.call('HEXISTS', KEYS[1], ref) == 1 then pending[#pending + 1] = ref end
+                local raw = redis.call('HGET', KEYS[1], ref)
+                if raw then
+                    local p = cjson.decode(raw)
+                    local creator = string.match(ref, '^(%d+):%d+$')
+                    local associated = creator and p.ownerAgentId == tonumber(creator)
+                    local standalone = string.sub(ref, 1, 4) == 'cli:' and p.ownerAgentId == cjson.null
+                        and p.rootAgentId == cjson.null
+                    if (associated or standalone) and type(p.environmentId) == 'string' and p.environmentId ~= ''
+                        and (p.ticketState == 'dispatching' or p.ticketState == 'terminated') then
+                        pending[#pending + 1] = ref
+                        pending[#pending + 1] = p.environmentId
+                    end
+                end
             end
             return pending
             """.trimIndent(),
@@ -1715,7 +1899,27 @@ public class RedisEnvironmentTerminalStore(
             for _, key in ipairs(KEYS) do
                 redis.call('ZREMRANGEBYSCORE', key, '-inf', nowMs - slackMs)
                 local entries = redis.call('ZRANGE', key, 0, -1, 'WITHSCORES')
-                for _, entry in ipairs(entries) do out[#out + 1] = entry end
+                for i = 1, #entries, 2 do
+                    local ref = entries[i]
+                    local meta = ARGV[3] .. ':meta:' .. ref
+                    local owner = redis.call('HGET', meta, 'agentId')
+                    if owner then
+                        out[#out + 1] = ref
+                        out[#out + 1] = entries[i + 1]
+                        out[#out + 1] = owner
+                    end
+                end
+            end
+            return out
+            """.trimIndent(),
+        )
+
+        private val LUA_LIST_RECORDS = RedisLuaScript(
+            """
+            local out = {}
+            for _, key in ipairs(KEYS) do
+                local fields = redis.call('HMGET', key, unpack(ARGV))
+                for i = 1, #ARGV do out[#out + 1] = fields[i] end
             end
             return out
             """.trimIndent(),

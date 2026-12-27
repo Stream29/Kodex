@@ -237,7 +237,7 @@ public object GlobalBusinessRoutes {
         g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord)
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
     public val forkAgentHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, AgentId> =
-        g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", HistoryWindow,
+        g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", ForkSource,
         errors = arrayOf(AGENT_NOT_FOUND, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
         .post(agentUrl, BusinessRequests.HistoryBoundary.serializer(), AgentId.serializer(), W)
     public val deleteSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Boolean> =
@@ -262,13 +262,13 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, UNAVAILABLE))
         .command(terminalUrl, W)
     public val listEnvironmentTerminalsFlow: BusinessHttpRoute<Unit, BusinessRequests.EnvironmentTerminalList, List<EnvironmentTerminalSummary>> =
-        g("G71", GlobalBusiness::listEnvironmentTerminalsFlow, "/environments/terminals/list/changes", EnvironmentTerminal,
+        g("G71", GlobalBusiness::listEnvironmentTerminalsFlow, "/environments/terminals/list/changes", TerminalList,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), S, response = BusinessHttpResponse.Snapshot)
 
     /** Full catalog snapshots, rather than a lookup by schedule ID. */
     public val listAllSchedules: BusinessHttpRoute<Unit, Unit, List<ManagedScheduleEntry>> =
-        g("G73", GlobalBusiness::listAllSchedules, "/schedules", Global)
+        g("G73", GlobalBusiness::listAllSchedules, "/schedules", PersonalSchedules)
         .get(ListSerializer(ManagedScheduleEntry.serializer()), QX)
     public val updateSchedule: BusinessHttpRoute<Unit, BusinessRequests.UpdateSchedule, ScheduleRecord> =
         g("G74", GlobalBusiness::updateSchedule, "/schedules/update", BusinessScope.ScheduleRecord,
@@ -276,31 +276,31 @@ public object GlobalBusinessRoutes {
         .post(BusinessRequests.UpdateSchedule.serializer(), ScheduleRecord.serializer(), W)
 
     public val turnErrors: BusinessHttpRoute<Unit, Unit, AgentTurnError> =
-        g("A54", GlobalBusiness::turnErrors, "/turn/errors", Global)
+        g("A54", GlobalBusiness::turnErrors, "/turn/errors", PersonalTurnErrors)
         .watch(noUrl, AgentTurnError.serializer(), BusinessRecovery.FiniteStream)
 
     public val readCatalog: BusinessHttpRoute<Unit, CatalogReadQuery, CatalogReadResult> =
-        g("G120", GlobalBusiness::readCatalog, "/session-catalog/read", Global, errors = arrayOf(INVALID_REQUEST))
+        g("G120", GlobalBusiness::readCatalog, "/session-catalog/read", PersonalCatalog, errors = arrayOf(INVALID_REQUEST))
             .post(noUrl, CatalogReadQuery.serializer(), CatalogReadResult.serializer(), QX,
                 recovery = BusinessRecovery.RetrySameQuery)
     public val readTabs: BusinessHttpRoute<Unit, TabsQuery, TabsSnapshot> =
-        g("G121", GlobalBusiness::readTabs, "/session-catalog/tabs", Global, errors = arrayOf(INVALID_REQUEST))
+        g("G121", GlobalBusiness::readTabs, "/session-catalog/tabs", PersonalTabs, errors = arrayOf(INVALID_REQUEST))
             .post(noUrl, TabsQuery.serializer(), TabsSnapshot.serializer(), Q,
                 recovery = BusinessRecovery.RetrySameQuery)
     public val listTaskSessions: BusinessHttpRoute<Unit, UnifiedTasksQuery, UnifiedTasksSnapshot> =
-        g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", Global,
+        g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", PersonalCatalog,
             errors = arrayOf(INVALID_REQUEST))
         .post(UnifiedTasksQuery.serializer(), UnifiedTasksSnapshot.serializer(), QX)
     public val unifiedSessionCatalogNonce: BusinessHttpRoute<Unit, Unit, Long> =
-        g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", Global)
+        g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", PersonalCatalog)
         .watch(noUrl, Long.serializer())
     // Route ID G146 reserved for W76 scoped catalog invalidations (G144=#9050, G145=#9058).
     public val sessionCatalogInvalidations: BusinessHttpRoute<Unit, Unit, CatalogInvalidation> =
-        g("G146", GlobalBusiness::sessionCatalogInvalidations, "/session-catalog/invalidations", Global)
+        g("G146", GlobalBusiness::sessionCatalogInvalidations, "/session-catalog/invalidations", PersonalCatalog)
         .watch(noUrl, CatalogInvalidation.serializer())
 
     public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, SubagentsQuery, SubagentsSnapshot> =
-        g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Global,
+        g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Subagents,
             errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
         .post(agentUrl, SubagentsQuery.serializer(), SubagentsSnapshot.serializer(), QX)
 

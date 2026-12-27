@@ -38,7 +38,7 @@ internal fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
     }
 
     command(CliCommandId.SessionSpawn) { args ->
-        spawnRootSession(backend, args, callerSourceOrNull())
+        spawnRootSession(backend, args, callerSourceOrNull(args))
     }
 
     command(CliCommandId.SessionRename) { args ->

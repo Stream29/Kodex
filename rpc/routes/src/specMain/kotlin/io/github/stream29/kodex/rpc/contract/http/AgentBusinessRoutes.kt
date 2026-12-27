@@ -26,7 +26,7 @@ public object AgentBusinessRoutes {
                 recovery = BusinessRecovery.RetrySameQuery)
 
     public val renameAgent: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameAgent, Unit> =
-        a("A43", AgentBusiness::renameAgent, "/agents/{agentId}/rename", PersistentAgent,
+        a("A43", AgentBusiness::renameAgent, "/agents/{agentId}/rename", AgentConfiguration,
         errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
         .command(agentUrl, BusinessRequests.RenameAgent.serializer(), W)
 

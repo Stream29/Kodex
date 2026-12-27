@@ -75,24 +75,15 @@ public data class CliCompactionStatus(public val receipt: IndexedAgentCommit? = 
  * Account security mutations (password, passkeys, browser logout, device tokens) and plaintext
  * upstream provider credentials are deliberately absent from this contract.
  */
-public interface CliCoreBackend {
-    public val clock: Clock get() = Clock.System
-    public val publicBackendUrl: String? get() = null
-    public val mcpConnectTimeout: Duration get() = 15.seconds
-
+public interface CliCoreBackend : CliResourceBackend {
     /** Fixed backend semantics for an unbound Responses creation default: automatic selection vs unavailable. */
     public val unboundResponsesMeansAutomatic: Boolean get() = true
 
-    // --- Environments ---
-    public suspend fun getEnvironments(): List<EnvironmentDescriptor>
     /**
      * Returns the registered environment inventory for working-directory name display only,
      * without refreshing live online leases.
      */
     public suspend fun getEnvironmentsForCwdDisplay(): List<EnvironmentDescriptor>
-    public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
-    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope): EnvironmentDescriptor
-    public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope): Boolean
 
     // --- Environment Shells ---
     public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
@@ -177,6 +168,11 @@ public interface CliCoreBackend {
      */
     public suspend fun readAgentStatusSnapshot(agentId: AgentId): CliAgentSnapshot = readAgentSnapshot(agentId)
 
+    /**
+     * Checks the media target without reading its settings or binding its default environment.
+     * @throws io.github.stream29.kodex.backend.http.BusinessRejected if the Agent is missing or invisible.
+     */
+    public suspend fun requireMediaAgent(agentId: AgentId): Unit
     public suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     public suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange, resume: Boolean): TurnControlAccepted
     public suspend fun commitProgress(agentId: AgentId, commandId: String, message: String): TurnControlAccepted
@@ -195,6 +191,22 @@ public interface CliCoreBackend {
     public suspend fun stopAgentTurn(agentId: AgentId, request: AgentControlStopRequest): StopResult
     public suspend fun throwAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId, message: String): StopResult
     public suspend fun forkAgent(agentId: AgentId): AgentId
+
+    // --- Search ---
+    public suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse
+}
+
+/** Management and discovery handlers have no Agent, session or terminal operations. */
+public interface CliResourceBackend {
+    public val clock: Clock get() = Clock.System
+    public val publicBackendUrl: String? get() = null
+    public val mcpConnectTimeout: Duration get() = 15.seconds
+
+    // --- Environments ---
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor>
+    public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String, scope: ResourceScope): EnvironmentDescriptor
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId, scope: ResourceScope): Boolean
 
     // --- ACP ---
     public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
@@ -249,9 +261,6 @@ public interface CliCoreBackend {
     public suspend fun listUserNotificationHooks(kind: UserNotificationHookKind): List<UserNotificationHook>
     public suspend fun saveUserNotificationHook(request: SaveUserNotificationHookRequest): UserNotificationHook
     public suspend fun deleteUserNotificationHook(hookId: String): Boolean
-
-    // --- Search ---
-    public suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse
 }
 
 public data class CliAgentConfigChange(
